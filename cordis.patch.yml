@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-kairos
+      name: dsh-kairos
+      disabled: false

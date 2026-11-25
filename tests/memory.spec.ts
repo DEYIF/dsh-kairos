@@ -1,0 +1,207 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Engine, type Assessor, type Executor, type Thread, type Trigger } from '@upstream/core/index.ts'
+import { Store } from '@upstream/app/store.ts'
+import { SourceRegistry } from '@upstream/sources/registry.ts'
+import { HealthBoard } from '@upstream/infra/health.ts'
+import { SettingsSchema, settingsPolicy } from '@upstream/policy.ts'
+import { Commands } from '@upstream/infra/commands.ts'
+import { sourceContextOf, type SourceContextDeps } from '@upstream/app/source-context.ts'
+import { FactStore, type Fact } from '../src/facts.ts'
+import { deliverCompleted, emitFact, factThreadKey, factTrigger } from '../src/source.ts'
+import { fileChannel } from '../src/channel.ts'
+import { memoryKind, MEMORY_HEALTH, MEMORY_KIND } from '../src/kind.ts'
+import type { SourceContextLike } from '../src/contracts.ts'
+
+const cleanups: (() => void)[] = []
+afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
+
+function harness(options: { admission?: 'inferred' | 'ignore'; enabled?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'kairos-memory-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const admission = options.admission === undefined ? {} : { memory: { unlistedUnaddressed: options.admission } }
+  store.saveSettings(SettingsSchema.parse({
+    sources: { [MEMORY_KIND]: { enabled: options.enabled ?? true, config: {} } },
+    policy: { sources: { [MEMORY_KIND]: { allowed: [], admission } } },
+    eval: { mode: 'observe' },
+  }))
+  const board = new HealthBoard()
+  const sources = new SourceRegistry(() => store.settings(), board)
+  sources.register(memoryKind as never)
+  const assessor: Assessor = { request: vi.fn(async () => {}) }
+  const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
+  const deployment = { stateDir: dir, repository: 'acme/widgets', branchPrefix: 'agent/', github: { login: 'kairos-bot' } }
+  const outbox = {
+    send: (message: unknown) => { store.receipts.add(message as never) },
+    status: () => undefined,
+    withdraw: () => {},
+  }
+  const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources),
+    assessor, executor, outbox: outbox as never })
+  const commands = new Commands(() => deployment as never, {}, new AbortController().signal)
+  const receive = (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result }
+  const deps = { store, engine, outbox: outbox as never, commands, sources, deployment: deployment as never,
+    ready: Promise.resolve(), configured: () => true, receive } as unknown as SourceContextDeps
+  const ctx = sourceContextOf(deps, { kind: MEMORY_KIND, health: [MEMORY_HEALTH] })
+  const facts = new FactStore(ctx.state as never)
+  cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+  return { dir, store, sources, engine, assessor, ctx, facts }
+}
+
+function gateOf(h: ReturnType<typeof harness>, fact: ReturnType<FactStore['record']>) {
+  const policy = settingsPolicy(h.store.settings(), h.sources)
+  return policy.gate(factTrigger(h.ctx, fact) as never, {} as Thread, [])
+}
+
+describe('memory Source', () => {
+  it('registers, claims its health entry, and observes one memory row', () => {
+    const h = harness()
+    expect(h.sources.kind(MEMORY_KIND)).toBe(memoryKind)
+    expect(h.store.settings().sources[MEMORY_KIND]).toMatchObject({ enabled: true })
+    expect(h.sources.scope({ source: MEMORY_KIND, meta: {} })).toEqual({ listened: true, observed: true, row: 'memory' })
+    expect(h.ctx.deployment.stateDir).toBe(h.dir)
+  })
+
+  it('admits a senderless fact as inferred only after the memory row is set to inferred', () => {
+    const h = harness({ admission: 'inferred' })
+    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了，需要采购' })
+    const gate = gateOf(h, fact)
+    expect(gate).toMatchObject({
+      admissible: true,
+      strength: 'inferred',
+      basis: { via: 'admission', cell: 'unlistedUnaddressed', row: 'memory', observation: { mode: 'observe' } },
+    })
+  })
+
+  it('filters a fact with the default admission and records why', () => {
+    const h = harness()
+    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了' })
+    const gate = gateOf(h, fact)
+    expect(gate).toEqual({ admissible: false, reason: 'admission_ignored' })
+  })
+
+  it('turns a due fact into one stored trigger and marks it done', async () => {
+    const h = harness({ admission: 'inferred' })
+    const fact = h.facts.record({ subject: '周五评审会', text: '周五 14:00 评审，需要准备材料' })
+    const result = await emitFact(h.ctx, h.facts, fact)
+    expect(result).toBe('stored')
+    const trigger = factTrigger(h.ctx, fact)
+    expect(h.store.triggers.get(trigger.id)).toBeDefined()
+    expect(h.facts.get(fact.id)).toMatchObject({ status: 'done', emissions: 1 })
+    const thread = h.store.threads.get(factThreadKey(fact))
+    expect(thread?.meta.label).toContain('周五评审会')
+    const facts = thread?.meta.facts as Record<string, { value: string }> | undefined
+    expect(facts?.subject.value).toBe('周五评审会')
+  })
+
+  it('treats a replayed fact trigger as a duplicate', async () => {
+    const h = harness({ admission: 'inferred' })
+    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了' })
+    const first = await h.ctx.receive(factTrigger(h.ctx, fact) as never)
+    const second = await h.ctx.receive(factTrigger(h.ctx, fact) as never)
+    expect(first).toBe('stored')
+    expect(second).toBe('duplicate')
+  })
+
+  it('records a filtered attempt instead of losing the fact when the Source is disabled', async () => {
+    const h = harness({ enabled: false })
+    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了' })
+    const result = await emitFact(h.ctx, h.facts, fact)
+    expect(result).toBe('filtered')
+    expect(h.facts.get(fact.id)).toMatchObject({ status: 'due', attempts: 1 })
+    const disposition = h.store.triggers.disposition(factTrigger(h.ctx, fact).id)
+    expect(disposition?.filtered?.code).toBe('source_disabled')
+  })
+
+  it('delivers a completed ticket summary once through the fact channel', () => {
+    const map = new Map<string, unknown>()
+    const state = {
+      get: <V,>(key: string) => map.get(key) as V | undefined,
+      set: <V,>(key: string, value: V | undefined) => { if (value === undefined) map.delete(key); else map.set(key, value) },
+      keys: (prefix: string) => [...map.keys()].filter(key => key.startsWith(prefix)),
+    }
+    const fact: Fact = {
+      id: 'f1', kind: 'need', subject: '家里的水喝完了', text: '需要采购', status: 'done',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', attempts: 0, emissions: 1,
+    }
+    const sent: unknown[] = []
+    const thread = factThreadKey(fact)
+    const ctx = {
+      deployment: { stateDir: 'C:/tmp' },
+      state,
+      threads: {
+        get: (key: string) => key === thread ? { subscriptions: ['t1'] } : undefined,
+        describe: () => {},
+      },
+      triggers: {
+        latest: (key: string) => {
+          expect(key).toBe(thread)
+          return { channel: { source: MEMORY_KIND, thread, address: { dir: 'C:/tmp/out' } } }
+        },
+      },
+      tickets: {
+        get: (id: string) => id === 't1'
+          ? { id, ended: { outcome: 'completed' }, assignments: [{ report: { summary: '已完成' } }] }
+          : undefined,
+      },
+      notify: (message: unknown) => { sent.push(message) },
+    } as unknown as SourceContextLike
+    deliverCompleted(ctx, fact)
+    deliverCompleted(ctx, fact)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ id: 'kairos-result:t1', kind: 'reply', text: '已完成', ticketId: 't1' })
+  })
+})
+
+describe('FactStore', () => {
+  function mapState() {
+    const map = new Map<string, unknown>()
+    return {
+      get: <V,>(key: string) => map.get(key) as V | undefined,
+      set: <V,>(key: string, value: V | undefined) => { if (value === undefined) map.delete(key); else map.set(key, value) },
+      keys: (prefix: string) => [...map.keys()].filter(key => key.startsWith(prefix)),
+    }
+  }
+
+  it('waits for dueAt, retries a blocked fact after five minutes, and cancels without emitting', () => {
+    const store = new FactStore(mapState())
+    const due = Date.now() + 3_600_000
+    const fact = store.record({ kind: 'schedule', subject: '评审', text: '周五 14:00', dueAt: new Date(due).toISOString() })
+    expect(fact.status).toBe('waiting')
+    expect(store.due()).toHaveLength(0)
+    expect(store.due(due + 1)).toHaveLength(1)
+    store.attempt(fact.id, new Date(due + 2))
+    expect(store.due(due + 3)).toHaveLength(0)
+    expect(store.due(due + 2 + 5 * 60_000)).toHaveLength(1)
+    const cancelled = store.cancel(fact.id)
+    expect(cancelled?.status).toBe('cancelled')
+    expect(store.due(due + 2 + 10 * 60_000)).toHaveLength(0)
+  })
+
+  it('marks an emitted fact done and counts emissions', () => {
+    const store = new FactStore(mapState())
+    const fact = store.record({ subject: '买水', text: '水喝完了' })
+    expect(store.due()).toHaveLength(1)
+    expect(store.markEmitted(fact.id)?.status).toBe('done')
+    expect(store.due()).toHaveLength(0)
+    expect(store.list()).toHaveLength(1)
+  })
+})
+
+describe('file Channel', () => {
+  it('writes one JSON file per message id and accepts a replay as already sent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kairos-outbox-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const channel = fileChannel()
+    const message = { id: 'ticket-1:reply-1', channel: { source: MEMORY_KIND, thread: 't', address: { dir } }, text: '做好了', kind: 'reply' as const }
+    await channel.send({ commands: {} } as never, message)
+    await channel.send({ commands: {} } as never, message)
+    const files = readdirSync(dir)
+    expect(files).toHaveLength(1)
+    expect(JSON.parse(readFileSync(join(dir, files[0]!), 'utf8'))).toMatchObject({ id: message.id, text: '做好了' })
+    expect(channel.allowed?.({ dir }, {})).toBe(true)
+    expect(channel.allowed?.({}, {})).toBe(false)
+  })
+})

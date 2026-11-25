@@ -1,0 +1,120 @@
+import type { z } from 'zod'
+
+/** Structural copies of the upstream Source contracts, so this bundle never imports upstream at runtime. */
+
+export interface Localized { zh: string; en: string }
+export type Text = string | Localized
+
+interface FieldBase { key: string; label: Localized; hint?: Localized; advanced?: true }
+
+export type FieldSpec =
+  | FieldBase & { type: 'switch' }
+  | FieldBase & { type: 'select'; options: { value: string; label: Localized }[] }
+  | FieldBase & { type: 'number'; min: number; max: number }
+  | FieldBase & { type: 'text'; pattern?: string; readonly?: boolean; choose?: Localized }
+  | FieldBase & { type: 'fact'; settings?: 'deployment' }
+  | FieldBase & { type: 'rows'; columns: ({ key: string; label: Localized; type: 'text'; pattern?: string; optional?: boolean; choose?: Localized; refresh?: Localized } | { key: string; label: Localized; type: 'select'; options: { value: string; label: Localized }[] })[] }
+
+export interface AdmissionRowView {
+  id: string
+  label: Localized | string
+  note: Localized
+  cells: { listedUnaddressed: boolean; unlistedAddressed: boolean; unlistedUnaddressed: boolean }
+}
+
+export interface PolicyShape extends Record<string, unknown> {
+  allowed: { id: string; name?: string }[]
+}
+
+export interface SourcePolicyPart {
+  schema: z.ZodType<PolicyShape>
+  fields: FieldSpec[]
+  explicit: Localized
+  unnamed?: { person: Localized; bot: Localized }
+  rows?(config: Record<string, unknown>): AdmissionRowView[]
+}
+
+export interface ChannelLink { url: string; label: Localized; triggerId?: string }
+
+export interface OutboundMessage {
+  id: string
+  channel: { source: string; thread: string; address: Record<string, string> }
+  text: string
+  kind: 'acknowledgement' | 'reply' | 'notice'
+  ticketId?: string
+}
+
+export interface SourceChannel<C> {
+  allowed?(address: Record<string, string>, config: C): boolean
+  send(host: { commands: unknown }, message: OutboundMessage): Promise<'sent' | 'gone'>
+  link(address: Record<string, string>, links: { repository?: string; feishu?: unknown }): ChannelLink
+}
+
+export interface ThreadFact { label?: Text; value: Text; problem?: true }
+
+export interface ThreadDescription {
+  label?: string
+  url?: string
+  facts?: Record<string, ThreadFact | null>
+}
+
+export interface TriggerLike {
+  id: string
+  source: string
+  threads: { source: string; id: string }[]
+  actor: { source: string; id: string }
+  human: boolean
+  addressed?: 'mention' | 'direct'
+  at: string
+  text: string
+  channel?: { source: string; thread: string; address: Record<string, string> }
+  url?: string
+  meta: Record<string, unknown>
+}
+
+export type ScopeResult = { listened: true; observed: boolean; row?: string } | { listened: false; reason: string }
+
+export interface SourceContextLike {
+  deployment: { stateDir: string }
+  ready: Promise<void>
+  configured(): boolean
+  config<C extends Record<string, unknown>>(kind: string): C | undefined
+  receive(trigger: TriggerLike): 'stored' | 'duplicate' | 'filtered' | Promise<'stored' | 'duplicate' | 'filtered'>
+  state: {
+    get<V>(key: string): V | undefined
+    set<V>(key: string, value: V | undefined): void
+    keys(prefix: string): string[]
+  }
+  threads: {
+    get(key: string): unknown
+    describe(key: string, description: ThreadDescription): void
+  }
+  tickets: {
+    get(id: string): unknown
+  }
+  triggers: {
+    get(id: string): unknown
+    latest(thread: string): unknown
+  }
+  notify(message: OutboundMessage): void
+  report(entry: string, health: { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string }): void
+}
+
+export interface SourceKindLike<C extends Record<string, unknown> = Record<string, unknown>> {
+  kind: string
+  title: Localized
+  description: Localized
+  facts?(deployment: { stateDir: string } | undefined): Record<string, Localized | string>
+  schema: z.ZodType<C>
+  fields: FieldSpec[]
+  health: string[]
+  scope?(input: { meta: Record<string, unknown> }, config: C): ScopeResult
+  channel?: SourceChannel<C>
+  policy?: SourcePolicyPart
+}
+
+export interface RuntimeLike {
+  masterId: string
+  sources: { register<C extends Record<string, unknown>>(kind: SourceKindLike<C>): () => void }
+  context(kind: { kind: string; health: readonly string[] }): SourceContextLike
+}

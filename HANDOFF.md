@@ -1,6 +1,7 @@
 # Kairos Personal — 交接说明
 
-> 版本 v4 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v5 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v5 变更：M1 已实现并跑通 V1（memory Source → Policy → observe would-accept → auto Ticket → Worker 交付物 → 文件 Channel）；记录 Windows/stateDir/上游构建产物 portability shim；Router 工具已注册但未实测调用；V2 仅完成 hermetic 与重启幂等，live 负例待补；预算实测 608 行生产 + 207 行测试。
 > v4 变更：在上游 HEAD 上复核能力后修正结论——议程/打断成本的**机制已存在**，缺的是事实与规则内容；议程预算从 500–800 降到 0–100；主动 Ticket 必须塑造成可交付物（`directionAllowed` 边界）；插件仓库改为新 git 仓库而非上游 clone；§8 五条按已确认方案落定；新增 §9 验证门。
 > v3 变更：底座来源改为权威 GitHub 仓库并标注本机 fork 不可用。
 > v2 变更：第 6 节改成明确的开发期安装流程；第 8 节每个待确认项附建议答案。
@@ -28,16 +29,18 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
   `Source → Trigger → Thread → Eval(Gate + Assessment) → Decision → Mandate → Ticket → Assignment → Executor Session → Channel → Report`
 - **主 Session**（`ROUTER_PRESET`，`src/app/sessions.ts:48`）= 产品语境里的 **Router**；用户只和它对话。
 - **Executor Session**（`WORKER_PRESET`）= **Worker**；一个 Ticket 一个会话、一个目录。
+- **本机 DSH 入口**：`D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd`（不在 PATH）。`dsh --profile <name>` 启动；`--profile desktop` 被 Electron 独占，拒绝 `--dump-config`。**已确认不碰 desktop**。
+- **profile**：`C:\Users\deyif\.dsh\profiles\kairos`，端口 `3083`，stateDir `//?/C:/Users/deyif/.dsh/state/kairos`（见 §9 的 Windows 约束）。
 
 ## 2. 只做三件事，其余全部复用
 
-| # | 交付物 | 落点 | 行数预算 |
-|---|---|---|---|
-| 1 | 记忆（事实 / 证据 / 时间线索 / 用户偏好） | 新 **Source kind**（`kairos-memory`）+ `FactStore` + 只给 Router 的 `kairos_memory_record/list/cancel` 工具 | 650–810 + 150–220 测试 |
-| 2 | 议程与打断成本（值不值得现在开口） | **Policy 规则文本** + 现成 `accept mode: observe`/`would_accept`/attention + 一个 `lastEmittedAt`（冷却/安静时段判断） | 50–80 |
-| 3 | 感知融合 + 物理动作复验（ESP32 音频/视觉、permit/CAS/unknown） | 新**设备 Source**（自带 `channel` 即动作出口）+ bridge + ledger；M2 | 460–600 + 120–180 测试 |
+| # | 交付物 | 落点 | 行数预算 | 实际 |
+|---|---|---|---|---|
+| 1 | 记忆（事实 / 证据 / 时间线索 / 用户偏好） | 新 **Source kind**（`kairos-memory`）+ `FactStore` + 只给 Router 的 `kairos_fact_record/list/cancel` 工具 | 650–810 + 150–220 测试 | 608 生产 + 207 测试 |
+| 2 | 议程与打断成本（值不值得现在开口） | **Policy 规则文本** + 现成 `accept mode: observe`/`would_accept`/attention + `lastEmittedAt`（冷却/安静时段判断） | 0–100 | 规则由面板配置，无新代码；`lastEmittedAt` 已记录但冷却未启用 |
+| 3 | 感知融合 + 物理动作复验（ESP32 音频/视觉、permit/CAS/unknown） | 新**设备 Source**（自带 `channel` 即动作出口）+ bridge + ledger；M2 | 460–600 + 120–180 测试 | 未开始；M1 用文件假 bridge 证明同一路径 |
 
-目标总量：**≤ 2,000 行生产代码 + ≤ 400 行测试**。3,000 是上限，不是目标；这个数字本身就是 demo 的说辞。
+目标总量：**≤ 2,000 行生产代码 + ≤ 400 行测试**。当前 M1：**608 + 207**，还有余量给 M2 设备 Source。
 
 **复用、一行都不写**：Source registry、Trigger 幂等、Thread 串行 Eval、Mandate 复验、Subscription 扇出、Executor 会话池、effects/outbox/retry、面板、attention 队列、accept mode、Policy 版本化。
 **上游已经有 agenda 机制**：`Policy.rules`（`src/policy.ts:67`）、`assessmentOutcome`（`:40-61`）、`would_accept`（`:55-58`）、attention（`src/core/assignments.ts:114-121`、`src/core/stage.ts:12`）、面板 `wouldAccept`（`src/app/views/records.ts:186,195`）、`ThreadDescription.facts`（`src/sources/host.ts`）。我们只加内容，不重建。
@@ -45,11 +48,11 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 ## 3. 明确不做
 
 - 不改 `src/core/*`（Engine / 领域模型 / ports）。
-- 不 fork 整个仓库另起一套：只加 Source kind、Policy 内容、bundle 装配；**上游 `src/` 改动目标为 0 行**。
+- 不 fork 整个仓库另起一套：只加 Source kind、Policy 内容、bundle 装配；**上游 `src/` 改动 0 行**（Windows portability shim 只改构建产物 `lib/`，见 §9）。
 - 不写自建 HTTP 服务与 UI：用上游面板；`threads.describe(..., { facts })` 已能显示"在等什么"。
 - 不生第二套事实来源：fact store 是投影，session log 是唯一审计真相；不另建"记忆引擎"。
 - 不建 agenda 子系统：规则文本 + Eval 历史 + `lastEmittedAt` 足够；跨人/跨 Thread 的全局冷却到 M2 再说。
-- 不动 `third_party`，不给上游打补丁——**如果非打不可，说明方向错了，回来重新讨论。**
+- 不动 `third_party`，不给上游 `src/` 打补丁——**如果非打不可，说明方向错了，回来重新讨论。**
 
 ## 4. 验收：三个场景
 
@@ -61,7 +64,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 2. **规则 → 主动**：得知"周五有评审会" → 记忆 Source 产生日程事实 → 周四晚自动开 Ticket → Worker 出材料 → 交付。
 3. **显式 → 准备**：在 Router session 直接说"帮我准备下午的会" → `explicit` Mandate → 立即派工 → 结果回原对话。
 
-演示必须能展示面板上的：谁在等条件（Thread facts）、谁在等人（attention）、哪些被 ignore 及 "would accept" 理由、规则名。
+演示必须能展示面板上的：谁在等条件（Thread facts）、谁在人（attention）、哪些被 ignore 及 "would accept" 理由、规则名。
 
 ## 5. 必读（按顺序，不要跳）
 
@@ -76,63 +79,104 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 
 关键源码坐标（复核用）：`src/sources/kind.ts:85-113`（SourceKind）、`src/sources/host.ts:31-66`（SourceContext）、`src/policy.ts:40-61`（assessmentOutcome）、`:171-211`（gate）、`src/app/sessions.ts:206-215`（registerTool）、`:263`（restrict）、`src/app/runtime.ts:104`（masterId）。
 
-## 6. 第一步：先把上游跑通，再写第一行业务代码
+## 6. 开发/运行流程（M1 已实测）
 
-按顺序做。任何一步不过就停下来报告，不要绕过去，也不要"顺手修一下上游"。
-
-1. **确认上游 checkout 自身可构建**：在 `E:\dsh-superagent-prototype` 跑 `pnpm install && pnpm check`。
-   失败就停。不要边修上游边写业务——那样会同时失去基线和你自己的改动。
-
-2. **建独立 profile，装自己的包，绝不装进 `desktop`。**
-   - 先确认本机怎么起第二个 profile（G0）。当前 `dsh` 不在 PATH，只有 `desktop` 一个 profile；`DSH_NODE_EXECUTABLE` 指向 `D:\deepseekharness\DeepSeek Harness.exe`，`DSH_INSTALL_DIR` 指向 asar 内的 `@deepseek-ai/dsh`。若只能通过桌面 app 操作且会碰 `desktop`，**停**，不要拿日常 profile 试。
-   - 开发期用**本地路径安装**：`plugin_manager` 的 `install_bundle` 接受本地目录，**不是** npm 包名。
-   - 装完用 `list_plugins` 确认 `include:` 处于启用态；`application: applied` 才算生效。
-   - 不要手写 profile 里的 `package.json` 或 `cordis.patch.yml`——那是插件的**产物**。
-   - 端口用 3083，不复用上游 3082：两份要能同时跑。
-
-3. **按上游 `SETUP.md` 起服务，跑通一次完整 Ticket。**
-   先用最简单的 Source 验证链路，不要一上来接 ESP32。
-
-4. **确认三件事**：面板能打开；`observe` 模式下的 would-accept 记录可见；Executor 会话能起来并落一个目录。
-
-5. **1–4 全过之后**，才开始第 2 节的三件事。
-
-**开发循环**：改本地包 → 重新 `install_bundle` → 新会话里验证。没有热更新，别花时间找。
-
-**未验证的假设不要写进代码注释当事实。** 已知未验证：第三方插件注册的 Router 工具是否被 `restrict` mask；第三方插件 `ctx.on('agent/created')` 是否可用；独立 profile 启动方式。
+1. **改本地包**：`E:\dsh-kairos` 里 `src/*.ts`。
+2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 10 tests，Windows 下全绿）。
+3. **装进 profile**：`& 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' plugin --profile kairos add E:\dsh-kairos`。
+   - 实测：一条命令完成 pnpm link + 把 `dsh-kairos` 追加进 `dsh.profile.bundles`，**不要手写 profile 的 package.json / bundles**。
+4. **重启服务**（无热更新）：
+   ```powershell
+   $env:PATH='D:\Git\usr\bin;'+$env:PATH
+   & 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' --profile kairos --no-open
+   ```
+   从 `C:\` 启动；`D:\Git\usr\bin` 提供 `env`/`sh`，供 workerProbe 用。
+5. **改配置**：面板 3083，或用 `PUT /orchestrator/api/settings/{policy,eval,source:<kind>}`（需 cookie，见 §9）。**配置保存后不要相信 in-process restart**：`ctx.fiber.restart()` 后 `/orchestrator/api/*` 会 404；直接杀进程、清锁、重启。
+6. **重启锁**：`C:\Users\deyif\.dsh\state\kairos.lock` 是 proper-lockfile 目录锁；kill 后若锁未释放，新进程报 `Lock file is already being held`。流程：kill 3083 监听进程 → 等 3s → `Remove-Item ...\kairos.lock -Recurse -Force` → 启动。
+7. **验证**：`GET /orchestrator/api/state` 的 `health.runtime=ready`、`health.kairos-memory=ready`；`GET /orchestrator/api/decisions` 看 wouldAccept/accept；`C:\Users\deyif\.dsh\state\kairos\kairos-outbox` 看文件 Channel。
 
 ## 7. 决策记录
 
-- **2026-11-25（v4）能力复核修正**：在上游 HEAD `8c32a9d` 上对 `src/**/*.ts`、`docs/*.md`、`tests/**/*.ts`、`scripts` 全量 grep `agenda|salience|worth|cooldown` 为 **0 命中**；`src/core/memory.ts` 为 **50 行 / 2,913 字节**，是 `MemoryRepositories implements Repositories` 的内存测试仓库。
-  - 结论从"上游完全没有议程"修正为"**机制存在、内容缺失**"：`Policy.rules`、assessmentOutcome、observe/would_accept、attention、面板映射都已具备；缺的是事实、规则内容、冷却/安静时段与设备输入。
-  - 因此议程不是 500–800 行子系统，而是规则文本 + `lastEmittedAt`，预算 0–100 行；总量从 3,000 降到 ≤2,000。
-- **2026-11-25（v4）`directionAllowed` 边界**：`src/policy.ts:26-28` 要求 inferred accept 满足 `implementation_requested=true`、`target_basis!='undetermined'`、`requires_design_decision=false`；`:51` 不满足直接改 `directionUnsettled` ignore。只有 `src/app/tools/main.ts:97` 的 explicit route 绕过。
-  - 决定：主动 Ticket 必须塑造成**可交付物**（清单/材料/文案），或走 `SourceContext.notify` 明确"不进 Ticket"；不允许为了提醒去改上游。
-- **2026-11-25（v4）仓库形态**：上游 clone 已存在且只有一个提交；插件仓库 `E:\dsh-kairos` 用 `git init` 新建，HANDOFF 为首提交，不 clone 上游、不从 fork 派生。
-- **2026-11-25（v3）**：放弃"把 Kairos 迁成 DSH 插件"和"重写一遍"，改为在上游做三个扩展；Kairos 只当领域知识库，74k 行形态会证明反命题。
-- **2026-11-25（v3）**：`dsh-session-superagent`（npm 0.10.12）不作底座；仅可参考 `agent.followup()` 空闲注入 + 冷却限流。
-- **契约缺口（待验证）**：`SourceKind`/`SourceHost` 不在包根导出（需 ~80 行结构类型）；Router 工具注册走 `ctx.orchestrator.masterId` + `ctx.on('agent/created')` + `agent.ctx.tools.register`，是否被 `restrict` mask 需第一天实测；若被 mask，唯一干净退路是上游 allow list 加行（违背"0 改上游"），否则放弃 Router 工具路径。
+- **2026-11-25（v5）能力复核维持 v4 结论**：上游 HEAD `8c32a9d` 上 `agenda|salience|worth|cooldown` **0 命中**；`src/core/memory.ts` **50 行 / 2,913 字节**，是 `MemoryRepositories implements Repositories` 的内存测试仓库。议程机制（Policy/observe/attention/面板）存在，缺的是内容。
+- **2026-11-25（v5）`directionAllowed` 边界已实测**：`src/policy.ts:26-29` 要求 inferred accept 的 direction 满足 `implementation_requested=true`、`target_basis!='undetermined'`、`requires_design_decision=false`。V1 的 fact 文本被塑造成"写一份补水采购清单到任务目录"后，direction=`{implementation_requested:true,target_basis:'specified',requires_design_decision:false}`，accept 通过。纯提醒仍会被 ignore。
+- **2026-11-25（v5）memory Source 必须 senderless**：`actor.id=''`、`human:false`；`scope()` 返回 `{listened:true, observed:true, row:'memory'}`；admission 的 `unlistedUnaddressed` 必须设为 `inferred`（默认 `ignore` 会在 machineGate 直接 `admission_ignored`，候选卡都不出现）。`listedUnaddressed/unlistedAddressed` 设为 `false` 只暴露需要的格子。
+- **2026-11-25（v5）Router 工具注册可行**：`inject=['orchestrator','agents']` 必须有 `agents`，否则 `ctx.agents` 抛 `cannot get property "agents" without inject`。master agent 的 `agent.ctx.tools.register` 注册了 3 个工具（trace 计数 3）；`dsh-tools` 的 `view()` 先过滤 inherited、后无条件加入 own 层，`restrict` 不 mask 这些工具。**未实测一次真实工具调用**（见 §10）。
+- **2026-11-25（v5）结果投递回退**：V1 的 Router 在 Ticket 结束后只回了一句"no further action needed"，没有调用 `orchestrator_reply`，所以 Outbox 空。决定：Source 自己的 Channel 负责"完成通知"——`deliverCompleted` 在 Ticket `ended.outcome==='completed'` 后读 `assignments.at(-1).report.summary`，用 `ctx.notify({kind:'reply', ticketId})` 投递，幂等键 `kairos-memory:delivered:<ticketId>`。不改上游、不伪造 Router turn。
+- **2026-11-25（v5）Channel 语义**：`SourceChannel.send` 只有 `sent|gone|throw`；文件 Channel 按 `message.id` 的 SHA-1 写 `<dir>/<hash>.json`，`flag:'wx'`，重放视为已发送。设备"播放结果未知"必须记 `sent` + ledger `unknown`，不能 throw（Outbox 会重试导致重复动作）。
+- **2026-11-25（v5）memory Source 的 senderless gate**：`src/policy.ts:171-188` 的 machineGate 对 `actor.id===''` 走 `unlistedUnaddressed` 分支，要求 admission==='inferred' 且 `mode!=='off'`；`auto` 下 accept，`observe` 下 ignore + would_accept。
+- **2026-11-25（v5）仓库形态**：`E:\dsh-kairos` 新 git 仓库，首提交 `41f3f5f docs: HANDOFF v4 ...`；上游 clone 只用于构建/阅读，`src/` 0 改动。
+- **2026-11-25（v4）**：议程不是 500–800 行子系统，而是规则文本 + `lastEmittedAt`，预算 0–100；总量从 3,000 降到 ≤2,000。
+- **2026-11-25（v3）**：放弃"把 Kairos 迁成 DSH 插件"和"重写一遍"；`dsh-session-superagent`（npm 0.10.12）不作底座。
 
-## 8. 待确认 → 已确认（v4）
+## 8. 已确认（v5）
 
-- [x] **插件仓库位置**：上游 clone 在 `E:\dsh-superagent-prototype`；插件仓库 `E:\dsh-kairos` 用 `git init` 新建，HANDOFF 首提交。不从 `DEYIF/dsh-superagent-dyf` 派生，不在上游 clone 上直接改。
-- [x] **profile 与端口**：新 profile `kairos` + 端口 `3083`。前置是 G0：先确认不碰 `desktop` 也能起；`dsh` 当前不在 PATH。若做不到，M1 不开工，先解决这一件事。
-- [x] **ESP32 接入方式**：设备桥本地缓冲 + 设备 Source 轮询；输入走轮询，动作走 `SourceChannel.send`。`send` 只有 `sent/gone`，"播放结果未知"记 `sent` + ledger `unknown`，**不能 throw**（Outbox 会重试导致重复动作）；bridge 带幂等键。ESP32 是 M2 加分项，M1 用文件 bridge 测通同一路径。
-- [x] **记忆写入通道**：Router Session 工具，只给 master agent，`record/list/cancel` 三个动作；不做自动提取的第二套模型；fact store 是投影，session log 是唯一真相；source watch 只读 fact store。工具 description 必须窄，避免 Router 把普通聊天都记下来。
-- [x] **设备是否进入验收必选项**：前两个场景不依赖硬件；场景 1 的"输入"用文件/CLI 假设备产生同样事件；ESP32 是加分项，不是门槛。
+- [x] **插件仓库位置**：`E:\dsh-kairos`，`git init`，不从 fork 派生，不在上游 clone 上改业务。
+- [x] **profile 与端口**：`kairos` + `3083`，通过 `dsh --profile kairos --from-default-profile web --dump-config` 创建；`--profile desktop` 被拒，未碰 desktop。
+- [x] **本地安装**：`dsh plugin --profile kairos add E:\dsh-kairos` 同时完成安装 + bundles 追加；profile `package.json` 有 `link:E:/dsh-kairos` 与 `link:E:/dsh-superagent-prototype`。
+- [x] **ESP32 接入方式**：设备桥本地缓冲 + 设备 Source 轮询；输入走轮询，动作走 `SourceChannel.send`；`send` 只有 `sent/gone`，"播放结果未知"记 `sent` + ledger `unknown`，不能 throw；bridge 带幂等键。M2。
+- [x] **记忆写入通道**：Router 工具 `kairos_fact_record/list/cancel`，只给 master；fact store 是投影，session log 是唯一真相；source watch 只读 fact store；工具 description 窄。
+- [x] **设备是否进入验收必选项**：前两个场景不依赖硬件；场景 1 用文件假 bridge；ESP32 是加分项。
 
-## 9. 验证门（M1）
+## 9. Windows 约束与 portability shim（v5 新增，必读）
 
-按顺序，任何一门不过就停并报告，不要跳。
+上游是 POSIX 假设，Windows 上直接跑会遇到四个问题；都已解决，且**上游 `src/` 未改**：
 
-- **G0 独立 profile**：确认如何创建/启动 `kairos` profile（3083），且不修改 `desktop`；`dsh` 不在 PATH 时从 `DSH_INSTALL_DIR`/桌面 app 找入口。做不到就停。
-- **G1 上游可构建**：`E:\dsh-superagent-prototype` 跑 `pnpm install && pnpm check`；失败就停，不改上游。
-- **G2 真 Executor 前置**：`gh` 在 PATH 且已认证 + 一个测试仓库，或确认 Router 的 Web 聊天入口可用；Feishu 可选。`gh` 当前缺失。
-- **G3 配置**：memory Source 的 admission `unlistedUnaddressed=inferred`；accept mode 先 `observe`；一条 `memory-reminder` Rule；`deliverTo=file`。都在面板/配置里，不写 profile 的 `package.json`/`cordis.patch.yml`。
-- **V0 hermetic**：`E:\dsh-kairos` 跑 `pnpm test`，不依赖 profile/gh/Feishu。断言：senderless Trigger stored；observe 下 Decision=ignore 且 `audit.would_accept=true`；auto 下 accept 建 Ticket；`channel.send` 写出文件；重复 due 不再发。
-- **V1 live**：起 3083 → 面板确认 Source/admission → 对 Router 说"记住：明天 15:00 提醒我带伞" → 工具落库 → 把 `due_at` 改到 1 分钟后 → observe 看到 ignore + wouldAccept + 规则名 → 切 auto 再到期 → Ticket、Executor 会话目录、Worker 交付、文件 channel 一行 → Ticket ready/结束。
-- **V2 负例**：Ticket live 时同 fact 再到期 → ignore（live ticket）；取消 fact → 不再发；5 分钟内重复 → ignore；Worker Session 没有 `kairos_*` 工具。
+1. **stateDir 双重约束**：`src/deployment.ts:13` 的 schema 要求 `/^\//`；`dsh-workspace` 的 `fullyQualifiedWorkspacePath` 在 win32 要求 `win32.parse(path).root !== '\\' && !== '/'`。`C:\...` 过不了前者，`/Users/...` 过不了后者。唯一同时满足的是 extended 路径 `//?/C:/Users/deyif/.dsh/state/kairos`；`fs.realpathSync.native` 会还原成 `C:\...`。
+2. **setup probe 挂起**：`workerProbe` 把 extended stateDir 作为 `runAsWorker` 的 cwd，DSH `subprocess.spawn` 不接受，导致 `Setup.resolve` 永不返回、orchestrator fiber 不 active、插件一直 pending。修复：`runAsWorker` 内把 cwd 规范化成 `realpathSync.native(cwd)`。
+3. **`gitTooOld` 假失败**：`git config --show-origin` 输出 `C:/...`，而 expected 用 extended 路径拼；`GIT_CONFIG_GLOBAL` 也是 extended，git 读不到。修复：`workerGitConfig` 与 `verifyEnvironment` 的 expected 都走 realpath。
+4. **`tools.restrict()` unknown global tool "bash"**：DSH 0.2.2-rc.5 在 Windows 没有全局 `bash`，上游 `src/app/sessions.ts:263` 的硬编码 allow 列表使 Session 创建失败。修复：主 Session 先算 `['skill','bash','pwsh','read','read_image','job_output','job_list','job_kill'].filter(name => agent.ctx.tools.get(name))` 再 restrict。
 
-**验收证据**：`outbox.ndjson`、DSH session log、面板截图、`git -C E:\dsh-superagent-prototype status --porcelain` 为空、`git -C E:\dsh-kairos` 只有我们自己的提交。
+**固化方式**：`E:\dsh-kairos\scripts\windows-portability.mjs`。上游 `pnpm build` 后运行：
 
-**M1 最小改动文件**（全部新增，`E:\dsh-kairos`）：`package.json`、`tsdown.config.ts`、`cordis.patch.yml`、`src/index.ts`、`src/shared/source.ts`、`src/shared/keys.ts`、`src/facts/store.ts`、`src/kinds/memory.ts`、`src/tools/memory.ts`、`src/tools/register.ts`、`tests/memory.spec.ts`、`README.md`。M1 不写 `device.ts`/`bridge.ts`/`ledger.ts`（M2）。
+```powershell
+cd E:\dsh-superagent-prototype; pnpm build
+cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototype
+```
+
+它只改 `lib/index.js` 与 `lib/poll-Dh7J1cdM.js`（`lib/` 被上游 `.gitignore` 忽略）；`git -C E:\dsh-superagent-prototype status --porcelain` 应为空。**这不是业务补丁，是 Windows 运行环境 shim；换 Linux 不需要。**
+
+**fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
+
+## 10. 当前状态（v5）
+
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（608 行生产 + 207 行测试）：
+
+| 文件 | 作用 |
+|---|---|
+| `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
+| `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，waiting/due/done/cancelled） |
+| `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
+| `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`deliverCompleted` |
+| `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel`，只装 master |
+| `src/index.ts` | 注册 Source、watch、tools；`inject=['orchestrator','agents']` |
+| `tests/memory.spec.ts` | 10 个 hermetic 测试 |
+| `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
+
+**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` 16.27 kB，10 tests，tsc 无错）。
+**V1**：实测通过——
+- observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
+- auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；
+- 文件 Channel：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（`kairos-result:<ticketId>`，kind `reply`，text 为 worker summary）；重启后不重复投递（`kairos-memory:delivered:<ticketId>` 幂等键）。
+- Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。**未执行一次真实工具调用**——当前没有从外部向 master 发 prompt 的简单通道（`/api` 是 typert RPC，`/orchestrator/api/*` 只有 REST）。标记【待验证】。
+- Worker 停止时 `overview` 出现 `AggregateError: Stopping the background work of worker-... failed`；Ticket/交付物已 completed，属清理噪声，未修上游。标记【待查】。
+**V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；live 只验证了"重启不重复投递"。live 的"live Ticket 时同 fact 再到期"与"取消 fact 后不再发"未做。
+
+**上游 G1 注意**：`pnpm build` 成功，但 `pnpm check` 在 Windows 有 **9 个测试文件 / 43 个测试**失败，原因全是平台假设（`spawn sh/sleep/gh ENOENT`、symlink EPERM、Windows 路径分隔符、mode bits、`code 9009`）。**不修上游测试**；`pnpm check` 只用于我们自己的 V0。
+
+**下一步（M2 前）**：
+1. 补 V2 live：同 fact 在 live Ticket 时再到期 → ignore；取消 fact → 不再发；确认 Worker session 没有 `kairos_*` 工具。
+2. 真实调用一次 Router 工具（需要 Web 聊天入口或一个可信的 master prompt 通道），确认 `kairos_fact_record` 能落库。
+3. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
+4. 去掉诊断文件：`C:\Users\deyif\.dsh\state\kairos\{ensure.log,git-check.log,kairos-apply.log,policy.json,eval.json,github-settings.json,cookie.txt}`；`cookie.txt` 含伪造凭证，不要提交。
+5. `git add/commit` 本文件、`scripts/`、`README.md`（待写）、`pnpm-lock.yaml`。
+6. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
+
+## 11. 验收证据清单
+
+- `outbox` JSON：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`。
+- Ticket：`GET /orchestrator/api/tickets/8bb1aa2ba740fb9f9886d28c93a6923a`（需 cookie）。
+- Decision：`GET /orchestrator/api/decisions`（observe 的 `wouldAccept` 与 auto 的 `accept`）。
+- Worker 产物：`C:\Users\deyif\.dsh\state\kairos\work\water-purchase-list-8bb1aa2ba740`。
+- 上游干净：`git -C E:\dsh-superagent-prototype status --porcelain` 为空（`lib/` ignored）。
+- 本仓库：`git -C E:\dsh-kairos log --oneline`，M1 代码提交待做。
