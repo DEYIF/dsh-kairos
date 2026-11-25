@@ -1,7 +1,8 @@
 # Kairos Personal — 交接说明
 
-> 版本 v7 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
-> v7 变更：**Router 工具链路已真实验证**。用户在 master 会话（UI 标题 `dsh-superagent orchestrator`，preset `dsh-superagent-router`）发送「用 kairos_fact_record 记录：明天下午三点提醒我打印合同」，master log 出现 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`，DB 新增事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（status waiting，dueAt 2026-11-26T07:00:00Z）。独立进程读回成功。**边界**：这是纯提醒事实，到期时 `memory-due` + `directionAllowed` 可能把它 ignore；纯提醒需要 `ctx.notify` 直发，或把事实改写成含可交付物。
+> 版本 v8 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v8 变更：**纯提醒有了不经过 Ticket 的直发路径**。`Fact` 新增显式 `delivery: 'ticket' | 'notify'`（旧事实缺省按 `ticket`）；`kairos_fact_record` 接受 `delivery`；`notifyFact` 对 `delivery='notify'` 的事实直接 `ctx.notify({kind:'notice'})`，**不调用 `ctx.receive`、不进入 Policy/Eval/attention、不创建 Ticket**，用稳定 message ID + `kairos-memory:notified:<factId>` 幂等。live 测试事实 `notify-live-1` 到期后 outbox 出现 `c38184...json`，`trigger`/`ticket` 表 0 行；测试数据已清理。合同提醒 `5c41fa51-...` 与季度提醒 `quarterly-report-20261202` 已迁移为 `notify`，分别于 2026-11-26 15:00 HKT、2026-12-01 09:00 HKT 直发。生产 665 行 + 测试 270 行，14 tests。
+> v7 变更：**Router 工具链路已真实验证**。用户在 master 会话（UI 标题 `dsh-superagent orchestrator`，preset `dsh-superagent-router`）发送「用 kairos_fact_record 记录：明天下午三点提醒我打印合同」，master log 出现 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`，DB 新增事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（status waiting，dueAt 2026-11-26T07:00:00Z）。独立进程读回成功。**边界**：这是纯提醒事实，到期时 `memory-due` + `directionAllowed` 可能把它 ignore；纯提醒需要 `ctx.notify` 直发，或把事实改写成含可交付物。v8 已补 `notify` 路径。
 > v6 变更：发现 **3083 根 URL 打开的是普通 DSH 会话，不是 orchestrator master**。用户按提示发送的事实被一个普通 Worker/standard 会话接收；该会话没有 `kairos_fact_record`，在 sandbox 拒绝后经 `danger-full-access` 直接 `INSERT` SQLite。事实真实、持久化成立、会到期触发，但**不构成 Router 工具证据**。HANDOFF 记录此边界，并把它列为 M1 未完成项。
 > v5 变更：M1 已实现并跑通 V1（memory Source → Policy → observe would-accept → auto Ticket → Worker 交付物 → 文件 Channel）；记录 Windows/stateDir/上游构建产物 portability shim；Router 工具已注册但未实测调用；V2 仅完成 hermetic 与重启幂等，live 负例待补；预算实测 608 行生产 + 207 行测试。
 > v4 变更：在上游 HEAD 上复核能力后修正结论——议程/打断成本的**机制已存在**，缺的是事实与规则内容；议程预算从 500–800 降到 0–100；主动 Ticket 必须塑造成可交付物（`directionAllowed` 边界）；插件仓库改为新 git 仓库而非上游 clone；§8 五条按已确认方案落定；新增 §9 验证门。
@@ -38,11 +39,11 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 
 | # | 交付物 | 落点 | 行数预算 | 实际 |
 |---|---|---|---|---|
-| 1 | 记忆（事实 / 证据 / 时间线索 / 用户偏好） | 新 **Source kind**（`kairos-memory`）+ `FactStore` + 只给 Router 的 `kairos_fact_record/list/cancel` 工具 | 650–810 + 150–220 测试 | 608 生产 + 207 测试 |
+| 1 | 记忆（事实 / 证据 / 时间线索 / 用户偏好） | 新 **Source kind**（`kairos-memory`）+ `FactStore` + 只给 Router 的 `kairos_fact_record/list/cancel` 工具；事实带 `delivery: ticket \| notify` | 650–810 + 150–220 测试 | **665 生产 + 270 测试** |
 | 2 | 议程与打断成本（值不值得现在开口） | **Policy 规则文本** + 现成 `accept mode: observe`/`would_accept`/attention + `lastEmittedAt`（冷却/安静时段判断） | 0–100 | 规则由面板配置，无新代码；`lastEmittedAt` 已记录但冷却未启用 |
 | 3 | 感知融合 + 物理动作复验（ESP32 音频/视觉、permit/CAS/unknown） | 新**设备 Source**（自带 `channel` 即动作出口）+ bridge + ledger；M2 | 460–600 + 120–180 测试 | 未开始；M1 用文件假 bridge 证明同一路径 |
 
-目标总量：**≤ 2,000 行生产代码 + ≤ 400 行测试**。当前 M1：**608 + 207**，还有余量给 M2 设备 Source。
+目标总量：**≤ 2,000 行生产代码 + ≤ 400 行测试**。当前 M1：**665 + 270**，还有余量给 M2 设备 Source。
 
 **复用、一行都不写**：Source registry、Trigger 幂等、Thread 串行 Eval、Mandate 复验、Subscription 扇出、Executor 会话池、effects/outbox/retry、面板、attention 队列、accept mode、Policy 版本化。
 **上游已经有 agenda 机制**：`Policy.rules`（`src/policy.ts:67`）、`assessmentOutcome`（`:40-61`）、`would_accept`（`:55-58`）、attention（`src/core/assignments.ts:114-121`、`src/core/stage.ts:12`）、面板 `wouldAccept`（`src/app/views/records.ts:186,195`）、`ThreadDescription.facts`（`src/sources/host.ts`）。我们只加内容，不重建。
@@ -62,7 +63,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 
 1. **线索 → 重判**：设备/假 bridge 听到"家里的水喝完了" → Trigger → Eval 判未满足 → 建 Ticket 等条件（Thread facts 显示"等待：商店出现"）→ 后来画面/假事件出现商店 → 匹配 → 设备语音提醒，并交付一份"补水采购清单"。
    - 演示"本会提醒 3 次，按你的规则只提醒 1 次"。
-   - 纯语音提醒若不做任何交付物，**不能**作为 inferred Ticket 接受（见 §7 的 `directionAllowed`），只能走 `ctx.notify` 且不进 Ticket/agenda；验收默认走"清单 + 提醒"。
+   - 纯语音提醒若不做任何交付物，**不能**作为 inferred Ticket 接受（见 §7 的 `directionAllowed`），只能走 `ctx.notify` 且不进 Ticket/agenda；**v8 已实现**：事实显式 `delivery='notify'`，Source 到期直接发 `kind:'notice'`，`ctx.receive` 不被调用，`trigger`/`ticket` 表均为 0 行。验收默认走"清单 + 提醒"。
 2. **规则 → 主动**：得知"周五有评审会" → 记忆 Source 产生日程事实 → 周四晚自动开 Ticket → Worker 出材料 → 交付。
 3. **显式 → 准备**：在 Router session 直接说"帮我准备下午的会" → `explicit` Mandate → 立即派工 → 结果回原对话。
 
@@ -84,7 +85,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 ## 6. 开发/运行流程（M1 已实测）
 
 1. **改本地包**：`E:\dsh-kairos` 里 `src/*.ts`。
-2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 10 tests，Windows 下全绿）。
+2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 14 tests，Windows 下全绿）。
 3. **装进 profile**：`& 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' plugin --profile kairos add E:\dsh-kairos`。
    - 实测：一条命令完成 pnpm link + 把 `dsh-kairos` 追加进 `dsh.profile.bundles`，**不要手写 profile 的 package.json / bundles**。
 4. **重启服务**（无热更新）：
@@ -106,7 +107,9 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - **2026-11-25（v5）Router 工具注册可行**：`inject=['orchestrator','agents']` 必须有 `agents`，否则 `ctx.agents` 抛 `cannot get property "agents" without inject`。master agent 的 `agent.ctx.tools.register` 注册了 3 个工具（trace 计数 3）；`dsh-tools` 的 `view()` 先过滤 inherited、后无条件加入 own 层，`restrict` 不 mask 这些工具。**v7 已实测一次真实工具调用**（见 §10）。
 - **2026-11-25（v6）Web UI 根 URL 不是 Router 入口**：3083 的根 URL 打开的是普通 DSH 会话；用户按 v5 报告发送的「用 kairos_fact_record 记录…」落到了 `session-4115b343-dc70-45dc-bf8e-01c91cede543`（cwd 是 Ticket A 的 work 目录、`agentPreset: standard`），不是 master `orchestrator-cf482b8d15383466f79af4ed79170fe2`。该会话没有工具，先试 Python 写 SQLite 被 workspace-write 拒绝，后用 `danger-full-access` 直接 `INSERT INTO kv` 成功。事实 `quarterly-report-20261202` 已持久化（独立进程读回成功），但写路径绕过了 Router，**不能记作工具调用成功**。master 会话在 `C:\Users\deyif\.dsh\sessions\--C-Users-deyif-.dsh-state-kairos--\orchestrator-cf482b8d15383466f79af4ed79170fe2`；v7 已确认 Web UI 可用——标题是 `dsh-superagent orchestrator`，切到 stateDir 工作区并选中它即可，但根 URL 不会自动落到 master。
 - **2026-11-25（v7）Router 工具真实验证**：用户在 master 会话发送「用 kairos_fact_record 记录：明天下午三点提醒我打印合同。dueAt 用 2026-11-26T07:00:00Z。」；master log 的 `request/header` tools 列表含 `kairos_fact_cancel/list/record`，`turn 7` 的 `tool/call` 名为 `kairos_fact_record`，`tool/result` 返回 `{"ok":true,"fact":{...id:"5c41fa51-…",status:"waiting",...}}`；master 最终回复「已记录…事实 ID `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`」。DB 新增 `kairos-memory:fact:5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（kind schedule、dueAt 2026-11-26T07:00:00Z = 15:00 HKT），独立进程读回成功。⇒ **工具 → FactStore → SQLite 链路闭环**。
-- **2026-11-25（v7）纯提醒边界**：上述事实文本是「提醒用户打印合同」，没有可交付物；`memory-due` 规则的 `directionAllowed` 要求 `implementation_requested=true`，到期评估很可能 ignore，可能不会真的弹出提醒。要保证纯提醒可达，需新增不经过 Ticket 的 `ctx.notify` 路径，或在记录时把 text 改写成「生成打印前核对清单并提醒」。当前事实保留为 waiting，未取消。
+- **2026-11-25（v7）纯提醒边界**：上述事实文本是「提醒用户打印合同」，没有可交付物；`memory-due` 规则的 `directionAllowed` 要求 `implementation_requested=true`，到期评估很可能 ignore，可能不会真的弹出提醒。要保证纯提醒可达，需新增不经过 Ticket 的 `ctx.notify` 路径，或在记录时把 text 改写成「生成打印前核对清单并提醒」。当前事实保留为 waiting，未取消（v8 已迁移为 `delivery='notify'`）。
+- **2026-11-25（v8）纯提醒走 Source 直发，不削弱 `directionAllowed`**：在 `Fact` 上加显式 `delivery: 'ticket' | 'notify'`（缺省 `ticket`，旧事实兼容），而不是改 `src/policy.ts` 的核心边界。`delivery='notify'` 时 `notifyFact` 直接 `ctx.notify({kind:'notice'})`：不调用 `ctx.receive`、不产生 Trigger、不进 Policy/Eval/attention、不建 Ticket；用稳定 message ID `kairos-reminder:<factId>` + `kairos-memory:notified:<factId>` 保证 Outbox 重试/进程重启最多发一次；失败走 `facts.attempt` + 5 分钟退避。`kairos_fact_record` 增加 `delivery` 参数。理由：纯提醒没有可交付物，硬塞进 Ticket 只会被 `directionAllowed` ignore，或者诱导模型伪造"实施意图"；提醒和工作是两类语义，应在 Source 入口显式区分。代价：notify 事实不产生 Mandate、不进议程/审计面板，所以它只是提醒，不能替代需要被评估的主动工作。
+- **2026-11-25（v8）notify live 证据**：测试事实 `notify-live-1`（`delivery='notify'`、due now）到期后，`kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 出现 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger` 表 0 行、`ticket` 表 0 行、`outbox` 1 行 `status=sent`；fact 变 `done`、`emissions=1`、`kairos-memory:notified:notify-live-1=true`。中文内容用 Node UTF-8 读回校验。测试 fact/outbox/state 已清理。
 - **2026-11-25（v5）结果投递回退**：V1 的 Router 在 Ticket 结束后只回了一句"no further action needed"，没有调用 `orchestrator_reply`，所以 Outbox 空。决定：Source 自己的 Channel 负责"完成通知"——`deliverCompleted` 在 Ticket `ended.outcome==='completed'` 后读 `assignments.at(-1).report.summary`，用 `ctx.notify({kind:'reply', ticketId})` 投递，幂等键 `kairos-memory:delivered:<ticketId>`。不改上游、不伪造 Router turn。
 - **2026-11-25（v5）Channel 语义**：`SourceChannel.send` 只有 `sent|gone|throw`；文件 Channel 按 `message.id` 的 SHA-1 写 `<dir>/<hash>.json`，`flag:'wx'`，重放视为已发送。设备"播放结果未知"必须记 `sent` + ledger `unknown`，不能 throw（Outbox 会重试导致重复动作）。
 - **2026-11-25（v5）memory Source 的 senderless gate**：`src/policy.ts:171-188` 的 machineGate 对 `actor.id===''` 走 `unlistedUnaddressed` 分支，要求 admission==='inferred' 且 `mode!=='off'`；`auto` 下 accept，`observe` 下 ignore + would_accept。
@@ -114,13 +117,14 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - **2026-11-25（v4）**：议程不是 500–800 行子系统，而是规则文本 + `lastEmittedAt`，预算 0–100；总量从 3,000 降到 ≤2,000。
 - **2026-11-25（v3）**：放弃"把 Kairos 迁成 DSH 插件"和"重写一遍"；`dsh-session-superagent`（npm 0.10.12）不作底座。
 
-## 8. 已确认（v5）
+## 8. 已确认（v8）
 
 - [x] **插件仓库位置**：`E:\dsh-kairos`，`git init`，不从 fork 派生，不在上游 clone 上改业务。
 - [x] **profile 与端口**：`kairos` + `3083`，通过 `dsh --profile kairos --from-default-profile web --dump-config` 创建；`--profile desktop` 被拒，未碰 desktop。
 - [x] **本地安装**：`dsh plugin --profile kairos add E:\dsh-kairos` 同时完成安装 + bundles 追加；profile `package.json` 有 `link:E:/dsh-kairos` 与 `link:E:/dsh-superagent-prototype`。
 - [x] **ESP32 接入方式**：设备桥本地缓冲 + 设备 Source 轮询；输入走轮询，动作走 `SourceChannel.send`；`send` 只有 `sent/gone`，"播放结果未知"记 `sent` + ledger `unknown`，不能 throw；bridge 带幂等键。M2。
-- [x] **记忆写入通道（设计）**：Router 工具 `kairos_fact_record/list/cancel`，只给 master；fact store 是投影，session log 是唯一真相；source watch 只读 fact store；工具 description 窄。
+- [x] **记忆写入通道（设计）**：Router 工具 `kairos_fact_record/list/cancel`，只给 master；fact store 是投影，session log 是唯一真相；source watch 只读 fact store；工具 description 窄。事实带 `delivery: ticket | notify`，纯提醒默认 `notify`，需要交付物才用 `ticket`。
+- [x] **纯提醒通道（v8 实测）**：`delivery='notify'` 的事实到期后由 memory Source 直接 `ctx.notify` 发 Channel notice，不调用 `ctx.receive`、不建 Trigger/Ticket、不走 Policy/Eval；稳定 ID + state 幂等。live 测试见 §10 的 V8。
 - [x] **记忆写入通道（实测）**：v7 已在 master 会话真实调用 `kairos_fact_record`，`tool/result` 返回 `{"ok":true}`，事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39` 落库并由独立进程读回。v6 的 `danger-full-access` 直写 SQLite 仍是绕过，不计入本项。
 - [x] **设备是否进入验收必选项**：前两个场景不依赖硬件；场景 1 用文件假 bridge；ESP32 是加分项。
 
@@ -144,29 +148,35 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
-## 10. 当前状态（v5）
+## 10. 当前状态（v8）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（608 行生产 + 207 行测试）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**665 行生产 + 270 行测试**）：
 
 | 文件 | 作用 |
 |---|---|
 | `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
-| `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，waiting/due/done/cancelled） |
+| `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，waiting/due/done/cancelled；`delivery: ticket \| notify`） |
 | `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
-| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`deliverCompleted` |
-| `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel`，只装 master |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted` |
+| `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel`（`delivery` 参数），只装 master |
 | `src/index.ts` | 注册 Source、watch、tools；`inject=['orchestrator','agents']` |
-| `tests/memory.spec.ts` | 10 个 hermetic 测试 |
+| `tests/memory.spec.ts` | 14 个 hermetic 测试 |
 | `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
 
-**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` 16.27 kB，10 tests，tsc 无错）。
+**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **18.31 kB**，**14 tests**，tsc 无错）。
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；
 - 文件 Channel：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（`kairos-result:<ticketId>`，kind `reply`，text 为 worker summary）；重启后不重复投递（`kairos-memory:delivered:<ticketId>` 幂等键）。
-- Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。v7 已在 master 会话真实验证：`kairos_fact_record` 的 `tool/call` → `tool/result {"ok":true}` → 事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39` 落库 → 独立进程读回。**工具链路闭环**；但该事实是纯提醒，到期是否真提醒受 `directionAllowed` 限制（见 §7 v7 边界）。
+- Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。v7 已在 master 会话真实验证：`kairos_fact_record` 的 `tool/call` → `tool/result {"ok":true}` → 事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39` 落库 → 独立进程读回。**工具链路闭环**；但该事实是纯提醒，到期是否真提醒受 `directionAllowed` 限制（见 §7 v7 边界）。v8 给 `kairos_fact_record` 增加 `delivery` 参数，尚未在 master 会话重新走一次真实调用；hermetic 测试覆盖了 schema 默认值与 Source 直发路径，**live 重新调用**仍是待验证项。
 - Worker 停止时 `overview` 出现 `AggregateError: Stopping the background work of worker-... failed`；Ticket/交付物已 completed，属清理噪声，未修上游。标记【待查】。
+**V8（纯提醒）**：实测通过——
+- 测试事实 `notify-live-1`（`delivery='notify'`、`status=due`、dueAt=now）到期后，Source 直接 `ctx.notify`，`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json`（480 B）出现 `kairos-reminder:notify-live-1`、`kind:'notice'`、`status=pending/deliveredAt`；中文内容用 Node UTF-8 读回校验；
+- `trigger` 表 0 行、`ticket` 表 0 行、`outbox` 1 行 `status=sent`，证明没有进入 Policy/Eval/Ticket；
+- fact 变 `done`、`emissions=1`、`kairos-memory:notified:notify-live-1=true`；删除测试 fact/outbox/state 后，合同事实 `5c41fa51-...` 与季度提醒 `quarterly-report-20261202` 保留 `waiting` + `delivery='notify'`，分别于 2026-11-26 15:00 HKT、2026-12-01 09:00 HKT 直发；
+- 该迁移是一次性 DB 数据迁移（`delivery` 字段新增），不是 Router 工具证据；将来新事实应通过 master 的 `kairos_fact_record` 传入 `delivery`。
+
 **V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；**live 已验证**：
 - `v2-a-1`（家庭补水，due now）→ accept，Ticket `bcb71acbff31e87b085308fe55e5a263`，Worker 运行中；
 - `v2-b-1`（同一需求，20s 后 due）在 A 的 Ticket live 时触发 → Decision `ignore`，`memory-due` matched:`false`，reason 明确「live ticket ... already covers this need」⇒ 规则文本实现"同一需求不重复开单"，0 行代码；
@@ -175,20 +185,22 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 **上游 G1 注意**：`pnpm build` 成功，但 `pnpm check` 在 Windows 有 **9 个测试文件 / 43 个测试**失败，原因全是平台假设（`spawn sh/sleep/gh ENOENT`、symlink EPERM、Windows 路径分隔符、mode bits、`code 9009`）。**不修上游测试**；`pnpm check` 只用于我们自己的 V0。
 
 **下一步（M2 前）**：
-1. ~~真实调用一次 Router 工具~~ **v7 已完成**：master 会话 `dsh-superagent orchestrator` 中 `kairos_fact_record` 落库，事实 `5c41fa51-...`。仍待定：这条合同提醒是保留还是取消（用户只是测试；保留则明午 15:00 到期）；`kairos_fact_cancel` 尚未实测。
-2. 纯提醒可达性：当前 `memory-due` + `directionAllowed` 只接受可交付物；纯提醒事实到期可能被 ignore。二选一：给 memory Source 加 `ctx.notify` 直发提醒（不经 Ticket），或在 Router 的 tool description / master prompt 中要求纯提醒也必须附带一件可交付物。
+1. ~~真实调用一次 Router 工具~~ **v7 已完成**：master 会话 `dsh-superagent orchestrator` 中 `kairos_fact_record` 落库，事实 `5c41fa51-...`。用户选择保留这条合同提醒；v8 已把它的 `delivery` 迁移为 `notify`（明午 15:00 直发），季度提醒也迁移为 `notify`。`kairos_fact_cancel` 尚未实测。
+2. **notify 的工具入口**：v8 的 Source/DB 路径已实测；`kairos_fact_record` 的 `delivery` 参数已实现并有 hermetic 覆盖，但尚未在 master 会话重新走一次真实调用。下一步可在 master 用 `delivery:'notify'` 记一条很快到期的小提醒，确认工具参数与 Source 直发串起来；测完用 `kairos_fact_cancel` 清掉。
 3. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
 4. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
-5. 清理诊断文件：`C:\Users\deyif\.dsh\state\kairos\{ensure.log,git-check.log,kairos-apply.log,policy.json,eval.json,github-settings.json,cookie.txt}`（大部分已删；`cookie.txt` 含伪造凭证，不要提交）。
+5. 清理 `.tmp/` 与 `C:\Users\deyif\.dsh\state\kairos` 下的诊断文件；`cookie.txt` 含伪造凭证，不要提交；提交 v8 代码与文档。
 6. 补一次真实 GitHub 凭证的链路验证（当前 fake gh 只证明本地链路）。
 7. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
 
 ## 11. 验收证据清单
 
 - `outbox` JSON：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`。
+- notify 证据：测试时 `kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 为 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger`/`ticket` 表 0 行；测试 fact/outbox/state 已清理，测试脚本在 `.tmp/`（不要提交）。
+- 当前等待事实：`kairos-memory:fact:5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（合同提醒，due 2026-11-26T07:00Z，`delivery:'notify'`）、`kairos-memory:fact:quarterly-report-20261202`（季度报告，due 2026-12-01T01:00Z，`delivery:'notify'`）。
 - Ticket：`GET /orchestrator/api/tickets/8bb1aa2ba740fb9f9886d28c93a6923a`（需 cookie）。
 - Decision：`GET /orchestrator/api/decisions`（observe 的 `wouldAccept` 与 auto 的 `accept`）。
 - Worker 产物：`C:\Users\deyif\.dsh\state\kairos\work\water-purchase-list-8bb1aa2ba740`。
 - 上游干净：`git -C E:\dsh-superagent-prototype status --porcelain` 为空（`lib/` ignored）。
-- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码提交 `71dee04`，v7 文档提交待做。
+- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码 `71dee04`，v5/v6/v7 文档 `67b3067`/`fbb9542`/`bd72013`/`0ead4ed`；v8 代码与文档为当前工作区改动，提交后见 `git log`。
 - Router 工具：master 会话 `orchestrator-cf482b8d15383466f79af4ed79170fe2` 的 `session.v4.jsonl.zstd` 中 `turn 7` 有 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`；事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`。

@@ -9,8 +9,8 @@ import { HealthBoard } from '@upstream/infra/health.ts'
 import { SettingsSchema, settingsPolicy } from '@upstream/policy.ts'
 import { Commands } from '@upstream/infra/commands.ts'
 import { sourceContextOf, type SourceContextDeps } from '@upstream/app/source-context.ts'
-import { FactStore, type Fact } from '../src/facts.ts'
-import { deliverCompleted, emitFact, factThreadKey, factTrigger } from '../src/source.ts'
+import { FactStore, factDelivery, type Fact } from '../src/facts.ts'
+import { deliverCompleted, emitFact, factThreadKey, factTrigger, notifyFact, watchMemory } from '../src/source.ts'
 import { fileChannel } from '../src/channel.ts'
 import { memoryKind, MEMORY_HEALTH, MEMORY_KIND } from '../src/kind.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
@@ -34,7 +34,7 @@ function harness(options: { admission?: 'inferred' | 'ignore'; enabled?: boolean
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
   const deployment = { stateDir: dir, repository: 'acme/widgets', branchPrefix: 'agent/', github: { login: 'kairos-bot' } }
   const outbox = {
-    send: (message: unknown) => { store.receipts.add(message as never) },
+    send: vi.fn((message: unknown) => { store.receipts.add(message as never) }),
     status: () => undefined,
     withdraw: () => {},
   }
@@ -47,7 +47,7 @@ function harness(options: { admission?: 'inferred' | 'ignore'; enabled?: boolean
   const ctx = sourceContextOf(deps, { kind: MEMORY_KIND, health: [MEMORY_HEALTH] })
   const facts = new FactStore(ctx.state as never)
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
-  return { dir, store, sources, engine, assessor, ctx, facts }
+  return { dir, store, sources, engine, assessor, ctx, facts, outbox }
 }
 
 function gateOf(h: ReturnType<typeof harness>, fact: ReturnType<FactStore['record']>) {
@@ -153,6 +153,61 @@ describe('memory Source', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0]).toMatchObject({ id: 'kairos-result:t1', kind: 'reply', text: '已完成', ticketId: 't1' })
   })
+
+  it('sends a due reminder directly without creating a trigger', () => {
+    const h = harness()
+    const fact = h.facts.record({
+      subject: '打印合同',
+      text: '明天 15:00 打印合同',
+      dueAt: new Date(Date.now() - 1_000).toISOString(),
+      delivery: 'notify',
+    })
+    expect(factDelivery(fact)).toBe('notify')
+    expect(notifyFact(h.ctx, h.facts, fact)).toBe('sent')
+    expect(h.outbox.send).toHaveBeenCalledTimes(1)
+    expect(h.outbox.send.mock.calls[0]?.[0]).toMatchObject({
+      id: `kairos-reminder:${fact.id}`,
+      kind: 'notice',
+      channel: { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: join(h.dir, 'kairos-outbox') } },
+    })
+    expect(h.facts.get(fact.id)?.status).toBe('done')
+    expect(h.ctx.state.get<boolean>(`kairos-memory:notified:${fact.id}`)).toBe(true)
+    expect(h.store.triggers.get(factTrigger(h.ctx, fact).id)).toBeUndefined()
+    expect(notifyFact(h.ctx, h.facts, fact)).toBe('sent')
+    expect(h.outbox.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a reminder retryable when its channel fails', () => {
+    const h = harness()
+    const fact = h.facts.record({
+      subject: '打印合同',
+      text: '明天 15:00 打印合同',
+      dueAt: new Date(Date.now() - 1_000).toISOString(),
+      delivery: 'notify',
+    })
+    vi.spyOn(h.ctx, 'notify').mockImplementation(() => { throw new Error('channel offline') })
+    expect(notifyFact(h.ctx, h.facts, fact)).toBe('failed')
+    expect(h.facts.get(fact.id)).toMatchObject({ status: 'due', attempts: 1 })
+  })
+
+  it('watches a due notify fact without handing it to the engine', async () => {
+    const h = harness()
+    const fact = h.facts.record({
+      subject: '打印合同',
+      text: '明天 15:00 打印合同',
+      dueAt: new Date(Date.now() - 1_000).toISOString(),
+      delivery: 'notify',
+    })
+    const receive = vi.spyOn(h.ctx, 'receive')
+    const controller = new AbortController()
+    const watching = watchMemory({ ctx: h.ctx, facts: h.facts, signal: controller.signal, intervalMs: 10 })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    controller.abort()
+    await watching
+    expect(receive).not.toHaveBeenCalled()
+    expect(h.outbox.send).toHaveBeenCalledTimes(1)
+    expect(h.facts.get(fact.id)?.status).toBe('done')
+  })
 })
 
 describe('FactStore', () => {
@@ -187,6 +242,14 @@ describe('FactStore', () => {
     expect(store.markEmitted(fact.id)?.status).toBe('done')
     expect(store.due()).toHaveLength(0)
     expect(store.list()).toHaveLength(1)
+  })
+
+  it('defaults delivery to ticket and keeps an explicit notify', () => {
+    const store = new FactStore(mapState())
+    const ticket = store.record({ subject: '评审材料', text: '准备评审材料' })
+    const reminder = store.record({ subject: '打印合同', text: '15:00 打印合同', delivery: 'notify' })
+    expect(factDelivery(ticket)).toBe('ticket')
+    expect(factDelivery(reminder)).toBe('notify')
   })
 })
 

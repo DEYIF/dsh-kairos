@@ -1,6 +1,7 @@
 import { outboxDir } from './channel.ts'
 import type { SourceContextLike, TriggerLike } from './contracts.ts'
 import type { Fact, FactStore } from './facts.ts'
+import { factDelivery } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
 
 export interface WatchOptions {
@@ -11,6 +12,10 @@ export interface WatchOptions {
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
+
+function factChannel(ctx: SourceContextLike, fact: Fact): { source: string; thread: string; address: Record<string, string> } {
+  return { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
+}
 
 /** The Trigger a due fact becomes: no human sender, one Thread per fact, and the fact's text as the work request. */
 export function factTrigger(ctx: SourceContextLike, fact: Fact): TriggerLike {
@@ -23,7 +28,7 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact): TriggerLike {
     human: false,
     at: new Date().toISOString(),
     text: `记忆事实已到期：${fact.subject}\n${fact.text}\n\n请把它当作一项可实现的工作：准备一份可交付物（文档、清单或材料），写入当前任务目录，并在报告中给出结果。不要只回复提醒。`,
-    channel: { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } },
+    channel: factChannel(ctx, fact),
     meta: { factId: fact.id, kind: fact.kind, subject: fact.subject, ...(fact.dueAt === undefined ? {} : { dueAt: fact.dueAt }), deliverable: true },
   }
 }
@@ -50,6 +55,47 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
     ctx.report(MEMORY_HEALTH, { state: 'paused', detail: `记忆事实“${fact.subject}”未进入 Eval（Source 未监听或被准入规则忽略）；检查 Source 开关与 Policy 的“记忆事实”行。` })
   }
   return result
+}
+
+const NOTIFIED_PREFIX = 'kairos-memory:notified:'
+
+export function reminderText(fact: Fact): string {
+  const head = `提醒：${fact.subject}`
+  return fact.text === fact.subject ? head : `${head}\n${fact.text}`
+}
+
+export type NotifyResult = 'sent' | 'failed' | 'skipped'
+
+/**
+ * Sends a pure reminder straight to the fact Channel. It deliberately does not call `ctx.receive`: reminders are not work
+ * requests, so they do not enter Policy, Eval, attention, or the Ticket pipeline. The state key plus the stable message ID
+ * make a restart or Outbox retry send at most one file.
+ */
+export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact): NotifyResult {
+  const current = facts.get(fact.id)
+  if (!current || current.status === 'cancelled') return 'skipped'
+  if (current.status === 'done') return 'sent'
+  if (ctx.state.get<boolean>(`${NOTIFIED_PREFIX}${fact.id}`)) {
+    facts.markEmitted(fact.id)
+    describe(ctx, fact, '已直接提醒')
+    return 'sent'
+  }
+  try {
+    ctx.notify({
+      id: `kairos-reminder:${fact.id}`,
+      channel: factChannel(ctx, fact),
+      text: reminderText(fact),
+      kind: 'notice',
+    })
+  } catch (error) {
+    facts.attempt(fact.id)
+    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${fact.subject}”发送失败：${String(error)}` })
+    return 'failed'
+  }
+  ctx.state.set(`${NOTIFIED_PREFIX}${fact.id}`, true)
+  facts.markEmitted(fact.id)
+  describe(ctx, fact, '已直接提醒')
+  return 'sent'
 }
 
 const DELIVERED_PREFIX = 'kairos-memory:delivered:'
@@ -112,7 +158,8 @@ export async function watchMemory({ ctx, facts, signal, intervalMs = 2_000 }: Wa
         const due = facts.due()
         for (const fact of due) {
           if (signal.aborted) break
-          await emitFact(ctx, facts, fact)
+          if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact)
+          else await emitFact(ctx, facts, fact)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {
           if (signal.aborted) break

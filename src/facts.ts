@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 
 export type FactKind = 'need' | 'schedule' | 'preference' | 'note'
 export type FactStatus = 'waiting' | 'due' | 'done' | 'cancelled'
+/** `ticket` goes through Policy and may become work; `notify` is a reminder sent straight to the fact Channel. */
+export type FactDelivery = 'ticket' | 'notify'
 
 export interface Fact {
   id: string
@@ -9,6 +11,8 @@ export interface Fact {
   subject: string
   text: string
   status: FactStatus
+  /** Missing on facts recorded before v8; treat those as `ticket`. */
+  delivery?: FactDelivery
   dueAt?: string
   createdAt: string
   updatedAt: string
@@ -23,9 +27,12 @@ export interface FactInput {
   kind?: FactKind
   subject: string
   text: string
+  delivery?: FactDelivery
   dueAt?: string
   evidence?: string
 }
+
+export function factDelivery(fact: Fact): FactDelivery { return fact.delivery ?? 'ticket' }
 
 interface FactState {
   get<V>(key: string): V | undefined
@@ -60,6 +67,7 @@ export class FactStore {
       kind: input.kind ?? 'note',
       subject: input.subject,
       text: input.text,
+      delivery: input.delivery ?? 'ticket',
       status: due === undefined || due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,
