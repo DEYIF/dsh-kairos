@@ -229,7 +229,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 3. **可见通知 Channel**：文件 Outbox 只是落盘；下一步加飞书机器人发消息（SourceChannel.send）或系统通知，让 notify 真的到达人。
 4. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
 5. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
-6. 清理 `.tmp/` 与 `C:\Users\deyif\.dsh\state\kairos` 下的诊断文件；`cookie.txt` 含伪造凭证，不要提交；提交 v9 代码与文档。
+6. ~~清理 `.tmp/` 与诊断文件、提交 v9~~ **已完成**：`cookies.txt` 已删除，`.tmp/` 已删除；v9 提交 `33baee7`。
 7. 补一次真实 GitHub 凭证的链路验证（当前 fake gh 只证明本地链路）。
 8. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
 
@@ -237,11 +237,11 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 - `outbox` JSON：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`。
 - inbox 证据：mock 文件 `...\kairos-inbox\feishu\inbox-demo-1.json` → fact `e0551067-6c3e-46f0-a39b-2c311a3ac335`（waiting、due `2026-12-02T07:00:00Z`、delivery notify、evidence 完整）；`kv` 有 `kairos-inbox:seen:feishu:inbox-demo-1`；`trigger` 0 行。测试后已删除 fact/seen/mock 文件；README 与 HANDOFF 记录的是这次 live 样本。
-- notify 证据：测试时 `kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 为 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger`/`ticket` 表 0 行；测试 fact/outbox/state 已清理，测试脚本在 `.tmp/`（不要提交）。
+- notify 证据：测试时 `kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 为 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger`/`ticket` 表 0 行；测试 fact/outbox/state 已清理，测试脚本已随 `.tmp/` 删除。
 - 当前等待事实：`kairos-memory:fact:5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（合同提醒，due 2026-11-26T07:00Z，`delivery:'notify'`）、`kairos-memory:fact:quarterly-report-20261202`（季度报告，due 2026-12-01T01:00Z，`delivery:'notify'`）。
 - Ticket：`GET /orchestrator/api/tickets/8bb1aa2ba740fb9f9886d28c93a6923a`（需 cookie）。
 - Decision：`GET /orchestrator/api/decisions`（observe 的 `wouldAccept` 与 auto 的 `accept`）。
 - Worker 产物：`C:\Users\deyif\.dsh\state\kairos\work\water-purchase-list-8bb1aa2ba740`。
 - 上游干净：`git -C E:\dsh-superagent-prototype status --porcelain` 为空（`lib/` ignored）。
-- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码 `71dee04`，v5/v6/v7/v8 文档与代码 `67b3067`/`fbb9542`/`bd72013`/`0ead4ed`/`eb6e0ae`；v9 代码（inbox/bridge）与文档为当前工作区改动，提交后见 `git log`。
+- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码 `71dee04`，v5/v6/v7/v8 文档与代码 `67b3067`/`fbb9542`/`bd72013`/`0ead4ed`/`eb6e0ae`；v9 代码（inbox/bridge）与文档 `33baee7`。
 - Router 工具：master 会话 `orchestrator-cf482b8d15383466f79af4ed79170fe2` 的 `session.v4.jsonl.zstd` 中 `turn 7` 有 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`；事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`。
