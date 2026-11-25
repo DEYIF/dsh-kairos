@@ -94,8 +94,7 @@ V1 实测证据：Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产物
 
 - Router 工具已注册（trace `tools:done count=3`），但尚未从 Web 入口真实调用一次。
 - 冷却/安静时段只记录了 `lastEmittedAt`，尚未阻止投递。
-- V2 目前是 hermetic + 重启幂等；live 的“live Ticket 时同 fact 再到期”和
-  “取消 fact 后不再发”待补。
+- V2 已有 hermetic 覆盖；live 已验证：同一需求在 Ticket live 时再到期 → `ignore`（`memory-due` matched:false），到期前取消的 fact → 无 Trigger。跨人/跨 Thread 的冷却仍未实现。
 - Worker 停止时 `overview` 会报 `AggregateError: Stopping the background work ... failed`；
   Ticket 与交付物已完成，属清理噪声。
 - 本 demo 的 `gh` 是本地 fake（`stateDir\bin\gh.exe`），只证明链路，不证明真实
