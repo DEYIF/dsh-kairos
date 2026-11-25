@@ -1,4 +1,6 @@
 import { FactStore } from './facts.ts'
+import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
+import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { watchMemory } from './source.ts'
 import { registerFactTools } from './tools.ts'
@@ -14,18 +16,30 @@ interface PluginContext {
 }
 
 /**
- * Mounts the memory Source and its Router tools. No upstream file is modified: the Source registers through the public
- * Source registry and the tools register on the master agent's own scope.
+ * Mounts the memory Source, the chat inbox, and the Router tools. No upstream file is modified: both Sources register
+ * through the public Source registry, the inbox wakes the master through `Sessions.prompt`, and the tools register on the
+ * master agent's own scope.
  */
 export function apply(ctx: PluginContext): void {
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
+  ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
+
   const source: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const facts = new FactStore(source.state)
+  const inbox: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
+
   ctx.effect(() => {
     const controller = new AbortController()
     void watchMemory({ ctx: source, facts, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
+
+  ctx.effect(() => {
+    const controller = new AbortController()
+    void watchInbox({ ctx: inbox, host, signal: controller.signal })
+    return () => controller.abort()
+  }, 'dsh-kairos: inbox watch')
+
   ctx.effect(() => registerFactTools(ctx, host, facts), 'dsh-kairos: Router fact tools')
 }

@@ -113,8 +113,20 @@ export interface SourceKindLike<C extends Record<string, unknown> = Record<strin
   policy?: SourcePolicyPart
 }
 
+export interface SessionsLike {
+  prompt(
+    sessionId: string,
+    requestId: string,
+    text: string,
+    mode: 'queue' | 'steer' | { inject: string },
+    authorize?: () => void,
+    accepted?: () => void,
+  ): Promise<void>
+}
+
 export interface RuntimeLike {
   masterId: string
+  sessions: SessionsLike
   sources: { register<C extends Record<string, unknown>>(kind: SourceKindLike<C>): () => void }
   context(kind: { kind: string; health: readonly string[] }): SourceContextLike
 }

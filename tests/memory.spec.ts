@@ -107,7 +107,7 @@ describe('memory Source', () => {
 
   it('records a filtered attempt instead of losing the fact when the Source is disabled', async () => {
     const h = harness({ enabled: false })
-    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了' })
+    const fact = h.facts.record({ subject: '买水', text: '家里的水喝完了', dueAt: new Date(Date.now() - 1_000).toISOString() })
     const result = await emitFact(h.ctx, h.facts, fact)
     expect(result).toBe('filtered')
     expect(h.facts.get(fact.id)).toMatchObject({ status: 'due', attempts: 1 })
@@ -235,9 +235,17 @@ describe('FactStore', () => {
     expect(store.due(due + 2 + 10 * 60_000)).toHaveLength(0)
   })
 
+  it('stores a fact without a due time and never turns it into a reminder', () => {
+    const store = new FactStore(mapState())
+    const fact = store.record({ subject: '常喝无糖茶', text: '用户偏好无糖茶' })
+    expect(fact.status).toBe('stored')
+    expect(store.due()).toHaveLength(0)
+    expect(store.list()).toHaveLength(1)
+  })
+
   it('marks an emitted fact done and counts emissions', () => {
     const store = new FactStore(mapState())
-    const fact = store.record({ subject: '买水', text: '水喝完了' })
+    const fact = store.record({ subject: '买水', text: '水喝完了', dueAt: new Date(Date.now() - 1_000).toISOString() })
     expect(store.due()).toHaveLength(1)
     expect(store.markEmitted(fact.id)?.status).toBe('done')
     expect(store.due()).toHaveLength(0)

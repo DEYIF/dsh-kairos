@@ -9,6 +9,7 @@
   },
   "files": [
     "lib",
+    "scripts",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -25,7 +26,9 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm build && pnpm typecheck && pnpm test"
+    "check": "pnpm build && pnpm typecheck && pnpm test",
+    "bridge:feishu": "node scripts/feishu-bridge.mjs",
+    "bridge:wechat": "node scripts/wechat-bridge.mjs"
   },
   "dependencies": {
     "zod": "^4.4.3"

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 
 export type FactKind = 'need' | 'schedule' | 'preference' | 'note'
-export type FactStatus = 'waiting' | 'due' | 'done' | 'cancelled'
+/** `stored` is long-lived knowledge with no due time; the other states are reminders and their lifecycle. */
+export type FactStatus = 'stored' | 'waiting' | 'due' | 'done' | 'cancelled'
 /** `ticket` goes through Policy and may become work; `notify` is a reminder sent straight to the fact Channel. */
 export type FactDelivery = 'ticket' | 'notify'
 
@@ -68,7 +69,7 @@ export class FactStore {
       subject: input.subject,
       text: input.text,
       delivery: input.delivery ?? 'ticket',
-      status: due === undefined || due <= now.getTime() ? 'due' : 'waiting',
+      status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,
       updatedAt: at,
@@ -107,7 +108,8 @@ export class FactStore {
   /** Facts that should become candidates now, skipping a recent filtered attempt so a blocked admission does not retry every poll. */
   due(now = Date.now()): Fact[] {
     return this.list().filter(fact => {
-      if (fact.status !== 'due' && !(fact.status === 'waiting' && fact.dueAt !== undefined && Date.parse(fact.dueAt) <= now)) return false
+      if (fact.dueAt === undefined) return false
+      if (fact.status !== 'due' && !(fact.status === 'waiting' && Date.parse(fact.dueAt) <= now)) return false
       return fact.lastAttemptAt === undefined || now - Date.parse(fact.lastAttemptAt) >= RETRY_AFTER_MS
     })
   }

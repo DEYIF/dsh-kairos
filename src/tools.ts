@@ -16,12 +16,12 @@ const recordSchema = z.object({
   text: z.string().min(1).max(4000).describe('完整事实，含时间、地点、条件、相关人；不要写推测'),
   delivery: z.enum(['ticket', 'notify']).default('ticket')
     .describe('ticket=到期进入 Policy/Eval，可能创建 Ticket 做交付物；notify=纯提醒，到期由记忆 Source 直接发通知，不经过 Policy，也不创建 Ticket。纯提醒（如“提醒我打印合同”）用 notify；需要产出材料的工作用 ticket'),
-  dueAt: z.string().optional().describe('ISO-8601 时间；省略表示立即到期。有时刻的日程用这个字段，不要只写在 text 里'),
+  dueAt: z.string().optional().describe('ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒。需要到点提醒时再给时间，不要只写在 text 里'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
 
 const listSchema = z.object({
-  status: z.enum(['waiting', 'due', 'done', 'cancelled']).optional().describe('只看某个状态'),
+  status: z.enum(['stored', 'waiting', 'due', 'done', 'cancelled']).optional().describe('只看某个状态'),
   limit: z.number().int().min(1).max(100).default(50),
 })
 

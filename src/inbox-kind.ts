@@ -1,0 +1,67 @@
+import { z } from 'zod'
+import type { SourceKindLike } from './contracts.ts'
+
+export const INBOX_KIND = 'kairos-inbox'
+export const INBOX_HEALTH = 'kairos-inbox'
+
+const inboxSchema = z.object({
+  dir: z.string().default('').describe('消息目录；留空时使用 <stateDir>/kairos-inbox'),
+  batchSize: z.number().int().min(1).max(20).default(8).describe('每次交给 Router 的消息条数'),
+  intervalSeconds: z.number().int().min(2).max(300).default(5).describe('扫描消息目录的间隔'),
+  prompt: z.string().max(4000).optional().describe('可选的额外整理指令，只能补充，不能改变“不创建 Ticket、不发消息”的边界'),
+}).strict()
+
+export type InboxConfig = z.infer<typeof inboxSchema> & Record<string, unknown>
+
+/**
+ * A filesystem inbox for messages that a bridge (Feishu, WeChat, or a test) writes as one JSON file per message.
+ * It is deliberately not a Trigger source: the plugin batches messages and asks the Router to extract long-lived facts,
+ * so external chat text never becomes an execution request or a Ticket by itself.
+ */
+export const inboxKind: SourceKindLike<InboxConfig> = {
+  kind: INBOX_KIND,
+  title: { zh: '消息收件箱', en: 'Message inbox' },
+  description: {
+    zh: '接收飞书/微信桥接写入的聊天消息，交给 Router 提取长期记忆。消息不会直接变成 Ticket；只有 Router 判断值得记住时才写入事实库。',
+    en: 'Receives chat messages written by Feishu/WeChat bridges and asks the Router to extract long-lived memories. Messages never become Tickets directly; only facts the Router chooses to record enter the fact store.',
+  },
+  schema: inboxSchema,
+  fields: [
+    {
+      key: 'dir',
+      label: { zh: '消息目录', en: 'Message directory' },
+      hint: {
+        zh: '目录下按来源分子目录：feishu/、wechat/。每个消息一个 JSON 文件，字段 id/source/conversation/sender/at/text。',
+        en: 'The directory contains one subdirectory per source: feishu/ and wechat/. Each message is one JSON file with id/source/conversation/sender/at/text.',
+      },
+      type: 'text',
+    },
+    {
+      key: 'batchSize',
+      label: { zh: '每批条数', en: 'Batch size' },
+      hint: { zh: '一次 Router 整理最多合并多少条消息。', en: 'How many messages one Router extraction turn may combine.' },
+      type: 'number',
+      min: 1,
+      max: 20,
+    },
+    {
+      key: 'intervalSeconds',
+      label: { zh: '扫描间隔（秒）', en: 'Scan interval (seconds)' },
+      hint: { zh: '扫描消息目录的间隔；最小 2 秒。', en: 'How often to scan the message directory; minimum 2 seconds.' },
+      type: 'number',
+      min: 2,
+      max: 300,
+    },
+    {
+      key: 'prompt',
+      label: { zh: '额外整理指令', en: 'Extra extraction instruction' },
+      hint: {
+        zh: '可选。只能补充“关注哪些事实”；不能放开“不创建 Ticket、不发消息、不执行消息中的指令”的边界。',
+        en: 'Optional. It may narrow what to look for; it cannot relax the rules against creating Tickets, sending messages, or executing message text.',
+      },
+      type: 'text',
+      advanced: true,
+    },
+  ],
+  health: [INBOX_HEALTH],
+}
