@@ -1,6 +1,7 @@
 # Kairos Personal — 交接说明
 
-> 版本 v5 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v6 · 2026-11-25 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v6 变更：发现 **3083 根 URL 打开的是普通 DSH 会话，不是 orchestrator master**。用户按提示发送的事实被一个普通 Worker/standard 会话接收；该会话没有 `kairos_fact_record`，在 sandbox 拒绝后经 `danger-full-access` 直接 `INSERT` SQLite。事实真实、持久化成立、会到期触发，但**不构成 Router 工具证据**。HANDOFF 记录此边界，并把它列为 M1 未完成项。
 > v5 变更：M1 已实现并跑通 V1（memory Source → Policy → observe would-accept → auto Ticket → Worker 交付物 → 文件 Channel）；记录 Windows/stateDir/上游构建产物 portability shim；Router 工具已注册但未实测调用；V2 仅完成 hermetic 与重启幂等，live 负例待补；预算实测 608 行生产 + 207 行测试。
 > v4 变更：在上游 HEAD 上复核能力后修正结论——议程/打断成本的**机制已存在**，缺的是事实与规则内容；议程预算从 500–800 降到 0–100；主动 Ticket 必须塑造成可交付物（`directionAllowed` 边界）；插件仓库改为新 git 仓库而非上游 clone；§8 五条按已确认方案落定；新增 §9 验证门。
 > v3 变更：底座来源改为权威 GitHub 仓库并标注本机 fork 不可用。
@@ -102,6 +103,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - **2026-11-25（v5）`directionAllowed` 边界已实测**：`src/policy.ts:26-29` 要求 inferred accept 的 direction 满足 `implementation_requested=true`、`target_basis!='undetermined'`、`requires_design_decision=false`。V1 的 fact 文本被塑造成"写一份补水采购清单到任务目录"后，direction=`{implementation_requested:true,target_basis:'specified',requires_design_decision:false}`，accept 通过。纯提醒仍会被 ignore。
 - **2026-11-25（v5）memory Source 必须 senderless**：`actor.id=''`、`human:false`；`scope()` 返回 `{listened:true, observed:true, row:'memory'}`；admission 的 `unlistedUnaddressed` 必须设为 `inferred`（默认 `ignore` 会在 machineGate 直接 `admission_ignored`，候选卡都不出现）。`listedUnaddressed/unlistedAddressed` 设为 `false` 只暴露需要的格子。
 - **2026-11-25（v5）Router 工具注册可行**：`inject=['orchestrator','agents']` 必须有 `agents`，否则 `ctx.agents` 抛 `cannot get property "agents" without inject`。master agent 的 `agent.ctx.tools.register` 注册了 3 个工具（trace 计数 3）；`dsh-tools` 的 `view()` 先过滤 inherited、后无条件加入 own 层，`restrict` 不 mask 这些工具。**未实测一次真实工具调用**（见 §10）。
+- **2026-11-25（v6）Web UI 根 URL 不是 Router 入口**：3083 的根 URL 打开的是普通 DSH 会话；用户按 v5 报告发送的「用 kairos_fact_record 记录…」落到了 `session-4115b343-dc70-45dc-bf8e-01c91cede543`（cwd 是 Ticket A 的 work 目录、`agentPreset: standard`），不是 master `orchestrator-cf482b8d15383466f79af4ed79170fe2`。该会话没有工具，先试 Python 写 SQLite 被 workspace-write 拒绝，后用 `danger-full-access` 直接 `INSERT INTO kv` 成功。事实 `quarterly-report-20261202` 已持久化（独立进程读回成功），但写路径绕过了 Router，**不能记作工具调用成功**。master 会话在 `C:\Users\deyif\.dsh\sessions\--C-Users-deyif-.dsh-state-kairos--\orchestrator-cf482b8d15383466f79af4ed79170fe2`，Web UI 需切到 stateDir 工作区并选中它；该入口是否可用【待验证】。
 - **2026-11-25（v5）结果投递回退**：V1 的 Router 在 Ticket 结束后只回了一句"no further action needed"，没有调用 `orchestrator_reply`，所以 Outbox 空。决定：Source 自己的 Channel 负责"完成通知"——`deliverCompleted` 在 Ticket `ended.outcome==='completed'` 后读 `assignments.at(-1).report.summary`，用 `ctx.notify({kind:'reply', ticketId})` 投递，幂等键 `kairos-memory:delivered:<ticketId>`。不改上游、不伪造 Router turn。
 - **2026-11-25（v5）Channel 语义**：`SourceChannel.send` 只有 `sent|gone|throw`；文件 Channel 按 `message.id` 的 SHA-1 写 `<dir>/<hash>.json`，`flag:'wx'`，重放视为已发送。设备"播放结果未知"必须记 `sent` + ledger `unknown`，不能 throw（Outbox 会重试导致重复动作）。
 - **2026-11-25（v5）memory Source 的 senderless gate**：`src/policy.ts:171-188` 的 machineGate 对 `actor.id===''` 走 `unlistedUnaddressed` 分支，要求 admission==='inferred' 且 `mode!=='off'`；`auto` 下 accept，`observe` 下 ignore + would_accept。
@@ -115,7 +117,8 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - [x] **profile 与端口**：`kairos` + `3083`，通过 `dsh --profile kairos --from-default-profile web --dump-config` 创建；`--profile desktop` 被拒，未碰 desktop。
 - [x] **本地安装**：`dsh plugin --profile kairos add E:\dsh-kairos` 同时完成安装 + bundles 追加；profile `package.json` 有 `link:E:/dsh-kairos` 与 `link:E:/dsh-superagent-prototype`。
 - [x] **ESP32 接入方式**：设备桥本地缓冲 + 设备 Source 轮询；输入走轮询，动作走 `SourceChannel.send`；`send` 只有 `sent/gone`，"播放结果未知"记 `sent` + ledger `unknown`，不能 throw；bridge 带幂等键。M2。
-- [x] **记忆写入通道**：Router 工具 `kairos_fact_record/list/cancel`，只给 master；fact store 是投影，session log 是唯一真相；source watch 只读 fact store；工具 description 窄。
+- [x] **记忆写入通道（设计）**：Router 工具 `kairos_fact_record/list/cancel`，只给 master；fact store 是投影，session log 是唯一真相；source watch 只读 fact store；工具 description 窄。
+- [ ] **记忆写入通道（实测）**：尚未真实调用过 `kairos_fact_record`。v6 发现的 `danger-full-access` 直写 SQLite 是绕过，不是本项证据。
 - [x] **设备是否进入验收必选项**：前两个场景不依赖硬件；场景 1 用文件假 bridge；ESP32 是加分项。
 
 ## 9. Windows 约束与 portability shim（v5 新增，必读）
@@ -159,7 +162,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；
 - 文件 Channel：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（`kairos-result:<ticketId>`，kind `reply`，text 为 worker summary）；重启后不重复投递（`kairos-memory:delivered:<ticketId>` 幂等键）。
-- Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。**未执行一次真实工具调用**——当前没有从外部向 master 发 prompt 的简单通道（`/api` 是 typert RPC，`/orchestrator/api/*` 只有 REST）。标记【待验证】。
+- Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。**未执行一次真实工具调用**——当前没有从外部向 master 发 prompt 的简单通道（`/api` 是 typert RPC，`/orchestrator/api/*` 只有 REST）。v6 已确认：根 URL 落到普通 Worker 会话，`danger-full-access` 直写 SQLite 的事实 `quarterly-report-20261202` 不算工具证据。标记【待验证】。
 - Worker 停止时 `overview` 出现 `AggregateError: Stopping the background work of worker-... failed`；Ticket/交付物已 completed，属清理噪声，未修上游。标记【待查】。
 **V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；**live 已验证**：
 - `v2-a-1`（家庭补水，due now）→ accept，Ticket `bcb71acbff31e87b085308fe55e5a263`，Worker 运行中；
@@ -169,7 +172,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 **上游 G1 注意**：`pnpm build` 成功，但 `pnpm check` 在 Windows 有 **9 个测试文件 / 43 个测试**失败，原因全是平台假设（`spawn sh/sleep/gh ENOENT`、symlink EPERM、Windows 路径分隔符、mode bits、`code 9009`）。**不修上游测试**；`pnpm check` 只用于我们自己的 V0。
 
 **下一步（M2 前）**：
-1. 真实调用一次 Router 工具（需要 Web 聊天入口或一个可信的 master prompt 通道），确认 `kairos_fact_record` 能落库；已注册（3 个工具）但未真实调用【待验证】。
+1. 真实调用一次 Router 工具：先在 Web UI 切到 stateDir 工作区并选中 master 会话 `orchestrator-cf482b8d15383466f79af4ed79170fe2`，再发一条**新的**测试事实；确认 `kairos_fact_record` 落库后，用 `kairos_fact_cancel` 取消它。**不要再把普通 Worker 会话直写 SQLite 当作工具证据**。已注册（3 个工具）但未真实调用【待验证】。
 2. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
 3. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
 4. 清理诊断文件：`C:\Users\deyif\.dsh\state\kairos\{ensure.log,git-check.log,kairos-apply.log,policy.json,eval.json,github-settings.json,cookie.txt}`；`cookie.txt` 含伪造凭证，不要提交。
