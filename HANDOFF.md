@@ -98,6 +98,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 ## 7. 决策记录
 
 - **2026-11-25（v5）能力复核维持 v4 结论**：上游 HEAD `8c32a9d` 上 `agenda|salience|worth|cooldown` **0 命中**；`src/core/memory.ts` **50 行 / 2,913 字节**，是 `MemoryRepositories implements Repositories` 的内存测试仓库。议程机制（Policy/observe/attention/面板）存在，缺的是内容。
+- **2026-11-25（v5）V2 重复抑制是规则文本，不是代码**：Policy revision 2 的 `memory-due` 指令加入「If a live ticket already covers the same need, ignore this candidate」；`v2-b-1` 在 `v2-a-1` 的 Ticket live 时触发，模型判 `memory-due` matched:`false`，Decision `ignore`，理由明确引用 live ticket。⇒ 议程的"同一需求不重复开口"用 Policy 内容即可，不需要 agenda 子系统。
 - **2026-11-25（v5）`directionAllowed` 边界已实测**：`src/policy.ts:26-29` 要求 inferred accept 的 direction 满足 `implementation_requested=true`、`target_basis!='undetermined'`、`requires_design_decision=false`。V1 的 fact 文本被塑造成"写一份补水采购清单到任务目录"后，direction=`{implementation_requested:true,target_basis:'specified',requires_design_decision:false}`，accept 通过。纯提醒仍会被 ignore。
 - **2026-11-25（v5）memory Source 必须 senderless**：`actor.id=''`、`human:false`；`scope()` 返回 `{listened:true, observed:true, row:'memory'}`；admission 的 `unlistedUnaddressed` 必须设为 `inferred`（默认 `ignore` 会在 machineGate 直接 `admission_ignored`，候选卡都不出现）。`listedUnaddressed/unlistedAddressed` 设为 `false` 只暴露需要的格子。
 - **2026-11-25（v5）Router 工具注册可行**：`inject=['orchestrator','agents']` 必须有 `agents`，否则 `ctx.agents` 抛 `cannot get property "agents" without inject`。master agent 的 `agent.ctx.tools.register` 注册了 3 个工具（trace 计数 3）；`dsh-tools` 的 `view()` 先过滤 inherited、后无条件加入 own 层，`restrict` 不 mask 这些工具。**未实测一次真实工具调用**（见 §10）。
@@ -160,16 +161,19 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 - 文件 Channel：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（`kairos-result:<ticketId>`，kind `reply`，text 为 worker summary）；重启后不重复投递（`kairos-memory:delivered:<ticketId>` 幂等键）。
 - Router 工具：trace 显示 `tools:done count=3`，注册成功；`restrict` 不 mask（代码证明）。**未执行一次真实工具调用**——当前没有从外部向 master 发 prompt 的简单通道（`/api` 是 typert RPC，`/orchestrator/api/*` 只有 REST）。标记【待验证】。
 - Worker 停止时 `overview` 出现 `AggregateError: Stopping the background work of worker-... failed`；Ticket/交付物已 completed，属清理噪声，未修上游。标记【待查】。
-**V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；live 只验证了"重启不重复投递"。live 的"live Ticket 时同 fact 再到期"与"取消 fact 后不再发"未做。
+**V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；**live 已验证**：
+- `v2-a-1`（家庭补水，due now）→ accept，Ticket `bcb71acbff31e87b085308fe55e5a263`，Worker 运行中；
+- `v2-b-1`（同一需求，20s 后 due）在 A 的 Ticket live 时触发 → Decision `ignore`，`memory-due` matched:`false`，reason 明确「live ticket ... already covers this need」⇒ 规则文本实现"同一需求不重复开单"，0 行代码；
+- `v2-c-1` 在 due 前被置 `cancelled` → `trigger` 表 0 行、无 Decision ⇒ 取消不再发。
 
 **上游 G1 注意**：`pnpm build` 成功，但 `pnpm check` 在 Windows 有 **9 个测试文件 / 43 个测试**失败，原因全是平台假设（`spawn sh/sleep/gh ENOENT`、symlink EPERM、Windows 路径分隔符、mode bits、`code 9009`）。**不修上游测试**；`pnpm check` 只用于我们自己的 V0。
 
 **下一步（M2 前）**：
-1. 补 V2 live：同 fact 在 live Ticket 时再到期 → ignore；取消 fact → 不再发；确认 Worker session 没有 `kairos_*` 工具。
-2. 真实调用一次 Router 工具（需要 Web 聊天入口或一个可信的 master prompt 通道），确认 `kairos_fact_record` 能落库。
-3. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
-4. 去掉诊断文件：`C:\Users\deyif\.dsh\state\kairos\{ensure.log,git-check.log,kairos-apply.log,policy.json,eval.json,github-settings.json,cookie.txt}`；`cookie.txt` 含伪造凭证，不要提交。
-5. `git add/commit` 本文件、`scripts/`、`README.md`（待写）、`pnpm-lock.yaml`。
+1. 真实调用一次 Router 工具（需要 Web 聊天入口或一个可信的 master prompt 通道），确认 `kairos_fact_record` 能落库；已注册（3 个工具）但未真实调用【待验证】。
+2. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）。
+3. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
+4. 清理诊断文件：`C:\Users\deyif\.dsh\state\kairos\{ensure.log,git-check.log,kairos-apply.log,policy.json,eval.json,github-settings.json,cookie.txt}`；`cookie.txt` 含伪造凭证，不要提交。
+5. 补一次真实 GitHub 凭证的链路验证（当前 fake gh 只证明本地链路）。
 6. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
 
 ## 11. 验收证据清单
