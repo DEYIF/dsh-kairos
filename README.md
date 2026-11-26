@@ -6,7 +6,7 @@ Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
 个人 Agent。** 上游 `src/` 改动 0 行；本仓库 17 个源文件（2,267 行生产）+ Client 半边
-`client.js`（367 行）+ 8 个测试文件（1,162 行，52 tests）；build `lib/index.js` 69.87 kB。
+`client.js`（367 行）+ 8 个测试文件（1,199 行，53 tests）；build `lib/index.js` 69.87 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -434,7 +434,7 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
 | `tests/workers.spec.ts` | 4 个时间盒候选/去重/steer 失败重试测试 |
-| `tests/tool-prompts.spec.ts` | 3 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
+| `tests/tool-prompts.spec.ts` | 4 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
 | `tests/inbox.spec.ts` | 8 个 inbox 扫描/prompt/事件上下文/规则文件/去重测试 |
 | `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |

@@ -645,11 +645,11 @@ pnpm check
 结果：
 
 - `lib/index.js` 69.87 kB
-- 8 个测试文件，合计 **52 tests passed**
+- 8 个测试文件，合计 **53 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
-  - `tests/tool-prompts.spec.ts` 3
+  - `tests/tool-prompts.spec.ts` 4
   - `tests/inbox.spec.ts` 8
   - `tests/channel.spec.ts` 6
   - `tests/agenda.spec.ts` 7

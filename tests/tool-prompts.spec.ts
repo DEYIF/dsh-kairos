@@ -2,6 +2,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { RuntimeLike } from '../src/contracts.ts'
+import type { FactStore } from '../src/facts.ts'
+import { registerFactTools } from '../src/tools.ts'
 import {
   applyToolPrompts,
   readParameterOverrides,
@@ -70,5 +73,39 @@ describe('tool description overrides', () => {
     expect(exposed.description).toBe('内置说明')
     expect((exposed.parameters.properties as Record<string, { description: string }>).dueAt.description).toBe('内置')
     expect(applyToolPrompts(undefined, original)).toEqual(original)
+  })
+
+  it('passes the editable descriptions through the real tool registration path', () => {
+    const dir = state()
+    writeFileSync(toolPromptPath(dir, 'kairos_fact_record'), '注册路径自定义说明。', 'utf8')
+    writeFileSync(toolParameterPath(dir, 'kairos_fact_record'), JSON.stringify({ dueAt: '注册路径时间说明' }), 'utf8')
+
+    const registered: Record<string, unknown>[] = []
+    const agent = {
+      id: 'master',
+      ctx: {
+        tools: {
+          register(definition: Record<string, unknown>) {
+            registered.push(definition)
+            return () => {}
+          },
+        },
+      },
+    }
+    const ctx = {
+      on: () => () => {},
+      agents: { get: () => agent },
+    } as unknown as Parameters<typeof registerFactTools>[0]
+    const host = { masterId: 'master' } as RuntimeLike
+    const dispose = registerFactTools(ctx, host, {} as FactStore, undefined, dir)
+    const record = registered.find(tool => tool.name === 'kairos_fact_record') as {
+      description: string
+      parameters: { properties: Record<string, { description: string }> }
+    }
+
+    expect(registered).toHaveLength(4)
+    expect(record.description).toBe('注册路径自定义说明。')
+    expect(record.parameters.properties.dueAt.description).toBe('注册路径时间说明')
+    dispose()
   })
 })

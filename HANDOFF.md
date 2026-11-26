@@ -15,7 +15,7 @@
 > `om_x100b7fb4529e34a0c0862f94da0ee54`（`test-note.md`）。同一条结果最初因 `\\?\` 路径
 > 被 bridge 判为“attachment does not exist”，修复后重试成功。⇒ 完成 Ticket → 文字 +
 > 文件回飞书整段已真实跑通；5 分钟 steer 只有单测，未 live 触发。
-> 当前 **17 个源文件 2,267 行生产 + client.js 367 行 + 8 个测试文件 1,162 行、52 tests**，
+> 当前 **17 个源文件 2,267 行生产 + client.js 367 行 + 8 个测试文件 1,199 行、53 tests**，
 > build `lib/index.js` 69.87 kB；上游 `src/` 仍 0 改动。
 > v16 变更：**事件记忆与可编辑 prompt 已落地**。新增 `EventStore`（Event 为节点，
 > facts/cues/links 挂在事件内，link 只向前；ActionFact 用 `eventId` 关联事件）、
@@ -195,7 +195,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 ## 6. 开发/运行流程（M1 已实测）
 
 1. **改本地包**：`E:\dsh-kairos` 里 `src/*.ts`。
-2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 52 tests，Windows 下全绿；`lib/index.js` 69.87 kB）。Client 半边 `client.js` 是纯 JS，`node --check` 校验语法。
+2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 53 tests，Windows 下全绿；`lib/index.js` 69.87 kB）。Client 半边 `client.js` 是纯 JS，`node --check` 校验语法。
 3. **装进 profile**：`& 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' plugin --profile kairos add E:\dsh-kairos`。
    - 实测：一条命令完成 pnpm link + 把 `dsh-kairos` 追加进 `dsh.profile.bundles`，**不要手写 profile 的 package.json / bundles**。
 4. **重启服务**（无热更新）：
@@ -289,7 +289,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 ## 10. 当前状态（v17）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**17 个源文件 2,267 行生产 + Client 半边 `client.js` 367 行 + 8 个测试文件 1,162 行、52 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**17 个源文件 2,267 行生产 + Client 半边 `client.js` 367 行 + 8 个测试文件 1,199 行、53 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -314,7 +314,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
 | `tests/workers.spec.ts` | 4 个时间盒候选/去重/steer 失败重试测试 |
-| `tests/tool-prompts.spec.ts` | 3 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
+| `tests/tool-prompts.spec.ts` | 4 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
 | `tests/inbox.spec.ts` | 8 个 inbox 扫描/prompt/事件上下文/规则文件/去重测试 |
 | `tests/channel.spec.ts` | 6 个 channel 持久化/evidence 兜底/`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
@@ -327,7 +327,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `scripts/kairos.config.json` | launcher 的路径、端口、任务名、飞书群配置 |
 | `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
 
-**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **69.87 kB**，**52 tests**（memory 16 + events 5 + workers 4 + tool-prompts 3 + inbox 8 + channel 6 + agenda 7 + panel 3），tsc 无错；`node --check client.js` 通过）。
+**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **69.87 kB**，**53 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3），tsc 无错；`node --check client.js` 通过）。
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；
