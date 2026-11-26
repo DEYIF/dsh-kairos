@@ -88,7 +88,7 @@ profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
     port: 3083
 - id: dsh-superagent
   config:
-    stateDir: '//?/C:/Users/deyif/.dsh/state/kairos'
+    stateDir: '//?/E:/dsh-kairos-state'
 ```
 
 `//?/` 不是噱头：上游 schema 要求 `/^\//`，而 `dsh-workspace` 在 win32 又要求 workspace
@@ -120,7 +120,7 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
 返回 0 个群，需先把 bot 拉进群/发起私聊。
 
 ```powershell
-$env:KAIROS_INBOX='C:\Users\deyif\.dsh\state\kairos\kairos-inbox'
+$env:KAIROS_INBOX='E:\dsh-kairos-state\kairos-inbox'
 node scripts/feishu-bridge.mjs
 ```
 
@@ -134,7 +134,7 @@ node scripts/feishu-bridge.mjs
 个人微信没有官方服务端读消息 API，本仓库**不**提供微信登录。它提供稳定的适配器契约：
 
 ```powershell
-$env:KAIROS_INBOX='C:\Users\deyif\.dsh\state\kairos\kairos-inbox'
+$env:KAIROS_INBOX='E:\dsh-kairos-state\kairos-inbox'
 $env:WECHAT_BRIDGE_TOKEN='choose-a-token'   # 可选
 node scripts/wechat-bridge.mjs --port 8787
 ```

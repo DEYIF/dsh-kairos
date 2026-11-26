@@ -1,6 +1,12 @@
 # Kairos Personal — 交接说明
 
-> 版本 v10 · 2026-11-26 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v11 · 2026-11-26 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v11 变更：**stateDir 已迁到 E 盘**。`C:\Users\deyif\.dsh\state\kairos` → `//?/E:/dsh-kairos-state`
+> （profile `cordis.patch.yml` 同步改）；旧目录完整复制为回滚副本，暂不删除。迁后重启验证：
+> `health.runtime=ready`、`health.kairos-memory=ready`（8 条事实，2 条 waiting）、
+> `health.kairos-inbox=ready`（路径 `\\?\E:\dsh-kairos-state\kairos-inbox`）、
+> `health.kairos-agenda=ready`；outbox 两个旧结果文件仍在。DSH 会话目录本轮仍留在 C，
+> 因为迁移会改变 workspace 编码；下一步再决定是否独立 `DSH_HOME=E:\...`。
 > v10 变更：**补上了 agenda tick**。新增 `kairos-agenda` Source（`src/agenda-kind.ts`、
 > `src/agenda.ts`）：每 900 秒（可配）把 `status='stored'`、`delivery!='notify'` 且未审视的
 > 长期记忆交给 Router；Router 若判断值得安排工作，必须先 `kairos_fact_record` 一条
@@ -10,8 +16,8 @@
 > → Trigger → Eval accept → Ticket `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”）；
 > 该 Ticket 后被人工 stop，Worker 未完成交付物。当前 11 个源文件 **1065 行生产** + 3 个测试
 > 文件 **518 行、27 tests**，build `lib/index.js` 36.48 kB；上游 `src/` 仍 0 改动。
-> **缺**可见通知、真实飞书群/微信适配器、E 盘迁移、独立面板、冷却/安静时段、设备动作、
-> 7x24 守护；不能宣称已实现完整 Kairos。
+> **缺**可见通知、真实飞书群/微信适配器、独立面板、冷却/安静时段、设备动作、
+> 7x24 守护；不能宣称已实现完整 Kairos。（E 盘迁移已于 v11 完成。）
 > 阶段总结（v10，2026-11-26）：`STAGE-SUMMARY.md`，含能力边界、五条真实流程、机制拆解与证据等级。
 > v9 变更：**聊天消息接入了记忆形成，且明确「当前不是完整 Kairos」**。新增
 > `kairos-inbox` Source（transport-agnostic JSON 收件箱）与 `scripts/feishu-bridge.mjs`、
@@ -54,7 +60,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - **主 Session**（`ROUTER_PRESET`，`src/app/sessions.ts:48`）= 产品语境里的 **Router**；用户只和它对话。
 - **Executor Session**（`WORKER_PRESET`）= **Worker**；一个 Ticket 一个会话、一个目录。
 - **本机 DSH 入口**：`D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd`（不在 PATH）。`dsh --profile <name>` 启动；`--profile desktop` 被 Electron 独占，拒绝 `--dump-config`。**已确认不碰 desktop**。
-- **profile**：`C:\Users\deyif\.dsh\profiles\kairos`，端口 `3083`，stateDir `//?/C:/Users/deyif/.dsh/state/kairos`（见 §9 的 Windows 约束）。
+- **profile**：`C:\Users\deyif\.dsh\profiles\kairos`，端口 `3083`，stateDir `//?/E:/dsh-kairos-state`（v11 从 C 迁移；见 §9 的 Windows 约束）。
 
 ## 2. 只做三件事，其余全部复用
 
@@ -120,8 +126,8 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
    ```
    从 `C:\` 启动；`D:\Git\usr\bin` 提供 `env`/`sh`，供 workerProbe 用。
 5. **改配置**：面板 3083，或用 `PUT /orchestrator/api/settings/{policy,eval,source:<kind>}`（需 cookie，见 §9）。**配置保存后不要相信 in-process restart**：`ctx.fiber.restart()` 后 `/orchestrator/api/*` 会 404；直接杀进程、清锁、重启。
-6. **重启锁**：`C:\Users\deyif\.dsh\state\kairos.lock` 是 proper-lockfile 目录锁；kill 后若锁未释放，新进程报 `Lock file is already being held`。流程：kill 3083 监听进程 → 等 3s → `Remove-Item ...\kairos.lock -Recurse -Force` → 启动。
-7. **验证**：`GET /orchestrator/api/state` 的 `health.runtime=ready`、`health.kairos-memory=ready`；`GET /orchestrator/api/decisions` 看 wouldAccept/accept；`C:\Users\deyif\.dsh\state\kairos\kairos-outbox` 看文件 Channel。
+6. **重启锁**：`E:\dsh-kairos-state.lock`（v11 前是 `C:\Users\deyif\.dsh\state\kairos.lock`）是 proper-lockfile 目录锁；kill 后若锁未释放，新进程报 `Lock file is already being held`。流程：kill 3083 监听进程 → 等 3s → `Remove-Item ...\dsh-kairos-state.lock -Recurse -Force` → 启动。
+7. **验证**：`GET /orchestrator/api/state` 的 `health.runtime=ready`、`health.kairos-memory=ready`；`GET /orchestrator/api/decisions` 看 wouldAccept/accept；`E:\dsh-kairos-state\kairos-outbox` 看文件 Channel。
 
 ## 7. 决策记录
 
@@ -170,7 +176,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 
 上游是 POSIX 假设，Windows 上直接跑会遇到四个问题；都已解决，且**上游 `src/` 未改**：
 
-1. **stateDir 双重约束**：`src/deployment.ts:13` 的 schema 要求 `/^\//`；`dsh-workspace` 的 `fullyQualifiedWorkspacePath` 在 win32 要求 `win32.parse(path).root !== '\\' && !== '/'`。`C:\...` 过不了前者，`/Users/...` 过不了后者。唯一同时满足的是 extended 路径 `//?/C:/Users/deyif/.dsh/state/kairos`；`fs.realpathSync.native` 会还原成 `C:\...`。
+1. **stateDir 双重约束**：`src/deployment.ts:13` 的 schema 要求 `/^\//`；`dsh-workspace` 的 `fullyQualifiedWorkspacePath` 在 win32 要求 `win32.parse(path).root !== '\\' && !== '/'`。`C:\...` 过不了前者，`/Users/...` 过不了后者。唯一同时满足的是 extended 路径；v11 当前用 `//?/E:/dsh-kairos-state`（此前 `//?/C:/Users/deyif/.dsh/state/kairos`），`fs.realpathSync.native` 会还原成正常盘符路径。
 2. **setup probe 挂起**：`workerProbe` 把 extended stateDir 作为 `runAsWorker` 的 cwd，DSH `subprocess.spawn` 不接受，导致 `Setup.resolve` 永不返回、orchestrator fiber 不 active、插件一直 pending。修复：`runAsWorker` 内把 cwd 规范化成 `realpathSync.native(cwd)`。
 3. **`gitTooOld` 假失败**：`git config --show-origin` 输出 `C:/...`，而 expected 用 extended 路径拼；`GIT_CONFIG_GLOBAL` 也是 extended，git 读不到。修复：`workerGitConfig` 与 `verifyEnvironment` 的 expected 都走 realpath。
 4. **`tools.restrict()` unknown global tool "bash"**：DSH 0.2.2-rc.5 在 Windows 没有全局 `bash`，上游 `src/app/sessions.ts:263` 的硬编码 allow 列表使 Session 创建失败。修复：主 Session 先算 `['skill','bash','pwsh','read','read_image','job_output','job_list','job_kill'].filter(name => agent.ctx.tools.get(name))` 再 restrict。
@@ -184,7 +190,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 它只改 `lib/index.js` 与 `lib/poll-Dh7J1cdM.js`（`lib/` 被上游 `.gitignore` 忽略）；`git -C E:\dsh-superagent-prototype status --porcelain` 应为空。**这不是业务补丁，是 Windows 运行环境 shim；换 Linux 不需要。**
 
-**fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
+**fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；E 盘副本里也有同一文件，但当前 GitHub Source 的 `cli` 仍指向旧 C 路径（source 处于 off；C 回滚副本暂未删除）。只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
 ## 10. 当前状态（v10）
 
@@ -250,9 +256,9 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 **能力边界（v10，必须对用户直说）**：当前**不能**算完整 Kairos。已具备的是「长期事实 + 到期主动服务 + 聊天消息入口 + 低频议程审视 + 文件 Channel + notify 提醒」；缺可见通知（桌面/手机/语音）、真实飞书群/微信适配器、持续视觉/音频感知、设备动作、冷却/安静时段、跨 Thread 全局议程、自动总结/遗忘/冲突消解、7x24 守护、只读记忆/议程面板。不要把 inbox 说成「自动记忆引擎」——它只是把消息交给 Router；也不要把 agenda 说成「Agent 会自己思考」——它只是定时把 `stored` 记忆交给 Router 再审一次。
 
 **下一步（M2 前）**：
-1. **提交 v10**：更新 README/HANDOFF 后 `git add`/`commit`；`cookies.txt`/`.tmp/` 不得入库；决定 `agenda-live-1` 等 live 证据是保留还是清理。
-2. **stateDir 迁 E**：把 `C:\Users\deyif\.dsh\state\kairos` 迁到 `//?/E:/dsh-kairos-state`（满足 `/^\//` 与 Windows 全限定检查），更新 profile patch、重启验证；DSH 会话目录先留在 C（迁移会改 workspace 编码），必要时再做独立 `DSH_HOME`。
-3. **独立只读面板**：新增 DSH client plugin（sidebar/main slot）展示 FactStore、reviewed/等待中/已交付、Ticket 关联；不改上游 `src/client`。先做只读，不写配置。
+1. **提交 v10**：已完成；v10 代码/文档为 `43db5a0` + `4037006`。
+2. **stateDir 迁 E**：已完成（v11）。`C:\Users\deyif\.dsh\state\kairos` 已复制到 `E:\dsh-kairos-state`，profile patch 改为 `//?/E:/dsh-kairos-state`；重启后 `health.runtime=ready`、`health.kairos-memory=ready`（8 条事实，2 条 waiting）、`health.kairos-inbox=ready`、`health.kairos-agenda=ready`；锁文件是 `E:\dsh-kairos-state.lock`。旧 C 目录保留为回滚副本。DSH 会话目录仍在 C（迁移会改 workspace 编码），需要时再做独立 `DSH_HOME=E:\...`。
+3. **独立只读面板**：新增 DSH client plugin（sidebar/main slot）展示 FactStore、reviewed/等待中/已交付、Ticket 关联；不改上游 `src/client`。先做只读，不写配置。这是下一步的主任务。
 4. **真实飞书消息**：把 bot（`cli_aa1388ea26399cb0`）拉进一个测试群/私聊，开放平台启用 `im.message.receive_v1`，运行 `scripts/feishu-bridge.mjs`，发一条真实消息，验证文件落入 `kairos-inbox/feishu`、Router 提取事实。当前只连上 event bus，0 条真实事件。
 5. **真实微信适配器**：接 Wechaty 或企业微信；先做私聊/白名单，不要直接把不可信群聊灌进 Router。`scripts/wechat-bridge.mjs` 只提供 HTTP 契约与去重，不负责登录。
 6. **可见通知 Channel**：文件 Outbox 只是落盘；下一步加飞书机器人发消息（SourceChannel.send）或系统通知，让 notify 真的到达人。
@@ -263,14 +269,14 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 ## 11. 验收证据清单
 
-- `outbox` JSON：`C:\Users\deyif\.dsh\state\kairos\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`。
+- `outbox` JSON：`E:\dsh-kairos-state\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（v11 迁移后的副本；旧 C 路径保留为回滚副本）。
 - inbox 证据：mock 文件 `...\kairos-inbox\feishu\inbox-demo-1.json` → fact `e0551067-6c3e-46f0-a39b-2c311a3ac335`（waiting、due `2026-12-02T07:00:00Z`、delivery notify、evidence 完整）；`kv` 有 `kairos-inbox:seen:feishu:inbox-demo-1`；`trigger` 0 行。测试后已删除 fact/seen/mock 文件；README 与 HANDOFF 记录的是这次 live 样本。
 - notify 证据：测试时 `kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 为 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger`/`ticket` 表 0 行；测试 fact/outbox/state 已清理，测试脚本已随 `.tmp/` 删除。
 - 当前等待事实：`kairos-memory:fact:5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（合同提醒，due 2026-11-26T07:00Z，`delivery:'notify'`）、`kairos-memory:fact:quarterly-report-20261202`（季度报告，due 2026-12-01T01:00Z，`delivery:'notify'`）。当前共 8 条 fact：2 条 waiting、4 条 done、1 条 cancelled、1 条 stored（`agenda-live-1`）。
 - agenda 证据：`agenda-live-1`（stored、无 dueAt）→ reviewed 键 `kairos-agenda:reviewed:agenda-live-1:2026-11-26T02:26:43.311Z` → 任务事实 `62207a53-a05d-4478-8c12-5844dc601a1f`（done、delivery ticket、dueAt 2026-11-26T02:28:25.183Z）→ Trigger `kairos-memory:62207a53-...:2026-11-26T02:28:31.975Z` → Ticket `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”，后被人工 stop，`outcome='stopped'`）；Worker 目录 `...\work\weekend-exhibition-plan-5f2739e7135b`。
 - Ticket：`GET /orchestrator/api/tickets/8bb1aa2ba740fb9f9886d28c93a6923a`（V1 补水清单，completed）、`5f2739e7135bdd9f14e72542352ee066`（V10 观展计划，stopped）（需 cookie）。
 - Decision：`GET /orchestrator/api/decisions`（observe 的 `wouldAccept` 与 auto 的 `accept`）。
-- Worker 产物：`C:\Users\deyif\.dsh\state\kairos\work\water-purchase-list-8bb1aa2ba740`。
+- Worker 产物：`E:\dsh-kairos-state\work\water-purchase-list-8bb1aa2ba740`（v11 迁移后的副本）。
 - 上游干净：`git -C E:\dsh-superagent-prototype status --porcelain` 为空（`lib/` ignored）。
-- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码 `71dee04`，v5/v6/v7/v8 文档与代码 `67b3067`/`fbb9542`/`bd72013`/`0ead4ed`/`eb6e0ae`；v9 代码（inbox/bridge）与文档 `33baee7`；v10 agenda 代码与文档 `43db5a0`。
+- 本仓库：`git -C E:\dsh-kairos log --oneline`；M1 代码 `71dee04`，v5/v6/v7/v8 文档与代码 `67b3067`/`fbb9542`/`bd72013`/`0ead4ed`/`eb6e0ae`；v9 代码（inbox/bridge）与文档 `33baee7`；v10 agenda 代码与文档 `43db5a0` + `4037006`；v11 stateDir 迁移文档（本条提交后补 hash）。
 - Router 工具：master 会话 `orchestrator-cf482b8d15383466f79af4ed79170fe2` 的 `session.v4.jsonl.zstd` 中 `turn 7` 有 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`；事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`。

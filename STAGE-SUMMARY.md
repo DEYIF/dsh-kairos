@@ -316,12 +316,13 @@ DSH harness
        └─ dsh-kairos（本仓库 bundle）
             ├─ kairos-memory Source
             ├─ kairos-inbox Source
+            ├─ kairos-agenda Source
             ├─ Router 工具 kairos_fact_record/list/cancel
             └─ 文件 Channel（Outbox）
 ```
 
 - 端口：3083
-- stateDir：`//?/C:/Users/deyif/.dsh/state/kairos`
+- stateDir：`//?/E:/dsh-kairos-state`（v11 从 C 迁移；旧 C 目录保留为回滚副本）
 - 上游源码：`E:\dsh-superagent-prototype`，`git status --porcelain` 为空
 - 本仓库：`E:\dsh-kairos`
 - 安装方式：`dsh plugin --profile kairos add E:\dsh-kairos`
