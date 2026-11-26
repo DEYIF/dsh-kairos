@@ -23,6 +23,8 @@ export interface Fact {
   delivery?: FactDelivery
   /** Missing on facts without a chat origin; those use the local file Outbox. */
   channel?: FactChannel
+  /** The event this action fact belongs to; lets an event update/resolution reach its reminders and tasks. */
+  eventId?: string
   dueAt?: string
   createdAt: string
   updatedAt: string
@@ -39,6 +41,7 @@ export interface FactInput {
   text: string
   delivery?: FactDelivery
   channel?: FactChannel
+  eventId?: string
   dueAt?: string
   evidence?: string
 }
@@ -80,6 +83,7 @@ export class FactStore {
       text: input.text,
       delivery: input.delivery ?? 'ticket',
       ...(input.channel === undefined ? {} : { channel: input.channel }),
+      ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
       status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,
@@ -92,7 +96,15 @@ export class FactStore {
     return fact
   }
 
-  update(id: string, patch: { subject?: string; text?: string; dueAt?: string }): Fact | undefined {
+  update(id: string, patch: {
+    subject?: string
+    text?: string
+    dueAt?: string
+    status?: FactStatus
+    delivery?: FactDelivery
+    eventId?: string
+    evidence?: string
+  }): Fact | undefined {
     const fact = this.get(id)
     if (!fact) return undefined
     const due = patch.dueAt === undefined ? undefined : Date.parse(patch.dueAt)
@@ -101,7 +113,14 @@ export class FactStore {
       ...fact,
       ...(patch.subject === undefined ? {} : { subject: patch.subject }),
       ...(patch.text === undefined ? {} : { text: patch.text }),
-      ...(due === undefined ? {} : { dueAt: new Date(due).toISOString(), status: due <= Date.now() ? 'due' : 'waiting' }),
+      ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
+      ...(patch.status === undefined ? {} : { status: patch.status }),
+      ...(due !== undefined && patch.status === undefined
+        ? { status: due <= Date.now() ? 'due' : 'waiting' }
+        : {}),
+      ...(patch.delivery === undefined ? {} : { delivery: patch.delivery }),
+      ...(patch.eventId === undefined ? {} : { eventId: patch.eventId }),
+      ...(patch.evidence === undefined ? {} : { evidence: patch.evidence }),
       updatedAt: new Date().toISOString(),
     }
     this.state.set(this.key(id), next)

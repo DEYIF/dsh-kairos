@@ -5,6 +5,8 @@ import type { OutboundAttachment, SourceContextLike, TriggerLike } from './contr
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factDelivery } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
+import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
+import { guardDelivery } from './safety.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
@@ -20,9 +22,23 @@ export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
   return { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
 }
 
+export const DEFAULT_TICKET_TEMPLATE = [
+  '记忆事实已到期：{{subject}}',
+  '{{text}}',
+  '',
+  '请把它当作一项可实现的工作：准备一份可交付物（文档、清单或材料），写入当前任务目录，并在报告中给出结果。不要只回复提醒。',
+  '{{event}}',
+].join('\n')
+
 /** The Trigger a due fact becomes: no human sender, one Thread per fact, and the fact's text as the work request. */
-export function factTrigger(ctx: SourceContextLike, fact: Fact): TriggerLike {
+export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: string): TriggerLike {
   const thread = { source: MEMORY_KIND, id: `fact:${fact.id}` }
+  const chosen = template !== undefined && hasPlaceholder(template, 'subject') ? template : DEFAULT_TICKET_TEMPLATE
+  const text = fillPrompt(chosen, {
+    subject: fact.subject,
+    text: fact.text,
+    event: fact.eventId === undefined ? '' : `关联事件 id=${fact.eventId}；如事件已被更新/解决，请先核对再执行。`,
+  })
   return {
     id: `${MEMORY_KIND}:${fact.id}:${fact.updatedAt}`,
     source: MEMORY_KIND,
@@ -30,9 +46,9 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact): TriggerLike {
     actor: { source: MEMORY_KIND, id: '' },
     human: false,
     at: new Date().toISOString(),
-    text: `记忆事实已到期：${fact.subject}\n${fact.text}\n\n请把它当作一项可实现的工作：准备一份可交付物（文档、清单或材料），写入当前任务目录，并在报告中给出结果。不要只回复提醒。`,
+    text,
     channel: factChannel(ctx, fact),
-    meta: { factId: fact.id, kind: fact.kind, subject: fact.subject, ...(fact.dueAt === undefined ? {} : { dueAt: fact.dueAt }), deliverable: true },
+    meta: { factId: fact.id, kind: fact.kind, subject: fact.subject, ...(fact.dueAt === undefined ? {} : { dueAt: fact.dueAt }), ...(fact.eventId === undefined ? {} : { eventId: fact.eventId }), deliverable: true },
   }
 }
 
@@ -48,8 +64,23 @@ function describe(ctx: SourceContextLike, fact: Fact, status: string): void {
 }
 
 /** Hands one fact to the Engine, records the outcome, and publishes the Thread description the panel shows. */
-export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: Fact): Promise<'stored' | 'duplicate' | 'filtered'> {
-  const result = await ctx.receive(factTrigger(ctx, fact))
+export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, template?: string): Promise<'stored' | 'duplicate' | 'filtered'> {
+  const guard = guardDelivery(factDelivery(fact), `${fact.subject}\n${fact.text}`)
+  if (guard.blocked) {
+    facts.update(fact.id, {
+      status: 'cancelled',
+      evidence: `${fact.evidence ?? ''}\n[安全策略] 到期时命中“${guard.reason}”，未进入 Eval。`.trim(),
+    })
+    ctx.notify({
+      id: `kairos-blocked:${fact.id}`,
+      channel: factChannel(ctx, fact),
+      text: `提醒：${fact.subject}\n该操作涉及${guard.reason}，Kairos 不会自动执行。如确需办理，请你本人确认后再操作。`,
+      kind: 'notice',
+    })
+    describe(ctx, fact, '已按安全策略拦截')
+    return 'filtered'
+  }
+  const result = await ctx.receive(factTrigger(ctx, fact, template))
   if (result === 'stored' || result === 'duplicate') {
     facts.markEmitted(fact.id)
     describe(ctx, fact, result === 'duplicate' ? '已交给 Router（重复投递）' : '已交给 Router 评估')
@@ -204,10 +235,11 @@ export async function watchMemory({ ctx, facts, signal, intervalMs = 2_000 }: Wa
       } else {
         const all = facts.list()
         const due = facts.due()
+        const ticketTemplate = await readPrompt(ctx.deployment.stateDir, 'ticket')
         for (const fact of due) {
           if (signal.aborted) break
           if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact)
-          else await emitFact(ctx, facts, fact)
+          else await emitFact(ctx, facts, fact, ticketTemplate)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {
           if (signal.aborted) break

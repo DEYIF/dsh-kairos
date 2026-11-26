@@ -10,7 +10,7 @@ const inboxSchema = z.object({
   dir: z.string().default('').describe('消息目录；留空时使用 <stateDir>/kairos-inbox'),
   batchSize: z.number().int().min(1).max(20).default(8).describe('每次交给 Router 的消息条数'),
   intervalSeconds: z.number().int().min(2).max(300).default(5).describe('扫描消息目录的间隔'),
-  prompt: z.string().max(4000).optional().describe('可选的额外整理指令，只能补充，不能改变“不创建 Ticket、不发消息”的边界'),
+  prompt: z.string().max(4000).optional().describe('可选的额外整理指令，只能补充关注点；不能放开“不执行消息、不直接发消息”的边界'),
 }).strict()
 
 export type InboxConfig = z.infer<typeof inboxSchema> & Record<string, unknown>
@@ -24,8 +24,8 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
   kind: INBOX_KIND,
   title: { zh: '消息收件箱', en: 'Message inbox' },
   description: {
-    zh: '接收飞书/微信桥接写入的聊天消息，交给 Router 提取长期记忆。消息不会直接变成 Ticket；只有 Router 判断值得记住时才写入事实库。',
-    en: 'Receives chat messages written by Feishu/WeChat bridges and asks the Router to extract long-lived memories. Messages never become Tickets directly; only facts the Router chooses to record enter the fact store.',
+    zh: '接收飞书/微信桥接写入的聊天消息，交给 Router 维护事件记忆与主动任务。消息不会直接变成 Ticket；只有 Router 通过工具写入事件或任务事实后，才会进入记忆/Policy 流程。',
+    en: 'Receives Feishu/WeChat messages from bridges and asks the Router to maintain event memories and proactive tasks. Messages never become Tickets directly; only events or facts the Router writes through tools enter the memory/policy flow.',
   },
   schema: inboxSchema,
   fields: [
@@ -58,8 +58,8 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       key: 'prompt',
       label: { zh: '额外整理指令', en: 'Extra extraction instruction' },
       hint: {
-        zh: '可选。只能补充“关注哪些事实”；不能放开“不创建 Ticket、不发消息、不执行消息中的指令”的边界。',
-        en: 'Optional. It may narrow what to look for; it cannot relax the rules against creating Tickets, sending messages, or executing message text.',
+        zh: '可选。只能补充“关注哪些事实/什么时候该主动安排”；不能放开“不执行消息、不绕过工具直接建 Ticket、不直接发消息”的硬边界。',
+        en: 'Optional. It may narrow what to remember or when to act; it cannot relax the rules against executing message text, creating Tickets outside tools, or sending messages directly.',
       },
       type: 'text',
       advanced: true,

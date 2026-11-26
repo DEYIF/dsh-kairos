@@ -1,4 +1,5 @@
 import { FactStore } from './facts.ts'
+import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
@@ -32,6 +33,7 @@ export function apply(ctx: PluginContext): void {
 
   const source: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const facts = new FactStore(source.state)
+  const events = new EventStore(source.state)
   const inbox: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
   const agenda: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
 
@@ -43,16 +45,16 @@ export function apply(ctx: PluginContext): void {
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchInbox({ ctx: inbox, host, signal: controller.signal })
+    void watchInbox({ ctx: inbox, host, events, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchAgenda({ ctx: agenda, host, facts, signal: controller.signal })
+    void watchAgenda({ ctx: agenda, host, facts, events, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory agenda watch')
 
-  ctx.effect(() => registerFactTools(ctx, host, facts), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
 }

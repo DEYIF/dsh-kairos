@@ -1,0 +1,248 @@
+import { randomUUID } from 'node:crypto'
+
+export type EventStatus = 'active' | 'resolved' | 'expired'
+export type EventFactKind = 'schedule' | 'topic' | 'need' | 'preference' | 'note'
+export type EventFactStatus = 'active' | 'resolved'
+export type EventLinkRelation = 'updates' | 'resolves' | 'followup' | 'mentions'
+
+export interface EventFact {
+  id: string
+  text: string
+  kind: EventFactKind
+  status: EventFactStatus
+}
+
+/** A prospective cue answers "when should this event be recalled again?" */
+export interface EventCue {
+  type: 'time' | 'event'
+  /** ISO time for a time cue. */
+  at?: string
+  /** Natural-language situation for an event cue. */
+  when?: string
+  reason?: string
+}
+
+/** Directed, forward-in-time link. Only create one when the newer event has explicit evidence. */
+export interface EventLink {
+  toEventId: string
+  relation: EventLinkRelation
+  evidence?: string
+  at: string
+}
+
+export interface EventMemory {
+  id: string
+  eventKey: string
+  title: string
+  time?: string
+  participants: string[]
+  context: string
+  facts: EventFact[]
+  cues: EventCue[]
+  links: EventLink[]
+  status: EventStatus
+  createdAt: string
+  updatedAt: string
+}
+
+export interface EventInput {
+  eventKey: string
+  title: string
+  time?: string
+  participants?: string[]
+  context?: string
+  facts?: { text: string; kind?: EventFactKind; status?: EventFactStatus }[]
+  cues?: EventCue[]
+  links?: { toEventId: string; relation: EventLinkRelation; evidence?: string }[]
+  status?: EventStatus
+}
+
+interface StateLike {
+  get<V>(key: string): V | undefined
+  set<V>(key: string, value: V | undefined): void
+  keys(prefix: string): string[]
+}
+
+const PREFIX = 'kairos-memory:event:'
+
+function clean(text: string): string { return text.trim() }
+
+function dedupeFacts(facts: EventFact[]): EventFact[] {
+  const seen = new Set<string>()
+  return facts.filter(fact => {
+    const key = `${fact.kind}\u0000${clean(fact.text)}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function dedupeCues(cues: EventCue[]): EventCue[] {
+  const seen = new Set<string>()
+  return cues.filter(cue => {
+    const key = `${cue.type}\u0000${cue.at ?? ''}\u0000${cue.when ?? ''}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function dedupeLinks(links: EventLink[]): EventLink[] {
+  const seen = new Set<string>()
+  return links.filter(link => {
+    const key = `${link.toEventId}\u0000${link.relation}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/**
+ * Event-centric memory. The event is the node; facts and prospective cues live on it. Links are directed forward in
+ * time and are created only from evidence, so updating an event can update the action facts that point at it.
+ */
+export class EventStore {
+  constructor(private readonly state: StateLike) {}
+
+  private key(id: string): string { return `${PREFIX}${id}` }
+
+  get(id: string): EventMemory | undefined { return this.state.get<EventMemory>(this.key(id)) }
+
+  list(): EventMemory[] {
+    const keys = typeof this.state.keys === 'function' ? this.state.keys(PREFIX) : []
+    return keys
+      .map(key => this.state.get<EventMemory>(key))
+      .filter((event): event is EventMemory => event !== undefined)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+
+  findByKey(eventKey: string): EventMemory | undefined {
+    return this.list().find(event => event.eventKey === eventKey)
+  }
+
+  upsert(input: EventInput, now = new Date()): EventMemory {
+    const existing = this.findByKey(input.eventKey)
+    const at = now.toISOString()
+    let time = existing?.time
+    if (input.time !== undefined) {
+      const parsed = Date.parse(input.time)
+      if (Number.isNaN(parsed)) throw new Error('event time must be an ISO-8601 time')
+      time = new Date(parsed).toISOString()
+    }
+
+    const nextFacts = (input.facts ?? []).map(fact => ({
+      id: randomUUID(),
+      text: clean(fact.text),
+      kind: fact.kind ?? 'note',
+      status: fact.status ?? 'active',
+    }))
+    const facts = dedupeFacts([...(existing?.facts ?? []), ...nextFacts])
+    const cues = dedupeCues([...(existing?.cues ?? []), ...(input.cues ?? [])])
+    const links = dedupeLinks([
+      ...(existing?.links ?? []),
+      ...(input.links ?? []).map(link => ({ ...link, at })),
+    ])
+
+    const event: EventMemory = {
+      id: existing?.id ?? randomUUID(),
+      eventKey: input.eventKey,
+      title: input.title,
+      ...(time === undefined ? {} : { time }),
+      participants: input.participants ?? existing?.participants ?? [],
+      context: input.context ?? existing?.context ?? '',
+      facts,
+      cues,
+      links,
+      status: input.status ?? existing?.status ?? 'active',
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+    }
+    this.state.set(this.key(event.id), event)
+    return event
+  }
+
+  update(id: string, patch: Partial<Omit<EventMemory, 'id' | 'createdAt'>>, now = new Date()): EventMemory | undefined {
+    const event = this.get(id)
+    if (!event) return undefined
+    const next: EventMemory = {
+      ...event,
+      ...patch,
+      facts: dedupeFacts(patch.facts ?? event.facts),
+      cues: dedupeCues(patch.cues ?? event.cues),
+      links: dedupeLinks(patch.links ?? event.links),
+      updatedAt: now.toISOString(),
+    }
+    this.state.set(this.key(id), next)
+    return next
+  }
+}
+
+export interface EventQuery {
+  text: string
+  at?: string
+  sender?: string
+}
+
+function grams(text: string): Set<string> {
+  const normalized = text.toLowerCase().replace(/\s+/g, ' ')
+  const result = new Set<string>()
+  for (const word of normalized.match(/[a-z0-9_]{2,}/g) ?? []) result.add(word)
+  for (const run of normalized.match(/[\u3400-\u9fff]+/g) ?? []) {
+    for (let index = 0; index < run.length - 1; index += 1) result.add(run.slice(index, index + 2))
+  }
+  return result
+}
+
+function overlap(query: Set<string>, text: string): number {
+  let score = 0
+  for (const gram of grams(text)) if (query.has(gram)) score += 1
+  return score
+}
+
+function sameDay(a?: string, b?: string): boolean {
+  if (a === undefined || b === undefined) return false
+  return a.slice(0, 10) === b.slice(0, 10)
+}
+
+/**
+ * Cheap, local retrieval: lexical overlap plus time/participant signals. The one-hop expansion mirrors the paper's
+ * "retrieve an event, then its latest linked event" without requiring embeddings.
+ */
+export function relatedEvents(store: EventStore, queries: readonly EventQuery[], limit = 8): EventMemory[] {
+  const queryText = queries.map(query => query.text).join('\n')
+  const query = grams(queryText)
+  const senders = new Set(queries.map(item => item.sender).filter((value): value is string => Boolean(value)))
+  const times = queries.map(item => item.at).filter((value): value is string => Boolean(value))
+
+  const scored = store.list().map(event => {
+    let score = 0
+    score += overlap(query, event.title) * 3
+    score += overlap(query, event.context) * 2
+    for (const fact of event.facts) score += overlap(query, fact.text) * 2
+    for (const cue of event.cues) {
+      score += overlap(query, cue.when ?? '') * 2
+      if (event.time !== undefined && cue.at !== undefined && sameDay(cue.at, event.time)) score += 1
+    }
+    if (event.participants.some(person => senders.has(person))) score += 4
+    if (times.some(at => sameDay(at, event.time))) score += 3
+    if (event.status === 'active') score += 1
+    if (event.status === 'resolved') score -= 1
+    return { event, score }
+  }).filter(item => item.score > 0)
+
+  scored.sort((a, b) => b.score - a.score || b.event.updatedAt.localeCompare(a.event.updatedAt))
+  const selected = scored.slice(0, Math.max(1, limit)).map(item => item.event)
+
+  // Follow one forward link of each selected event. Missing targets are ignored.
+  const byId = new Map(selected.map(event => [event.id, event]))
+  for (const event of selected) {
+    for (const link of event.links) {
+      const target = store.get(link.toEventId)
+      if (target && !byId.has(target.id) && selected.length < limit) {
+        byId.set(target.id, target)
+        selected.push(target)
+      }
+    }
+  }
+  return selected
+}

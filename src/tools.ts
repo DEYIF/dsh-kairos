@@ -2,6 +2,8 @@ import { z } from 'zod'
 import type { FactChannel, FactStore } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import { EventStore, relatedEvents } from './events.ts'
+import { guardDelivery } from './safety.ts'
 
 interface FactTool {
   name: string
@@ -24,6 +26,7 @@ const recordSchema = z.object({
   delivery: z.enum(['ticket', 'notify']).default('ticket')
     .describe('ticket=到期进入 Policy/Eval，可能创建 Ticket 做交付物；notify=纯提醒，到期由记忆 Source 直接发通知，不经过 Policy，也不创建 Ticket。纯提醒（如“提醒我打印合同”）用 notify；需要产出材料的工作用 ticket'),
   dueAt: z.string().optional().describe('ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒。需要到点提醒时再给时间，不要只写在 text 里'),
+  eventId: z.string().min(1).optional().describe('关联的事件 ID；从已有事件产生的提醒/任务必须带上它，便于事件更新时联动修改'),
   channel: channelSchema.optional().describe('来源会话；从飞书/微信消息提取事实时，原样传入消息行里的 channel，提醒和结果会回到该会话。省略则写本地文件 Outbox'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
@@ -35,6 +38,54 @@ const listSchema = z.object({
 
 const cancelSchema = z.object({
   id: z.string().min(1).describe('kairos_fact_list 返回的事实 ID'),
+})
+
+const updateSchema = z.object({
+  id: z.string().min(1).describe('要修改的事实 ID'),
+  subject: z.string().min(1).max(200).optional().describe('新的标题'),
+  text: z.string().min(1).max(4000).optional().describe('新的完整内容'),
+  dueAt: z.string().optional().describe('新的 ISO-8601 到期时间；不要用它清空时间'),
+  status: z.enum(['stored', 'waiting', 'due', 'done', 'cancelled']).optional().describe('显式改状态；一般不用手改 done'),
+  delivery: z.enum(['ticket', 'notify']).optional().describe('ticket=可能形成工作；notify=纯提醒'),
+  eventId: z.string().min(1).optional().describe('关联的事件 ID'),
+  evidence: z.string().max(4000).optional().describe('修改依据：新消息、用户原话或事件 id'),
+}).describe('至少提供 id 和一个要改的字段')
+
+const eventFactSchema = z.object({
+  text: z.string().min(1).max(2000).describe('事件内的一条事实'),
+  kind: z.enum(['schedule', 'topic', 'need', 'preference', 'note']).default('note'),
+  status: z.enum(['active', 'resolved']).default('active'),
+})
+
+const eventCueSchema = z.object({
+  type: z.enum(['time', 'event']).describe('time=到某个时间再想起；event=出现某个情况时再想起'),
+  at: z.string().optional().describe('time cue 的 ISO-8601 时间'),
+  when: z.string().optional().describe('event cue 的自然语言条件'),
+  reason: z.string().optional().describe('为什么这时要想起它'),
+})
+
+const eventLinkSchema = z.object({
+  toEventId: z.string().min(1).describe('已有事件的 id；边只能指向过去的事件'),
+  relation: z.enum(['updates', 'resolves', 'followup', 'mentions']),
+  evidence: z.string().max(2000).optional().describe('新消息中支持这条关系的明确证据'),
+})
+
+const eventUpsertSchema = z.object({
+  eventKey: z.string().min(1).max(200).describe('稳定键，例如 meeting:2026-11-26T15:00+08:00；同一事件必须复用'),
+  title: z.string().min(1).max(300).describe('事件标题，例如“与设计团队评审 Proactive Agent 方案”'),
+  time: z.string().optional().describe('事件时间的 ISO-8601；没有明确时间可省略'),
+  participants: z.array(z.string()).optional().describe('参与人/相关人'),
+  context: z.string().max(4000).optional().describe('背景、主题、承诺和当前状态'),
+  facts: z.array(eventFactSchema).optional().describe('事件内的事实；不必拆成独立 Fact'),
+  cues: z.array(eventCueSchema).optional().describe('未来在什么时间/什么情况下应该再想起这个事件'),
+  links: z.array(eventLinkSchema).optional().describe('与已有事件的关系，必须有证据'),
+  status: z.enum(['active', 'resolved', 'expired']).optional(),
+})
+
+const eventListSchema = z.object({
+  query: z.string().optional().describe('按语义/关键词查找相关事件；省略则按更新时间列出'),
+  status: z.enum(['active', 'resolved', 'expired']).optional(),
+  limit: z.number().int().min(1).max(50).default(8),
 })
 
 /**
@@ -51,17 +102,23 @@ export function channelFromEvidence(evidence: string | undefined): FactChannel |
   }
 }
 
-function tools(store: FactStore): FactTool[] {
-  return [
+function tools(store: FactStore, events?: EventStore): FactTool[] {
+  const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
-      description: '记录一条长期事实（需求/日程/偏好），到期后由记忆 Source 处理。`delivery` 选择 `ticket`（默认，经 Policy/Eval 变成可能的工作）或 `notify`（纯提醒，直接发通知，不创建 Ticket）。只在用户明确要求记住或提醒，或你已从对话中确认事实时调用；不要记录寒暄、临时状态或你自己的推测。',
+      description: '记录一条长期事实（需求/日程/偏好），到期后由记忆 Source 处理。`delivery` 选择 `ticket`（默认，经 Policy/Eval 变成可能的工作）或 `notify`（纯提醒，直接发通知，不创建 Ticket）。有 eventId 时关联到事件。只在用户明确要求记住或提醒，或你已从对话中确认事实时调用；不要记录寒暄、临时状态或你自己的推测。转账/支付、删除或移除成员会被代码级安全闸降级为纯提醒。',
       schema: recordSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof recordSchema>
         const channel = input.channel ?? channelFromEvidence(input.evidence)
-        const fact = store.record({ ...input, ...(channel === undefined ? {} : { channel }) })
-        return { ok: true, fact }
+        const guard = guardDelivery(input.delivery, `${input.subject}\n${input.text}`)
+        const fact = store.record({
+          ...input,
+          delivery: guard.delivery,
+          ...(channel === undefined ? {} : { channel }),
+          ...(guard.blocked ? { text: `${input.text}\n\n[安全策略] “${guard.reason}”操作不会自动执行，仅作为提醒。` } : {}),
+        })
+        return { ok: true, fact, ...(guard.blocked ? { blocked: guard.reason } : {}) }
       },
     },
     {
@@ -84,6 +141,53 @@ function tools(store: FactStore): FactTool[] {
         return fact === undefined ? { ok: false, error: `没有找到事实 ${input.id}` } : { ok: true, fact }
       },
     },
+    {
+      name: 'kairos_fact_update',
+      description: '修改已有事实的标题、内容、时间、状态或关联事件。后续消息补充/更正同一件事时用它，不要重复新建事实。用户说“时间改了/不用了/这件事属于那个会”时调用。',
+      schema: updateSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof updateSchema>
+        const previous = store.get(input.id)
+        if (!previous) return { ok: false, error: `没有找到事实 ${input.id}` }
+        const guard = guardDelivery(
+          input.delivery ?? previous.delivery ?? 'ticket',
+          `${input.subject ?? previous.subject}\n${input.text ?? previous.text}`,
+        )
+        const { id, ...patch } = input
+        const fact = store.update(id, {
+          ...patch,
+          ...(guard.blocked ? { delivery: 'notify' } : {}),
+        })
+        return { ok: true, fact, ...(guard.blocked ? { blocked: guard.reason } : {}) }
+      },
+    },
+  ]
+  if (events === undefined) return facts
+  return [
+    ...facts,
+    {
+      name: 'kairos_event_upsert',
+      description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。',
+      schema: eventUpsertSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof eventUpsertSchema>
+        const event = events.upsert(input)
+        return { ok: true, event }
+      },
+    },
+    {
+      name: 'kairos_event_list',
+      description: '查找已有事件记忆。有 query 时按关键词/参与人/时间做本地相关检索并展开一跳链接；没有 query 时按更新时间列出。用于回答“那件事是什么/后来怎样了”。',
+      schema: eventListSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof eventListSchema>
+        const found = input.query === undefined || input.query.trim() === ''
+          ? events.list()
+          : relatedEvents(events, [{ text: input.query }], input.limit)
+        const filtered = found.filter(event => input.status === undefined || event.status === input.status)
+        return { ok: true, events: filtered.slice(0, input.limit) }
+      },
+    },
   ]
 }
 
@@ -101,13 +205,13 @@ interface ToolContext {
  * Registers the Router-only fact tools on the master agent. Scoped registrations stay visible through `restrict`, so the
  * upstream Router's tool allow-list does not need to change.
  */
-export function registerFactTools(ctx: ToolContext, host: RuntimeLike, store: FactStore): () => void {
+export function registerFactTools(ctx: ToolContext, host: RuntimeLike, store: FactStore, events?: EventStore): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
-    for (const spec of tools(store)) {
+    for (const spec of tools(store, events)) {
       disposers.push(agent.ctx.tools.register({
         name: spec.name,
         description: spec.description,
