@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,420 行生产）+ Client 半边
-`client.js`（368 行）+ 5 个测试文件（816 行，36 tests）；build `lib/index.js` 42.82 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,463 行生产）+ Client 半边
+`client.js`（367 行）+ 5 个测试文件（872 行，38 tests）；build `lib/index.js` 44.74 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -23,9 +23,10 @@ Channel 链路上。
 | 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ V13：真实飞书群全量文本消息；微信仍是契约 |
 | 飞书实时消息桥（入站） | ✅ 真实群、非 @ 全量消息已进 inbox；bot 在群且事件订阅开启 |
 | 飞书提醒/结果回原群（出站） | ✅ V13：事实带 `channel`，经 bridge `/send` 回群；幂等 |
+| 交付件（文档/表格）随结果回飞书 | ✅ V14：`deliverCompleted` 收集任务目录的文件，随结果经 bridge 上传；最多 5 个、单个 ≤20MB |
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
-| 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果可回群；无飞书会话的事实仍只写文件 Outbox |
+| 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果（含交付件）可回群；无飞书会话的事实仍只写文件 Outbox |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
 | 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt` |
 | 自动总结历史消息、遗忘/冲突消解 | ❌ 仍由 Router 判断，未做独立记忆引擎 |
@@ -52,7 +53,7 @@ Channel 链路上。
                │          Policy/Eval → Ticket → Worker          直接写 Channel，不建 Ticket
                │                    │
                │                    ▼
-               └──────────── Channel：飞书群（事实带 channel）或文件 Outbox
+               └──────────── Channel：飞书群（事实带 channel；结果可带附件）或文件 Outbox
 ```
 
 关键点：inbox 消息**不是 Trigger**，不经过 Policy/Eval，只作为 Router 的一次记忆整理
@@ -142,7 +143,8 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
 node scripts/feishu-bridge.mjs `
   --inbox 'E:\dsh-kairos-state\kairos-inbox' `
   --chats 'oc_a7016b6071a8e14c3312cfe0537c0f60' `
-  --send-port 8788
+  --send-port 8788 `
+  --files-root 'E:\dsh-kairos-state\work'
 ```
 
 - **入站（B）**：桥保持一个 `lark-cli event consume im.message.receive_v1 --as bot`
@@ -155,6 +157,14 @@ node scripts/feishu-bridge.mjs `
   `kairos-inbox` 的 `SourceChannel` 用事实上的 `channel` 把提醒/结果 POST 回去，
   由 `lark-cli im +messages-send --as bot` 发送。`/send` 带 `id` 作幂等键，
   重复调用不会重复发。该接口只绑定 loopback，不暴露公网。
+- **交付件（V14）**：Ticket 完成时，`deliverCompleted` 读取
+  `ticket.execution.directory`，收集工作目录里的 `.md/.txt/.csv/.html/.pdf/.doc(x)/.xls(x)/.ppt(x)`
+  和常见图片，最多 5 个、单个 ≤20MB，跳过 `_`/`.` 开头的辅助文件和 `node_modules`；
+  这些绝对路径随 `OutboundMessage.attachments` 进入 Outbox。bridge 先发结果文字，再用
+  `lark-cli im +messages-send --file <相对路径>` 逐个上传（每个文件独立幂等键）。
+  `--files-root` 默认是 `<stateDir>/work`；bridge 只接受该根目录内的真实文件，越界直接
+  502，不会变成任意文件读取接口。**注意**：`kairos-outbox` 里的 JSON 是通知回执，不是
+  交付件；真正要发的文档/表格在 Worker 的任务目录里。
 - **策略**：编辑 `<stateDir>/kairos-memory-rules.md`，或设置 `kairos-inbox.prompt`。
   两者都只能收窄“关注什么”，不能放开“不执行消息、不建 Ticket、不代发消息”。
 - `lark-cli` 退出后 5 秒重连。注意 `lark-cli event consume` 把 stdin EOF 当作退出信号，
@@ -248,6 +258,14 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   `bca5e715-f541-4285-8bd0-ceb92008a5cd`（`status=waiting`、due 2026-11-27T02:00Z、
   `delivery=notify`、channel 完整保留）；测试事实/文件已清理。白名单外 chat 调用
   `/send` 返回 403。
+- **V14 飞书交付件**：新增 `OutboundMessage.attachments`；`deliverCompleted` 收集
+  `ticket.execution.directory` 中的文档/表格/图片（最多 5 个、单个 ≤20MB）。bridge
+  `/send` 先发文字再发文件；live 用测试文件
+  `E:\dsh-kairos-state\work\_kairos-file-test\报告-文件发送测试.md` 验证：文字消息
+  `om_x100b7f4f94a8a4a8c1c85f5397dae9b`、文件消息
+  `om_x100b7f4f946358b0c0f663237503205`；`E:\dsh-kairos\README.md`（在 `--files-root`
+  之外）被拒绝（502）。测试文件已删除。附件收集逻辑由 hermetic 测试覆盖；**尚未用一条
+  真实完成 Ticket 重跑整段**（Worker 完成段见 V1）。
 
 ## 边界与风险
 
@@ -260,6 +278,9 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   通知、设备语音）。
 - 面板是只读投影，每 8 秒轮询；它不产生记忆、不改变 Ticket，也不能替代推送。所有写入仍
   走 Router 工具。
+- 交付件附件只从 `--files-root`（默认 `<stateDir>/work`）内的真实文件上传，最多 5 个、
+  单个 ≤20MB，类型白名单为文档/表格/PDF/图片；`kairos-outbox` 的 JSON 不会被当成附件。
+  飞书文件消息没有文字 caption，结果文字先单独发一条。
 - 冷却/安静时段尚未阻止投递；`lastEmittedAt` 只记录。
 - agenda 是「低频审视」而不是「持续思考」：它只看没有到期时间的 stored 事实，且一次最多
   把 8 条交给 Router；被审视的批次会整体标记，Router 没安排工作的记忆不会反复打扰。
@@ -278,7 +299,7 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态） |
 | `src/channel.ts` | 文件 Outbox（SHA-1 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、admission row、channel |
-| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted` |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted`（收集交付件附件） |
 | `src/inbox-kind.ts` | `kairos-inbox` SourceKind 与配置 schema |
 | `src/inbox.ts` | JSON 收件箱扫描、批次 prompt、`seen` 去重 |
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind 与 `intervalSeconds`/`maxFacts` schema |
@@ -287,12 +308,12 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/tools.ts` | Router 工具，只装 master |
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
-| `tests/memory.spec.ts` | 15 个 memory/FactStore/Channel 测试 |
+| `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/inbox.spec.ts` | 6 个 inbox 扫描/prompt/规则文件/去重测试 |
-| `tests/channel.spec.ts` | 5 个来源 channel 持久化、evidence 兜底、`/send` 测试 |
+| `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send` 出站 |
+| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/windows-portability.mjs` | 上游构建产物的 4 处 Windows shim |

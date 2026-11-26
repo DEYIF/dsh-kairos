@@ -87,4 +87,22 @@ describe('fact channels', () => {
     await expect(inboxKind.channel?.send({ commands: {} } as never, message)).resolves.toBe('gone')
     vi.unstubAllGlobals()
   })
+
+  it('forwards deliverable paths to the bridge with the result', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const message = {
+      id: 'kairos-result:t1',
+      channel: { source: INBOX_KIND, thread: 'oc_demo', address: { chatId: 'oc_demo' } },
+      text: '完成了',
+      kind: 'reply' as const,
+      ticketId: 't1',
+      attachments: [{ path: 'E:/state/work/t1/report.md', name: 'report.md' }],
+    }
+    await expect(inboxKind.channel?.send({ commands: {} } as never, message)).resolves.toBe('sent')
+    expect(JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body))).toMatchObject({
+      files: ['E:/state/work/t1/report.md'],
+    })
+    vi.unstubAllGlobals()
+  })
 })

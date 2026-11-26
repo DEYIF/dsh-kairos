@@ -36,12 +36,20 @@ export interface SourcePolicyPart {
 
 export interface ChannelLink { url: string; label: Localized; triggerId?: string }
 
+export interface OutboundAttachment {
+  /** Absolute path of a deliverable produced by a Worker; the Channel decides how to send it. */
+  path: string
+  name: string
+}
+
 export interface OutboundMessage {
   id: string
   channel: { source: string; thread: string; address: Record<string, string> }
   text: string
   kind: 'acknowledgement' | 'reply' | 'notice'
   ticketId?: string
+  /** Deliverable files accompanying a finished Ticket; not used by the local file Outbox. */
+  attachments?: OutboundAttachment[]
 }
 
 export interface SourceChannel<C> {

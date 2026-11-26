@@ -12,9 +12,9 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { join, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { isoTime, writeInboxMessage } from './inbox-file.mjs'
 
 function option(name) {
@@ -28,6 +28,10 @@ if (!inboxArg) {
   process.exit(2)
 }
 const inbox = resolve(inboxArg)
+const filesRoot = resolve(option('--files-root') ?? process.env.KAIROS_FEISHU_FILES_ROOT ?? join(inbox, '..', 'work'))
+const ATTACHMENT_EXTENSIONS = new Set(['.md', '.txt', '.csv', '.html', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.webp', '.gif'])
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_ATTACHMENTS = 5
 
 const larkCli = process.env.LARK_CLI || 'lark-cli'
 const args = ['event', 'consume', 'im.message.receive_v1', '--as', 'bot']
@@ -116,20 +120,12 @@ function larkEntry() {
   return undefined
 }
 
-function sendReply({ chatId, text, id }) {
+function runLark(args, cwd) {
   const entry = larkEntry()
-  const args = [
-    'im', '+messages-send',
-    '--chat-id', chatId,
-    '--text', text,
-    '--as', 'bot',
-    '--idempotency-key', createHash('sha1').update(id).digest('hex'),
-    '--format', 'json',
-  ]
   return new Promise((resolvePromise, reject) => {
     const child = entry
-      ? spawn(process.execPath, [entry, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      : spawn(larkCli, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: process.platform === 'win32' })
+      ? spawn(process.execPath, [entry, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      : spawn(larkCli, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: process.platform === 'win32' })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
@@ -142,12 +138,71 @@ function sendReply({ chatId, text, id }) {
         reject(new Error(stderr.trim() || `lark-cli exited with ${code}`))
         return
       }
-      let payload
-      try { payload = JSON.parse(stdout) } catch { payload = undefined }
-      const messageId = payload?.data?.message_id ?? payload?.message_id ?? payload?.data?.message?.message_id
-      resolvePromise({ messageId: messageId ?? null })
+      resolvePromise(stdout)
     })
   })
+}
+
+function messageIdOf(stdout) {
+  let payload
+  try { payload = JSON.parse(stdout) } catch { payload = undefined }
+  return payload?.data?.message_id ?? payload?.message_id ?? payload?.data?.message?.message_id ?? null
+}
+
+/** Resolves a Worker deliverable and proves it is a regular file under the configured stateDir/work root. */
+function attachmentArg(file) {
+  if (typeof file !== 'string' || file.trim() === '') throw new Error('attachment path is empty')
+  let root
+  try {
+    root = realpathSync(filesRoot)
+  } catch {
+    throw new Error(`files root does not exist: ${filesRoot}`)
+  }
+  let real
+  try {
+    real = realpathSync(resolve(file))
+  } catch {
+    throw new Error(`attachment does not exist: ${file}`)
+  }
+  const rel = relative(root, real)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`attachment is outside files root: ${file}`)
+  }
+  const info = statSync(real)
+  if (!info.isFile()) throw new Error(`attachment is not a regular file: ${file}`)
+  if (info.size > MAX_ATTACHMENT_BYTES) throw new Error(`attachment is larger than 20 MB: ${file}`)
+  if (!ATTACHMENT_EXTENSIONS.has(extname(real).toLowerCase())) throw new Error(`unsupported attachment type: ${file}`)
+  return { cwd: dirname(real), name: basename(real) }
+}
+
+async function sendReply({ chatId, text, id, files = [] }) {
+  const key = createHash('sha1').update(id).digest('hex').slice(0, 40)
+  let messageId = null
+  if (text) {
+    const stdout = await runLark([
+      'im', '+messages-send',
+      '--chat-id', chatId,
+      '--text', text,
+      '--as', 'bot',
+      '--idempotency-key', key,
+      '--format', 'json',
+    ])
+    messageId = messageIdOf(stdout)
+  }
+  const sentFiles = []
+  for (const [index, file] of files.entries()) {
+    const attachment = attachmentArg(file)
+    const stdout = await runLark([
+      'im', '+messages-send',
+      '--chat-id', chatId,
+      '--file', attachment.name,
+      '--as', 'bot',
+      '--idempotency-key', `${key}-${index}`,
+      '--format', 'json',
+    ], attachment.cwd)
+    sentFiles.push({ messageId: messageIdOf(stdout) })
+  }
+  return { messageId, files: sentFiles }
 }
 
 function sendJson(response, code, value) {
@@ -160,7 +215,7 @@ function startSendServer() {
   sendServer = createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', `http://127.0.0.1:${sendPort}`)
     if (request.method === 'GET' && url.pathname === '/health') {
-      sendJson(response, 200, { ok: true, event: Boolean(child), allowedChats: [...allowedChats] })
+      sendJson(response, 200, { ok: true, event: Boolean(child), allowedChats: [...allowedChats], filesRoot })
       return
     }
     if (request.method !== 'POST' || url.pathname !== '/send') {
@@ -181,16 +236,19 @@ function startSendServer() {
       const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
       const text = typeof payload.text === 'string' ? payload.text : ''
       const id = typeof payload.id === 'string' ? payload.id : ''
-      if (!chatId || !text || !id) {
-        sendJson(response, 400, { ok: false, error: 'chatId, text and id are required' })
+      const files = Array.isArray(payload.files)
+        ? payload.files.filter(item => typeof item === 'string').slice(0, MAX_ATTACHMENTS)
+        : []
+      if (!chatId || !id || (!text && files.length === 0)) {
+        sendJson(response, 400, { ok: false, error: 'chatId, id and at least one of text/files are required' })
         return
       }
       if (allowedChats.size > 0 && !allowedChats.has(chatId)) {
         sendJson(response, 403, { ok: false, error: 'chat is not in --chats' })
         return
       }
-      const result = await sendReply({ chatId, text, id })
-      console.log(`[feishu-bridge] 发送到 ${chatId}：${result.messageId ?? '(no message_id)'}`)
+      const result = await sendReply({ chatId, text, id, files })
+      console.log(`[feishu-bridge] 发送到 ${chatId}：${result.messageId ?? '(no message_id)'}${files.length === 0 ? '' : `，附件 ${files.length} 个`}`)
       sendJson(response, 200, { ok: true, ...result })
     } catch (error) {
       console.error(`[feishu-bridge] 发送失败：${String(error)}`)
@@ -202,7 +260,7 @@ function startSendServer() {
     process.exitCode = 1
   })
   sendServer.listen(sendPort, '127.0.0.1', () => {
-    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（仅回群，允许会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}）`)
+    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（仅回群，允许会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}；附件根 ${filesRoot}）`)
   })
 }
 

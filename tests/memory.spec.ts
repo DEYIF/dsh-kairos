@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -152,6 +152,49 @@ describe('memory Source', () => {
     deliverCompleted(ctx, fact)
     expect(sent).toHaveLength(1)
     expect(sent[0]).toMatchObject({ id: 'kairos-result:t1', kind: 'reply', text: '已完成', ticketId: 't1' })
+  })
+
+  it('attaches documents and tables from a completed ticket workspace', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kairos-deliverable-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    writeFileSync(join(dir, 'report.md'), '# 报告')
+    writeFileSync(join(dir, 'table.xlsx'), 'xlsx')
+    writeFileSync(join(dir, '_helper.js'), 'not a deliverable')
+    writeFileSync(join(dir, 'notes.json'), '{}')
+
+    const map = new Map<string, unknown>()
+    const fact: Fact = {
+      id: 'f2', kind: 'need', subject: '整理报告', text: '需要报告', status: 'done',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', attempts: 0, emissions: 1,
+    }
+    const sent: { attachments?: { name: string }[] }[] = []
+    const thread = factThreadKey(fact)
+    const ctx = {
+      deployment: { stateDir: dir },
+      state: {
+        get: <V,>(key: string) => map.get(key) as V | undefined,
+        set: <V,>(key: string, value: V | undefined) => { if (value === undefined) map.delete(key); else map.set(key, value) },
+        keys: (prefix: string) => [...map.keys()].filter(key => key.startsWith(prefix)),
+      },
+      threads: {
+        get: (key: string) => key === thread ? { subscriptions: ['t2'] } : undefined,
+        describe: () => {},
+      },
+      triggers: {
+        latest: () => ({ channel: { source: MEMORY_KIND, thread, address: { dir: join(dir, 'kairos-outbox') } } }),
+      },
+      tickets: {
+        get: (id: string) => id === 't2'
+          ? { id, ended: { outcome: 'completed' }, execution: { directory: dir }, assignments: [{ report: { summary: '报告和表格已生成' } }] }
+          : undefined,
+      },
+      notify: (message: { attachments?: { name: string }[] }) => { sent.push(message) },
+    } as unknown as SourceContextLike
+
+    deliverCompleted(ctx, fact)
+    deliverCompleted(ctx, fact)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.attachments?.map(item => item.name)).toEqual(['report.md', 'table.xlsx'])
   })
 
   it('sends a due reminder directly without creating a trigger', () => {

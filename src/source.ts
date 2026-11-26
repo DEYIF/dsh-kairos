@@ -1,5 +1,7 @@
+import { readdirSync, statSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
-import type { SourceContextLike, TriggerLike } from './contracts.ts'
+import type { OutboundAttachment, SourceContextLike, TriggerLike } from './contracts.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factDelivery } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
@@ -106,6 +108,49 @@ interface CompletedTicket {
   id: string
   ended?: { outcome?: string }
   assignments?: { report?: { summary?: string } }[]
+  execution?: { directory?: string }
+}
+
+const DELIVERABLE_EXTENSIONS = new Set(['.md', '.txt', '.csv', '.html', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.webp', '.gif'])
+const MAX_ATTACHMENTS = 5
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_ATTACHMENT_DEPTH = 2
+
+/**
+ * Finds documents, tables and images a Worker left in its ticket directory. It skips helper code and temporary files on
+ * purpose: the point is to send what a person asked for, not every artifact a working directory happens to contain.
+ */
+function collectAttachments(directory: string | undefined): OutboundAttachment[] {
+  if (directory === undefined) return []
+  const found: OutboundAttachment[] = []
+  const walk = (dir: string, depth: number): void => {
+    if (found.length >= MAX_ATTACHMENTS || depth > MAX_ATTACHMENT_DEPTH) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (found.length >= MAX_ATTACHMENTS) return
+      if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue
+      if (entry.name === 'node_modules' || entry.name === 'tmp') continue
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (depth < MAX_ATTACHMENT_DEPTH) walk(path, depth + 1)
+        continue
+      }
+      if (!entry.isFile() || !DELIVERABLE_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue
+      try {
+        if (statSync(path).size > MAX_ATTACHMENT_BYTES) continue
+      } catch {
+        continue
+      }
+      found.push({ path, name: basename(path) })
+    }
+  }
+  walk(directory, 0)
+  return found.sort((left, right) => left.name.localeCompare(right.name))
 }
 
 /**
@@ -126,12 +171,14 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact): void {
     const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
     const summary = ticket?.assignments?.at(-1)?.report?.summary
     if (ticket?.ended?.outcome !== 'completed' || !summary) continue
+    const attachments = collectAttachments(ticket?.execution?.directory)
     ctx.notify({
       id: `kairos-result:${ticket.id}`,
       channel: trigger.channel,
       text: summary,
       kind: 'reply',
       ticketId: ticket.id,
+      ...(attachments.length === 0 ? {} : { attachments }),
     })
     ctx.state.set(`${DELIVERED_PREFIX}${id}`, true)
     describe(ctx, fact, '已完成，结果已交付')

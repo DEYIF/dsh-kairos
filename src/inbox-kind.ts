@@ -73,11 +73,12 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
     async send(_host, message) {
       const chatId = message.channel.address.chatId
       if (chatId === undefined || chatId === '' || !chatId.startsWith('oc_')) return 'gone'
+      const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
       const response = await fetch(INBOX_SEND_URL, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: message.id, chatId, text: message.text }),
-        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify({ id: message.id, chatId, text: message.text, ...(files.length === 0 ? {} : { files }) }),
+        signal: AbortSignal.timeout(60_000),
       })
       if (response.status === 400 || response.status === 404) return 'gone'
       if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)

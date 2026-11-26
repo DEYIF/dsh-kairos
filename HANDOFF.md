@@ -1,6 +1,18 @@
 # Kairos Personal — 交接说明
 
-> 版本 v13 · 2026-11-26 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v14 · 2026-11-26 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v14 变更：**飞书交付件附件已接通**。`OutboundMessage` 增加可选 `attachments`；`deliverCompleted`
+> 读取 `ticket.execution.directory`，收集 Worker 产出的文档/表格/图片（最多 5 个、单个 ≤20MB），
+> 跳过 `_`/`.` 开头的辅助文件和 `node_modules`，随结果写入 Outbox。`kairos-inbox` 的 Channel
+> 把附件路径 POST 给 bridge；bridge 先发结果文字，再用
+> `lark-cli im +messages-send --file <相对路径>` 逐个上传，每个文件独立幂等键。
+> bridge 新增 `--files-root`（默认 `<stateDir>/work`），只接受根目录内真实文件；越界 502。
+> live 证据：测试文件 `...\work\_kairos-file-test\报告-文件发送测试.md` → 文字
+> `om_x100b7f4f94a8a4a8c1c85f5397dae9b` + 文件 `om_x100b7f4f946358b0c0f663237503205`；
+> `README.md`（根目录外）被 502 拒绝。测试文件已删除。**尚未用一条真实完成 Ticket 重跑
+> 整段**；附件收集由 hermetic 测试覆盖，上传链路由 bridge live 覆盖。当前 **12 个源文件
+> 1,463 行生产 + client.js 367 行 + 5 个测试文件 872 行、38 tests**，build `lib/index.js`
+> 44.74 kB；上游 `src/` 仍 0 改动。
 > v13 变更：**飞书消息 A/B 已真实打通**。`Fact` 新增结构化 `channel`（source/thread/address），
 > `notify`/结果回投时优先用它；`kairos-inbox` 的 `SourceChannel` 通过 bridge 的 loopback
 > `POST /send` 发回来源群（`lark-cli im +messages-send`，幂等键 `sha1(message.id)`）。
@@ -136,7 +148,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 ## 6. 开发/运行流程（M1 已实测）
 
 1. **改本地包**：`E:\dsh-kairos` 里 `src/*.ts`。
-2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 36 tests，Windows 下全绿；`lib/index.js` 42.82 kB）。Client 半边 `client.js` 是纯 JS，`node --check` 校验语法。
+2. **构建与自测**：`cd E:\dsh-kairos; pnpm check`（build + typecheck + 38 tests，Windows 下全绿；`lib/index.js` 44.74 kB）。Client 半边 `client.js` 是纯 JS，`node --check` 校验语法。
 3. **装进 profile**：`& 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' plugin --profile kairos add E:\dsh-kairos`。
    - 实测：一条命令完成 pnpm link + 把 `dsh-kairos` 追加进 `dsh.profile.bundles`，**不要手写 profile 的 package.json / bundles**。
 4. **重启服务**（无热更新）：
@@ -177,7 +189,7 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - **2026-11-25（v4）**：议程不是 500–800 行子系统，而是规则文本 + `lastEmittedAt`，预算 0–100；总量从 3,000 降到 ≤2,000。
 - **2026-11-25（v3）**：放弃"把 Kairos 迁成 DSH 插件"和"重写一遍"；`dsh-session-superagent`（npm 0.10.12）不作底座。
 
-## 8. 已确认（v12）
+## 8. 已确认（v14）
 
 - [x] **插件仓库位置**：`E:\dsh-kairos`，`git init`，不从 fork 派生，不在上游 clone 上改业务。
 - [x] **profile 与端口**：`kairos` + `3083`，通过 `dsh --profile kairos --from-default-profile web --dump-config` 创建；`--profile desktop` 被拒，未碰 desktop。
@@ -190,7 +202,8 @@ Kairos（E:\ProactiveAgentDemo，约 74k 行 TS，自建 HTTP + 391KB 单文件 
 - [x] **议程 tick（v10 实测）**：`kairos-agenda` Source 每 900 秒（可配）把 `stored` 长期记忆交给 Router；Router 记录 `delivery='ticket'`、`dueAt=now` 的任务事实后，由 memory Source 走 Policy/Eval/Ticket。live 证据：Ticket `5f2739e7135bdd9f14e72542352ee066`（后人工 stop）。`reviewed` 键避免重复审视；agenda 不执行、不直接建 Ticket。
 - [x] **只读记忆/议程面板（v12 实测）**：同 bundle 增加 Client 半边 `client.js`（`sidebar.panellist` + `main` slot，侧栏 Kairos，8 秒轮询）和 Host 只读端点 `GET /kairos/api/overview`（`src/panel.ts`）；不改上游 `src/client`，不提供写入动作。live 证据：3083 boot graph 含 `dsh-kairos`，headless Chrome 点击 Kairos 后主面板渲染 8 条事实（2 waiting / 4 done）、agenda 状态与 Ticket 关联；截图 `docs/panel.png`；console 无异常。
 - [ ] **议程调优**：当前 reviewed 是“整批标记”，Router 判断“现在不值得做”后，该记忆要等到下一次更新才会再次进入议程；没有按人/按主题的冷却或安静时段。M2 前需要决定是否加 `lastReviewedAt`/cooldown 策略。
-- [ ] **真实飞书群消息**：桥能连上 event bus，但当前 bot 不在任何群（`im +chat-list` 为 0），没有真实事件样本；需要把 bot 拉进群并在开放平台启用 `im.message.receive_v1` 后再验。
+- [x] **真实飞书群消息（v13）**：测试群 `oc_a7016b6071a8e14c3312cfe0537c0f60`；bridge 带 `--chats` 白名单与 `--send-port 8788`；@ 与非 @ 真实消息均已进入 inbox，Router 提取事实。
+- [x] **飞书交付件（v14）**：完成 Ticket 的 `execution.directory` 内文档/表格/图片最多 5 个、单个 ≤20MB，随结果回原群；bridge `--files-root` 限制根目录，越界 502。live 用测试文件与 `README.md` 负例验证；未用真实完成 Ticket 重跑整段。
 - [ ] **真实微信消息**：当前只有 HTTP 契约与 mock POST；Wechaty/企业微信适配器、登录态、群/私聊白名单均未接。
 - [x] **设备是否进入验收必选项**：前两个场景不依赖硬件；场景 1 用文件假 bridge；ESP32 是加分项。
 
@@ -214,9 +227,9 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；E 盘副本里也有同一文件，但当前 GitHub Source 的 `cli` 仍指向旧 C 路径（source 处于 off；C 回滚副本暂未删除）。只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
-## 10. 当前状态（v13）
+## 10. 当前状态（v14）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**12 个源文件 1,420 行生产 + Client 半边 `client.js` 368 行 + 5 个测试文件 816 行、36 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**12 个源文件 1,463 行生产 + Client 半边 `client.js` 367 行 + 5 个测试文件 872 行、38 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -224,7 +237,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，waiting/due/done/cancelled；`delivery: ticket \| notify`；`channel` 来源会话） |
 | `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
-| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted` |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted`（收集任务目录交付件） |
 | `src/inbox-kind.ts` | `kairos-inbox` SourceKind、`dir`/`batchSize`/`intervalSeconds`/`prompt` 配置；loopback `/send` channel |
 | `src/inbox.ts` | JSON 收件箱扫描、BOM 兼容、`memoryPrompt`（带 channel）、`kairos-memory-rules.md`、`watchInbox` |
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind、`intervalSeconds`/`maxFacts` 配置 |
@@ -233,17 +246,17 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板（8 秒轮询） |
 | `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel`（`delivery` + `channel` 参数、evidence 兜底），只装 master |
 | `src/index.ts` | 注册 memory/inbox/agenda Source、watch、tools、panel API；`inject=['orchestrator','agents','webServer']` |
-| `tests/memory.spec.ts` | 15 个 memory/FactStore/Channel 测试 |
+| `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/inbox.spec.ts` | 6 个 inbox 扫描/prompt/规则文件/去重测试 |
-| `tests/channel.spec.ts` | 5 个 channel 持久化/evidence 兜底/`/send` 测试 |
+| `tests/channel.spec.ts` | 6 个 channel 持久化/evidence 兜底/`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send` 出站 |
+| `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send`（文字 + 文件）出站 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
 
-**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **42.82 kB**，**36 tests**（memory 15 + inbox 6 + channel 5 + agenda 7 + panel 3），tsc 无错；`node --check client.js` 通过）。
+**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **44.74 kB**，**38 tests**（memory 16 + inbox 6 + channel 6 + agenda 7 + panel 3），tsc 无错；`node --check client.js` 通过）。
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；
@@ -294,6 +307,19 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 - 白名单外 chat 调 `/send` 返回 403；`kairos-memory-rules.md` 已落地并由每批读取。
 - `pnpm check`：5 个测试文件、**36 tests**、`lib/index.js` 42.82 kB；`node --check` bridge 通过。
 
+**V14（飞书交付件）**：实测通过——
+- `OutboundMessage` 增加可选 `attachments`；`deliverCompleted` 从 `ticket.execution.directory`
+  收集 `.md/.txt/.csv/.html/.pdf/.doc(x)/.xls(x)/.ppt(x)` 和常见图片，最多 5 个、单个 ≤20MB；
+  `_`/`.` 开头文件与 `node_modules` 跳过。附件路径随 Outbox 消息持久化。
+- bridge `POST /send` 支持 `files`：先发结果文字，再用 `lark-cli im +messages-send --file`
+  逐个上传；每个文件用 `sha1(message.id)-<index>` 幂等键。`--files-root` 默认
+  `<stateDir>/work`，`realpath` 校验后只接受根内真实文件；越界/不存在/超限/非白名单类型返回 502。
+- live：测试文件 `E:\dsh-kairos-state\work\_kairos-file-test\报告-文件发送测试.md` →
+  文字 `om_x100b7f4f94a8a4a8c1c85f5397dae9b`、文件
+  `om_x100b7f4f946358b0c0f663237503205`；把 `E:\dsh-kairos\README.md` 作为 files 传入
+  返回 502。测试文件已删除。附件发现由 `tests/memory.spec.ts` 新增测试覆盖；**尚未用
+  一条真实完成 Ticket 重跑整段**（Ticket 完成段见 V1）。
+
 **V2**：hermetic 覆盖 duplicate trigger、admission ignore、cancel、5 分钟重试、文件幂等；**live 已验证**：
 - `v2-a-1`（家庭补水，due now）→ accept，Ticket `bcb71acbff31e87b085308fe55e5a263`，Worker 运行中；
 - `v2-b-1`（同一需求，20s 后 due）在 A 的 Ticket live 时触发 → Decision `ignore`，`memory-due` matched:`false`，reason 明确「live ticket ... already covers this need」⇒ 规则文本实现"同一需求不重复开单"，0 行代码；
@@ -301,19 +327,20 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **上游 G1 注意**：`pnpm build` 成功，但 `pnpm check` 在 Windows 有 **9 个测试文件 / 43 个测试**失败，原因全是平台假设（`spawn sh/sleep/gh ENOENT`、symlink EPERM、Windows 路径分隔符、mode bits、`code 9009`）。**不修上游测试**；`pnpm check` 只用于我们自己的 V0。
 
-**能力边界（v13，必须对用户直说）**：当前**不能**算完整 Kairos。已具备的是「长期事实 + 到期主动服务 + 真实飞书群全量文本入站 + 飞书来源提醒/结果回群 + 低频议程审视 + 只读记忆/议程面板 + 文件 Channel」；缺桌面/手机/语音通知、真实微信适配器、持续视觉/音频感知、设备动作、冷却/安静时段、跨 Thread 全局议程、自动总结/遗忘/冲突消解、7x24 守护。不要把 inbox 说成「自动记忆引擎」——它只是把消息交给 Router；也不要把 agenda 说成「Agent 会自己思考」——它只是定时把 `stored` 记忆交给 Router 再审一次。面板是只读投影，不是推送，也不是第二套事实写入路径。
+**能力边界（v14，必须对用户直说）**：当前**不能**算完整 Kairos。已具备的是「长期事实 + 到期主动服务 + 真实飞书群全量文本入站 + 飞书来源提醒/结果回群 + 完成 Ticket 的文档/表格随结果回群 + 低频议程审视 + 只读记忆/议程面板 + 文件 Channel」；缺桌面/手机/语音通知、真实微信适配器、持续视觉/音频感知、设备动作、冷却/安静时段、跨 Thread 全局议程、自动总结/遗忘/冲突消解、7x24 守护。不要把 inbox 说成「自动记忆引擎」——它只是把消息交给 Router；也不要把 agenda 说成「Agent 会自己思考」——它只是定时把 `stored` 记忆交给 Router 再审一次。面板是只读投影，不是推送，也不是第二套事实写入路径。附件只发 Worker 任务目录内白名单文件，不发送 `kairos-outbox` 的 JSON，也不支持飞书文件消息的 caption。
 
 **下一步（M2 前）**：
 1. **提交 v10**：已完成；v10 代码/文档为 `43db5a0` + `4037006`。
 2. **stateDir 迁 E**：已完成（v11）。`C:\Users\deyif\.dsh\state\kairos` 已复制到 `E:\dsh-kairos-state`，profile patch 改为 `//?/E:/dsh-kairos-state`；重启后 `health.runtime=ready`、`health.kairos-memory=ready`（8 条事实，2 条 waiting）、`health.kairos-inbox=ready`、`health.kairos-agenda=ready`；锁文件是 `E:\dsh-kairos-state.lock`。旧 C 目录保留为回滚副本。DSH 会话目录仍在 C（迁移会改 workspace 编码），需要时再做独立 `DSH_HOME=E:\...`。
 3. **独立只读面板**：已完成（v12）。同 bundle Client 半边 `client.js` + Host `src/panel.ts`；侧栏 Kairos、主面板、8 秒轮询、`GET /kairos/api/overview`；不改上游 `src/client`。只读，不写配置。live 证据见 §10 V12。
 4. **真实飞书消息**：已完成（v13）。测试群 `oc_a7016b6071a8e14c3312cfe0537c0f60`；bridge `--chats` 白名单 + `--send-port 8788`；@ 与非 @ 真实消息均已进入 inbox，Router 提取事实；飞书来源事实经 `channel` 回群。群成员读取仍缺 `im:chat:*` 权限，不影响收发。
-5. **真实微信适配器**：接 Wechaty 或企业微信；先做私聊/白名单，不要直接把不可信群聊灌进 Router。`scripts/wechat-bridge.mjs` 只提供 HTTP 契约与去重，不负责登录。
-6. **可见通知 Channel**：飞书来源的 notify/结果已回原群（v13）；桌面/手机/语音仍缺。没有飞书 `channel` 的事实继续写文件 Outbox。
-7. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）；agenda 的 reviewed 目前是整批标记，决定是否需要按主题/按人的重新审视策略。
-8. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
-9. 补一次真实 GitHub 凭证的链路验证（当前 fake gh 只证明本地链路）。
-10. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
+5. **飞书交付件**：已完成（v14）。`deliverCompleted` 收集任务目录文档/表格/图片（5 个、单个 ≤20MB），bridge `--files-root` 限根上传；live 文字+文件消息已发出，越界 502。还未用真实完成 Ticket 跑整段。
+6. **真实微信适配器**：接 Wechaty 或企业微信；先做私聊/白名单，不要直接把不可信群聊灌进 Router。`scripts/wechat-bridge.mjs` 只提供 HTTP 契约与去重，不负责登录。
+7. **可见通知 Channel**：飞书来源的 notify/结果/交付件已回原群（v13/v14）；桌面/手机/语音仍缺。没有飞书 `channel` 的事实继续写文件 Outbox。
+8. 把 `lastEmittedAt` 冷却/安静时段接进 `due()`（当前只记录，不阻止）；agenda 的 reviewed 目前是整批标记，决定是否需要按主题/按人的重新审视策略。
+9. 查 Worker 停止时 `AggregateError: Stopping the background work ... failed`（Ticket/交付物已完成，属清理噪声）。
+10. 补一次真实 GitHub 凭证的链路验证（当前 fake gh 只证明本地链路）。
+11. M2 设备 Source：ESP32 bridge + permit/CAS/unknown ledger；验收场景 1 的语音动作走 `SourceChannel.send`。
 
 ## 11. 验收证据清单
 
@@ -324,6 +351,10 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 - agenda 证据：`agenda-live-1`（stored、无 dueAt）→ reviewed 键 `kairos-agenda:reviewed:agenda-live-1:2026-11-26T02:26:43.311Z` → 任务事实 `62207a53-a05d-4478-8c12-5844dc601a1f`（done、delivery ticket、dueAt 2026-11-26T02:28:25.183Z）→ Trigger `kairos-memory:62207a53-...:2026-11-26T02:28:31.975Z` → Ticket `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”，后被人工 stop，`outcome='stopped'`）；Worker 目录 `...\work\weekend-exhibition-plan-5f2739e7135b`。
 - 面板证据：`GET http://127.0.0.1:3083/kairos/api/overview` 返回 200 JSON（v12 时 `counts.total=8`；v13 当前 `total=9`、`stored=1`、`waiting=2`、`done=5`、`cancelled=1`、`reviewed=1`、`pendingReview=0`；`agenda.intervalSeconds=60`、`maxFacts=8`）；3083 boot graph 含 `dsh-kairos` 且 `immediately:true`；Client bundle 13,969 B；截图 `docs/panel.png`；headless Chrome console 无 error。
 - V13 飞书证据：真实群 `oc_a7016b6071a8e14c3312cfe0537c0f60`；bridge 命令带 `--chats`/`--send-port 8788`。@ 消息 `om_x100b7f4ec74b4cb4c4e72f71c7de019` → 事实 `496a5ea3-...`；非 @ 消息 `om_x100b7f4ea97ef0a0c1d06c4f7695743` → inbox + seen、Router 处理但无事实。`/send` 自检 `messageId om_x100b7f4eb3ae5ca8dfc5f143ac32627`；带 channel 的种子事实 → outbox `sent` + bridge 发送 `om_x100b7f4f4e0c80acc01f30ff0e3ed2b`；Router 从 mock 消息写入事实 `bca5e715-...` 且 channel 完整（测试数据已清理）。白名单外 chat 返回 403。规则文件 `E:\dsh-kairos-state\kairos-memory-rules.md`。
+- V14 飞书交付件证据：`E:\dsh-kairos-state\work\_kairos-file-test\报告-文件发送测试.md`
+  → bridge `/send` 文字 `om_x100b7f4f94a8a4a8c1c85f5397dae9b` + 文件
+  `om_x100b7f4f946358b0c0f663237503205`；`E:\dsh-kairos\README.md`（`--files-root` 外）
+  返回 502。测试文件已删除。附件收集单测在 `tests/memory.spec.ts`；未跑真实完成 Ticket 整段。
 - Ticket：`GET /orchestrator/api/tickets/8bb1aa2ba740fb9f9886d28c93a6923a`（V1 补水清单，completed）、`5f2739e7135bdd9f14e72542352ee066`（V10 观展计划，stopped）（需 cookie）。
 - Decision：`GET /orchestrator/api/decisions`（observe 的 `wouldAccept` 与 auto 的 `accept`）。
 - Worker 产物：`E:\dsh-kairos-state\work\water-purchase-list-8bb1aa2ba740`（v11 迁移后的副本）。
