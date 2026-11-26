@@ -131,11 +131,24 @@ export function registerPanelApi(webServer: PanelApiHost, source: SourceContextL
   return webServer.register({
     kind: 'exact',
     path: '/kairos/api/overview',
-    resource: () => new Response(JSON.stringify(buildOverview(source, facts.list())), {
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-      },
-    }),
+    resource: () => {
+      try {
+        return new Response(JSON.stringify(buildOverview(source, facts.list())), {
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.stack ?? error.message : String(error)
+        return new Response(JSON.stringify({ error: message }), {
+          status: 500,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        })
+      }
+    },
   })
 }

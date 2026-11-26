@@ -1,0 +1,475 @@
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory = $true, Position = 0)]
+  [ValidateSet('install', 'uninstall', 'start', 'stop', 'status', 'logs', 'supervise')]
+  [string]$Action
+)
+
+$ErrorActionPreference = 'Stop'
+$scriptDir = $PSScriptRoot
+$configPath = Join-Path $scriptDir 'kairos.config.json'
+if (-not (Test-Path -LiteralPath $configPath)) {
+  throw "Missing config: $configPath"
+}
+$cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+
+$stateDir = [string]$cfg.stateDir
+$runDir = Join-Path $stateDir 'run'
+$logDir = Join-Path $stateDir 'logs'
+$statePath = Join-Path $runDir 'state.json'
+$stopPath = Join-Path $runDir 'stop.request'
+$lockPath = "$stateDir.lock"
+
+$serverOut = Join-Path $logDir 'server.out.log'
+$serverErr = Join-Path $logDir 'server.err.log'
+$bridgeOut = Join-Path $logDir 'bridge.out.log'
+$bridgeErr = Join-Path $logDir 'bridge.err.log'
+$supervisorLog = Join-Path $logDir 'supervisor.log'
+
+$serverPattern = '--profile\s+kairos'
+$bridgePattern = 'feishu-bridge\.mjs'
+$supervisorPattern = 'kairos\.ps1.*supervise'
+
+function Ensure-Dirs {
+  foreach ($dir in @($runDir, $logDir, (Join-Path $stateDir 'kairos-inbox'), (Join-Path $stateDir 'work'))) {
+    if (-not (Test-Path -LiteralPath $dir)) {
+      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+  }
+}
+
+function Append-Log([string]$message) {
+  Ensure-Dirs
+  $line = '{0} [supervisor] {1}' -f (Get-Date).ToString('o'), $message
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::AppendAllText($supervisorLog, $line + [Environment]::NewLine, $encoding)
+}
+
+function Rotate-Log([string]$path) {
+  if (Test-Path -LiteralPath $path) {
+    $item = Get-Item -LiteralPath $path
+    if ($item.Length -gt 5MB) {
+      $old = "$path.1"
+      Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+      Move-Item -LiteralPath $path -Destination $old -Force
+    }
+  }
+}
+
+function Write-State {
+  param(
+    [string]$Status,
+    [int]$ServerPid = 0,
+    [int]$BridgePid = 0,
+    [string]$LastError = $null,
+    [int]$SupervisorPid = $PID
+  )
+  Ensure-Dirs
+  $data = [ordered]@{
+    status       = $Status
+    supervisorPid = $SupervisorPid
+    serverPid    = $ServerPid
+    bridgePid    = $BridgePid
+    startedAt    = $script:StartedAt
+    updatedAt    = (Get-Date).ToString('o')
+    lastError    = $LastError
+  }
+  $json = $data | ConvertTo-Json -Depth 4
+  $tmp = "$statePath.tmp"
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($tmp, $json, $encoding)
+  Move-Item -LiteralPath $tmp -Destination $statePath -Force
+}
+
+function Read-State {
+  if (-not (Test-Path -LiteralPath $statePath)) { return $null }
+  try {
+    return Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+  } catch {
+    return $null
+  }
+}
+
+function Get-ProcessInfo([int]$processId) {
+  if (-not $processId -or $processId -le 0) { return $null }
+  return Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction SilentlyContinue
+}
+
+function Test-ExpectedProcess([int]$processId, [string]$pattern) {
+  if (-not $processId -or $processId -le 0) { return $false }
+  $proc = Get-ProcessInfo $processId
+  if (-not $proc) { return $false }
+  if ($pattern -and ($proc.CommandLine -notmatch $pattern)) { return $false }
+  return $true
+}
+
+function Stop-Tree([int]$processId, [string]$pattern) {
+  if (-not $processId -or $processId -le 0) { return }
+  if (-not (Test-ExpectedProcess $processId $pattern)) {
+    Append-Log "skip pid $processId (missing or does not match $pattern)"
+    return
+  }
+  Append-Log "taskkill /PID $processId /T /F"
+  $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+  & $taskkill /PID $processId /T /F 2>$null | Out-Null
+}
+
+function Test-Http([string]$url) {
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 2
+    return ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300)
+  } catch {
+    return $false
+  }
+}
+
+function Test-TcpPort([int]$port) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $task = $client.ConnectAsync('127.0.0.1', $port)
+    if (-not $task.Wait(2000)) { return $false }
+    return $client.Connected
+  } catch {
+    return $false
+  } finally {
+    $client.Dispose()
+  }
+}
+
+function Test-ServerReady {
+  # DSH 的 HTTP 层需要 token；进程就绪以本机端口是否监听为准，面板 API 由 status 额外验证。
+
+  return (Test-TcpPort ([int]$cfg.serverPort))
+}
+
+function Test-BridgeReady {
+  return Test-Http ("http://127.0.0.1:{0}/health" -f [int]$cfg.bridgePort)
+}
+
+function Wait-Ready([scriptblock]$check, [int]$seconds, $process) {
+  for ($i = 0; $i -lt $seconds; $i++) {
+    if ($process -and $process.HasExited) { return $false }
+    if (& $check) { return $true }
+    Start-Sleep -Seconds 1
+  }
+  return $false
+}
+
+function Start-ServerProcess {
+  Rotate-Log $serverOut
+  Rotate-Log $serverErr
+  $arguments = @(
+    '--expose-internals',
+    [string]$cfg.dshCli,
+    '--profile', 'kairos',
+    '--no-open'
+  )
+  $workingDirectory = $env:SystemDrive + '\'
+  # DSH 的 CLI 入口依赖 ELECTRON_RUN_AS_NODE=1；计划任务不会继承当前会话的环境。
+  # 不设置时 Electron 会按桌面应用启动，误加载 desktop profile 并写入它自己的 cache。
+  $previousRunAsNode = $env:ELECTRON_RUN_AS_NODE
+  $previousPath = $env:PATH
+  $gitUsrBin = 'D:\Git\usr\bin'
+  try {
+    $env:ELECTRON_RUN_AS_NODE = '1'
+    if (Test-Path -LiteralPath $gitUsrBin) {
+      $env:PATH = $gitUsrBin + ';' + $env:PATH
+    }
+    $process = Start-Process -FilePath ([string]$cfg.dshExe) `
+      -ArgumentList $arguments `
+      -WorkingDirectory $workingDirectory `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput $serverOut `
+      -RedirectStandardError $serverErr `
+      -PassThru
+  } finally {
+    if ($null -eq $previousRunAsNode) {
+      Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+    } else {
+      $env:ELECTRON_RUN_AS_NODE = $previousRunAsNode
+    }
+    $env:PATH = $previousPath
+  }
+  Append-Log "server started pid=$($process.Id)"
+  return $process
+}
+
+function Start-BridgeProcess {
+  Rotate-Log $bridgeOut
+  Rotate-Log $bridgeErr
+  $arguments = @(
+    (Join-Path ([string]$cfg.repoDir) 'scripts\feishu-bridge.mjs'),
+    '--inbox', (Join-Path $stateDir 'kairos-inbox'),
+    '--chats', [string]$cfg.feishuChatId,
+    '--send-port', [string]$cfg.bridgePort,
+    '--files-root', (Join-Path $stateDir 'work')
+  )
+  if ($cfg.PSObject.Properties.Name -contains 'feishuSendToken' -and $cfg.feishuSendToken) {
+    $arguments += @('--send-token', [string]$cfg.feishuSendToken)
+  }
+  $process = Start-Process -FilePath ([string]$cfg.nodeExe) `
+    -ArgumentList $arguments `
+    -WorkingDirectory ([string]$cfg.repoDir) `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $bridgeOut `
+    -RedirectStandardError $bridgeErr `
+    -PassThru
+  Append-Log "bridge started pid=$($process.Id)"
+  return $process
+}
+
+function Get-ServerUrl {
+  if (-not (Test-Path -LiteralPath $serverOut)) { return $null }
+  $match = Select-String -LiteralPath $serverOut -Pattern 'http://127\.0\.0\.1:\d+/\?token=\S+' -ErrorAction SilentlyContinue | Select-Object -Last 1
+  if ($match) { return $match.Matches[0].Value }
+  return $null
+}
+
+function Get-LogTail([string]$path, [int]$count = 12) {
+  if (-not (Test-Path -LiteralPath $path)) { return @() }
+  return @(Get-Content -LiteralPath $path -Tail $count -ErrorAction SilentlyContinue)
+}
+
+function Get-Task {
+  return Get-ScheduledTask -TaskName ([string]$cfg.taskName) -ErrorAction SilentlyContinue
+}
+
+function Get-TaskInfo {
+  return Get-ScheduledTaskInfo -TaskName ([string]$cfg.taskName) -ErrorAction SilentlyContinue
+}
+
+function Install-Task {
+  $task = Get-Task
+  if ($task -and $task.State -eq 'Running') {
+    throw "Task $($cfg.taskName) is running. Stop it before reinstalling."
+  }
+  $scriptPath = Join-Path $scriptDir 'kairos.ps1'
+  $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action supervise' -f $scriptPath
+  $action = New-ScheduledTaskAction -Execute ([string]$cfg.powershellExe) -Argument $argument -WorkingDirectory ([string]$cfg.repoDir)
+  $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
+  $settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 0
+  Register-ScheduledTask -TaskName ([string]$cfg.taskName) -Action $action -Principal $principal -Settings $settings -Description 'Kairos background supervisor (manual start/stop).' -Force | Out-Null
+  Write-Host "Installed scheduled task: $($cfg.taskName)"
+  Write-Host "No trigger is configured. Start it with: kairos.cmd start"
+}
+
+function Uninstall-Task {
+  Stop-Kairos
+  $task = Get-Task
+  if ($task) {
+    Unregister-ScheduledTask -TaskName ([string]$cfg.taskName) -Confirm:$false
+    Write-Host "Removed scheduled task: $($cfg.taskName)"
+  } else {
+    Write-Host "Scheduled task not found: $($cfg.taskName)"
+  }
+}
+
+function Start-Kairos {
+  $task = Get-Task
+  if (-not $task) {
+    throw "Scheduled task not installed. Run: kairos.cmd install"
+  }
+  $state = Read-State
+  if ($state -and (Test-ExpectedProcess ([int]$state.serverPid) $serverPattern)) {
+    Write-Host "Kairos server is already running (pid $($state.serverPid))."
+    return
+  }
+  if ($state -and (Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern)) {
+    Write-Host "Kairos bridge is already running (pid $($state.bridgePid))."
+    return
+  }
+  if (Test-ServerReady) {
+    throw "Port $($cfg.serverPort) already answers /kairos/api/overview. Stop the current Kairos session job first."
+  }
+  if (Test-Path -LiteralPath $lockPath) {
+    Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path -LiteralPath $stopPath) {
+    Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+  }
+  Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+  Write-Host "Starting scheduled task: $($cfg.taskName)"
+  Start-ScheduledTask -TaskName ([string]$cfg.taskName)
+  for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Seconds 1
+    $current = Read-State
+    if ($current -and $current.status -eq 'running' -and (Test-ServerReady)) {
+      $url = Get-ServerUrl
+      Write-Host "Kairos is running."
+      if ($url) { Write-Host "URL: $url" }
+      Write-Host "Bridge: http://127.0.0.1:$($cfg.bridgePort)/health ($(if (Test-BridgeReady) { 'ready' } else { 'starting' }))"
+      return
+    }
+    if ($current -and $current.status -eq 'error') {
+      $tail = (Get-LogTail $serverErr 8) -join [Environment]::NewLine
+      throw "Kairos failed to start: $($current.lastError)`n$tail"
+    }
+  }
+  throw "Timed out waiting for Kairos to become ready. Check: kairos.cmd status"
+}
+
+function Stop-Kairos {
+  Ensure-Dirs
+  $state = Read-State
+  $task = Get-Task
+  if ($task -and $task.State -eq 'Running') {
+    $stamp = (Get-Date).ToString('o')
+    [System.IO.File]::WriteAllText($stopPath, $stamp, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Requested graceful stop; waiting for supervisor..."
+    for ($i = 0; $i -lt 15; $i++) {
+      Start-Sleep -Seconds 1
+      $current = Read-State
+      if ($current -and $current.status -eq 'stopped') { break }
+      $task = Get-Task
+      if (-not $task -or $task.State -ne 'Running') { break }
+    }
+  }
+  $task = Get-Task
+  if ($task -and $task.State -eq 'Running') {
+    Write-Host "Supervisor did not exit; ending scheduled task."
+    Stop-ScheduledTask -TaskName ([string]$cfg.taskName) -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  }
+  $state = Read-State
+  if ($state) {
+    Stop-Tree ([int]$state.bridgePid) $bridgePattern
+    Stop-Tree ([int]$state.serverPid) $serverPattern
+  }
+  Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+  Write-State -Status 'stopped' -ServerPid 0 -BridgePid 0 -LastError $null -SupervisorPid 0
+  Write-Host "Kairos stopped."
+}
+
+function Show-Status {
+  $task = Get-Task
+  $state = Read-State
+  $serverAlive = $false
+  $bridgeAlive = $false
+  if ($state) {
+    $serverAlive = Test-ExpectedProcess ([int]$state.serverPid) $serverPattern
+    $bridgeAlive = Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern
+  }
+  Write-Host "Kairos status"
+  Write-Host "  profile:       kairos (independent)"
+  Write-Host "  stateDir:      $stateDir"
+  Write-Host "  scheduledTask: $($cfg.taskName)"
+  if ($task) {
+    $info = Get-TaskInfo
+    Write-Host "  taskState:     $($task.State)"
+    if ($info) {
+      Write-Host "  lastRun:       $($info.LastRunTime)"
+      Write-Host "  lastResult:    $($info.LastTaskResult)"
+    }
+  } else {
+    Write-Host "  taskState:     not installed (run: kairos.cmd install)"
+  }
+  if ($state) {
+    Write-Host "  supervisor:    $($state.status) (pid $($state.supervisorPid))"
+    Write-Host "  serverPid:     $($state.serverPid) (alive: $serverAlive)"
+    Write-Host "  bridgePid:     $($state.bridgePid) (alive: $bridgeAlive)"
+    if ($state.lastError) { Write-Host "  lastError:     $($state.lastError)" }
+  } else {
+    Write-Host "  supervisor:    no state file"
+  }
+  Write-Host "  serverReady:   $(Test-ServerReady)"
+  Write-Host "  bridgeReady:   $(Test-BridgeReady)"
+  $url = Get-ServerUrl
+  if ($url) { Write-Host "  url:           $url" }
+  Write-Host "  logs:          $logDir"
+}
+
+function Show-Logs {
+  Write-Host "supervisor: $supervisorLog"
+  Get-LogTail $supervisorLog 30 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "server stdout: $serverOut"
+  Get-LogTail $serverOut 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "server stderr: $serverErr"
+  Get-LogTail $serverErr 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "bridge stdout: $bridgeOut"
+  Get-LogTail $bridgeOut 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "bridge stderr: $bridgeErr"
+  Get-LogTail $bridgeErr 20 | ForEach-Object { Write-Host "  $_" }
+}
+
+function Invoke-Supervisor {
+  Ensure-Dirs
+  Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+  Rotate-Log $supervisorLog
+  $script:StartedAt = (Get-Date).ToString('o')
+  Append-Log "supervisor starting pid=$PID"
+  Write-State -Status 'starting' -SupervisorPid $PID
+  $server = $null
+  $bridge = $null
+  $finalStatus = 'stopped'
+  $lastError = $null
+  try {
+    if (Test-ServerReady) {
+      throw "Port $($cfg.serverPort) is already serving /kairos/api/overview."
+    }
+    if (Test-Path -LiteralPath $lockPath) {
+      Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $server = Start-ServerProcess
+    Write-State -Status 'starting' -ServerPid $server.Id -SupervisorPid $PID
+    if (-not (Wait-Ready ${function:Test-ServerReady} 60 $server)) {
+      $tail = (Get-LogTail $serverErr 12) -join [Environment]::NewLine
+      throw "Server did not become ready. $tail"
+    }
+    $bridge = Start-BridgeProcess
+    Write-State -Status 'starting' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
+    if (-not (Wait-Ready ${function:Test-BridgeReady} 30 $bridge)) {
+      $tail = (Get-LogTail $bridgeErr 12) -join [Environment]::NewLine
+      throw "Bridge did not become ready. $tail"
+    }
+    Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
+    Append-Log "ready server=$($server.Id) bridge=$($bridge.Id)"
+    while ($true) {
+      if (Test-Path -LiteralPath $stopPath) {
+        Append-Log "stop requested"
+        break
+      }
+      if ($server.HasExited) {
+        Append-Log "server exited code=$($server.ExitCode); restarting"
+        $server = Start-ServerProcess
+        Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
+        if (-not (Wait-Ready ${function:Test-ServerReady} 60 $server)) {
+          throw "Server restart did not become ready."
+        }
+      }
+      if ($bridge.HasExited) {
+        Append-Log "bridge exited code=$($bridge.ExitCode); restarting"
+        $bridge = Start-BridgeProcess
+        Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
+        if (-not (Wait-Ready ${function:Test-BridgeReady} 30 $bridge)) {
+          throw "Bridge restart did not become ready."
+        }
+      }
+      Start-Sleep -Seconds 2
+    }
+  } catch {
+    $lastError = $_.Exception.Message
+    $finalStatus = 'error'
+    Append-Log "error: $lastError"
+  } finally {
+    if ($bridge) { Stop-Tree $bridge.Id $bridgePattern }
+    if ($server) { Stop-Tree $server.Id $serverPattern }
+    Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+    Write-State -Status $finalStatus -ServerPid 0 -BridgePid 0 -LastError $lastError -SupervisorPid $PID
+    Append-Log "supervisor stopped status=$finalStatus"
+  }
+}
+
+switch ($Action) {
+  'install'   { Install-Task }
+  'uninstall' { Uninstall-Task }
+  'start'     { Start-Kairos }
+  'stop'      { Stop-Kairos }
+  'status'    { Show-Status }
+  'logs'      { Show-Logs }
+  'supervise' { Invoke-Supervisor }
+}

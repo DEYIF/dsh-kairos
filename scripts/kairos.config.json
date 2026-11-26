@@ -1,0 +1,12 @@
+{
+  "repoDir": "E:\\dsh-kairos",
+  "stateDir": "E:\\dsh-kairos-state",
+  "dshExe": "D:\\deepseekharness\\DeepSeek Harness.exe",
+  "dshCli": "D:\\deepseekharness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
+  "nodeExe": "C:\\Program Files\\nodejs\\node.exe",
+  "powershellExe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  "feishuChatId": "oc_a7016b6071a8e14c3312cfe0537c0f60",
+  "serverPort": 3083,
+  "bridgePort": 8788,
+  "taskName": "Kairos-Supervisor"
+}
