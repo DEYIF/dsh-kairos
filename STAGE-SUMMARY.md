@@ -631,6 +631,7 @@ pnpm check
 | `43db5a0` | v10：agenda tick + 文档同步 |
 | `89e583b` | v11：stateDir 迁 E 文档 |
 | `90360c2` | v12：只读记忆/议程面板 + 文档 |
+| `6e04c79` | v13：飞书入站/出站 + 结构化 channel + 文档 |
 
 核心文件：
 
