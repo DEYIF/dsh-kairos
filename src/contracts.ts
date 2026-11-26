@@ -99,6 +99,8 @@ export interface SourceContextLike {
   }
   tickets: {
     get(id: string): unknown
+    /** Open tickets, newest first. */
+    open(): unknown[]
   }
   triggers: {
     get(id: string): unknown

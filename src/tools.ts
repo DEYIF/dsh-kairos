@@ -4,6 +4,7 @@ import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import { guardDelivery } from './safety.ts'
+import { applyToolPrompts } from './tool-prompts.ts'
 
 interface FactTool {
   name: string
@@ -205,17 +206,28 @@ interface ToolContext {
  * Registers the Router-only fact tools on the master agent. Scoped registrations stay visible through `restrict`, so the
  * upstream Router's tool allow-list does not need to change.
  */
-export function registerFactTools(ctx: ToolContext, host: RuntimeLike, store: FactStore, events?: EventStore): () => void {
+export function registerFactTools(
+  ctx: ToolContext,
+  host: RuntimeLike,
+  store: FactStore,
+  events?: EventStore,
+  stateDir?: string,
+): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
     for (const spec of tools(store, events)) {
-      disposers.push(agent.ctx.tools.register({
+      const exposed = applyToolPrompts(stateDir, {
         name: spec.name,
         description: spec.description,
-        parameters: z.toJSONSchema(spec.schema),
+        parameters: z.toJSONSchema(spec.schema) as Record<string, unknown>,
+      })
+      disposers.push(agent.ctx.tools.register({
+        name: spec.name,
+        description: exposed.description,
+        parameters: exposed.parameters,
         output: {
           schema: { type: 'object', additionalProperties: true },
           render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],

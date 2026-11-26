@@ -8,6 +8,7 @@ import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { watchMemory } from './source.ts'
 import { registerFactTools } from './tools.ts'
+import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 
 export const name = 'dsh-kairos'
@@ -55,6 +56,12 @@ export function apply(ctx: PluginContext): void {
     return () => controller.abort()
   }, 'dsh-kairos: memory agenda watch')
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => {
+    const controller = new AbortController()
+    void watchWorkers({ ctx: source, host, signal: controller.signal })
+    return () => controller.abort()
+  }, 'dsh-kairos: Worker timebox')
+
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, source.deployment.stateDir), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
 }

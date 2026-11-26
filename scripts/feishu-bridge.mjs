@@ -149,6 +149,13 @@ function messageIdOf(stdout) {
   return payload?.data?.message_id ?? payload?.message_id ?? payload?.data?.message?.message_id ?? null
 }
 
+/** Windows extended-length paths are valid for fs.stat but not for fs.realpath; normalize before resolving. */
+function plainPath(file) {
+  if (file.startsWith('\\\\?\\UNC\\')) return `\\\\${file.slice(8)}`
+  if (file.startsWith('\\\\?\\')) return file.slice(4)
+  return file
+}
+
 /** Resolves a Worker deliverable and proves it is a regular file under the configured stateDir/work root. */
 function attachmentArg(file) {
   if (typeof file !== 'string' || file.trim() === '') throw new Error('attachment path is empty')
@@ -160,7 +167,7 @@ function attachmentArg(file) {
   }
   let real
   try {
-    real = realpathSync(resolve(file))
+    real = realpathSync(plainPath(resolve(file)))
   } catch {
     throw new Error(`attachment does not exist: ${file}`)
   }
