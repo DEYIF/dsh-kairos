@@ -594,7 +594,7 @@ pnpm check
 | `eb6e0ae` | v8：纯提醒 notify 路径 |
 | `33baee7` | v9：inbox + 飞书/微信桥 |
 | `08ee6e2` | v9 文档提交标记 |
-| 待提交 | v10：agenda tick + 文档同步 |
+| `43db5a0` | v10：agenda tick + 文档同步 |
 
 核心文件：
 
