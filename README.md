@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 11 个源文件（1065 行生产）+ 3 个测试文件
-（518 行，27 tests）。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,314 行生产）+ Client 半边
+`client.js`（367 行）+ 4 个测试文件（701 行，30 tests）。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -23,6 +23,7 @@ Channel 链路上。
 | 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ live（mock 飞书消息） |
 | 飞书实时消息桥 | ✅ 能连上 lark-cli event bus；需 bot 在目标会话且控制台启用事件 |
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
+| 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
 | 可见通知（桌面/手机/语音） | ❌ 目前只写文件 Outbox |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
 | 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt` |
@@ -56,6 +57,21 @@ Channel 链路上。
 关键点：inbox 消息**不是 Trigger**，不经过 Policy/Eval，只作为 Router 的一次记忆整理
 输入。Router 调用 `kairos_fact_record` 后，事实才进入 `FactStore`；到期后由 memory
 Source 决定走 Ticket 还是直接提醒。
+
+## 只读面板（v12）
+
+左侧栏出现 **Kairos**，点开后是「记忆与议程」页面：
+
+![Kairos 只读面板](docs/panel.png)
+
+- Host 半边 `src/panel.ts` 注册同源只读端点 `GET /kairos/api/overview`，把 FactStore、
+  `stored/waiting/due/done/cancelled` 计数、agenda reviewed 状态、关联 Ticket 投影成 JSON。
+- Client 半边 `client.js` 通过 `sidebar.panellist` + `main` slot 注册，每 8 秒轮询；没有
+  任何写操作，不改变 Policy/Eval/Ticket 状态。
+- 面板只读是刻意的：记忆写入仍然只能由 Router 的 `kairos_fact_record` 完成，避免出现
+  「UI 绕过授权」的第二条事实写入路径。
+- 页面数据来自本地 stateDir；evidence 里可能包含群聊原文，当前只绑定 `127.0.0.1:3083`，
+  不对外暴露。
 
 ## 安装（Windows 实测）
 
@@ -201,6 +217,9 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   该 Ticket 后来被人工 `stop`，Worker 未完成交付物；它证明的是 agenda → Router → 任务事实
   → Policy/Ticket 这一段，Worker 完成段由 V1 覆盖。生产默认间隔是 900 秒，live 测试临时
   设为 60 秒。
+- **V12 只读面板 live**：3083 的 boot graph 包含 `dsh-kairos` Client 模块；点击侧栏
+  **Kairos** 后主面板显示 8 条事实（2 条等待、4 条完成）、agenda 状态和 Ticket 关联；
+  `GET /kairos/api/overview` 返回同源 JSON。截图见 `docs/panel.png`。浏览器控制台无异常。
 
 ## 边界与风险
 
@@ -211,6 +230,8 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 - `ticket` 仍受上游 `directionAllowed` 限制：没有可交付物的 inferred 候选会被 ignore。
 - 文件 Outbox 不是桌面/手机推送；要做可见通知需另加 Channel（如飞书机器人发消息、系统
   通知、设备语音）。
+- 面板是只读投影，每 8 秒轮询；它不产生记忆、不改变 Ticket，也不能替代推送。所有写入仍
+  走 Router 工具。
 - 冷却/安静时段尚未阻止投递；`lastEmittedAt` 只记录。
 - agenda 是「低频审视」而不是「持续思考」：它只看没有到期时间的 stored 事实，且一次最多
   把 8 条交给 Router；被审视的批次会整体标记，Router 没安排工作的记忆不会反复打扰。
@@ -234,11 +255,14 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/inbox.ts` | JSON 收件箱扫描、批次 prompt、`seen` 去重 |
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind 与 `intervalSeconds`/`maxFacts` schema |
 | `src/agenda.ts` | stored 事实筛选、议程 prompt、reviewed 键、`watchAgenda` |
+| `src/panel.ts` | 只读投影 `buildOverview` 与 `GET /kairos/api/overview` 路由 |
 | `src/tools.ts` | Router 工具，只装 master |
-| `src/index.ts` | bundle 入口，`inject=['orchestrator','agents']` |
+| `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
+| `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 15 个 memory/FactStore/Channel 测试 |
 | `tests/inbox.spec.ts` | 5 个 inbox 扫描/prompt/去重测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
+| `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |

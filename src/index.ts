@@ -4,17 +4,19 @@ import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
+import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { watchMemory } from './source.ts'
 import { registerFactTools } from './tools.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 
 export const name = 'dsh-kairos'
-export const inject = ['orchestrator', 'agents']
+export const inject = ['orchestrator', 'agents', 'webServer']
 
 interface PluginContext {
   effect(work: () => (() => void) | void, label?: string): void
   on(event: 'agent/created', listener: (payload: { agent: { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } }) => void): (() => void) | void
   agents: { get(id: string): { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } | undefined }
+  webServer: PanelApiHost
 }
 
 /**
@@ -52,4 +54,5 @@ export function apply(ctx: PluginContext): void {
   }, 'dsh-kairos: memory agenda watch')
 
   ctx.effect(() => registerFactTools(ctx, host, facts), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
 }

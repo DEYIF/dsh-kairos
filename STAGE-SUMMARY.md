@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v10）
+# dsh-kairos 阶段性总结（M1.5 / v12）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda 见本页补记与 HANDOFF v10）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板见本页补记与 HANDOFF v12）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」和「无到期记忆 → 议程审视 → 任务事实 → Ticket」三条链路；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」三条链路，并在 DSH 侧栏提供只读记忆/议程面板；但还不能称为完整 Kairos。**
 
 ---
 
@@ -18,6 +18,7 @@
 | 到期后只发提醒、不建 Ticket | 文件 Outbox 出现 `kind:'notice'`；`trigger`/`ticket` 表不增加 | **L**（V8 live） |
 | 聊天消息进入记忆形成 | JSON 文件进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **L**（mock 飞书消息） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
+| 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
 | 飞书事件桥 | `lark-cli` event bus 能连接；真实群消息未验 | **部分 E**（连上 external bus，0 条真实事件） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
 | Policy 的观察/自动接受 | observe 留下 `wouldAccept`；auto 接单；重复需求可 ignore | **L**（V1/V2 live） |
@@ -25,7 +26,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 27 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 30 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。当前只有飞书 event bus 连接是 E，真实消息仍缺。
 
@@ -44,7 +45,7 @@
 
 ---
 
-## 2. 真实可用的五条流程
+## 2. 真实可用的六条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -305,6 +306,37 @@ agenda 只决定“什么时候让 Router 再看一眼”，不决定“做什�
 
 ---
 
+### 流程 F：只读记忆/议程面板（v12）
+
+**解决什么问题**
+
+记忆、议程、Ticket 都在 SQLite 里，但此前只能看 API 或日志，用户无法直观看到「Agent 现在
+记得什么、在等什么、哪些已经完成」。
+
+**实际发生**
+
+1. 浏览器打开 3083，左侧栏出现 **Kairos**（DSH `sidebar.panellist` slot）。
+2. 点击后，`client.js` 通过 `main` slot 挂载「Kairos 记忆与议程」页面，每 8 秒请求
+   `GET /kairos/api/overview`。
+3. Host 半边 `src/panel.ts` 把 FactStore、agenda reviewed 键、Thread subscriptions、Ticket
+   摘要投影成 JSON：计数（待审视/等待/到期/完成）、到期提醒、长期记忆、最近完成/取消、
+   Ticket chips、evidence。
+4. 面板只读：不写事实、不改 Policy/Eval/Ticket，也不提供任何操作按钮。
+
+**live 证据**
+
+- 3083 boot graph 含 `dsh-kairos`；headless Chrome 点击侧栏后主面板渲染 8 条事实
+  （2 waiting / 4 done）、agenda 状态与 Ticket 关联，console 无 error。
+- `GET /kairos/api/overview` 返回同源 JSON；截图 `docs/panel.png`。
+- 上游 `src/client` 未改；Client 半边在同一个 `dsh-kairos` bundle 里。
+
+**边界**
+
+面板是只读投影，不是推送，也不是第二套事实写入路径；记忆写入仍只能由 Router 的
+`kairos_fact_record` 完成。
+
+---
+
 ## 3. 系统是怎么搭起来的
 
 ### 3.1 形态
@@ -318,6 +350,8 @@ DSH harness
             ├─ kairos-inbox Source
             ├─ kairos-agenda Source
             ├─ Router 工具 kairos_fact_record/list/cancel
+            ├─ Host 只读投影 /kairos/api/overview
+            ├─ Client 面板（侧栏 Kairos + 主面板）
             └─ 文件 Channel（Outbox）
 ```
 
@@ -377,7 +411,7 @@ agent.ctx.tools.register({ ... })
 
 关键点：
 
-- `inject=['orchestrator','agents']`
+- `inject=['orchestrator','agents','webServer']`
 - 只装 master，不装 Worker
 - `restrict()` 只过滤继承的 preset 工具，不 mask own 层注册；所以这三个工具在 Router 里可见
 - Worker 没有这些工具，避免 Worker 越权改记忆
@@ -402,7 +436,7 @@ agent.ctx.tools.register({ ... })
 - Outbox/retry
 - 面板
 
-本仓库没有自己写 HTTP 服务、UI、调度器或 Ticket 状态机。
+本仓库没有自己写调度器或 Ticket 状态机；v12 只新增了一个只读 Client 面板和一个同源只读 API，没有改上游 UI。
 
 **为什么用 senderless Trigger**
 
@@ -596,6 +630,8 @@ pnpm check
 | `33baee7` | v9：inbox + 飞书/微信桥 |
 | `08ee6e2` | v9 文档提交标记 |
 | `43db5a0` | v10：agenda tick + 文档同步 |
+| `89e583b` | v11：stateDir 迁 E 文档 |
+| `3e5e5aa` | v12：只读记忆/议程面板 + 文档 |
 
 核心文件：
 
@@ -606,6 +642,8 @@ pnpm check
 - `src/inbox.ts`：扫描、prompt、去重
 - `src/tools.ts`：Router 工具
 - `src/index.ts`：bundle 入口
+- `src/panel.ts`：只读投影 + `/kairos/api/overview`
+- `client.js`：DSH Client 半边（侧栏 Kairos + 主面板）
 - `scripts/feishu-bridge.mjs`：lark-cli 事件桥
 - `scripts/wechat-bridge.mjs`：HTTP 适配器契约
 - `HANDOFF.md`：权威交接
@@ -626,7 +664,8 @@ pnpm check
 - Worker 可以产出真实文件；
 - 纯提醒可以绕过 Ticket 直接落 Channel；
 - 聊天消息可以进入 Router 并形成事实；
-- 上游 `src/` 0 改动，插件生产代码 978 行。
+- DSH 侧栏可以展示只读的记忆/议程面板；
+- 上游 `src/` 0 改动，插件生产代码 1,314 行 + Client 367 行。
 
 还没有证明的部分：
 
