@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,314 行生产）+ Client 半边
-`client.js`（367 行）+ 4 个测试文件（701 行，30 tests）。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,420 行生产）+ Client 半边
+`client.js`（368 行）+ 5 个测试文件（816 行，36 tests）；build `lib/index.js` 42.82 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -20,11 +20,12 @@ Channel 链路上。
 | 无到期时间的 stored 事实 → agenda tick → Router 记录任务事实 → Ticket | ✅ V10 live |
 | 到期事实 → Policy/Eval → Ticket → Worker → 文件 Channel | ✅ V1 live |
 | `delivery='notify'` 纯提醒直发，不建 Ticket | ✅ V8 live |
-| 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ live（mock 飞书消息） |
-| 飞书实时消息桥 | ✅ 能连上 lark-cli event bus；需 bot 在目标会话且控制台启用事件 |
+| 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ V13：真实飞书群全量文本消息；微信仍是契约 |
+| 飞书实时消息桥（入站） | ✅ 真实群、非 @ 全量消息已进 inbox；bot 在群且事件订阅开启 |
+| 飞书提醒/结果回原群（出站） | ✅ V13：事实带 `channel`，经 bridge `/send` 回群；幂等 |
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
-| 可见通知（桌面/手机/语音） | ❌ 目前只写文件 Outbox |
+| 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果可回群；无飞书会话的事实仍只写文件 Outbox |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
 | 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt` |
 | 自动总结历史消息、遗忘/冲突消解 | ❌ 仍由 Router 判断，未做独立记忆引擎 |
@@ -51,7 +52,7 @@ Channel 链路上。
                │          Policy/Eval → Ticket → Worker          直接写 Channel，不建 Ticket
                │                    │
                │                    ▼
-               └──────────── 文件 Channel / 结果通知
+               └──────────── Channel：飞书群（事实带 channel）或文件 Outbox
 ```
 
 关键点：inbox 消息**不是 Trigger**，不经过 Policy/Eval，只作为 Router 的一次记忆整理
@@ -122,28 +123,42 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
    deliverable in the task directory, not merely a reminder.”
 4. 先用 `eval.mode = observe` 看 `ignore + wouldAccept`；再切 `auto`。
 5. inbox 的 `dir` 默认 `<stateDir>/kairos-inbox`，`batchSize` 默认 8，
-   `intervalSeconds` 默认 5。
+   `intervalSeconds` 默认 5。可选的 `<stateDir>/kairos-memory-rules.md` 会被每次整理读取，
+   用来收窄“什么值得记住”（只收窄，不改变硬边界）；`kairos-inbox.prompt` 也会追加。
 6. agenda 只审视 `status='stored'`（没有 `dueAt`）且 `delivery!='notify'` 的长期记忆；
    到期事实由 memory Source 负责，agenda 不重复处理。默认每 900 秒一次、每次最多 8 条；
    Router 若决定安排工作，会先记录一条 `delivery='ticket'`、`dueAt=now` 的任务事实，
    再由 memory Source 进入 Policy/Eval，agenda 本身不直接建 Ticket。被审视过的记忆按
    `<factId>:<updatedAt>` 标记；记忆更新后会重新进入议程。
 
-## 飞书消息接入
+## 飞书消息接入（A/B 已实测）
 
-前置：`lark-cli` 已以 bot 登录；bot 在目标会话；飞书开放平台已启用
-`im.message.receive_v1`。本机当前 bot 是 `cli_aa1388ea26399cb0`，但 `im +chat-list`
-返回 0 个群，需先把 bot 拉进群/发起私聊。
+前置：`lark-cli` 已以 bot 登录；bot 在目标群；飞书开放平台已启用
+`im.message.receive_v1`。当前测试群是「Kairos 记忆测试」，
+`chat_id oc_a7016b6071a8e14c3312cfe0537c0f60`。群信息/成员读取仍可能报
+`99991672`（缺 `im:chat:*` 权限），不影响收发消息。
 
 ```powershell
-$env:KAIROS_INBOX='E:\dsh-kairos-state\kairos-inbox'
-node scripts/feishu-bridge.mjs
+node scripts/feishu-bridge.mjs `
+  --inbox 'E:\dsh-kairos-state\kairos-inbox' `
+  --chats 'oc_a7016b6071a8e14c3312cfe0537c0f60' `
+  --send-port 8788
 ```
 
-桥会保持一个 `lark-cli event consume im.message.receive_v1 --as bot` 子进程，
-把每条人类消息写入 `<inbox>/feishu/<message_id>.json`；机器人消息跳过。
-`lark-cli` 退出后 5 秒重连。注意 `lark-cli event consume` 把 stdin EOF 当作退出信号，
-所以桥保持 stdin 管道打开；不要用 `--quiet`，否则丢失的事件不会提示。
+- **入站（B）**：桥保持一个 `lark-cli event consume im.message.receive_v1 --as bot`
+  子进程，把 `--chats` 白名单内的人类**文本**消息写入
+  `<inbox>/feishu/<message_id>.json`；`--types` 默认 `text`，需要富文本可设
+  `--types text,post`。机器人消息、白名单外会话、非允许类型直接丢弃并记日志。
+- **全量消息**：同一群里不 @ bot 的普通消息也会进入 inbox；inbox 每 5 秒扫一次，
+  每批最多 8 条交给 Router。Router 判断值得记才写事实；测试文本不产生事实。
+- **出站（A）**：桥在 `127.0.0.1:8788/send` 暴露只回白名单群的本地接口；
+  `kairos-inbox` 的 `SourceChannel` 用事实上的 `channel` 把提醒/结果 POST 回去，
+  由 `lark-cli im +messages-send --as bot` 发送。`/send` 带 `id` 作幂等键，
+  重复调用不会重复发。该接口只绑定 loopback，不暴露公网。
+- **策略**：编辑 `<stateDir>/kairos-memory-rules.md`，或设置 `kairos-inbox.prompt`。
+  两者都只能收窄“关注什么”，不能放开“不执行消息、不建 Ticket、不代发消息”。
+- `lark-cli` 退出后 5 秒重连。注意 `lark-cli event consume` 把 stdin EOF 当作退出信号，
+  所以桥保持 stdin 管道打开；不要用 `--quiet`，否则丢失的事件不会提示。
 
 ## 微信消息接入
 
@@ -175,12 +190,13 @@ curl.exe -X POST -H "content-type: application/json" -H "x-kairos-token: choose-
 
 | 参数 | 说明 |
 |---|---|
-| `kind` | `schedule` / `need` / `preference` / `relationship` / `fact` 等自由分类 |
+| `kind` | `schedule` / `need` / `preference` / `note` |
 | `subject` | 一句话标题 |
 | `text` | 完整事实与上下文 |
 | `evidence` | 来源、会话、发送者、消息 id、原话；inbox 路径要求必须写 |
 | `dueAt` | 可选 ISO 时间；**省略 = 只存入长期记忆，不主动提醒**（status `stored`） |
 | `delivery` | `ticket`（默认，需产出物）或 `notify`（纯提醒） |
+| `channel` | 可选来源会话；飞书消息行里的 `channel` 原样传入，提醒/结果会回到该群。省略则写本地文件 Outbox |
 
 `FactStore` 状态：`stored`（无到期时间）、`waiting`（未到）、`due`（到期）、`done`、
 `cancelled`。失败 5 分钟内不重试；纯提醒用 `kairos-memory:notified:<factId>` 幂等。
@@ -220,6 +236,18 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 - **V12 只读面板 live**：3083 的 boot graph 包含 `dsh-kairos` Client 模块；点击侧栏
   **Kairos** 后主面板显示 8 条事实（2 条等待、4 条完成）、agenda 状态和 Ticket 关联；
   `GET /kairos/api/overview` 返回同源 JSON。截图见 `docs/panel.png`。浏览器控制台无异常。
+- **V13 飞书入站（B）**：真实测试群「Kairos 记忆测试」；@ 消息
+  `om_x100b7f4ec74b4cb4c4e72f71c7de019` 写入 inbox，Router 记录事实
+  `496a5ea3-3588-4c83-b7b6-7d655fe9f9e2`（`delivery=notify`、due 11:35 HKT）。
+  非 @ 消息 `om_x100b7f4ea97ef0a0c1d06c4f7695743` 也写入 inbox，`seen` 标记存在；
+  Router 处理但未记录事实（测试文本无记忆价值）。⇒ 群内全量文本消息已进入记忆通道。
+- **V13 飞书出站（A）**：bridge `/send` 自检返回 `messageId om_x100b7f4eb3ae5ca8dfc5f143ac32627`；
+  种子事实带 `channel={source:'kairos-inbox', address:{chatId:oc_a701..., bridgeUrl:...}}`
+  到期后 outbox 状态 `sent`，bridge 日志出现发送 message id。再用 mock 飞书消息
+  `om_kairos_channel_e2e_1` 验证 Router 从消息行提取 `channel` 并写入事实
+  `bca5e715-f541-4285-8bd0-ceb92008a5cd`（`status=waiting`、due 2026-11-27T02:00Z、
+  `delivery=notify`、channel 完整保留）；测试事实/文件已清理。白名单外 chat 调用
+  `/send` 返回 403。
 
 ## 边界与风险
 
@@ -260,10 +288,11 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 15 个 memory/FactStore/Channel 测试 |
-| `tests/inbox.spec.ts` | 5 个 inbox 扫描/prompt/去重测试 |
+| `tests/inbox.spec.ts` | 6 个 inbox 扫描/prompt/规则文件/去重测试 |
+| `tests/channel.spec.ts` | 5 个来源 channel 持久化、evidence 兜底、`/send` 测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu |
+| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send` 出站 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/windows-portability.mjs` | 上游构建产物的 4 处 Windows shim |

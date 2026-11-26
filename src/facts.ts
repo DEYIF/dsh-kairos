@@ -6,6 +6,13 @@ export type FactStatus = 'stored' | 'waiting' | 'due' | 'done' | 'cancelled'
 /** `ticket` goes through Policy and may become work; `notify` is a reminder sent straight to the fact Channel. */
 export type FactDelivery = 'ticket' | 'notify'
 
+/** The conversation a fact came from, so a reminder or result can go back where it was spoken. */
+export interface FactChannel {
+  source: string
+  thread: string
+  address: Record<string, string>
+}
+
 export interface Fact {
   id: string
   kind: FactKind
@@ -14,6 +21,8 @@ export interface Fact {
   status: FactStatus
   /** Missing on facts recorded before v8; treat those as `ticket`. */
   delivery?: FactDelivery
+  /** Missing on facts without a chat origin; those use the local file Outbox. */
+  channel?: FactChannel
   dueAt?: string
   createdAt: string
   updatedAt: string
@@ -29,6 +38,7 @@ export interface FactInput {
   subject: string
   text: string
   delivery?: FactDelivery
+  channel?: FactChannel
   dueAt?: string
   evidence?: string
 }
@@ -69,6 +79,7 @@ export class FactStore {
       subject: input.subject,
       text: input.text,
       delivery: input.delivery ?? 'ticket',
+      ...(input.channel === undefined ? {} : { channel: input.channel }),
       status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,

@@ -1,6 +1,6 @@
 import { outboxDir } from './channel.ts'
 import type { SourceContextLike, TriggerLike } from './contracts.ts'
-import type { Fact, FactStore } from './facts.ts'
+import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factDelivery } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
 
@@ -13,7 +13,8 @@ export interface WatchOptions {
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
 
-function factChannel(ctx: SourceContextLike, fact: Fact): { source: string; thread: string; address: Record<string, string> } {
+export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
+  if (fact.channel !== undefined) return fact.channel
   return { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
 }
 

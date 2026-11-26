@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { inboxDir, memoryPrompt, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
+import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
 import { INBOX_HEALTH, INBOX_KIND, type InboxConfig } from '../src/inbox-kind.ts'
 
 const cleanups: (() => void)[] = []
@@ -113,6 +113,26 @@ describe('chat inbox', () => {
     expect(ctx.reports[0]?.health).toMatchObject({ state: 'starting' })
     controller.abort()
     await watching
+  })
+
+  it('appends the editable rules file to the extraction prompt', async () => {
+    const root = temp()
+    writeFileSync(memoryRulesPath(root), '只关注与工作安排有关的事实，忽略闲聊。\n')
+    expect(await readMemoryRules(root)).toContain('只关注与工作安排有关的事实')
+    mkdirSync(join(root, 'feishu'))
+    writeFileSync(join(root, 'feishu', 'm1.json'), JSON.stringify(message({ id: 'm1' })))
+    const config: InboxConfig = { dir: root, batchSize: 8, intervalSeconds: 5 }
+    const ctx = fakeContext(config, root)
+    const prompt = vi.fn(async () => {})
+    const host = { masterId: 'master-1', sessions: { prompt } }
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx: ctx as never, host: host as never, signal: controller.signal, intervalMs: 100 })
+
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1))
+    expect(prompt.mock.calls[0]?.[2]).toContain('只关注与工作安排有关的事实')
+    controller.abort()
+    await watching
+    expect(await readMemoryRules(join(root, 'missing'))).toBeUndefined()
   })
 
   it('resolves the configured directory or defaults to the state directory', () => {

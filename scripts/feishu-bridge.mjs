@@ -11,7 +11,10 @@
  *   KAIROS_INBOX=... LARK_CLI=lark-cli node scripts/feishu-bridge.mjs
  */
 import { spawn } from 'node:child_process'
-import { resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { join, resolve } from 'node:path'
 import { isoTime, writeInboxMessage } from './inbox-file.mjs'
 
 function option(name) {
@@ -28,9 +31,19 @@ const inbox = resolve(inboxArg)
 
 const larkCli = process.env.LARK_CLI || 'lark-cli'
 const args = ['event', 'consume', 'im.message.receive_v1', '--as', 'bot']
+const listOption = (value) => (value ?? '').split(',').map(item => item.trim()).filter(Boolean)
+const allowedChats = new Set(listOption(option('--chats') ?? process.env.KAIROS_FEISHU_CHATS))
+const allowedTypes = new Set(listOption(option('--types') ?? process.env.KAIROS_FEISHU_TYPES ?? 'text'))
+const sendPort = Number(option('--send-port') ?? process.env.KAIROS_FEISHU_SEND_PORT ?? 8788)
+const sendToken = option('--send-token') ?? process.env.KAIROS_FEISHU_SEND_TOKEN
+if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65_535) {
+  console.error('无效的 --send-port；需要 1–65535 的整数。')
+  process.exit(2)
+}
 let child
 let stopping = false
 let queue = Promise.resolve()
+let sendServer
 
 function messageText(content) {
   if (typeof content !== 'string') return ''
@@ -52,9 +65,19 @@ function normalize(event) {
   const text = messageText(event.content)
   if (!id || !text) return undefined
   if (event.sender_type === 'bot') return undefined
+  const conversation = event.chat_id ?? ''
+  if (allowedChats.size > 0 && !allowedChats.has(conversation)) {
+    console.error(`[feishu-bridge] 跳过未列入 --chats 的会话 ${conversation || '(empty)'}`)
+    return undefined
+  }
+  const messageType = event.message_type ?? 'text'
+  if (!allowedTypes.has(messageType)) {
+    console.error(`[feishu-bridge] 跳过未列入 --types 的消息类型 ${messageType}`)
+    return undefined
+  }
   return {
     id,
-    conversation: event.chat_id ?? '',
+    conversation,
     sender: event.sender_id ?? '',
     at: isoTime(event.create_time ?? event.timestamp),
     text,
@@ -80,6 +103,106 @@ function handleLine(line) {
     console.log(`[feishu-bridge] ${created ? '写入' : '已存在'} ${message.id} -> ${file}`)
   }).catch(error => {
     console.error(`[feishu-bridge] 写入失败：${String(error)}`)
+  })
+}
+
+function larkEntry() {
+  const explicit = process.env.LARK_CLI_ENTRY
+  if (explicit && existsSync(explicit)) return explicit
+  if (process.env.APPDATA) {
+    const candidate = join(process.env.APPDATA, 'npm', 'node_modules', '@larksuite', 'cli', 'scripts', 'run.js')
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function sendReply({ chatId, text, id }) {
+  const entry = larkEntry()
+  const args = [
+    'im', '+messages-send',
+    '--chat-id', chatId,
+    '--text', text,
+    '--as', 'bot',
+    '--idempotency-key', createHash('sha1').update(id).digest('hex'),
+    '--format', 'json',
+  ]
+  return new Promise((resolvePromise, reject) => {
+    const child = entry
+      ? spawn(process.execPath, [entry, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      : spawn(larkCli, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: process.platform === 'win32' })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `lark-cli exited with ${code}`))
+        return
+      }
+      let payload
+      try { payload = JSON.parse(stdout) } catch { payload = undefined }
+      const messageId = payload?.data?.message_id ?? payload?.message_id ?? payload?.data?.message?.message_id
+      resolvePromise({ messageId: messageId ?? null })
+    })
+  })
+}
+
+function sendJson(response, code, value) {
+  const body = JSON.stringify(value)
+  response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.end(body)
+}
+
+function startSendServer() {
+  sendServer = createServer(async (request, response) => {
+    const url = new URL(request.url ?? '/', `http://127.0.0.1:${sendPort}`)
+    if (request.method === 'GET' && url.pathname === '/health') {
+      sendJson(response, 200, { ok: true, event: Boolean(child), allowedChats: [...allowedChats] })
+      return
+    }
+    if (request.method !== 'POST' || url.pathname !== '/send') {
+      sendJson(response, 404, { ok: false, error: 'not found' })
+      return
+    }
+    if (sendToken && request.headers['x-kairos-token'] !== sendToken) {
+      sendJson(response, 401, { ok: false, error: 'unauthorized' })
+      return
+    }
+    let body = ''
+    try {
+      for await (const chunk of request) {
+        body += chunk
+        if (body.length > 64 * 1024) throw new Error('body too large')
+      }
+      const payload = JSON.parse(body)
+      const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
+      const text = typeof payload.text === 'string' ? payload.text : ''
+      const id = typeof payload.id === 'string' ? payload.id : ''
+      if (!chatId || !text || !id) {
+        sendJson(response, 400, { ok: false, error: 'chatId, text and id are required' })
+        return
+      }
+      if (allowedChats.size > 0 && !allowedChats.has(chatId)) {
+        sendJson(response, 403, { ok: false, error: 'chat is not in --chats' })
+        return
+      }
+      const result = await sendReply({ chatId, text, id })
+      console.log(`[feishu-bridge] 发送到 ${chatId}：${result.messageId ?? '(no message_id)'}`)
+      sendJson(response, 200, { ok: true, ...result })
+    } catch (error) {
+      console.error(`[feishu-bridge] 发送失败：${String(error)}`)
+      sendJson(response, 502, { ok: false, error: String(error) })
+    }
+  })
+  sendServer.on('error', error => {
+    console.error(`[feishu-bridge] 发送端口 ${sendPort} 监听失败：${String(error)}`)
+    process.exitCode = 1
+  })
+  sendServer.listen(sendPort, '127.0.0.1', () => {
+    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（仅回群，允许会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}）`)
   })
 }
 
@@ -116,9 +239,11 @@ function start() {
 function shutdown() {
   stopping = true
   child?.kill()
+  sendServer?.close()
   setTimeout(() => process.exit(0), 200)
 }
 
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
+startSendServer()
 start()

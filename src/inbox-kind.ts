@@ -3,6 +3,8 @@ import type { SourceKindLike } from './contracts.ts'
 
 export const INBOX_KIND = 'kairos-inbox'
 export const INBOX_HEALTH = 'kairos-inbox'
+/** Loopback endpoint exposed by scripts/feishu-bridge.mjs for an outbound reply to the chat that wrote the message. */
+export const INBOX_SEND_URL = 'http://127.0.0.1:8788/send'
 
 const inboxSchema = z.object({
   dir: z.string().default('').describe('消息目录；留空时使用 <stateDir>/kairos-inbox'),
@@ -64,4 +66,28 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
     },
   ],
   health: [INBOX_HEALTH],
+  channel: {
+    allowed(address) {
+      return typeof address.chatId === 'string' && address.chatId.startsWith('oc_')
+    },
+    async send(_host, message) {
+      const chatId = message.channel.address.chatId
+      if (chatId === undefined || chatId === '' || !chatId.startsWith('oc_')) return 'gone'
+      const response = await fetch(INBOX_SEND_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: message.id, chatId, text: message.text }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (response.status === 400 || response.status === 404) return 'gone'
+      if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
+      return 'sent'
+    },
+    link(address) {
+      return {
+        url: `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(address.chatId ?? '')}`,
+        label: { zh: '打开飞书会话', en: 'Open Feishu chat' },
+      }
+    },
+  },
 }

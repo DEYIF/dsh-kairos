@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v12）
+# dsh-kairos 阶段性总结（M1.5 / v13）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板见本页补记与 HANDOFF v12）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B 见本页补记与 HANDOFF v13）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」三条链路，并在 DSH 侧栏提供只读记忆/议程面板；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒回群」四条链路，并在 DSH 侧栏提供只读记忆/议程面板；但还不能称为完整 Kairos。**
 
 ---
 
@@ -15,28 +15,27 @@
 |---|---|---|
 | 记录、查询、取消长期事实 | 在 `dsh-superagent orchestrator` 会话里让 Router 记一条事实；它落 SQLite，可读回 | **L**（真实 master 工具调用） |
 | 到期后主动开 Ticket 并产出交付物 | Worker 在任务目录生成文件；结果写入文件 Outbox | **L**（V1 live） |
-| 到期后只发提醒、不建 Ticket | 文件 Outbox 出现 `kind:'notice'`；`trigger`/`ticket` 表不增加 | **L**（V8 live） |
-| 聊天消息进入记忆形成 | JSON 文件进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **L**（mock 飞书消息） |
+| 到期后只发提醒、不建 Ticket | 飞书来源的事实回到原群；无来源的事实写文件 Outbox；`trigger`/`ticket` 表不增加 | **L/E**（V8/V13 live） |
+| 聊天消息进入记忆形成 | 飞书群消息进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **E**（V13 真实飞书群） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
-| 飞书事件桥 | `lark-cli` event bus 能连接；真实群消息未验 | **部分 E**（连上 external bus，0 条真实事件） |
+| 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群 | **E**（V13 live） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
 | Policy 的观察/自动接受 | observe 留下 `wouldAccept`；auto 接单；重复需求可 ignore | **L**（V1/V2 live） |
 | 作为 DSH bundle 安装、独立 profile 启动 | `kairos` profile，端口 3083，独立 stateDir | **L** |
 
 证据等级：
 
-- **H = hermetic**：本仓库 30 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 36 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
-- **E = real external**：真实飞书/微信/GitHub 账号与服务。当前只有飞书 event bus 连接是 E，真实消息仍缺。
+- **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息与回群已 E；微信/GitHub 仍缺。
 
 ### 1.2 现在还不能做什么
 
 **不能**把这个项目描述成“完整 Kairos 主动服务”。目前缺：
 
-1. **真实飞书群消息**：bot 还没有进入任何群，`im +chat-list` 为 0，只有 mock 文件和 event bus 连接。
-2. **真实微信消息**：个人微信没有官方服务端消息 API；目前只有 HTTP 契约，没有 Wechaty/企业微信适配器。
-3. **可见通知**：`notify` 只写文件 Outbox，不会弹桌面、手机或语音。
+1. **真实微信消息**：个人微信没有官方服务端消息 API；目前只有 HTTP 契约，没有 Wechaty/企业微信适配器。
+2. **桌面/手机通知**：飞书来源的提醒已能回群；没有飞书会话的事实仍只写文件 Outbox，不会弹桌面、手机或语音。
 4. **持续感知**：没有摄像头、麦克风、ESP32 等设备 Source。
 5. **打断成本控制**：`lastEmittedAt` 只记录，没有真正阻止投递；没有安静时段。
 6. **完整议程**：没有跨 Thread 的全局优先级、汇总、遗忘和冲突消解。
@@ -582,7 +581,7 @@ pnpm check
    当前 GitHub Source 用本地 `gh.exe` 替身；只证明链路，不证明真实凭证。
 
 9. **上游 Windows 测试不全绿**
-   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 27 个测试。
+   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 36 个测试。
 
 ---
 
@@ -590,15 +589,15 @@ pnpm check
 
 按“先让真实用户看到结果”排序：
 
-1. **真实飞书闭环**
-   - bot 拉进测试群/私聊
-   - 开放平台启用 `im.message.receive_v1`
-   - 跑真实消息 → inbox → Router → 事实
-   - 再加飞书回发，让 `notify` 真的到达人
+1. **真实飞书闭环**（v13 已完成）
+   - 测试群 `Kairos 记忆测试`，bot 已进群
+   - 全量文本消息 → inbox → Router → 事实
+   - 事实带 `channel`，提醒/结果经 bridge `/send` 回群
+   - 边界：群成员读取仍缺 `im:chat:*`；bridge 需手动启动
 
-2. **可见通知 Channel**
-   - 飞书机器人发消息，或
-   - Windows 系统通知 / 设备语音
+2. **桌面/手机通知**
+   - 飞书来源已能回群；无飞书会话的 notify 仍只写文件 Outbox
+   - Windows 系统通知 / 设备语音仍待接
 
 3. **微信适配器**
    - 先选 Wechaty 或企业微信
@@ -663,16 +662,17 @@ pnpm check
 - 到期可以自动进入 Policy/Eval/Ticket/Worker；
 - Worker 可以产出真实文件；
 - 纯提醒可以绕过 Ticket 直接落 Channel；
-- 聊天消息可以进入 Router 并形成事实；
+- 真实飞书群消息可以进入 Router 并形成事实；
+- 飞书来源的提醒/结果可以经 bridge 回原群；
 - DSH 侧栏可以展示只读的记忆/议程面板；
-- 上游 `src/` 0 改动，插件生产代码 1,314 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 1,420 行 + Client 368 行。
 
 还没有证明的部分：
 
-- 真实飞书/微信账号的完整闭环；
-- 可见通知；
+- 真实微信账号的完整闭环；
+- 桌面/手机/语音通知（飞书回群已覆盖部分场景）；
 - 持续感知和设备动作；
 - 冷却、安静时段、全局议程；
 - 7x24 守护。
 
-下一份阶段文档应该在完成“真实飞书 → 可见回发”之后更新，届时才能把第一条外部服务链路从“部分 E”提升为“E”。
+“真实飞书 → 入站 → 记忆 → 回群”已在 v13 完成，第一条外部服务链路已从“部分 E”提升为“E”；下一阶段重点转向微信适配器、桌面/手机通知和冷却/安静时段。

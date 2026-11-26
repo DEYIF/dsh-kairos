@@ -3,7 +3,8 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { InboxConfig } from './inbox-kind.ts'
-import { INBOX_HEALTH, INBOX_KIND } from './inbox-kind.ts'
+import { INBOX_HEALTH, INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import type { FactChannel } from './facts.ts'
 
 export interface InboxMessage {
   id: string
@@ -27,6 +28,32 @@ export interface InboxWatchOptions {
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
+export const MEMORY_RULES_FILE = 'kairos-memory-rules.md'
+
+export function memoryRulesPath(stateDir: string): string {
+  return join(stateDir, MEMORY_RULES_FILE)
+}
+
+/** Optional user-editable narrowing rules. Missing or unreadable files are simply not applied. */
+export async function readMemoryRules(stateDir: string): Promise<string | undefined> {
+  try {
+    const text = await readFile(memoryRulesPath(stateDir), 'utf8')
+    const trimmed = text.trim()
+    return trimmed.length === 0 ? undefined : truncate(trimmed, 4_000)
+  } catch {
+    return undefined
+  }
+}
+
+/** The chat that wrote a message, used only to send a reminder/result back to the same conversation. */
+export function factChannelFor(message: InboxMessage): FactChannel | undefined {
+  if (message.source !== 'feishu' || !message.conversation.startsWith('oc_')) return undefined
+  return {
+    source: INBOX_KIND,
+    thread: message.conversation,
+    address: { chatId: message.conversation, bridgeUrl: INBOX_SEND_URL },
+  }
+}
 
 export function inboxDir(stateDir: string, config: InboxConfig | undefined): string {
   const configured = config?.dir?.trim()
@@ -142,6 +169,7 @@ const PROMPT_RULES = [
   '- 每条事实的 evidence 必须写明：来源、会话、发送者、消息 id，以及原话摘录。',
   '- dueAt 只在消息明确给出时间时填写（ISO-8601，带时区折算为 UTC）；没有明确时间的长期事实不要填 dueAt，它会作为已存储的记忆保存，不会主动提醒。',
   '- 纯提醒（例如“到点提醒我打印合同”）用 delivery=notify；需要产出材料或完成工作的用 delivery=ticket。',
+  '- 如果消息行带 channel=...，记录事实时必须把它原样传给 kairos_fact_record 的 channel 参数；这决定提醒回到哪个会话。不要自己编造 chat id。',
   '- 如果一条也不值得记录，直接回复“记录 0 条”。不要为了凑数而记录。',
   '处理完只回复一行：记录 N 条，跳过 M 条。',
 ].join('\n')
@@ -151,7 +179,9 @@ export function memoryPrompt(messages: readonly InboxMessage[], extra?: string):
   const lines = messages.map((message, index) => {
     const who = message.sender || '未知发送者'
     const where = message.conversation || '未知会话'
-    return `${index + 1}. [${message.source}/${where}] ${who} @ ${message.at} (id=${message.id})\n${truncate(message.text, 1500)}`
+    const channel = factChannelFor(message)
+    const suffix = channel === undefined ? '' : `\n   channel=${JSON.stringify(channel)}`
+    return `${index + 1}. [${message.source}/${where}] ${who} @ ${message.at} (id=${message.id})\n${truncate(message.text, 1500)}${suffix}`
   })
   const custom = extra?.trim()
   return [
@@ -200,7 +230,9 @@ export async function watchInbox({ ctx, host, signal, intervalMs }: InboxWatchOp
             const batch = fresh.slice(0, Math.max(1, Math.min(20, config.batchSize)))
             const ids = batch.map(inboxMessageKey).join('|')
             const requestId = `kairos-inbox:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
-            await host.sessions.prompt(host.masterId, requestId, memoryPrompt(batch, config.prompt), 'queue')
+            const rules = await readMemoryRules(ctx.deployment.stateDir)
+            const extra = [config.prompt?.trim(), rules?.trim()].filter((text): text is string => Boolean(text)).join('\n\n')
+            await host.sessions.prompt(host.masterId, requestId, memoryPrompt(batch, extra || undefined), 'queue')
             for (const message of batch) ctx.state.set(seenKey(message), true)
             ctx.report(INBOX_HEALTH, {
               state: 'ready',

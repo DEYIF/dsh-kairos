@@ -1,6 +1,7 @@
 import { z } from 'zod'
-import type { FactStore } from './facts.ts'
+import type { FactChannel, FactStore } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
+import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 
 interface FactTool {
   name: string
@@ -8,6 +9,12 @@ interface FactTool {
   schema: z.ZodType
   execute(args: unknown, signal: AbortSignal | undefined): Promise<unknown>
 }
+
+const channelSchema = z.object({
+  source: z.string().min(1),
+  thread: z.string().min(1),
+  address: z.record(z.string(), z.string()),
+})
 
 const recordSchema = z.object({
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note')
@@ -17,6 +24,7 @@ const recordSchema = z.object({
   delivery: z.enum(['ticket', 'notify']).default('ticket')
     .describe('ticket=到期进入 Policy/Eval，可能创建 Ticket 做交付物；notify=纯提醒，到期由记忆 Source 直接发通知，不经过 Policy，也不创建 Ticket。纯提醒（如“提醒我打印合同”）用 notify；需要产出材料的工作用 ticket'),
   dueAt: z.string().optional().describe('ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒。需要到点提醒时再给时间，不要只写在 text 里'),
+  channel: channelSchema.optional().describe('来源会话；从飞书/微信消息提取事实时，原样传入消息行里的 channel，提醒和结果会回到该会话。省略则写本地文件 Outbox'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
 
@@ -29,6 +37,20 @@ const cancelSchema = z.object({
   id: z.string().min(1).describe('kairos_fact_list 返回的事实 ID'),
 })
 
+/**
+ * The model sometimes omits the optional channel even when the prompt carries it. The evidence convention names the
+ * Feishu chat, so recover it here rather than silently falling back to the local file Outbox.
+ */
+export function channelFromEvidence(evidence: string | undefined): FactChannel | undefined {
+  const chatId = evidence?.match(/\boc_[A-Za-z0-9]+\b/)?.[0]
+  if (chatId === undefined) return undefined
+  return {
+    source: INBOX_KIND,
+    thread: chatId,
+    address: { chatId, bridgeUrl: INBOX_SEND_URL },
+  }
+}
+
 function tools(store: FactStore): FactTool[] {
   return [
     {
@@ -37,7 +59,8 @@ function tools(store: FactStore): FactTool[] {
       schema: recordSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof recordSchema>
-        const fact = store.record(input)
+        const channel = input.channel ?? channelFromEvidence(input.evidence)
+        const fact = store.record({ ...input, ...(channel === undefined ? {} : { channel }) })
         return { ok: true, fact }
       },
     },
