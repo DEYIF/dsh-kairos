@@ -12,6 +12,7 @@
 > 测试 402 行，20 tests。飞书桥能连上 lark-cli event bus；微信桥是 HTTP 契约，真实微信
 > 仍需 Wechaty/企业微信等适配器。**缺**可见通知、持续感知、设备动作、冷却/安静时段、
 > 跨 Thread 全局议程、7x24 守护；不能宣称已实现完整 Kairos。
+> 阶段总结（v9，2026-11-26）：`STAGE-SUMMARY.md`，含能力边界、四条真实流程、机制拆解与证据等级。
 > v8 变更：**纯提醒有了不经过 Ticket 的直发路径**。`Fact` 新增显式 `delivery: 'ticket' | 'notify'`（旧事实缺省按 `ticket`）；`kairos_fact_record` 接受 `delivery`；`notifyFact` 对 `delivery='notify'` 的事实直接 `ctx.notify({kind:'notice'})`，**不调用 `ctx.receive`、不进入 Policy/Eval/attention、不创建 Ticket**，用稳定 message ID + `kairos-memory:notified:<factId>` 幂等。live 测试事实 `notify-live-1` 到期后 outbox 出现 `c38184...json`，`trigger`/`ticket` 表 0 行；测试数据已清理。合同提醒 `5c41fa51-...` 与季度提醒 `quarterly-report-20261202` 已迁移为 `notify`，分别于 2026-11-26 15:00 HKT、2026-12-01 09:00 HKT 直发。（v8 当时：生产 665 行 + 测试 270 行，14 tests。）
 > v7 变更：**Router 工具链路已真实验证**。用户在 master 会话（UI 标题 `dsh-superagent orchestrator`，preset `dsh-superagent-router`）发送「用 kairos_fact_record 记录：明天下午三点提醒我打印合同」，master log 出现 `kairos_fact_record` 的 `tool/call` 与 `{"ok":true}` 的 `tool/result`，DB 新增事实 `5c41fa51-d4f3-4b3f-9e97-8e9ec8c99d39`（status waiting，dueAt 2026-11-26T07:00:00Z）。独立进程读回成功。**边界**：这是纯提醒事实，到期时 `memory-due` + `directionAllowed` 可能把它 ignore；纯提醒需要 `ctx.notify` 直发，或把事实改写成含可交付物。v8 已补 `notify` 路径。
 > v6 变更：发现 **3083 根 URL 打开的是普通 DSH 会话，不是 orchestrator master**。用户按提示发送的事实被一个普通 Worker/standard 会话接收；该会话没有 `kairos_fact_record`，在 sandbox 拒绝后经 `danger-full-access` 直接 `INSERT` SQLite。事实真实、持久化成立、会到期触发，但**不构成 Router 工具证据**。HANDOFF 记录此边界，并把它列为 M1 未完成项。
