@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,476 行生产）+ Client 半边
-`client.js`（367 行）+ 5 个测试文件（872 行，38 tests）；build `lib/index.js` 45.09 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 15 个源文件（2,043 行生产）+ Client 半边
+`client.js`（367 行）+ 6 个测试文件（1,001 行，45 tests）；build `lib/index.js` 64.15 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -18,6 +18,10 @@ Channel 链路上。
 |---|---|
 | 长期事实存储、证据、到期时间 | ✅ `FactStore` |
 | 无到期时间的 stored 事实 → agenda tick → Router 记录任务事实 → Ticket | ✅ V10 live |
+| 事件记忆：Event 为节点，facts/cues/links 挂节点内，ActionFact 用 `eventId` 关联 | ✅ V16 live：同一会议的多条消息合并为一个事件 |
+| 从聊天里的隐藏需求自动生成任务事实（ticket） | ✅ V16 live：任务事实 → Trigger → Ticket；Worker 交付另计 |
+| 事件/事实关联修改与安全黑名单 | ✅ `kairos_event_upsert`、`kairos_fact_update`；转账/支付、删除成员降级为提醒 |
+| 可手工编辑的 prompt 文件 | ✅ `E:\dsh-kairos-state\prompts\{inbox,agenda,ticket}.md`；缺文件回退内置模板 |
 | 到期事实 → Policy/Eval → Ticket → Worker → 文件 Channel | ✅ V1 live |
 | `delivery='notify'` 纯提醒直发，不建 Ticket | ✅ V8 live |
 | 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ V13：真实飞书群全量文本消息；微信仍是契约 |
@@ -60,6 +64,26 @@ Channel 链路上。
 关键点：inbox 消息**不是 Trigger**，不经过 Policy/Eval，只作为 Router 的一次记忆整理
 输入。Router 调用 `kairos_fact_record` 后，事实才进入 `FactStore`；到期后由 memory
 Source 决定走 Ticket 还是直接提醒。
+
+## 事件记忆与可编辑 prompt（v16）
+
+v16 把「一条消息一条事实」升级为事件节点：同一场会议、同一个承诺的多条消息可以合并成
+一个 `EventMemory`，事实、时间/事件 cue 和向前 link 都挂在事件内；可行动的
+`ActionFact` 通过 `eventId` 关联回事件。
+
+- Router 工具：`kairos_event_upsert` / `kairos_event_list` 维护事件；
+  `kairos_fact_update` 补全已有事实；`kairos_fact_record` 接受 `eventId`。
+- 安全闸：`转账/支付`、`删除/移除成员` 等操作在工具层和 `emitFact` 层都会被降级为
+  提醒或拒绝，不会进入 Ticket 自动执行。
+- prompt 文件：`E:\dsh-kairos-state\prompts\inbox.md` / `agenda.md` / `ticket.md`。
+  文件存在时覆盖内置模板；缺失或缺少 `{{messages}}` 等必需占位符时回退默认值。
+  `inbox.md` 是 Router 记忆整理的主要策略入口，`agenda.md` 控制议程审视，
+  `ticket.md` 控制 Worker 的任务指令。`kairos-inbox` 的 `prompt` 配置与旧
+  `E:\dsh-kairos-state\kairos-memory-rules.md` 仍会作为补充指令追加，只能进一步收窄，
+  不能改变硬边界。
+- 边界：`relatedEvents` 目前是关键词/CJK bigram + 参与人 + 同日 + 一跳 link，
+  没有 embedding；prompt 只能约束判断，不能替代代码级权限边界；上游 Router/Worker
+  的 system prompt 仍不在本仓库。
 
 ## 只读面板（v12）
 
@@ -297,6 +321,17 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   `D:\Git\usr\bin`（上游 setup 用 `env` 探测 GitHub CLI），并清理
   `E:\dsh-kairos-state.lock` 目录。修复后 `GET /kairos/api/overview` 从 400 恢复为 200，
   面板数据可读。**没有开机自启**；登录后需手动 `kairos.cmd start`。
+- **V16 事件记忆 + 自动任务 live**：回放 5 条飞书消息（`replay-1..5`），Router 建事件
+  `kairos-memory:event:3e84201a-a1c7-4520-80f2-b110c1b66968`（title「Proactive Agent
+  讨论会」、3 facts、1 event cue），并建任务事实
+  `0f765068-d210-4755-a6e6-8bd037ab0c01`（`delivery=ticket`、`eventId` 关联、`stored`）。
+  因会议时间已过，Router 没有强行设 dueAt。第二轮回放“明天下午三点产品评审会”+
+  “我还没准备评审材料”，Router 建事件
+  `kairos-memory:event:f361efd2-50ac-4592-9293-db62b7ca5610`，并建任务事实
+  `1c8172ad-1e15-46ec-ba4d-816f9cb63b5a`（`delivery=ticket`、`dueAt=now`、
+  `eventId` 关联、`done`、`emissions=1`）；随即产生 Trigger 和 Ticket
+  `851d2c4e9500b34e4effa08d50ccaabe`（“准备产品评审会评审材料”），Worker 正在执行。
+  ⇒ 事件合并、隐藏需求 → 任务事实、自动 Ticket 已打通；交付件回飞书依赖 Worker 完成。
 
 ## 边界与风险
 
@@ -309,6 +344,12 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   通知、设备语音）。
 - 面板是只读投影，每 8 秒轮询；它不产生记忆、不改变 Ticket，也不能替代推送。所有写入仍
   走 Router 工具。
+- 事件记忆是本地 `EventStore`，不是通用图数据库；`relatedEvents` 目前是词法 + 参与人 +
+  同日 + 一跳 link，语义相近但用词不同的线索可能漏检，后续再评估 embedding。
+- 可编辑 prompt 让用户能改判断策略，但**不是权限边界**；转账/删除成员等硬限制在
+  `safety.ts` 和工具层，prompt 文件缺失或写错只会回退默认模板。
+- 黑名单是规则匹配，可能误伤正常业务文本（例如“支付方案评审”）；命中只会降级为提醒，
+  不会自动执行，后续可按用户反馈细化。
 - Task Scheduler 让它脱离当前 DSH 会话，但**不提供开机自启、睡眠唤醒或跨重启恢复**；
   它是“手动后台常驻”，不是完整的 7x24 守护。需要时再升级为 Windows 服务/开机任务。
 - 交付件附件只从 `--files-root`（默认 `<stateDir>/work`）内的真实文件上传，最多 5 个、
@@ -329,7 +370,10 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | 文件 | 作用 |
 |---|---|
 | `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
-| `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态） |
+| `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态，`eventId`） |
+| `src/events.ts` | `EventStore`：事件节点、facts/cues/links、向前 link、词法检索 |
+| `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
+| `src/prompts.ts` | 可编辑 prompt 读取与占位符填充 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、admission row、channel |
 | `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted`（收集交付件附件） |
@@ -342,7 +386,8 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
-| `tests/inbox.spec.ts` | 6 个 inbox 扫描/prompt/规则文件/去重测试 |
+| `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
+| `tests/inbox.spec.ts` | 8 个 inbox 扫描/prompt/事件上下文/规则文件/去重测试 |
 | `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |

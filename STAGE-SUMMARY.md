@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v15）
+# dsh-kairos 阶段性总结（M1.5 / v16）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻见本页补记与 HANDOFF v15；v15 代码 `021919f`、文档 `17173bb`）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，交付件可随结果发回群」四条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，交付件可随结果发回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
 ---
 
@@ -17,6 +17,10 @@
 | 到期后主动开 Ticket 并产出交付物 | Worker 在任务目录生成文件；结果写入文件 Outbox；飞书来源的结果可带文档/表格/图片回群 | **L/E**（V1/V14 live） |
 | 到期后只发提醒、不建 Ticket | 飞书来源的事实回到原群；无来源的事实写文件 Outbox；`trigger`/`ticket` 表不增加 | **L/E**（V8/V13 live） |
 | 聊天消息进入记忆形成 | 飞书群消息进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **E**（V13 真实飞书群） |
+| 事件记忆/关联更新 | 同一会议多条消息合并到 `EventMemory`；任务事实带 `eventId`，可 `kairos_fact_update` | **L**（V16 live） |
+| 隐藏需求自动开 Ticket | “还没准备材料”→ Router 记录 ticket 任务事实 → Trigger → Ticket | **L**（V16 live；Worker 收尾未完成） |
+| 转账/删除成员安全黑名单 | 工具和 `emitFact` 两层降级为提醒，不自动执行 | **H/L** |
+| 可手工编辑 prompt | `stateDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
 | 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群，完成 Ticket 的交付件可随结果发回 | **E**（V13/V14 live） |
@@ -27,7 +31,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 38 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 45 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 
@@ -45,7 +49,7 @@
 
 ---
 
-## 2. 真实可用的八条流程
+## 2. 真实可用的九条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -396,6 +400,37 @@ Ticket 完成后，Worker 产出的真实文件在任务目录里；此前 `deli
 
 ---
 
+### 流程 I：同一事件的多条消息合并，隐藏需求自动生成任务（v16）
+
+**解决什么问题**
+
+v15 之前 inbox 每 5 秒把一批消息交给 Router，Router 只按“一条消息 → 若干事实”记录；
+“三点开会”和“关于 Proactive Agent 的讨论会”会变成两条互不关联的事实，“我还没准备
+大纲”也不会自动变成任务。v16 把事件作为节点，事实/线索/向前 link 挂在事件内，并允许
+Router 从低风险、可合理推断的需求直接生成 `delivery=ticket` 的任务事实。
+
+**实际发生**
+
+1. inbox 每批把相关事件、最近已处理消息和本批消息一起渲染进可编辑模板。
+2. Router 先 `kairos_event_upsert` 合并事件；事实用 `kairos_fact_record` 时可带 `eventId`，
+   已有事实用 `kairos_fact_update` 补全。
+3. 需要产出的隐藏需求（如“还没准备材料”）可记录为 `delivery=ticket`、`dueAt=now` 的
+   任务事实；纯提醒仍是 `notify`。
+4. 任务事实到期走 memory Source → Policy/Eval → Ticket → Worker；Worker 结果可回来源
+   飞书群。
+5. 转账/支付、删除/移除成员在工具层和 `emitFact` 层被 `safety.ts` 拦截，只降级为提醒。
+
+**已验证证据**
+
+- 回放 5 条截图消息：事件 `3e84201a-a1c7-4520-80f2-b110c1b66968`（3 facts、1 cue），
+  任务事实 `0f765068-...`（ticket、eventId、stored；会议已过，未设 dueAt）。
+- 回放未来产品评审会：事件 `f361efd2-50ac-4592-9293-db62b7ca5610`，任务事实
+  `1c8172ad-...`（ticket、dueAt=now、done、emissions=1）→ Ticket `851d...`。
+- Worker 产出 33KB 文档，但 Ticket 长时间未结束，已人工 stop；**自动建 Ticket 已证，
+  完成回飞书仍未在本段整段重跑**。
+
+---
+
 ## 3. 系统是怎么搭起来的
 
 ### 3.1 形态
@@ -577,10 +612,11 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 45.09 kB
-- 5 个测试文件，合计 **38 tests passed**
+- `lib/index.js` 64.15 kB
+- 6 个测试文件，合计 **45 tests passed**
   - `tests/memory.spec.ts` 16
-  - `tests/inbox.spec.ts` 6
+  - `tests/events.spec.ts` 5
+  - `tests/inbox.spec.ts` 8
   - `tests/channel.spec.ts` 6
   - `tests/agenda.spec.ts` 7
   - `tests/panel.spec.ts` 3
@@ -592,7 +628,8 @@ pnpm check
 - senderless Trigger + admission
 - notify 直发、幂等、失败保留
 - 文件 Channel 幂等、来源 channel、evidence 兜底、`/send` 附件
-- inbox 扫描、BOM、无效文件、批量 prompt、规则文件、seen 去重
+- inbox 扫描、BOM、无效文件、批量 prompt、事件上下文、`{{now}}`、规则文件、seen 去重
+- 事件合并、向前 link 检索、非法时间、fact update、安全黑名单
 - 默认 ticket / 显式 notify
 - agenda 候选筛选、reviewed 去重、失败重试
 - panel 计数、审视状态、Ticket 关联、只读路由
@@ -611,18 +648,19 @@ pnpm check
 | V13 飞书回群 | `/send` 自检 `om_x100b7f4eb3ae5ca8dfc5f143ac32627`；真实群 @ 消息事实 `496a5ea3...` |
 | V14 交付件 | 文字 `om_x100b7f4f94a8a4a8c1c85f5397dae9b`、文件 `om_x100b7f4f946358b0c0f663237503205` |
 | V15 后台常驻 | `Kairos-Supervisor` 独立于当前会话；`stop` 后 3083/8788 释放，再次 `start` 成功 |
+| V16 事件合并 | 事件 `3e84201a-a1c7-4520-80f2-b110c1b66968`；3 facts、1 cue |
+| V16 隐藏需求 | 任务事实 `0f765068-...`（stored）与 `1c8172ad-...`（ticket/done） |
+| V16 自动 Ticket | Ticket `851d2c4e9500b34e4effa08d50ccaabe`；Worker 产出 33KB 文档后人工 stop |
 
 ### 4.3 当前运行态快照
 
-截至 2026-11-26 15:25 HKT：
+截至 2026-11-26 17:30 HKT：
 
 - 3083 与 8788 由 Task Scheduler 任务 `Kairos-Supervisor` 托管；supervisor 的父进程是
   `svchost.exe`，已脱离当前 DSH 会话
-- SQLite 中 11 条事实：2 `waiting`、7 `done`、1 `stored`、1 `cancelled`
-- `waiting`：
-  - 季度提醒 `quarterly-report-20261202`：due `2026-12-01T01:00:00Z`，delivery notify
-  - 技术洞察例会 `bf42e0c9-...`：due `2026-11-26T08:00:00Z`，delivery notify，带飞书 channel
-- 合同提醒 `5c41fa51-...` 与 `acd1f3a8-...` 已到期 done
+- SQLite 中 13 条事实：1 `waiting`、9 `done`、2 `stored`、1 `cancelled`
+- `waiting`：季度提醒 `quarterly-report-20261202`，due `2026-12-01T01:00:00Z`，delivery notify
+- V16 回放的事件/任务事实仍在；Ticket `851d...` 已人工 stop
 - `GET /kairos/api/overview` 返回 200；8788 `/health` 正常
 
 注意：HTTP API 需要认证 cookie；没有 cookie 时 `GET /` 返回 401 是正常的，不代表 DSH 没运行。Task Scheduler 是手动启动，登录/重启后不会自动恢复。
@@ -657,7 +695,19 @@ pnpm check
    当前 GitHub Source 用本地 `gh.exe` 替身；只证明链路，不证明真实凭证。
 
 9. **上游 Windows 测试不全绿**
-   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 38 个测试。
+   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 45 个测试。
+
+10. **事件检索不是完整 ProMemAgent**
+    `relatedEvents` 是关键词/CJK bigram + 参与人 + 同日 + 一跳 link，没有 embedding；
+    语义相近但用词不同的线索可能漏检。
+
+11. **Worker 收尾不可靠**
+    本次 Ticket `851d...` 的 Worker 已写出 33KB 文档，但 assignment 一直 running，
+    最终人工 stop；因此自动建 Ticket 已证，完成回飞书还未整段重跑。
+
+12. **prompt 可编辑但不等于权限**
+    `inbox.md`/`agenda.md`/`ticket.md` 改错只影响判断或回退默认；转账/删除成员仍由
+    `safety.ts` 和工具层拦截。
 
 ---
 
@@ -681,20 +731,25 @@ pnpm check
    - supervisor 脱离当前 DSH 会话；无开机自启，登录后需手动 start
    - 边界：睡眠/重启后不会自动恢复，仍不是 7x24
 
-4. **桌面/手机通知**
+4. **事件记忆/自动任务**（v16 已完成）
+   - EventStore + eventId + fact update + 可编辑 prompt + 安全黑名单
+   - 隐藏需求可自动生成 ticket 任务事实
+   - 边界：Worker 收尾仍不可靠；检索是词法不是完整 ProMemAgent
+
+5. **桌面/手机通知**
    - 飞书来源已能回群；无飞书会话的 notify 仍只写文件 Outbox
    - Windows 系统通知 / 设备语音仍待接
 
-5. **微信适配器**
+6. **微信适配器**
    - 先选 Wechaty 或企业微信
    - 做登录态、白名单、去重
    - 不要直接把不可信群聊灌进 Router
 
-6. **冷却 / 安静时段**
+7. **冷却 / 安静时段**
    - 在 `due()` 或 notify 前判断
    - 记录“为什么没发”
 
-7. **M2 设备 Source**
+8. **M2 设备 Source**
    - ESP32 bridge
    - permit / CAS / unknown ledger
    - 场景 1 的语音动作走 `SourceChannel.send`
@@ -721,10 +776,14 @@ pnpm check
 | `8de04f7` | v14：交付件附件随结果回飞书 + 文档 |
 | `021919f` | v15：手动 Task Scheduler supervisor + 面板 setup 修复 |
 | `17173bb` | v15：文档（后台常驻、证据、边界） |
+| `4a65559` | v16：事件记忆、自动任务、可编辑 prompt、安全黑名单 |
 
 核心文件：
 
-- `src/facts.ts`：FactStore
+- `src/facts.ts`：FactStore + eventId + update
+- `src/events.ts`：EventStore、向前 link、相关事件检索
+- `src/safety.ts`：转账/删除成员黑名单
+- `src/prompts.ts`：可编辑 prompt 读取与占位符
 - `src/kind.ts`：memory SourceKind + admission row + file channel
 - `src/source.ts`：watch、senderless Trigger、emitFact、notifyFact、deliverCompleted
 - `src/inbox-kind.ts`：inbox SourceKind
@@ -754,11 +813,14 @@ pnpm check
 - Worker 可以产出真实文件；
 - 纯提醒可以绕过 Ticket 直接落 Channel；
 - 真实飞书群消息可以进入 Router 并形成事实；
+- 同一会议的多条消息可以合并为事件，并带 `eventId` 关联任务事实；
+- “还没准备材料”这类隐藏需求可以自动生成 ticket 任务事实和 Ticket；
+- 转账/支付、删除成员在代码层被拦截，不会自动执行；
 - 飞书来源的提醒/结果可以经 bridge 回原群；
 - 完成 Ticket 的文档/表格/图片可以随结果发回原群（bridge live 测试；整条真实 Ticket 未重跑）；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 1,476 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 2,043 行 + Client 367 行。
 
 还没有证明的部分：
 
@@ -766,6 +828,7 @@ pnpm check
 - 桌面/手机/语音通知（飞书回群已覆盖部分场景）；
 - 持续感知和设备动作；
 - 冷却、安静时段、全局议程；
-- 7x24 守护。
+- 7x24 守护；
+- Worker 在自动 Ticket 下稳定收尾（v16 本次产出文件后仍 running，已人工 stop）。
 
 “真实飞书 → 入站 → 记忆 → 回群 → 交付件回群”已在 v13/v14 完成，第一条外部服务链路已从“部分 E”提升为“E”；下一阶段重点转向真实微信适配器、桌面/手机通知和冷却/安静时段。
