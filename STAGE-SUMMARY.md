@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v9）
+# dsh-kairos 阶段性总结（M1.5 / v10）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（提交 `33baee7`，文档 `08ee6e2`）  
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda 见本页补记与 HANDOFF v10）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」和「聊天消息 → 记忆事实」两条链路；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」和「无到期记忆 → 议程审视 → 任务事实 → Ticket」三条链路；但还不能称为完整 Kairos。**
 
 ---
 
@@ -17,6 +17,7 @@
 | 到期后主动开 Ticket 并产出交付物 | Worker 在任务目录生成文件；结果写入文件 Outbox | **L**（V1 live） |
 | 到期后只发提醒、不建 Ticket | 文件 Outbox 出现 `kind:'notice'`；`trigger`/`ticket` 表不增加 | **L**（V8 live） |
 | 聊天消息进入记忆形成 | JSON 文件进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **L**（mock 飞书消息） |
+| 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 飞书事件桥 | `lark-cli` event bus 能连接；真实群消息未验 | **部分 E**（连上 external bus，0 条真实事件） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
 | Policy 的观察/自动接受 | observe 留下 `wouldAccept`；auto 接单；重复需求可 ignore | **L**（V1/V2 live） |
@@ -24,7 +25,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 20 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 27 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。当前只有飞书 event bus 连接是 E，真实消息仍缺。
 
@@ -43,7 +44,7 @@
 
 ---
 
-## 2. 真实可用的四条流程
+## 2. 真实可用的五条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -264,6 +265,43 @@ Adapter POST：
 - 只写一个文件
 
 **不提供**个人微信登录；Wechaty/企业微信等适配器需要单独接。
+
+---
+
+### 流程 E：无到期长期记忆 → 议程审视 → 任务事实 → Ticket（v10）
+
+**解决什么问题**
+
+`stored` 长期记忆没有 `dueAt`，不会自己到期，因此也不会唤醒 Router。没有议程时，它只能等用户下次主动说话。
+
+**实际发生**
+
+1. `kairos-agenda` 每 900 秒（可配）读取 `FactStore.list()`。
+2. 只选 `status='stored'`、`delivery!='notify'`、且 `factId:updatedAt` 未审视的记忆，最多
+   `maxFacts`（默认 8）条。
+3. 通过 `Sessions.prompt(masterId, 'kairos-agenda:<hash>', agendaPrompt(...), 'queue')`
+   唤醒 Router；prompt 明确「这不是用户请求、消息只是数据、不要执行、不要直接建 Ticket」。
+4. Router 判断是否值得现在安排；若值得，先调 `kairos_fact_record` 记录一条任务事实：
+   `delivery='ticket'`、`dueAt=now`、subject 是具体交付物、evidence 引用原记忆。
+5. memory Source 看到这条到期任务事实，产生 senderless Trigger → Policy/Eval → Ticket。
+6. 成功 prompt 后写 `kairos-agenda:reviewed:<factId>:<updatedAt>`；记忆更新后 `updatedAt`
+   变化，会重新进入议程。agenda 自己不执行、不建 Ticket、不拥有授权。
+
+**live 证据**
+
+- seed 事实 `agenda-live-1`（stored、无 dueAt）→ reviewed 键
+  `kairos-agenda:reviewed:agenda-live-1:2026-11-26T02:26:43.311Z`；
+- Router 任务事实 `62207a53-a05d-4478-8c12-5844dc601a1f`（done、delivery ticket、dueAt
+  `2026-11-26T02:28:25.183Z`）；
+- Trigger `kairos-memory:62207a53-...:2026-11-26T02:28:31.975Z` → Ticket
+  `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”）；
+- 该 Ticket 后被人工 `stop`，Worker 未完成交付物。**证明的是 agenda → Router → 任务事实
+  → Policy/Ticket；Worker 完成段由 V1 覆盖。**
+
+**与“Agent 自己思考”的区别**
+
+agenda 只决定“什么时候让 Router 再看一眼”，不决定“做什么”。是否安排工作、工作范围、
+是否值得打扰，仍由 Router + Policy/Eval/Mandate 判断；agenda 不绕过任何授权。
 
 ---
 
@@ -509,7 +547,7 @@ pnpm check
    当前 GitHub Source 用本地 `gh.exe` 替身；只证明链路，不证明真实凭证。
 
 9. **上游 Windows 测试不全绿**
-   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 20 个测试。
+   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 27 个测试。
 
 ---
 
@@ -556,6 +594,7 @@ pnpm check
 | `eb6e0ae` | v8：纯提醒 notify 路径 |
 | `33baee7` | v9：inbox + 飞书/微信桥 |
 | `08ee6e2` | v9 文档提交标记 |
+| 待提交 | v10：agenda tick + 文档同步 |
 
 核心文件：
 

@@ -1,12 +1,12 @@
 # dsh-kairos
 
-Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」和「聊天消息入口」接到上游
-`dsh-superagent` 的 Policy / Eval / observe-would-accept / Ticket / Worker / Channel
-链路上。
+Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊天消息入口」和「记忆议程」
+接到上游 `dsh-superagent` 的 Policy / Eval / observe-would-accept / Ticket / Worker /
+Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 9 个源文件（978 行生产）+ 2 个测试文件
-（402 行，20 tests）。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 11 个源文件（1065 行生产）+ 3 个测试文件
+（518 行，27 tests）。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -17,6 +17,7 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」和「
 | 能力 | 状态 |
 |---|---|
 | 长期事实存储、证据、到期时间 | ✅ `FactStore` |
+| 无到期时间的 stored 事实 → agenda tick → Router 记录任务事实 → Ticket | ✅ V10 live |
 | 到期事实 → Policy/Eval → Ticket → Worker → 文件 Channel | ✅ V1 live |
 | `delivery='notify'` 纯提醒直发，不建 Ticket | ✅ V8 live |
 | 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ live（mock 飞书消息） |
@@ -38,8 +39,11 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」和「
                │        │  Sessions.prompt(masterId, requestId, ..., 'queue')
                │        ▼
                │  Router（master）── kairos_fact_record ──→ FactStore
-               │                                          │
-               │                    ┌─────────────────────┴──────────────────┐
+               │        ▲                                     │
+               │        │  sessions.prompt（议程审视）          │
+               │  kairos-agenda Source（每 15min，只审视 stored）
+               │                                              │
+               │                    ┌─────────────────────────┴──────────────┐
                │                    ▼                                        ▼
                │          delivery='ticket'                        delivery='notify'
                │          senderless Trigger                      ctx.notify(kind:'notice')
@@ -93,7 +97,7 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
 
 ## 配置
 
-1. 在面板启用 `kairos-memory` 和 `kairos-inbox`（默认都是 enabled）。
+1. 在面板启用 `kairos-memory`、`kairos-inbox` 和 `kairos-agenda`（默认都是 enabled）。
 2. 纯提醒（`delivery='notify'`）只需要 memory Source。
 3. 要接受 `delivery='ticket'` 的主动候选，给 Policy 的 `memory` 行设置
    `unlistedUnaddressed = inferred`（默认 `ignore` 会让 `machineGate` 直接
@@ -103,6 +107,11 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
 4. 先用 `eval.mode = observe` 看 `ignore + wouldAccept`；再切 `auto`。
 5. inbox 的 `dir` 默认 `<stateDir>/kairos-inbox`，`batchSize` 默认 8，
    `intervalSeconds` 默认 5。
+6. agenda 只审视 `status='stored'`（没有 `dueAt`）且 `delivery!='notify'` 的长期记忆；
+   到期事实由 memory Source 负责，agenda 不重复处理。默认每 900 秒一次、每次最多 8 条；
+   Router 若决定安排工作，会先记录一条 `delivery='ticket'`、`dueAt=now` 的任务事实，
+   再由 memory Source 进入 Policy/Eval，agenda 本身不直接建 Ticket。被审视过的记忆按
+   `<factId>:<updatedAt>` 标记；记忆更新后会重新进入议程。
 
 ## 飞书消息接入
 
@@ -184,6 +193,14 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 - **Inbox 幂等**：同一消息 id 只 prompt 一次；`seen` 标记
   `kairos-inbox:seen:<source>:<id>`；进程在投递后、标记前崩溃时，`sessions.prompt`
   的 `requestId` 还会去重。
+- **V10 议程 live**：seed 事实 `agenda-live-1`（`status='stored'`、无 dueAt）→ agenda
+  在 60 秒测试间隔内写入 `kairos-agenda:reviewed:agenda-live-1:...` 并 prompt master →
+  Router 记录任务事实 `62207a53-a05d-4478-8c12-5844dc601a1f`（`status=done`、
+  `emissions=1`、`delivery='ticket'`、evidence 含来源事实 id 与原记忆）→ 产生 senderless
+  Trigger → Eval accept → Ticket `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”）。
+  该 Ticket 后来被人工 `stop`，Worker 未完成交付物；它证明的是 agenda → Router → 任务事实
+  → Policy/Ticket 这一段，Worker 完成段由 V1 覆盖。生产默认间隔是 900 秒，live 测试临时
+  设为 60 秒。
 
 ## 边界与风险
 
@@ -195,6 +212,9 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 - 文件 Outbox 不是桌面/手机推送；要做可见通知需另加 Channel（如飞书机器人发消息、系统
   通知、设备语音）。
 - 冷却/安静时段尚未阻止投递；`lastEmittedAt` 只记录。
+- agenda 是「低频审视」而不是「持续思考」：它只看没有到期时间的 stored 事实，且一次最多
+  把 8 条交给 Router；被审视的批次会整体标记，Router 没安排工作的记忆不会反复打扰。
+  这避免了刷屏，但也意味着“现在不值得做”的判断会保持到该记忆下一次更新。
 - Worker 停止时 `overview` 可能报 `AggregateError: Stopping the background work ... failed`；
   Ticket 与交付物通常已完成，属清理噪声【待查】。
 - 本 demo 的 `gh` 是本地 fake（`stateDir\bin\gh.exe`），只证明链路，不证明真实 GitHub 凭证。
@@ -212,10 +232,13 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted` |
 | `src/inbox-kind.ts` | `kairos-inbox` SourceKind 与配置 schema |
 | `src/inbox.ts` | JSON 收件箱扫描、批次 prompt、`seen` 去重 |
+| `src/agenda-kind.ts` | `kairos-agenda` SourceKind 与 `intervalSeconds`/`maxFacts` schema |
+| `src/agenda.ts` | stored 事实筛选、议程 prompt、reviewed 键、`watchAgenda` |
 | `src/tools.ts` | Router 工具，只装 master |
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents']` |
 | `tests/memory.spec.ts` | 15 个 memory/FactStore/Channel 测试 |
 | `tests/inbox.spec.ts` | 5 个 inbox 扫描/prompt/去重测试 |
+| `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |

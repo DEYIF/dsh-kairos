@@ -1,4 +1,6 @@
 import { FactStore } from './facts.ts'
+import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
+import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
@@ -24,10 +26,12 @@ export function apply(ctx: PluginContext): void {
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
   ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
+  ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
 
   const source: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const facts = new FactStore(source.state)
   const inbox: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
+  const agenda: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
 
   ctx.effect(() => {
     const controller = new AbortController()
@@ -40,6 +44,12 @@ export function apply(ctx: PluginContext): void {
     void watchInbox({ ctx: inbox, host, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
+
+  ctx.effect(() => {
+    const controller = new AbortController()
+    void watchAgenda({ ctx: agenda, host, facts, signal: controller.signal })
+    return () => controller.abort()
+  }, 'dsh-kairos: memory agenda watch')
 
   ctx.effect(() => registerFactTools(ctx, host, facts), 'dsh-kairos: Router fact tools')
 }
