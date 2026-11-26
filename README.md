@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 15 个源文件（2,043 行生产）+ Client 半边
-`client.js`（367 行）+ 6 个测试文件（1,001 行，45 tests）；build `lib/index.js` 64.15 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 17 个源文件（2,267 行生产）+ Client 半边
+`client.js`（367 行）+ 8 个测试文件（1,162 行，52 tests）；build `lib/index.js` 69.87 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -19,7 +19,9 @@ Channel 链路上。
 | 长期事实存储、证据、到期时间 | ✅ `FactStore` |
 | 无到期时间的 stored 事实 → agenda tick → Router 记录任务事实 → Ticket | ✅ V10 live |
 | 事件记忆：Event 为节点，facts/cues/links 挂节点内，ActionFact 用 `eventId` 关联 | ✅ V16 live：同一会议的多条消息合并为一个事件 |
-| 从聊天里的隐藏需求自动生成任务事实（ticket） | ✅ V16 live：任务事实 → Trigger → Ticket；Worker 交付另计 |
+| 从聊天里的隐藏需求自动生成任务事实（ticket） | ✅ V16/V17 live：任务事实 → Trigger → Ticket → Worker 完成 → 文字+文件回群 |
+| Worker 时间盒与卡住提示 | ✅ V17：memory-due 规则要求 5 分钟内交付；`watchWorkers` 超过 5 分钟发 `steer`，要求立即报告现有交付物 |
+| 工具 description 外置 | ✅ V17：`stateDir/prompts/tools/<tool>.md` + 可选 `<tool>.json` 参数说明，缺文件回退 |
 | 事件/事实关联修改与安全黑名单 | ✅ `kairos_event_upsert`、`kairos_fact_update`；转账/支付、删除成员降级为提醒 |
 | 可手工编辑的 prompt 文件 | ✅ `E:\dsh-kairos-state\prompts\{inbox,agenda,ticket}.md`；缺文件回退内置模板 |
 | 到期事实 → Policy/Eval → Ticket → Worker → 文件 Channel | ✅ V1 live |
@@ -84,6 +86,32 @@ v16 把「一条消息一条事实」升级为事件节点：同一场会议、�
 - 边界：`relatedEvents` 目前是关键词/CJK bigram + 参与人 + 同日 + 一跳 link，
   没有 embedding；prompt 只能约束判断，不能替代代码级权限边界；上游 Router/Worker
   的 system prompt 仍不在本仓库。
+
+## Worker 收尾与工具说明（v17）
+
+v16 的一次真实回放里，Worker 已经把评审材料写成 Markdown，又继续生成 DOCX/PDF 并做
+版面校验，Ticket 因此长时间停在 running。v17 分两层处理：
+
+- **时间盒**：`memory-due` 规则要求 Worker 优先交付 Markdown，5 分钟内完成；主交付物
+  一旦存在就调用 `orchestrator_report`，不再做可选格式和校验循环。
+- **看门狗**：`src/workers.ts` 的 `watchWorkers` 每 30 秒检查 open Ticket 的最新
+  assignment；running 超过 5 分钟且未提示过时，向 `worker-<ticketId>` 发送一次
+  `steer`，要求立即报告现有交付物或说明剩余工作。它不杀进程、不伪造完成。
+- **完成回投**：Ticket `completed` 后，现有 `deliverCompleted` 把 `report.summary` 和
+  任务目录附件写入 Outbox；bridge 再发文字和文件。v17 修复了 Windows `\\?\` 扩展路径
+  导致 `realpathSync` 失败、附件被误判为不存在的问题。
+
+live 证据：Ticket `a87fea587c148bceceaf1197f54a1fc0` 在 Worker 报告后 completed，文字
+`om_x100b7fb45b0814b0c0bebc77356e208` 和文件
+`om_x100b7fb4529e34a0c0862f94da0ee54` 都回到测试群；outbox 状态 `sent`。超时 steer 的
+逻辑由 hermetic 测试覆盖，尚未人为制造一条 5 分钟卡住 Ticket 做 live。
+
+工具说明外置：
+
+- `E:\dsh-kairos-state\prompts\tools\<tool>.md` 替换工具主 description；
+- `<tool>.json` 可选，覆盖已知顶层参数的 description；
+- 缺文件/空文件/无效 JSON 回退内置；参数名、类型、枚举仍由 Zod schema 决定。
+- 这里只影响模型判断，不是权限边界；转账/删除成员仍由 `safety.ts` 拦截。
 
 ## 只读面板（v12）
 
@@ -330,8 +358,17 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   `kairos-memory:event:f361efd2-50ac-4592-9293-db62b7ca5610`，并建任务事实
   `1c8172ad-1e15-46ec-ba4d-816f9cb63b5a`（`delivery=ticket`、`dueAt=now`、
   `eventId` 关联、`done`、`emissions=1`）；随即产生 Trigger 和 Ticket
-  `851d2c4e9500b34e4effa08d50ccaabe`（“准备产品评审会评审材料”），Worker 正在执行。
-  ⇒ 事件合并、隐藏需求 → 任务事实、自动 Ticket 已打通；交付件回飞书依赖 Worker 完成。
+  `851d2c4e9500b34e4effa08d50ccaabe`（“准备产品评审会评审材料”）。该 Ticket 的 Worker
+  先写了 Markdown，又继续做 DOCX/PDF，6 分 44 秒仍未报告，最终人工 stop。
+  ⇒ 事件合并、隐藏需求 → 任务事实、自动 Ticket 已打通；这次没有自动回投。
+- **V17 Worker 收尾 + 回投 live**：给 `memory-due` 加 5 分钟时间盒后，新 Ticket
+  `a87fea587c148bceceaf1197f54a1fc0` 的 Worker 11 秒内完成并报告 `ready`；`deliverCompleted`
+  写入 outbox `kairos-result:a87fea...`，bridge 发出文字
+  `om_x100b7fb45b0814b0c0bebc77356e208` 和文件
+  `om_x100b7fb4529e34a0c0862f94da0ee54`（`test-note.md`），outbox 状态 `sent`。
+  同一条结果最初因附件路径带 `\\?\` 被 bridge 误判为不存在；v17 的 `plainPath`
+  归一化后重试成功。⇒ **完成 Ticket → 文字 + 文件回飞书整段已真实跑通**。
+  5 分钟 `watchWorkers` steer 只有单测，没有 live 触发。
 
 ## 边界与风险
 
@@ -344,6 +381,13 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   通知、设备语音）。
 - 面板是只读投影，每 8 秒轮询；它不产生记忆、不改变 Ticket，也不能替代推送。所有写入仍
   走 Router 工具。
+- Worker 时间盒是“提示 + steer”，不是硬超时：它不能强杀正在跑的模型/工具，也不会自动
+  把未完成 Ticket 标成完成。若 Worker 完全失去响应，仍需人工 stop；`watchWorkers`
+  只负责在 5 分钟后要求它收尾。
+- `memory-due` 的时间盒文字存在上游 Policy 设置里（不是本仓库代码）；重置 state 或改规则
+  后需要重新加。代码级兜底是 `watchWorkers`，两者都保留。
+- 工具 description 外置目前覆盖主 description 和**顶层**参数说明；嵌套字段（如 event
+  facts 内的字段）仍由代码 schema 的默认说明决定。
 - 事件记忆是本地 `EventStore`，不是通用图数据库；`relatedEvents` 目前是词法 + 参与人 +
   同日 + 一跳 link，语义相近但用词不同的线索可能漏检，后续再评估 embedding。
 - 可编辑 prompt 让用户能改判断策略，但**不是权限边界**；转账/删除成员等硬限制在
@@ -372,6 +416,8 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
 | `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态，`eventId`） |
 | `src/events.ts` | `EventStore`：事件节点、facts/cues/links、向前 link、词法检索 |
+| `src/workers.ts` | Worker 5 分钟时间盒看门狗（只 steer，不强杀） |
+| `src/tool-prompts.ts` | 工具 description/顶层参数说明的外置读取与 fallback |
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/prompts.ts` | 可编辑 prompt 读取与占位符填充 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 + `wx` 幂等） |
@@ -387,11 +433,13 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
+| `tests/workers.spec.ts` | 4 个时间盒候选/去重/steer 失败重试测试 |
+| `tests/tool-prompts.spec.ts` | 3 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
 | `tests/inbox.spec.ts` | 8 个 inbox 扫描/prompt/事件上下文/规则文件/去重测试 |
 | `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站 |
+| `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站；Windows `\\?\` 路径归一化 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |

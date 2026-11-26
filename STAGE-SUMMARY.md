@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v16）
+# dsh-kairos 阶段性总结（M1.5 / v17）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档待提交）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，交付件可随结果发回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，完成 Ticket 的文字+文件可回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
 ---
 
@@ -49,7 +49,7 @@
 
 ---
 
-## 2. 真实可用的九条流程
+## 2. 真实可用的十条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -427,7 +427,39 @@ Router 从低风险、可合理推断的需求直接生成 `delivery=ticket` 的
 - 回放未来产品评审会：事件 `f361efd2-50ac-4592-9293-db62b7ca5610`，任务事实
   `1c8172ad-...`（ticket、dueAt=now、done、emissions=1）→ Ticket `851d...`。
 - Worker 产出 33KB 文档，但 Ticket 长时间未结束，已人工 stop；**自动建 Ticket 已证，
-  完成回飞书仍未在本段整段重跑**。
+  该次没有自动回投**。v17 用新 Ticket 补了整段回投验证，见流程 J。
+
+---
+
+### 流程 J：Worker 时间盒、完成回投与工具说明（v17）
+
+**解决什么问题**
+
+v16 的自动 Ticket 已经能创建，但 Worker 把 Markdown 写完后继续生成 DOCX/PDF 并做版面
+校验，Ticket 6 分 44 秒仍未结束；另外，完成结果回飞书时，Windows 的 `\\?\` 扩展路径
+让 bridge 把合法附件误判为不存在。工具 description 也还散落在代码里。
+
+**实际发生**
+
+1. 上游 `memory-due` 规则加 5 分钟时间盒：优先 Markdown；主交付物存在就调用
+   `orchestrator_report`，不再做可选格式和校验循环。
+2. `src/workers.ts` 的 `watchWorkers` 每 30 秒检查 open Ticket 的最新 assignment；
+   running 超过 5 分钟且未提示过时，向 `worker-<ticketId>` 发送一次 `steer`，要求立即
+   报告现有交付物。它只提示，不强杀、不伪造完成。
+3. Ticket completed 后，`deliverCompleted` 把 summary 和任务目录附件写入 Outbox；
+   bridge 的 `plainPath()` 先归一化 `\\?\` 路径，再 `realpathSync`，最后发文字和文件。
+4. `src/tool-prompts.ts` 从 `E:\dsh-kairos-state\prompts\tools\<tool>.md` 读取主
+   description，从 `<tool>.json` 读取顶层参数说明；缺失/空/无效 JSON 回退内置。
+   参数 schema 仍由代码决定，工具说明不是权限边界。
+
+**已验证证据**
+
+- Ticket `a87fea587c148bceceaf1197f54a1fc0` 的 Worker 11 秒内报告 `ready`，Ticket
+  completed；outbox `kairos-result:a87fea...` 状态 `sent`。
+- 飞书文字 `om_x100b7fb45b0814b0c0bebc77356e208`，文件
+  `om_x100b7fb4529e34a0c0862f94da0ee54`（`test-note.md`）。
+- 同一结果首次因 `\\?\` 路径被 bridge 判为不存在；修复后重试成功。
+- 5 分钟 `watchWorkers` steer 只有单测，没有人为制造 5 分钟卡住 Ticket 做 live。
 
 ---
 
@@ -612,10 +644,12 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 64.15 kB
-- 6 个测试文件，合计 **45 tests passed**
+- `lib/index.js` 69.87 kB
+- 8 个测试文件，合计 **52 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
+  - `tests/workers.spec.ts` 4
+  - `tests/tool-prompts.spec.ts` 3
   - `tests/inbox.spec.ts` 8
   - `tests/channel.spec.ts` 6
   - `tests/agenda.spec.ts` 7
@@ -630,6 +664,8 @@ pnpm check
 - 文件 Channel 幂等、来源 channel、evidence 兜底、`/send` 附件
 - inbox 扫描、BOM、无效文件、批量 prompt、事件上下文、`{{now}}`、规则文件、seen 去重
 - 事件合并、向前 link 检索、非法时间、fact update、安全黑名单
+- Worker 5 分钟候选、已提示去重、steer 失败重试
+- 工具说明覆盖、顶层参数说明、无效 JSON fallback
 - 默认 ticket / 显式 notify
 - agenda 候选筛选、reviewed 去重、失败重试
 - panel 计数、审视状态、Ticket 关联、只读路由
@@ -651,16 +687,18 @@ pnpm check
 | V16 事件合并 | 事件 `3e84201a-a1c7-4520-80f2-b110c1b66968`；3 facts、1 cue |
 | V16 隐藏需求 | 任务事实 `0f765068-...`（stored）与 `1c8172ad-...`（ticket/done） |
 | V16 自动 Ticket | Ticket `851d2c4e9500b34e4effa08d50ccaabe`；Worker 产出 33KB 文档后人工 stop |
+| V17 Worker 回投 | Ticket `a87fea...` completed；飞书文字 `om_x100b7fb45b0814b0c0bebc77356e208` + 文件 `om_x100b7fb4529e34a0c0862f94da0ee54` |
 
 ### 4.3 当前运行态快照
 
-截至 2026-11-26 17:30 HKT：
+截至 2026-11-26 17:59 HKT：
 
 - 3083 与 8788 由 Task Scheduler 任务 `Kairos-Supervisor` 托管；supervisor 的父进程是
   `svchost.exe`，已脱离当前 DSH 会话
-- SQLite 中 13 条事实：1 `waiting`、9 `done`、2 `stored`、1 `cancelled`
+- SQLite 中 14 条事实：1 `waiting`、10 `done`、2 `stored`、1 `cancelled`
 - `waiting`：季度提醒 `quarterly-report-20261202`，due `2026-12-01T01:00:00Z`，delivery notify
 - V16 回放的事件/任务事实仍在；Ticket `851d...` 已人工 stop
+- V17 测试 Ticket `a87fea...` 已完成；测试工作目录 `work\test-note-a87fea587c14` 保留
 - `GET /kairos/api/overview` 返回 200；8788 `/health` 正常
 
 注意：HTTP API 需要认证 cookie；没有 cookie 时 `GET /` 返回 401 是正常的，不代表 DSH 没运行。Task Scheduler 是手动启动，登录/重启后不会自动恢复。
@@ -675,9 +713,9 @@ pnpm check
 2. **notify 绕过审计**
    `notify` 不产生 Mandate、Eval、Ticket，也不出现在决策面板的 would-accept。它是提醒，不是工作；需要审计的主动工作必须走 `ticket`。
 
-3. **飞书交付件未跑真实 Ticket 整段**
-   附件收集由单测覆盖、bridge 上传由 live 测试文件覆盖；尚未用一条真实完成 Ticket 验证
-   “Worker 产出 → `deliverCompleted` → 飞书文字 + 文件”。群成员读取仍缺 `im:chat:*`，不影响收发。
+3. **飞书交付件已跑真实 Ticket 整段（v17）**
+   Ticket `a87fea...` 的 Worker 产出 → `deliverCompleted` → 飞书文字 + 文件已真实跑通；
+   首次因 `\\?\` 路径失败，`plainPath` 修复后重试成功。群成员读取仍缺 `im:chat:*`，不影响收发。
 
 4. **微信不是“接上就能用”**
    个人微信无官方 API；当前只是 HTTP 契约。Wechaty 需要登录态和适配器，企业微信需要应用配置。
@@ -695,17 +733,21 @@ pnpm check
    当前 GitHub Source 用本地 `gh.exe` 替身；只证明链路，不证明真实凭证。
 
 9. **上游 Windows 测试不全绿**
-   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 45 个测试。
+   上游 `pnpm check` 在 Windows 有 43 个平台性失败（`spawn sh/sleep/gh ENOENT`、symlink EPERM、路径分隔符、mode bits）；本仓库只跑自己的 52 个测试。
 
 10. **事件检索不是完整 ProMemAgent**
     `relatedEvents` 是关键词/CJK bigram + 参与人 + 同日 + 一跳 link，没有 embedding；
     语义相近但用词不同的线索可能漏检。
 
-11. **Worker 收尾不可靠**
-    本次 Ticket `851d...` 的 Worker 已写出 33KB 文档，但 assignment 一直 running，
-    最终人工 stop；因此自动建 Ticket 已证，完成回飞书还未整段重跑。
+11. **Worker 时间盒不是硬超时**
+    `watchWorkers` 5 分钟后只发一次 `steer`，不会强杀进程或伪造完成；它只有单测，
+    没有 live 触发。Worker 如果完全失去响应，仍需人工 stop。
 
-12. **prompt 可编辑但不等于权限**
+12. **工具说明外置只覆盖顶层**
+    `prompts/tools/<tool>.md` 覆盖主 description，`<tool>.json` 只覆盖顶层参数；
+    嵌套字段仍由代码 schema 决定。它不是权限边界。
+
+13. **prompt 可编辑但不等于权限**
     `inbox.md`/`agenda.md`/`ticket.md` 改错只影响判断或回退默认；转账/删除成员仍由
     `safety.ts` 和工具层拦截。
 
@@ -777,12 +819,15 @@ pnpm check
 | `021919f` | v15：手动 Task Scheduler supervisor + 面板 setup 修复 |
 | `17173bb` | v15：文档（后台常驻、证据、边界） |
 | `4a65559` | v16：事件记忆、自动任务、可编辑 prompt、安全黑名单 |
+| `7740cc8` | v17：Worker 时间盒/看门狗、完成回投路径修复、工具说明外置 |
 
 核心文件：
 
 - `src/facts.ts`：FactStore + eventId + update
 - `src/events.ts`：EventStore、向前 link、相关事件检索
 - `src/safety.ts`：转账/删除成员黑名单
+- `src/workers.ts`：Worker 5 分钟时间盒看门狗（只 steer）
+- `src/tool-prompts.ts`：工具 description/顶层参数说明外置与 fallback
 - `src/prompts.ts`：可编辑 prompt 读取与占位符
 - `src/kind.ts`：memory SourceKind + admission row + file channel
 - `src/source.ts`：watch、senderless Trigger、emitFact、notifyFact、deliverCompleted
@@ -817,10 +862,11 @@ pnpm check
 - “还没准备材料”这类隐藏需求可以自动生成 ticket 任务事实和 Ticket；
 - 转账/支付、删除成员在代码层被拦截，不会自动执行；
 - 飞书来源的提醒/结果可以经 bridge 回原群；
-- 完成 Ticket 的文档/表格/图片可以随结果发回原群（bridge live 测试；整条真实 Ticket 未重跑）；
+- 完成 Ticket 的文档/表格/图片可以随结果发回原群（v17 真实 Ticket 整段跑通）；
+- Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 2,043 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 2,267 行 + Client 367 行。
 
 还没有证明的部分：
 
@@ -829,6 +875,6 @@ pnpm check
 - 持续感知和设备动作；
 - 冷却、安静时段、全局议程；
 - 7x24 守护；
-- Worker 在自动 Ticket 下稳定收尾（v16 本次产出文件后仍 running，已人工 stop）。
+- Worker 在自动 Ticket 下稳定收尾：v17 时间盒 + steer 已让一次真实 Ticket 完成，但 steer 本身没有 live 触发；Worker 完全失去响应时仍需人工 stop。
 
 “真实飞书 → 入站 → 记忆 → 回群 → 交付件回群”已在 v13/v14 完成，第一条外部服务链路已从“部分 E”提升为“E”；下一阶段重点转向真实微信适配器、桌面/手机通知和冷却/安静时段。
