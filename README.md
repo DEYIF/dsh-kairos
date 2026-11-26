@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,463 行生产）+ Client 半边
-`client.js`（367 行）+ 5 个测试文件（872 行，38 tests）；build `lib/index.js` 44.74 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 12 个源文件（1,476 行生产）+ Client 半边
+`client.js`（367 行）+ 5 个测试文件（872 行，38 tests）；build `lib/index.js` 45.09 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -27,8 +27,9 @@ Channel 链路上。
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
 | 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果（含交付件）可回群；无飞书会话的事实仍只写文件 Outbox |
+| 后台常驻（手动启停） | ✅ V15：Task Scheduler + `kairos.cmd start\|stop\|status\|logs`；无开机自启 |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
-| 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt` |
+| 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt`；无开机自启与故障后自动恢复 |
 | 自动总结历史消息、遗忘/冲突消解 | ❌ 仍由 Router 判断，未做独立记忆引擎 |
 
 ## 架构
@@ -96,6 +97,29 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 $env:PATH='D:\Git\usr\bin;'+$env:PATH
 & 'D:\deepseekharness\resources\runtime\cli\bin\dsh.cmd' --profile kairos --no-open
 ```
+
+### 后台运行（v15，手动启停）
+
+日常不需要在终端里挂着；用 launcher 注册一个**无触发器**的计划任务，手动启动/停止：
+
+```powershell
+cd E:\dsh-kairos
+.\scripts\kairos.cmd install   # 注册 Kairos-Supervisor（不会开机自启）
+.\scripts\kairos.cmd start     # 启动 3083 + 飞书 bridge
+.\scripts\kairos.cmd status    # 任务/PID/端口/日志路径
+.\scripts\kairos.cmd logs      # supervisor / server / bridge 日志
+.\scripts\kairos.cmd stop      # 优雅停止并释放端口
+```
+
+- 任务名 `Kairos-Supervisor`，无 trigger；`start` 只是手动触发一次。登录后可手动启动，
+  但**没有开机自启**，也没有在 DSH 关闭时自动拉起另一个实例。
+- Supervisor 在 `E:\dsh-kairos-state\run\state.json` 记录 PID/状态，在
+  `E:\dsh-kairos-state\logs\` 记录日志；它守护 3083 与 bridge，子进程退出会重启。
+- 计划任务环境不继承当前会话的 `ELECTRON_RUN_AS_NODE=1`，launcher 启动 server 前会显式设置；
+  同时把 `D:\Git\usr\bin` 前置到 `PATH`，否则上游用 `env` 做 GitHub 账号探测会失败。
+- 启动前会清掉 `E:\dsh-kairos-state.lock`。它是 proper-lockfile 的**目录**，不是空文件；
+  上次进程没释放时，server 会卡在 setup，面板 API 也会报错。
+- 只读面板仍由同一进程提供；v15 live 的 `GET /kairos/api/overview` 返回 200。
 
 profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
 
@@ -266,6 +290,13 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   `om_x100b7f4f946358b0c0f663237503205`；`E:\dsh-kairos\README.md`（在 `--files-root`
   之外）被拒绝（502）。测试文件已删除。附件收集逻辑由 hermetic 测试覆盖；**尚未用一条
   真实完成 Ticket 重跑整段**（Worker 完成段见 V1）。
+- **V15 后台常驻（手动）**：计划任务 `Kairos-Supervisor` 无触发器；`kairos.cmd start/stop`
+  连续两轮成功，停止后 3083/8788 释放，重启后 `status` 显示 supervisor/server/bridge 三个
+  PID 且 `serverReady`/`bridgeReady=true`；supervisor 的父进程是 Task Scheduler，不是当前
+  DSH 会话。修复点：启动 server 前设置 `ELECTRON_RUN_AS_NODE=1`、前置
+  `D:\Git\usr\bin`（上游 setup 用 `env` 探测 GitHub CLI），并清理
+  `E:\dsh-kairos-state.lock` 目录。修复后 `GET /kairos/api/overview` 从 400 恢复为 200，
+  面板数据可读。**没有开机自启**；登录后需手动 `kairos.cmd start`。
 
 ## 边界与风险
 
@@ -278,6 +309,8 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   通知、设备语音）。
 - 面板是只读投影，每 8 秒轮询；它不产生记忆、不改变 Ticket，也不能替代推送。所有写入仍
   走 Router 工具。
+- Task Scheduler 让它脱离当前 DSH 会话，但**不提供开机自启、睡眠唤醒或跨重启恢复**；
+  它是“手动后台常驻”，不是完整的 7x24 守护。需要时再升级为 Windows 服务/开机任务。
 - 交付件附件只从 `--files-root`（默认 `<stateDir>/work`）内的真实文件上传，最多 5 个、
   单个 ≤20MB，类型白名单为文档/表格/PDF/图片；`kairos-outbox` 的 JSON 不会被当成附件。
   飞书文件消息没有文字 caption，结果文字先单独发一条。
@@ -316,4 +349,7 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
+| `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
+| `scripts/kairos.cmd` | Windows launcher 薄封装 |
+| `scripts/kairos.config.json` | launcher 的路径、端口、任务名、飞书群配置 |
 | `scripts/windows-portability.mjs` | 上游构建产物的 4 处 Windows shim |

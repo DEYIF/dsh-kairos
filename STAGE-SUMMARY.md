@@ -1,9 +1,9 @@
-# dsh-kairos 阶段性总结（M1.5 / v14）
+# dsh-kairos 阶段性总结（M1.5 / v15）
 
 > 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件见本页补记与 HANDOFF v14）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻见本页补记与 HANDOFF v15；v15 提交待补）
 > 性质：阶段性能力总结，不是最终验收报告  
-> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，交付件可随结果发回群」四条链路，并在 DSH 侧栏提供只读记忆/议程面板；但还不能称为完整 Kairos。**
+> 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 记忆事实」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，交付件可随结果发回群」四条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
 ---
 
@@ -20,6 +20,7 @@
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
 | 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群，完成 Ticket 的交付件可随结果发回 | **E**（V13/V14 live） |
+| 手动后台常驻 | `kairos.cmd start/stop/status/logs` 控制 Task Scheduler 里的 3083 + bridge；脱离当前 DSH 会话 | **L**（V15 live；无开机自启） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
 | Policy 的观察/自动接受 | observe 留下 `wouldAccept`；auto 接单；重复需求可 ignore | **L**（V1/V2 live） |
 | 作为 DSH bundle 安装、独立 profile 启动 | `kairos` profile，端口 3083，独立 stateDir | **L** |
@@ -39,12 +40,12 @@
 4. **持续感知**：没有摄像头、麦克风、ESP32 等设备 Source。
 5. **打断成本控制**：`lastEmittedAt` 只记录，没有真正阻止投递；没有安静时段。
 6. **完整议程**：没有跨 Thread 的全局优先级、汇总、遗忘和冲突消解。
-7. **7x24 守护**：没有独立 watchdog/自动重启/异常恢复的完整方案。
+7. **7x24 守护**：v15 有 Task Scheduler 手动启停和 supervisor 子进程重启，但**没有开机自启、睡眠唤醒、跨重启恢复**；仍不是完整 7x24。
 8. **真实 GitHub**：当前 `gh` 是本地 fake，只证明链路，不证明凭证。
 
 ---
 
-## 2. 真实可用的六条流程
+## 2. 真实可用的八条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -365,6 +366,36 @@ Ticket 完成后，Worker 产出的真实文件在任务目录里；此前 `deli
 
 ---
 
+### 流程 H：手动后台常驻，不绑当前会话（v15）
+
+**解决什么问题**
+
+此前 3083 与飞书 bridge 是当前 DSH 会话的后台 job：关闭会话/DSH 就停，重开也不会自己
+恢复，无法承担长期主动服务。v15 把它们交给 Windows 任务计划程序，但仍保持手动启停。
+
+**实际发生**
+
+1. `kairos.cmd install` 注册无触发器的 `Kairos-Supervisor` 任务（`deyif`、Interactive、
+   Limited、`MultipleInstances=IgnoreNew`）。
+2. `kairos.cmd start` 调 `Start-ScheduledTask`；supervisor 在独立 PowerShell 进程里启动
+   3083 与 bridge，写 `E:\dsh-kairos-state\run\state.json`，并等待两个端口就绪。
+3. `kairos.cmd status` 显示 taskState、三个 PID、serverReady/bridgeReady；supervisor 的
+   父进程是 `svchost.exe`，不是当前 DSH 会话。
+4. `kairos.cmd stop` 写 `stop.request`，supervisor 用 `taskkill /T /F` 结束子进程后退出，
+   3083/8788 端口释放；再次 `start` 可恢复。日志在 `E:\dsh-kairos-state\logs\`。
+5. 启动环境固定：`ELECTRON_RUN_AS_NODE=1`（否则 Electron GUI 启动、误加载 desktop
+   profile）、`PATH` 前置 `D:\Git\usr\bin`（否则上游 setup 的 `env` 探测失败）、清理
+   proper-lockfile 的目录锁 `E:\dsh-kairos-state.lock`。
+
+**已验证证据**
+
+- `start` 输出 `Kairos is running.`；`status` 显示 supervisor/server/bridge 三个 PID 且
+  `serverReady=true`、`bridgeReady=true`。
+- `stop` 后 taskState=Ready、3083/8788 释放；第二次 `start` 成功。
+- reboot 不自动恢复、无开机自启，这是当前明确边界。
+
+---
+
 ## 3. 系统是怎么搭起来的
 
 ### 3.1 形态
@@ -546,10 +577,13 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 29.34 kB
-- `tests/memory.spec.ts` 15 tests
-- `tests/inbox.spec.ts` 5 tests
-- 合计 **20 tests passed**
+- `lib/index.js` 45.09 kB
+- 5 个测试文件，合计 **38 tests passed**
+  - `tests/memory.spec.ts` 16
+  - `tests/inbox.spec.ts` 6
+  - `tests/channel.spec.ts` 6
+  - `tests/agenda.spec.ts` 7
+  - `tests/panel.spec.ts` 3
 - `tsc --noEmit` 无错
 
 覆盖：
@@ -557,9 +591,11 @@ pnpm check
 - FactStore CRUD / status / 5 分钟重试 / cancel
 - senderless Trigger + admission
 - notify 直发、幂等、失败保留
-- 文件 Channel 幂等
-- inbox 扫描、BOM、无效文件、批量 prompt、seen 去重
+- 文件 Channel 幂等、来源 channel、evidence 兜底、`/send` 附件
+- inbox 扫描、BOM、无效文件、批量 prompt、规则文件、seen 去重
 - 默认 ticket / 显式 notify
+- agenda 候选筛选、reviewed 去重、失败重试
+- panel 计数、审视状态、Ticket 关联、只读路由
 
 ### 4.2 live evidence
 
@@ -572,19 +608,24 @@ pnpm check
 | V9 inbox mock | 事实 `e0551067-6c3e-46f0-a39b-2c311a3ac335`（已清理） |
 | Router 工具 | master `turn 7` 的 `kairos_fact_record` 调用 |
 | V2 重复需求 | `v2-a-1` 接单；`v2-b-1` 被 ignore；`v2-c-1` 取消后无 Trigger |
+| V13 飞书回群 | `/send` 自检 `om_x100b7f4eb3ae5ca8dfc5f143ac32627`；真实群 @ 消息事实 `496a5ea3...` |
+| V14 交付件 | 文字 `om_x100b7f4f94a8a4a8c1c85f5397dae9b`、文件 `om_x100b7f4f946358b0c0f663237503205` |
+| V15 后台常驻 | `Kairos-Supervisor` 独立于当前会话；`stop` 后 3083/8788 释放，再次 `start` 成功 |
 
 ### 4.3 当前运行态快照
 
-截至 2026-11-26 08:45 HKT：
+截至 2026-11-26 15:25 HKT：
 
-- 3083 仍在监听（PID 72900）
-- SQLite 中 6 条事实
-- 其中 2 条 `waiting`：
-  - 合同提醒 `5c41fa51-...`：due `2026-11-26T07:00:00Z`，delivery notify
+- 3083 与 8788 由 Task Scheduler 任务 `Kairos-Supervisor` 托管；supervisor 的父进程是
+  `svchost.exe`，已脱离当前 DSH 会话
+- SQLite 中 11 条事实：2 `waiting`、7 `done`、1 `stored`、1 `cancelled`
+- `waiting`：
   - 季度提醒 `quarterly-report-20261202`：due `2026-12-01T01:00:00Z`，delivery notify
-- `trigger` 3 行、`ticket` 2 行、`outbox` 2 行
+  - 技术洞察例会 `bf42e0c9-...`：due `2026-11-26T08:00:00Z`，delivery notify，带飞书 channel
+- 合同提醒 `5c41fa51-...` 与 `acd1f3a8-...` 已到期 done
+- `GET /kairos/api/overview` 返回 200；8788 `/health` 正常
 
-注意：HTTP API 需要认证 cookie；没有 cookie 时 `GET /` 返回 401 是正常的，不代表 DSH 没运行。
+注意：HTTP API 需要认证 cookie；没有 cookie 时 `GET /` 返回 401 是正常的，不代表 DSH 没运行。Task Scheduler 是手动启动，登录/重启后不会自动恢复。
 
 ---
 
@@ -628,27 +669,32 @@ pnpm check
    - 测试群 `Kairos 记忆测试`，bot 已进群
    - 全量文本消息 → inbox → Router → 事实
    - 事实带 `channel`，提醒/结果经 bridge `/send` 回群
-   - 边界：群成员读取仍缺 `im:chat:*`；bridge 需手动启动
+   - 边界：群成员读取仍缺 `im:chat:*`；bridge 由 v15 supervisor 托管
 
 2. **飞书交付件**（v14 已完成）
    - 完成 Ticket 的任务目录文档/表格/图片（最多 5 个、单个 ≤20MB）随结果回群
    - bridge `--files-root` 限制根目录；越界 502
    - 边界：还未用真实完成 Ticket 重跑整段；飞书文件消息没有 caption
 
-3. **桌面/手机通知**
+3. **手动后台常驻**（v15 已完成）
+   - `Kairos-Supervisor` 任务 + `kairos.cmd start|stop|status|logs`
+   - supervisor 脱离当前 DSH 会话；无开机自启，登录后需手动 start
+   - 边界：睡眠/重启后不会自动恢复，仍不是 7x24
+
+4. **桌面/手机通知**
    - 飞书来源已能回群；无飞书会话的 notify 仍只写文件 Outbox
    - Windows 系统通知 / 设备语音仍待接
 
-4. **微信适配器**
+5. **微信适配器**
    - 先选 Wechaty 或企业微信
    - 做登录态、白名单、去重
    - 不要直接把不可信群聊灌进 Router
 
-5. **冷却 / 安静时段**
+6. **冷却 / 安静时段**
    - 在 `due()` 或 notify 前判断
    - 记录“为什么没发”
 
-6. **M2 设备 Source**
+7. **M2 设备 Source**
    - ESP32 bridge
    - permit / CAS / unknown ledger
    - 场景 1 的语音动作走 `SourceChannel.send`
@@ -673,6 +719,7 @@ pnpm check
 | `90360c2` | v12：只读记忆/议程面板 + 文档 |
 | `6e04c79` | v13：飞书入站/出站 + 结构化 channel + 文档 |
 | `8de04f7` | v14：交付件附件随结果回飞书 + 文档 |
+| `021919f` | v15：手动 Task Scheduler supervisor + 面板 setup 修复 |
 
 核心文件：
 
@@ -687,6 +734,7 @@ pnpm check
 - `client.js`：DSH Client 半边（侧栏 Kairos + 主面板）
 - `scripts/feishu-bridge.mjs`：lark-cli 事件桥 + `/send`（文字/文件）
 - `scripts/wechat-bridge.mjs`：HTTP 适配器契约
+- `scripts/kairos.ps1` / `kairos.cmd` / `kairos.config.json`：Task Scheduler supervisor 与手动启停
 - `HANDOFF.md`：权威交接
 - `README.md`：安装/配置/使用说明
 
@@ -708,7 +756,8 @@ pnpm check
 - 飞书来源的提醒/结果可以经 bridge 回原群；
 - 完成 Ticket 的文档/表格/图片可以随结果发回原群（bridge live 测试；整条真实 Ticket 未重跑）；
 - DSH 侧栏可以展示只读的记忆/议程面板；
-- 上游 `src/` 0 改动，插件生产代码 1,463 行 + Client 367 行。
+- 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
+- 上游 `src/` 0 改动，插件生产代码 1,476 行 + Client 367 行。
 
 还没有证明的部分：
 
