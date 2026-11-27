@@ -11,7 +11,7 @@
 > `Fact.speech` 只给 ESP32 读一句，飞书保留全文。ESP32 增加 LVGL 三按钮 + FT5x06、
 > SENSE → device API → Router、GC0308 snapshot、ES7210 + voice_assistant listen。
 > 真实摄像头仍黑图；触摸/物理按钮仍需实机确认。v20 代码提交 `f98c979`，
-> configDir 补丁提交 `d2e6178`。
+> configDir 补丁提交 `d2e6178`；最终 E 盘 data/config/tools 布局 `7526ceb`。
 > 当前 **24 个源文件 3,452 行生产 + client.js 349 行 + 12 个测试文件 1,650 行、83 tests**，
 > build `lib/index.js` 119.54 kB；上游 `src/` 仍 0 改动。
 > v19 变更：**主动服务单元 + 多 Channel 投递**。`Event → ProactiveUnit → ServiceAction(Fact)`：
