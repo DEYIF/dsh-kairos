@@ -10,8 +10,8 @@
 > SENSE → device API → Router、GC0308 snapshot、ES7210 + voice_assistant listen。
 > 真实摄像头仍黑图；触摸/物理按钮仍需实机确认。v20 代码提交 `f98c979`，
 > configDir 补丁提交 `d2e6178`。
-> 当前 **24 个源文件 3,443 行生产 + client.js 349 行 + 12 个测试文件 1,629 行、82 tests**，
-> build `lib/index.js` 119.11 kB；上游 `src/` 仍 0 改动。
+> 当前 **24 个源文件 3,452 行生产 + client.js 349 行 + 12 个测试文件 1,650 行、83 tests**，
+> build `lib/index.js` 119.54 kB；上游 `src/` 仍 0 改动。
 > v19 变更：**主动服务单元 + 多 Channel 投递**。`Event → ProactiveUnit → ServiceAction(Fact)`：
 > 事件有 revision，Unit 有 `draft/active/stale/cancelled`；事件更新/取消后 Unit 变 stale，
 > 暂停所有子服务，`watchUnits` 直接 prompt Router，用 `kairos_unit_rebuild` 按 `serviceKey`
@@ -318,7 +318,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 ## 10. 当前状态（v20）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**24 个源文件 3,443 行生产 + Client 半边 `client.js` 349 行 + 12 个测试文件 1,629 行、82 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**24 个源文件 3,452 行生产 + Client 半边 `client.js` 349 行 + 12 个测试文件 1,650 行、83 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -379,7 +379,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 `/kairos/api/esp32/event` 返回 `{"ok":true,"action":"sense"}`。摄像头 `test_pattern: true`
 得到 6,866 B 标准彩条，关闭后真实 GC0308 仍是 1,828 B 单色黑图；`/health` 的 UI listener
 connected，但物理触摸/按钮尚未验证。短语音见 `Fact.speech` 与 `voiceMaxChars`；ESP32 只读
-一句，飞书全文。`pnpm check` 12 files/82 tests、build 119.11 kB。
+一句，飞书全文。`pnpm check` 12 files/83 tests、build 119.54 kB。
 
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；

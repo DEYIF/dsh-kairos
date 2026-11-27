@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 24 个源文件（3,443 行生产）+ Client 半边
-`client.js`（349 行）+ 12 个测试文件（1,629 行，82 tests）；build `lib/index.js` 119.11 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 24 个源文件（3,452 行生产）+ Client 半边
+`client.js`（349 行）+ 12 个测试文件（1,650 行，83 tests）；build `lib/index.js` 119.54 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 

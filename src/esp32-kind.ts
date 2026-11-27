@@ -24,6 +24,9 @@ export interface Esp32Snapshot {
   path: string
   bytes: number
   contentType: string
+  /** Bridge heuristic: a tiny JPEG usually means the lens is covered or the sensor has no light. */
+  likelyBlank?: boolean
+  hint?: string
 }
 
 export interface Esp32Listen {
@@ -83,6 +86,8 @@ export async function snapshotOnEsp32(
     path: body.path,
     bytes: body.bytes,
     contentType: typeof body.contentType === 'string' ? body.contentType : 'image/jpeg',
+    ...(typeof body.likelyBlank === 'boolean' ? { likelyBlank: body.likelyBlank } : {}),
+    ...(typeof body.hint === 'string' ? { hint: body.hint } : {}),
   }
 }
 

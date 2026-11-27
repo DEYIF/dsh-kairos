@@ -555,7 +555,7 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
   `{"ok":true,"action":"sense"}`。
 - 摄像头 `test_pattern: true` 得到 6,866 B 标准彩条，证明采集/JPEG/8081 正常；关闭后
   真实 GC0308 仍是 1,828 B 单色黑图，尚需硬件排查。
-- 82 tests、build 119.11 kB。
+- 83 tests、build 119.54 kB。
 
 **边界**
 
@@ -746,8 +746,8 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 119.11 kB
-- 12 个测试文件，合计 **82 tests passed**
+- `lib/index.js` 119.54 kB
+- 12 个测试文件，合计 **83 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
@@ -982,7 +982,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 3,443 行 + Client 349 行。
+- 上游 `src/` 0 改动，插件生产代码 3,452 行 + Client 349 行。
 
 还没有证明的部分：
 

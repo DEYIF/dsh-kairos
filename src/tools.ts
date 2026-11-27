@@ -345,7 +345,11 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
           path: result.path,
           bytes: result.bytes,
           contentType: result.contentType,
-          message: '快照已保存；需要理解图片时请把路径交给支持图像的 host 工具/人工查看。',
+          ...(result.likelyBlank === undefined ? {} : { likelyBlank: result.likelyBlank }),
+          ...(result.hint === undefined ? {} : { hint: result.hint }),
+          message: result.likelyBlank
+            ? '快照已保存，但画面很小、很可能是黑图；请检查镜头盖/保护膜、排线和环境光。'
+            : '快照已保存；需要理解图片时请把路径交给支持图像的 host 工具/人工查看。',
         }
       },
     },

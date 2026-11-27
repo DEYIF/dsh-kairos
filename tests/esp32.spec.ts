@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32 } from '../src/esp32-kind.ts'
+import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -81,6 +81,28 @@ describe('ESP32 output channel', () => {
     const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }))
     vi.stubGlobal('fetch', fetchMock)
     await expect(listenOnEsp32()).resolves.toBe('gone')
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps the blank-frame diagnostic from the camera bridge', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      path: 'C:\\data\\observations\\camera.jpg',
+      bytes: 1828,
+      contentType: 'image/jpeg',
+      likelyBlank: true,
+      hint: '检查镜头盖/保护膜、排线和环境光',
+    }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(snapshotOnEsp32({ bridgeUrl: 'http://127.0.0.1:9999/say' })).resolves.toMatchObject({
+      bytes: 1828,
+      likelyBlank: true,
+      hint: '检查镜头盖/保护膜、排线和环境光',
+    })
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:9999/camera/snapshot',
+      expect.objectContaining({ method: 'POST' }),
+    )
     vi.unstubAllGlobals()
   })
 

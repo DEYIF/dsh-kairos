@@ -115,6 +115,11 @@ esp32_camera:
   frame_buffer_location: PSRAM
   max_framerate: 10 fps
   idle_framerate: 0 fps
+  aec2: true
+  ae_level: 2
+  agc_gain_ceiling: 128X
+  brightness: 2
+  contrast: 1
   vertical_flip: true
   horizontal_mirror: true
 

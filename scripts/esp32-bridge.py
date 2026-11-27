@@ -310,6 +310,9 @@ class Bridge:
         self.ui_last_action: str | None = None
         self.ui_last_action_at: float | None = None
         self.ui_last_error: str | None = None
+        self.camera_last_bytes = 0
+        self.camera_last_at: float | None = None
+        self.camera_likely_blank = False
 
     def mark_ui_connected(self, connected: bool) -> None:
         with self.ui_lock:
@@ -344,6 +347,12 @@ class Bridge:
             "hasPsk": self.psk is not None,
             "kairosUrl": self.args.kairos_url,
             "cameraUrl": f"http://{self.device_host}:8081/",
+            "camera": {
+                "lastBytes": self.camera_last_bytes,
+                "lastSnapshotAt": self.camera_last_at,
+                "likelyBlank": self.camera_likely_blank,
+                "hint": "检查镜头盖/保护膜、排线和环境光" if self.camera_likely_blank else None,
+            },
             "ui": ui,
         }
 
@@ -406,11 +415,19 @@ class Bridge:
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         output = self.observations_dir / f"camera-{stamp}-{hashlib.sha1(data).hexdigest()[:8]}.jpg"
         output.write_bytes(data)
+        # The GC0308 returns a nearly uniform dark JPEG (~1.8 KB) when the lens is covered or the
+        # sensor has no usable light. This is a diagnostic hint, not a substitute for looking at it.
+        likely_blank = len(data) < 5000
+        self.camera_last_bytes = len(data)
+        self.camera_last_at = time.time()
+        self.camera_likely_blank = likely_blank
         return {
             "ok": True,
             "path": str(output),
             "bytes": len(data),
             "contentType": content_type,
+            "likelyBlank": likely_blank,
+            "hint": "检查镜头盖/保护膜、排线和环境光" if likely_blank else None,
         }
 
     def listen(self, payload: dict[str, Any]) -> dict[str, Any]:
