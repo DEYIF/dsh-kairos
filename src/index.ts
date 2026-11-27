@@ -3,6 +3,7 @@ import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
+import { esp32Kind } from './esp32-kind.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
@@ -31,6 +32,7 @@ export function apply(ctx: PluginContext): void {
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
   ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
+  ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
 
   const source: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const facts = new FactStore(source.state)

@@ -1,0 +1,62 @@
+import { describe, expect, it, vi } from 'vitest'
+import { ESP32_SEND_URL, esp32Kind, sayOnEsp32 } from '../src/esp32-kind.ts'
+
+function message(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'kairos-reminder:f1',
+    channel: {
+      source: 'kairos-esp32',
+      thread: 'kairos-szpi',
+      address: { device: 'kairos-szpi' },
+    },
+    text: '提醒：准备会议材料',
+    kind: 'notice' as const,
+    ...overrides,
+  }
+}
+
+describe('ESP32 output channel', () => {
+  it('posts an announcement to the bridge', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(esp32Kind.channel?.send({ commands: {} } as never, message() as never)).resolves.toBe('sent')
+    expect(fetchMock).toHaveBeenCalledWith(ESP32_SEND_URL, expect.objectContaining({ method: 'POST' }))
+    expect(JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body))).toMatchObject({
+      id: 'kairos-reminder:f1',
+      text: '提醒：准备会议材料',
+      device: 'kairos-szpi',
+    })
+    vi.unstubAllGlobals()
+  })
+
+  it('uses a per-message bridge URL and token', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await sayOnEsp32(
+      { id: 'demo', text: 'hello' },
+      { bridgeUrl: 'http://127.0.0.1:9999/say', token: 'secret' },
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:9999/say',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'x-kairos-token': 'secret' }),
+      }),
+    )
+    vi.unstubAllGlobals()
+  })
+
+  it('treats a missing device route as gone and propagates bridge failures', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).resolves.toBe('gone')
+
+    fetchMock.mockResolvedValueOnce(new Response('boom', { status: 502 }))
+    await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).rejects.toThrow('ESP32 bridge send failed: 502')
+    vi.unstubAllGlobals()
+  })
+
+  it('allows an explicit ESP32 channel and rejects an empty bridge URL', () => {
+    expect(esp32Kind.channel?.allowed({ device: 'kairos-szpi' }, {} as never)).toBe(true)
+    expect(esp32Kind.channel?.allowed({ bridgeUrl: '' }, {} as never)).toBe(false)
+  })
+})

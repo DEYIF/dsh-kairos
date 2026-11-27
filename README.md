@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 17 个源文件（2,267 行生产）+ Client 半边
-`client.js`（367 行）+ 8 个测试文件（1,199 行，53 tests）；build `lib/index.js` 69.87 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 18 个源文件（2,197 行生产）+ Client 半边
+`client.js`（349 行）+ 9 个测试文件（1,147 行，57 tests）；build `lib/index.js` 74.08 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -33,7 +33,9 @@ Channel 链路上。
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
 | 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果（含交付件）可回群；无飞书会话的事实仍只写文件 Outbox |
+| ESP32 音箱/屏幕输出（M1a） | ✅ ESPHome 配置与固件编译通过；host bridge dry-run 已验证 TTS WAV；真实板未接，尚未出声 |
 | 后台常驻（手动启停） | ✅ V15：Task Scheduler + `kairos.cmd start\|stop\|status\|logs`；无开机自启 |
+| ESP32 显式 observe / 摄像头 / 语音 | ❌ M1b/M2 |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
 | 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt`；无开机自启与故障后自动恢复 |
 | 自动总结历史消息、遗忘/冲突消解 | ❌ 仍由 Router 判断，未做独立记忆引擎 |
@@ -60,7 +62,8 @@ Channel 链路上。
                │          Policy/Eval → Ticket → Worker          直接写 Channel，不建 Ticket
                │                    │
                │                    ▼
-               └──────────── Channel：飞书群（事实带 channel；结果可带附件）或文件 Outbox
+               └──────────── Channel：飞书群（事实带 channel；结果可带附件）/
+                                  ESP32（host bridge → 音箱 + 屏）/ 文件 Outbox
 ```
 
 关键点：inbox 消息**不是 Trigger**，不经过 Policy/Eval，只作为 Router 的一次记忆整理
@@ -112,6 +115,45 @@ live 证据：Ticket `a87fea587c148bceceaf1197f54a1fc0` 在 Worker 报告后 com
 - `<tool>.json` 可选，覆盖已知顶层参数的 description；
 - 缺文件/空文件/无效 JSON 回退内置；参数名、类型、枚举仍由 Zod schema 决定。
 - 这里只影响模型判断，不是权限边界；转账/删除成员仍由 `safety.ts` 拦截。
+
+## M1a：ESP32 输出端点（ESPHome）
+
+M1a 把 ESP32 变成一个**被动输出端点**，不是新的记忆 Source：Kairos 的 notify / 显式
+工具调用 → host bridge → ESP32 播放中文 TTS + 屏幕显示短文本。它不做唤醒词、麦克风、
+摄像头或持续音频流；持续感知留给 M1b/M2，避免设备变成新的记忆噪声源。
+
+配置与硬件详情见
+[`firmware/lckfb-szpi-esp32s3/README.md`](firmware/lckfb-szpi-esp32s3/README.md)。
+
+- 板型：立创实战派 ESP32-S3（ESP32-S3-WROOM-1-N16R8，16 MB flash / 8 MB octal PSRAM）。
+- 固件：`firmware/lckfb-szpi-esp32s3/kairos-szpi.yaml`，ESPHome 2026.11.1；ST7789
+  320×240（PCA9557 bit0 作 CS）、ES8311 + NS4150B、`media_player` 只在原生 API 暴露。
+- 桥：`scripts/esp32-bridge.py` + `scripts/esp32-bridge.cmd`；SAPI 生成中文 WAV，
+  通过 `aioesphomeapi` 设置 `Display Text` 并播放 announcement。
+- Kairos 侧：`src/esp32-kind.ts` 的 `kairos-esp32` Channel；Router 工具
+  `kairos_device_say`（只输出，不写记忆）。
+
+启动 bridge（先填好 `secrets.yaml` 的 WiFi/API key，且 ESP32 与主机同网段）：
+
+```powershell
+E:\dsh-kairos\scripts\esp32-bridge.cmd
+# 或在没有板子时验证 TTS/HTTP：
+E:\dsh-kairos-state\esphome-venv\Scripts\python.exe E:\dsh-kairos\scripts\esp32-bridge.py --dry-run --port 8791
+```
+
+刷机（需要 USB 接板）：
+
+```powershell
+E:\dsh-kairos-state\esphome-venv\Scripts\esphome.exe run `
+  E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml --device COMx
+```
+
+已验证：`esphome config` 通过；`esphome compile` 完成，生成
+`firmware.ota.bin` / `kairos-szpi.bin`（1,076,016 B）与
+`firmware.factory.bin`（1,141,552 B）；bridge dry-run
+生成 213,850 B 中文 WAV。**未验证**：真实板刷机、扬声器/屏幕、PCA9557 上电时序、
+不同批次板子的引脚差异。真实刷机前先对照原理图；若 `pca9554` 对 0x19 的读写不通，
+退回 ESP-IDF/ESP-ADF 薄适配层，不重写整套协议。
 
 ## 只读面板（v12）
 
@@ -428,7 +470,8 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind 与 `intervalSeconds`/`maxFacts` schema |
 | `src/agenda.ts` | stored 事实筛选、议程 prompt、reviewed 键、`watchAgenda` |
 | `src/panel.ts` | 只读投影 `buildOverview` 与 `GET /kairos/api/overview` 路由 |
-| `src/tools.ts` | Router 工具，只装 master |
+| `src/tools.ts` | Router 工具，只装 master；含 `kairos_device_say` |
+| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel，POST host bridge `/say` |
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
@@ -439,9 +482,13 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
+| `tests/esp32.spec.ts` | 4 个 ESP32 Channel POST/token/404/白名单测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站；Windows `\\?\` 路径归一化 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
+| `scripts/esp32-bridge.py` | M1a host bridge：SAPI WAV + ESPHome 原生 API 播报/显示 |
+| `scripts/esp32-bridge.cmd` | M1a bridge 的默认 venv/设备/密钥封装 |
+| `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、硬件说明与 secrets 模板 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
 | `scripts/kairos.cmd` | Windows launcher 薄封装 |
 | `scripts/kairos.config.json` | launcher 的路径、端口、任务名、飞书群配置 |

@@ -1,7 +1,7 @@
-# dsh-kairos 阶段性总结（M1.5 / v17）
+# dsh-kairos 阶段性总结（M1.5 / v18）
 
-> 日期：2026-11-26  
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`）
+> 日期：2026-11-27
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 待提交）
 > 性质：阶段性能力总结，不是最终验收报告  
 > 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，完成 Ticket 的文字+文件可回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
@@ -23,6 +23,7 @@
 | 可手工编辑 prompt | `stateDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
+| ESP32 音箱/屏幕输出（M1a） | ESPHome 配置/固件编译通过；host bridge dry-run 生成中文 WAV 并可显示文字；真实板未接 | **H**（编译/HTTP/TTS；未上板） |
 | 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群，完成 Ticket 的交付件可随结果发回 | **E**（V13/V14 live） |
 | 手动后台常驻 | `kairos.cmd start/stop/status/logs` 控制 Task Scheduler 里的 3083 + bridge；脱离当前 DSH 会话 | **L**（V15 live；无开机自启） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
@@ -31,7 +32,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 45 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 57 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 
@@ -49,7 +50,7 @@
 
 ---
 
-## 2. 真实可用的十条流程
+## 2. 真实可用的十一条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -461,6 +462,30 @@ v16 的自动 Ticket 已经能创建，但 Worker 把 Markdown 写完后继续�
 - 同一结果首次因 `\\?\` 路径被 bridge 判为不存在；修复后重试成功。
 - 5 分钟 `watchWorkers` steer 只有单测，没有人为制造 5 分钟卡住 Ticket 做 live。
 
+### 流程 K：ESP32 输出端点（v18/M1a）
+
+**解决什么问题**
+
+M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而不是只停在文件或飞书。
+它刻意**不**把 ESP32 变成持续感知 Source，避免麦克风/摄像头把记忆淹没。
+
+**实际发生**
+
+1. `firmware/lckfb-szpi-esp32s3/kairos-szpi.yaml` 用 ESPHome 2026.11.1 配置立创实战派
+   ESP32-S3：ST7789 320×240、ES8311 + NS4150B、PCA9557 的 LCD_CS/PA_EN。
+2. `esphome config` 通过；`esphome compile` 成功，生成 **1,076,016 B** OTA 镜像和
+   **1,141,552 B** factory 镜像（Flash 13.2%，RAM 33.1%）。
+3. `scripts/esp32-bridge.py` 接收 `/say`，用 Windows SAPI 生成中文 WAV，通过
+   `aioesphomeapi` 设置 `Display Text` 并让 `kairos_player` 播放 announcement。
+4. `src/esp32-kind.ts` 注册 output-only `kairos-esp32` Channel；Router 工具
+   `kairos_device_say` 可直接播报/显示，只输出，不写记忆。
+
+**已验证证据**
+
+- dry-run 生成 213,850 B 中文 WAV；`display` 字段与请求文本一致。
+- `tests/esp32.spec.ts` 4 个测试覆盖 POST、token/URL、404/502、白名单。
+- **未验证**：真实板刷机、扬声器/屏幕、PCA9557 上电时序；本机没有 ESP32 串口。
+
 ---
 
 ## 3. 系统是怎么搭起来的
@@ -644,8 +669,8 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 69.87 kB
-- 8 个测试文件，合计 **53 tests passed**
+- `lib/index.js` 74.08 kB
+- 9 个测试文件，合计 **57 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
@@ -868,7 +893,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 2,267 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 2,197 行 + Client 349 行。
 
 还没有证明的部分：
 

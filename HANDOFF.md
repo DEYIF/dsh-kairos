@@ -1,6 +1,15 @@
 # Kairos Personal — 交接说明
 
-> 版本 v17 · 2026-11-26 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v18 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v18 变更：**M1a ESP32 输出端点**。新增 ESPHome 设备配置和固件工程
+> `firmware/lckfb-szpi-esp32s3/`（立创实战派 ESP32-S3；ST7789/ES8311/PCA9557；
+> `esphome config` 与 `esphome compile` 已通过），主机桥
+> `scripts/esp32-bridge.py`（SAPI 中文 WAV + ESPHome 原生 API），Kairos 的
+> output-only `kairos-esp32` Channel 与 Router 工具 `kairos_device_say`。M1a 只做
+> 输出，不把 ESP32 变成持续感知 Source；麦克风/摄像头/唤醒词留给 M1b/M2。真实刷机
+> 尚未进行（需要接板）。
+> 当前 **18 个源文件 2,197 行生产 + client.js 349 行 + 9 个测试文件 1,147 行、57 tests**，
+> build `lib/index.js` 74.08 kB；上游 `src/` 仍 0 改动。
 > v17 变更：**Worker 收尾、完成回投和工具说明外置**。`memory-due` 规则加 5 分钟时间盒：
 > 优先 Markdown，主交付物存在就 `orchestrator_report`，不继续做 DOCX/PDF/校验循环。
 > 新增 `src/workers.ts` 的 `watchWorkers`：open Ticket 的 running assignment 超过 5 分钟
@@ -287,9 +296,9 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；E 盘副本里也有同一文件，但当前 GitHub Source 的 `cli` 仍指向旧 C 路径（source 处于 off；C 回滚副本暂未删除）。只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
-## 10. 当前状态（v17）
+## 10. 当前状态（v18/M1a）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**17 个源文件 2,267 行生产 + Client 半边 `client.js` 367 行 + 8 个测试文件 1,199 行、53 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**18 个源文件 2,197 行生产 + Client 半边 `client.js` 349 行 + 9 个测试文件 1,147 行、57 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -299,6 +308,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/workers.ts` | 5 分钟 Worker 时间盒看门狗（只 steer） |
 | `src/tool-prompts.ts` | 工具 description/顶层参数说明外置与 fallback |
+| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel；POST host bridge `/say`；`kairos_device_say` 的发送实现 |
 | `src/prompts.ts` | 可编辑 prompt 读取、占位符填充、缺文件回退 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
@@ -319,7 +329,11 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `tests/channel.spec.ts` | 6 个 channel 持久化/evidence 兜底/`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
+| `tests/esp32.spec.ts` | 4 个 ESP32 Channel POST/token/404/白名单测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send`（文字 + 文件）出站 |
+| `scripts/esp32-bridge.py` | M1a host bridge：SAPI 中文 WAV + ESPHome 原生 API 播报/显示；`/say`、`/display`、`/health` |
+| `scripts/esp32-bridge.cmd` | M1a bridge 的默认 venv/stateDir/设备/PSK 封装 |
+| `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、编译说明、secrets 模板；编译通过，未真实刷机 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
@@ -327,7 +341,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `scripts/kairos.config.json` | launcher 的路径、端口、任务名、飞书群配置 |
 | `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
 
-**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **69.87 kB**，**53 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3），tsc 无错；`node --check client.js` 通过）。
+**V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **74.08 kB**，**57 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3 + esp32 4），tsc 无错；`node --check client.js` 通过）。ESPHome 单独验证：`esphome config` 通过，`esphome compile` 生成 1,076,016 B OTA 镜像与 1,141,552 B factory 镜像；真实板未刷。
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；

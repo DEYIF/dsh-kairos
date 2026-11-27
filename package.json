@@ -12,6 +12,7 @@
     "lib",
     "client.js",
     "scripts",
+    "firmware",
     "cordis.patch.yml",
     "README.md"
   ],

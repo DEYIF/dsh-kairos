@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { FactChannel, FactStore } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import { sayOnEsp32 } from './esp32-kind.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
@@ -40,6 +41,12 @@ const listSchema = z.object({
 const cancelSchema = z.object({
   id: z.string().min(1).describe('kairos_fact_list 返回的事实 ID'),
 })
+
+const deviceSaySchema = z.object({
+  text: z.string().min(1).max(1000).describe('要朗读并显示在 ESP32 上的文字'),
+  display: z.string().max(160).optional().describe('屏幕短文本；省略时取 text 前 120 字'),
+  device: z.string().max(200).optional().describe('ESPHome 设备名或局域网地址；省略用桥接默认值'),
+}).strict()
 
 const updateSchema = z.object({
   id: z.string().min(1).describe('要修改的事实 ID'),
@@ -187,6 +194,23 @@ function tools(store: FactStore, events?: EventStore): FactTool[] {
           : relatedEvents(events, [{ text: input.query }], input.limit)
         const filtered = found.filter(event => input.status === undefined || event.status === input.status)
         return { ok: true, events: filtered.slice(0, input.limit) }
+      },
+    },
+    {
+      name: 'kairos_device_say',
+      description: '让 ESP32 音箱朗读一段话，并在屏幕上显示短文本。用户明确要求在 ESP32/音箱/屏幕上播报，或需要把一条已确认的结果推到设备时调用。它只输出，不写记忆，不改变事实或 Ticket；不要用它代替普通回复。',
+      schema: deviceSaySchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof deviceSaySchema>
+        const result = await sayOnEsp32({
+          id: `kairos-device:${Date.now()}`,
+          text: input.text,
+          ...(input.display === undefined ? {} : { display: input.display }),
+          ...(input.device === undefined ? {} : { device: input.device }),
+        })
+        return result === 'sent'
+          ? { ok: true, message: 'ESP32 播报已提交' }
+          : { ok: false, error: 'ESP32 bridge 找不到该设备或请求无效' }
       },
     },
   ]

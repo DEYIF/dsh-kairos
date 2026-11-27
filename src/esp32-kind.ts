@@ -1,0 +1,104 @@
+import { z } from 'zod'
+import type { ChannelLink, OutboundMessage, SourceChannel, SourceKindLike } from './contracts.ts'
+
+export const ESP32_KIND = 'kairos-esp32'
+export const ESP32_HEALTH = 'kairos-esp32'
+/** Loopback endpoint exposed by scripts/esp32-bridge.py. */
+export const ESP32_SEND_URL = 'http://127.0.0.1:8790/say'
+
+const esp32Schema = z.object({
+  bridgeUrl: z.string().url().default(ESP32_SEND_URL).describe('ESP32 bridge 的 /say 地址'),
+  device: z.string().default('kairos-szpi').describe('默认设备名；保存在事实 channel 里可覆盖'),
+}).strict()
+
+export type Esp32Config = z.infer<typeof esp32Schema> & Record<string, unknown>
+
+export interface Esp32Say {
+  id: string
+  text: string
+  device?: string
+  display?: string
+}
+
+/**
+ * Sends one announcement to the ESP32 bridge. The bridge renders TTS and calls
+ * the ESPHome native API; this function only knows the HTTP contract, so it is
+ * also usable from tests without a board.
+ */
+export async function sayOnEsp32(
+  input: Esp32Say,
+  options: { bridgeUrl?: string; token?: string } = {},
+): Promise<'sent' | 'gone'> {
+  const url = options.bridgeUrl ?? ESP32_SEND_URL
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
+    },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(20_000),
+  })
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`ESP32 bridge send failed: ${response.status} ${await response.text()}`)
+  return 'sent'
+}
+
+const channel: SourceChannel<Esp32Config> = {
+  allowed(address) {
+    // The channel is explicit on the fact; a missing device means "use bridge default".
+    return typeof address.bridgeUrl !== 'string' || address.bridgeUrl.length > 0
+  },
+  async send(_host, message: OutboundMessage) {
+    const address = message.channel.address
+    const device = address.device
+    const bridgeUrl = address.bridgeUrl
+    return sayOnEsp32(
+      {
+        id: message.id,
+        text: message.text,
+        ...(device === undefined ? {} : { device }),
+      },
+      {
+        ...(bridgeUrl === undefined ? {} : { bridgeUrl }),
+        ...(address.token === undefined ? {} : { token: address.token }),
+      },
+    )
+  },
+  link(): ChannelLink {
+    return { url: '', label: { zh: 'ESP32 音箱', en: 'ESP32 speaker' } }
+  },
+}
+
+/**
+ * An output-only Source. It does not listen to chat and has no inbound trigger;
+ * its only job is to make `channel: { source: 'kairos-esp32' }` dispatch to the
+ * speaker/display bridge. M1a deliberately does not make the device a memory
+ * source: users must opt in by giving a fact this channel.
+ */
+export const esp32Kind: SourceKindLike<Esp32Config> = {
+  kind: ESP32_KIND,
+  title: { zh: 'ESP32 输出', en: 'ESP32 output' },
+  description: {
+    zh: '把主动提醒或选定的结果发到 ESP32 的扬声器和屏幕；它不是持续感知输入，也不会自动写记忆。',
+    en: 'Sends selected notifications/results to the ESP32 speaker and display. It is not a continuous sensory source and never writes memory by itself.',
+  },
+  schema: esp32Schema,
+  fields: [
+    {
+      key: 'bridgeUrl',
+      label: { zh: '桥接地址', en: 'Bridge URL' },
+      hint: { zh: '默认 http://127.0.0.1:8790/say。', en: 'Defaults to http://127.0.0.1:8790/say.' },
+      type: 'text',
+    },
+    {
+      key: 'device',
+      label: { zh: '默认设备', en: 'Default device' },
+      hint: { zh: 'ESPHome 设备名或局域网地址。', en: 'ESPHome device name or LAN address.' },
+      type: 'text',
+      advanced: true,
+    },
+  ],
+  health: [ESP32_HEALTH],
+  channel,
+}
