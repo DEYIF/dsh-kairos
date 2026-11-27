@@ -5,6 +5,8 @@ export type FactKind = 'need' | 'schedule' | 'preference' | 'note'
 export type FactStatus = 'stored' | 'waiting' | 'due' | 'done' | 'cancelled'
 /** `ticket` goes through Policy and may become work; `notify` is a reminder sent straight to the fact Channel. */
 export type FactDelivery = 'ticket' | 'notify'
+/** Router judgment used by the delivery policy; it is intentionally not tied to any one Channel. */
+export type FactImportance = 'low' | 'normal' | 'high' | 'critical'
 
 /** The conversation a fact came from, so a reminder or result can go back where it was spoken. */
 export interface FactChannel {
@@ -21,10 +23,21 @@ export interface Fact {
   status: FactStatus
   /** Missing on facts recorded before v8; treat those as `ticket`. */
   delivery?: FactDelivery
-  /** Missing on facts without a chat origin; those use the local file Outbox. */
+  /** Primary destination, kept for the Ticket-result path and older data. */
   channel?: FactChannel
+  /** All destinations for a pure reminder/notice. `channel` is the primary entry when both exist. */
+  channels?: FactChannel[]
   /** The event this action fact belongs to; lets an event update/resolution reach its reminders and tasks. */
   eventId?: string
+  /** The proactive unit this action belongs to. Facts without a unit keep the pre-unit behavior. */
+  unitId?: string
+  /** Stable key inside one unit, e.g. reminder/outline. */
+  serviceKey?: string
+  /** Unit generation that produced this action. */
+  generation?: number
+  importance?: FactImportance
+  channelSource?: 'explicit' | 'policy'
+  channelReason?: string
   dueAt?: string
   createdAt: string
   updatedAt: string
@@ -41,9 +54,42 @@ export interface FactInput {
   text: string
   delivery?: FactDelivery
   channel?: FactChannel
+  channels?: FactChannel[]
   eventId?: string
+  unitId?: string
+  serviceKey?: string
+  generation?: number
+  importance?: FactImportance
+  channelSource?: 'explicit' | 'policy'
+  channelReason?: string
   dueAt?: string
   evidence?: string
+}
+
+function channelKey(channel: FactChannel): string {
+  return `${channel.source}\u0000${channel.thread}\u0000${JSON.stringify(channel.address)}`
+}
+
+export function uniqueChannels(channels: readonly FactChannel[]): FactChannel[] {
+  const seen = new Set<string>()
+  return channels.filter(channel => {
+    const key = channelKey(channel)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/** All destinations in delivery order; legacy facts only have `channel`. */
+export function factChannels(fact: Pick<Fact, 'channel' | 'channels'>): FactChannel[] {
+  return fact.channels !== undefined && fact.channels.length > 0
+    ? uniqueChannels(fact.channels)
+    : fact.channel === undefined ? [] : [fact.channel]
+}
+
+/** Compatibility helper for callers that only need one destination (Ticket results, Threads). */
+export function primaryChannel(fact: Pick<Fact, 'channel' | 'channels'>): FactChannel | undefined {
+  return fact.channel ?? factChannels(fact)[0]
 }
 
 export function factDelivery(fact: Fact): FactDelivery { return fact.delivery ?? 'ticket' }
@@ -75,6 +121,11 @@ export class FactStore {
   record(input: FactInput, now = new Date()): Fact {
     const due = input.dueAt === undefined ? undefined : Date.parse(input.dueAt)
     if (due !== undefined && Number.isNaN(due)) throw new Error('dueAt must be an ISO-8601 time')
+    const channels = uniqueChannels([
+      ...(input.channel === undefined ? [] : [input.channel]),
+      ...(input.channels ?? []),
+    ])
+    const channel = input.channel ?? channels[0]
     const at = now.toISOString()
     const fact: Fact = {
       id: randomUUID(),
@@ -82,8 +133,15 @@ export class FactStore {
       subject: input.subject,
       text: input.text,
       delivery: input.delivery ?? 'ticket',
-      ...(input.channel === undefined ? {} : { channel: input.channel }),
+      ...(channel === undefined ? {} : { channel }),
+      ...(channels.length === 0 ? {} : { channels }),
       ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
+      ...(input.unitId === undefined ? {} : { unitId: input.unitId }),
+      ...(input.serviceKey === undefined ? {} : { serviceKey: input.serviceKey }),
+      ...(input.generation === undefined ? {} : { generation: input.generation }),
+      ...(input.importance === undefined ? {} : { importance: input.importance }),
+      ...(input.channelSource === undefined ? {} : { channelSource: input.channelSource }),
+      ...(input.channelReason === undefined ? {} : { channelReason: input.channelReason }),
       status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,
@@ -97,30 +155,64 @@ export class FactStore {
   }
 
   update(id: string, patch: {
+    kind?: FactKind
     subject?: string
     text?: string
-    dueAt?: string
+    /** `null` clears the due time (used when a unit rebuild removes a scheduled service). */
+    dueAt?: string | null
     status?: FactStatus
     delivery?: FactDelivery
     eventId?: string
     evidence?: string
+    channel?: FactChannel
+    channels?: FactChannel[]
+    unitId?: string
+    serviceKey?: string
+    generation?: number
+    importance?: FactImportance
+    channelSource?: 'explicit' | 'policy'
+    channelReason?: string
   }): Fact | undefined {
     const fact = this.get(id)
     if (!fact) return undefined
-    const due = patch.dueAt === undefined ? undefined : Date.parse(patch.dueAt)
+    const clearingDue = patch.dueAt === null
+    const due = patch.dueAt === undefined || patch.dueAt === null ? undefined : Date.parse(patch.dueAt)
     if (due !== undefined && Number.isNaN(due)) throw new Error('dueAt must be an ISO-8601 time')
+    const replacingChannels = patch.channel !== undefined || patch.channels !== undefined
+    const channels = replacingChannels
+      ? uniqueChannels([
+        ...(patch.channel === undefined ? [] : [patch.channel]),
+        ...(patch.channels ?? []),
+      ])
+      : undefined
+    const primary = replacingChannels ? patch.channel ?? channels?.[0] : undefined
     const next: Fact = {
       ...fact,
+      ...(patch.kind === undefined ? {} : { kind: patch.kind }),
       ...(patch.subject === undefined ? {} : { subject: patch.subject }),
       ...(patch.text === undefined ? {} : { text: patch.text }),
-      ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
+      ...(clearingDue ? { dueAt: undefined } : due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       ...(patch.status === undefined ? {} : { status: patch.status }),
-      ...(due !== undefined && patch.status === undefined
-        ? { status: due <= Date.now() ? 'due' : 'waiting' }
-        : {}),
+      ...(clearingDue && patch.status === undefined
+        ? { status: 'stored' }
+        : due !== undefined && patch.status === undefined
+          ? { status: due <= Date.now() ? 'due' : 'waiting' }
+          : {}),
       ...(patch.delivery === undefined ? {} : { delivery: patch.delivery }),
       ...(patch.eventId === undefined ? {} : { eventId: patch.eventId }),
       ...(patch.evidence === undefined ? {} : { evidence: patch.evidence }),
+      ...(replacingChannels
+        ? {
+          ...(primary === undefined ? { channel: undefined } : { channel: primary }),
+          ...(channels === undefined || channels.length === 0 ? { channels: undefined } : { channels }),
+        }
+        : {}),
+      ...(patch.unitId === undefined ? {} : { unitId: patch.unitId }),
+      ...(patch.serviceKey === undefined ? {} : { serviceKey: patch.serviceKey }),
+      ...(patch.generation === undefined ? {} : { generation: patch.generation }),
+      ...(patch.importance === undefined ? {} : { importance: patch.importance }),
+      ...(patch.channelSource === undefined ? {} : { channelSource: patch.channelSource }),
+      ...(patch.channelReason === undefined ? {} : { channelReason: patch.channelReason }),
       updatedAt: new Date().toISOString(),
     }
     this.state.set(this.key(id), next)

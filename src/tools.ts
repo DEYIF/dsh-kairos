@@ -1,11 +1,17 @@
 import { z } from 'zod'
-import type { FactChannel, FactStore } from './facts.ts'
+import type { FactChannel, FactImportance, FactStore } from './facts.ts'
+import { primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import { sayOnEsp32 } from './esp32-kind.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
+import { resolveChannelPlan } from './delivery.ts'
+import type { ChannelTarget } from './delivery.ts'
+import { cancelUnit, rebuildUnit } from './unit-service.ts'
+import type { UnitServiceInput } from './unit-service.ts'
+import type { UnitStore } from './units.ts'
 
 interface FactTool {
   name: string
@@ -20,6 +26,9 @@ const channelSchema = z.object({
   address: z.record(z.string(), z.string()),
 })
 
+const targetSchema = z.enum(['feishu', 'esp32'])
+const importanceSchema = z.enum(['low', 'normal', 'high', 'critical'])
+
 const recordSchema = z.object({
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note')
     .describe('need=未满足的需求；schedule=有时间的日程；preference=长期偏好；note=其他事实'),
@@ -30,6 +39,9 @@ const recordSchema = z.object({
   dueAt: z.string().optional().describe('ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒。需要到点提醒时再给时间，不要只写在 text 里'),
   eventId: z.string().min(1).optional().describe('关联的事件 ID；从已有事件产生的提醒/任务必须带上它，便于事件更新时联动修改'),
   channel: channelSchema.optional().describe('来源会话；从飞书/微信消息提取事实时，原样传入消息行里的 channel，提醒和结果会回到该会话。省略则写本地文件 Outbox'),
+  channels: z.array(channelSchema).max(5).optional().describe('一条事实的多个投递目的地；纯提醒会逐个发送，旧 channel 仍作为主渠道'),
+  targets: z.array(targetSchema).max(2).optional().describe('Router 的渠道意图：feishu 消息、esp32 语音；只决定渠道，不决定是否执行'),
+  importance: importanceSchema.optional().describe('事情重要性：high/critical 的纯提醒默认可加语音，normal/low 默认只发消息；用户显式指定时优先'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
 
@@ -56,6 +68,9 @@ const updateSchema = z.object({
   status: z.enum(['stored', 'waiting', 'due', 'done', 'cancelled']).optional().describe('显式改状态；一般不用手改 done'),
   delivery: z.enum(['ticket', 'notify']).optional().describe('ticket=可能形成工作；notify=纯提醒'),
   eventId: z.string().min(1).optional().describe('关联的事件 ID'),
+  channels: z.array(channelSchema).max(5).optional().describe('替换该事实的全部投递目的地；纯提醒会逐个发送'),
+  targets: z.array(targetSchema).max(2).optional().describe('按 Router 意图重算投递渠道：feishu / esp32'),
+  importance: importanceSchema.optional().describe('重新判断重要性；影响纯提醒是否默认加语音'),
   evidence: z.string().max(4000).optional().describe('修改依据：新消息、用户原话或事件 id'),
 }).describe('至少提供 id 和一个要改的字段')
 
@@ -96,6 +111,30 @@ const eventListSchema = z.object({
   limit: z.number().int().min(1).max(50).default(8),
 })
 
+const unitServiceSchema = z.object({
+  serviceKey: z.string().min(1).max(120).describe('单元内稳定键，例如 reminder/outline/materials；重审时用它匹配旧服务'),
+  kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note'),
+  subject: z.string().min(1).max(200).describe('子服务一句话目标'),
+  text: z.string().min(1).max(4000).describe('子服务完整内容，含时间、交付物要求或提醒话术'),
+  delivery: z.enum(['ticket', 'notify']).default('ticket').describe('notify=纯提醒；ticket=需要产出交付物的工作'),
+  dueAt: z.string().optional().describe('子服务到期 ISO-8601；省略表示只存长期记忆'),
+  channels: z.array(channelSchema).max(5).optional().describe('显式指定投递渠道；优先级最高'),
+  targets: z.array(targetSchema).max(2).optional().describe('渠道意图：feishu / esp32'),
+  importance: importanceSchema.optional(),
+})
+
+const unitRebuildSchema = z.object({
+  eventId: z.string().min(1).describe('需要重审的事件 ID'),
+  services: z.array(unitServiceSchema).min(1).max(20).describe('该单元完整的新子服务列表；未提交的未完成服务会被取消'),
+  importance: importanceSchema.optional().describe('整个单元的重要性，子服务可覆盖'),
+  fallbackChannel: channelSchema.optional().describe('没有显式 channels 的子服务的默认会话；通常传当前飞书消息的 channel'),
+}).describe('用一个完整服务列表重建主动单元；先校验全部服务，失败时单元保持 stale')
+
+const unitCancelSchema = z.object({
+  unitId: z.string().min(1).optional().describe('主动单元 ID；与 eventId 二选一'),
+  eventId: z.string().min(1).optional().describe('按事件取消整个单元及其未完成子服务'),
+}).describe('取消一个主动单元；用户说“这个会不开了/不用再提醒了”时调用')
+
 /**
  * The model sometimes omits the optional channel even when the prompt carries it. The evidence convention names the
  * Feishu chat, so recover it here rather than silently falling back to the local file Outbox.
@@ -110,20 +149,30 @@ export function channelFromEvidence(evidence: string | undefined): FactChannel |
   }
 }
 
-function tools(store: FactStore, events?: EventStore): FactTool[] {
+function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTool[] {
   const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
-      description: '记录一条长期事实（需求/日程/偏好），到期后由记忆 Source 处理。`delivery` 选择 `ticket`（默认，经 Policy/Eval 变成可能的工作）或 `notify`（纯提醒，直接发通知，不创建 Ticket）。有 eventId 时关联到事件。只在用户明确要求记住或提醒，或你已从对话中确认事实时调用；不要记录寒暄、临时状态或你自己的推测。转账/支付、删除或移除成员会被代码级安全闸降级为纯提醒。',
+      description: '记录一条长期事实（需求/日程/偏好），到期后由记忆 Source 处理。`delivery` 选择 `ticket`（默认，经 Policy/Eval 变成可能的工作）或 `notify`（纯提醒，直接发通知，不创建 Ticket）。有 eventId 时关联到事件。用 `channels` 明确指定投递渠道，或用 `targets` 表达飞书/语音意图；多个 `channels` 会逐个投递，高重要性纯提醒按策略加语音。只在用户明确要求记住或提醒，或你已从对话中确认事实时调用；不要记录寒暄、临时状态或你自己的推测。转账/支付、删除或移除成员会被代码级安全闸降级为纯提醒。',
       schema: recordSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof recordSchema>
         const channel = input.channel ?? channelFromEvidence(input.evidence)
         const guard = guardDelivery(input.delivery, `${input.subject}\n${input.text}`)
+        const plan = resolveChannelPlan({
+          fallback: channel,
+          importance: input.importance ?? 'normal',
+          ...(input.targets === undefined ? {} : { targets: input.targets }),
+          ...(input.channels === undefined ? {} : { explicitChannels: input.channels }),
+          allowVoice: guard.delivery === 'notify',
+        })
+        const { targets: _targets, ...rest } = input
         const fact = store.record({
-          ...input,
+          ...rest,
           delivery: guard.delivery,
-          ...(channel === undefined ? {} : { channel }),
+          ...(plan.channels.length === 0 ? {} : { channels: plan.channels, channel: plan.channels[0] }),
+          channelSource: plan.source,
+          channelReason: plan.reason,
           ...(guard.blocked ? { text: `${input.text}\n\n[安全策略] “${guard.reason}”操作不会自动执行，仅作为提醒。` } : {}),
         })
         return { ok: true, fact, ...(guard.blocked ? { blocked: guard.reason } : {}) }
@@ -161,9 +210,27 @@ function tools(store: FactStore, events?: EventStore): FactTool[] {
           input.delivery ?? previous.delivery ?? 'ticket',
           `${input.subject ?? previous.subject}\n${input.text ?? previous.text}`,
         )
-        const { id, ...patch } = input
+        const { id, targets: _targets, ...patch } = input
+        const recalculateChannels = input.channels !== undefined || input.targets !== undefined || input.importance !== undefined
+        const plan = recalculateChannels
+          ? resolveChannelPlan({
+            fallback: primaryChannel(previous),
+            importance: input.importance ?? previous.importance ?? 'normal',
+            ...(input.targets === undefined ? {} : { targets: input.targets }),
+            ...(input.channels === undefined ? {} : { explicitChannels: input.channels }),
+            allowVoice: guard.delivery === 'notify',
+          })
+          : undefined
         const fact = store.update(id, {
           ...patch,
+          ...(plan === undefined
+            ? {}
+            : {
+              channels: plan.channels,
+              ...(plan.channels[0] === undefined ? {} : { channel: plan.channels[0] }),
+              channelSource: plan.source,
+              channelReason: plan.reason,
+            }),
           ...(guard.blocked ? { delivery: 'notify' } : {}),
         })
         return { ok: true, fact, ...(guard.blocked ? { blocked: guard.reason } : {}) }
@@ -175,12 +242,13 @@ function tools(store: FactStore, events?: EventStore): FactTool[] {
     ...facts,
     {
       name: 'kairos_event_upsert',
-      description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。',
+      description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。更新会递增 event revision，并把该事件已有的主动单元标为 stale；同轮应调用 kairos_unit_rebuild 或 kairos_unit_cancel，不要只改一个子 Fact。',
       schema: eventUpsertSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof eventUpsertSchema>
         const event = events.upsert(input)
-        return { ok: true, event }
+        const stale = units?.markStaleByEvent(event.id, event.revision, event.title) ?? []
+        return { ok: true, event, ...(stale.length === 0 ? {} : { staleUnits: stale.map(unit => unit.id) }) }
       },
     },
     {
@@ -196,6 +264,43 @@ function tools(store: FactStore, events?: EventStore): FactTool[] {
         return { ok: true, events: filtered.slice(0, input.limit) }
       },
     },
+    ...(units === undefined ? [] : [
+      {
+        name: 'kairos_unit_rebuild',
+        description: '用一份完整的子服务列表重建某个事件的主动服务单元。事件更新后，原先的子服务已暂停（stale）；优先用它一次性提交提醒、交付物等全部服务，未提交的未完成服务会被取消。不要只改单个 Fact。',
+        schema: unitRebuildSchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof unitRebuildSchema>
+          const event = events.get(input.eventId)
+          if (event === undefined) return { ok: false, error: `没有找到事件 ${input.eventId}` }
+          try {
+            const result = rebuildUnit(store, units, {
+              event,
+              services: input.services,
+              ...(input.importance === undefined ? {} : { importance: input.importance }),
+              ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
+            })
+            return { ok: true, unit: result.unit, facts: result.facts, cancelled: result.cancelled }
+          } catch (error) {
+            return { ok: false, error: String(error), unitStaysPaused: true }
+          }
+        },
+      },
+      {
+        name: 'kairos_unit_cancel',
+        description: '取消一个主动服务单元及其所有未完成子服务，用于“这个会不开了/不用再提醒了”。已完成的历史交付物保留。',
+        schema: unitCancelSchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof unitCancelSchema>
+          const unit = input.unitId !== undefined
+            ? units.get(input.unitId)
+            : input.eventId !== undefined ? units.byEvent(input.eventId) : undefined
+          if (unit === undefined) return { ok: false, error: '没有找到主动单元' }
+          const result = cancelUnit(store, units, unit.id)
+          return result === undefined ? { ok: false, error: '主动单元不存在' } : { ok: true, unit: result.unit, cancelled: result.cancelled }
+        },
+      },
+    ]),
     {
       name: 'kairos_device_say',
       description: '让 ESP32 音箱朗读一段话，并在屏幕上显示短文本。用户明确要求在 ESP32/音箱/屏幕上播报，或需要把一条已确认的结果推到设备时调用。它只输出，不写记忆，不改变事实或 Ticket；不要用它代替普通回复。',
@@ -236,13 +341,14 @@ export function registerFactTools(
   store: FactStore,
   events?: EventStore,
   stateDir?: string,
+  units?: UnitStore,
 ): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
-    for (const spec of tools(store, events)) {
+    for (const spec of tools(store, events, units)) {
       const exposed = applyToolPrompts(stateDir, {
         name: spec.name,
         description: spec.description,

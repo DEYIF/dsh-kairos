@@ -41,6 +41,8 @@ export interface EventMemory {
   cues: EventCue[]
   links: EventLink[]
   status: EventStatus
+  /** Monotonic version of the event memory; every semantic update increments it and reopens its proactive unit. */
+  revision: number
   createdAt: string
   updatedAt: string
 }
@@ -106,13 +108,24 @@ export class EventStore {
 
   private key(id: string): string { return `${PREFIX}${id}` }
 
-  get(id: string): EventMemory | undefined { return this.state.get<EventMemory>(this.key(id)) }
+  /** Events written before v19 have no revision; normalize them on read without rewriting the store. */
+  private normalize(event: EventMemory): EventMemory {
+    return typeof event.revision === 'number' && Number.isFinite(event.revision)
+      ? event
+      : { ...event, revision: 1 }
+  }
+
+  get(id: string): EventMemory | undefined {
+    const event = this.state.get<EventMemory>(this.key(id))
+    return event === undefined ? undefined : this.normalize(event)
+  }
 
   list(): EventMemory[] {
     const keys = typeof this.state.keys === 'function' ? this.state.keys(PREFIX) : []
     return keys
       .map(key => this.state.get<EventMemory>(key))
       .filter((event): event is EventMemory => event !== undefined)
+      .map(event => this.normalize(event))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
@@ -154,6 +167,7 @@ export class EventStore {
       cues,
       links,
       status: input.status ?? existing?.status ?? 'active',
+      revision: (existing?.revision ?? 0) + 1,
       createdAt: existing?.createdAt ?? at,
       updatedAt: at,
     }
@@ -170,6 +184,7 @@ export class EventStore {
       facts: dedupeFacts(patch.facts ?? event.facts),
       cues: dedupeCues(patch.cues ?? event.cues),
       links: dedupeLinks(patch.links ?? event.links),
+      revision: (event.revision ?? 1) + 1,
       updatedAt: now.toISOString(),
     }
     this.state.set(this.key(id), next)

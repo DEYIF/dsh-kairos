@@ -3,23 +3,26 @@ import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
 import type { OutboundAttachment, SourceContextLike, TriggerLike } from './contracts.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
-import { factDelivery } from './facts.ts'
+import { factChannels, factDelivery, primaryChannel } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
 import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
 import { guardDelivery } from './safety.ts'
+import type { UnitStore } from './units.ts'
+import { unitAllowsDelivery } from './units.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
   facts: FactStore
   signal: AbortSignal
   intervalMs?: number
+  /** Optional in unit-less deployments; when present, stale/cancelled units pause their child actions. */
+  units?: UnitStore
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
 
 export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
-  if (fact.channel !== undefined) return fact.channel
-  return { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
+  return primaryChannel(fact) ?? { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
 }
 
 export const DEFAULT_TICKET_TEMPLATE = [
@@ -105,30 +108,49 @@ export type NotifyResult = 'sent' | 'failed' | 'skipped'
  * requests, so they do not enter Policy, Eval, attention, or the Ticket pipeline. The state key plus the stable message ID
  * make a restart or Outbox retry send at most one file.
  */
+function reminderStateKey(factId: string, channelIndex: number): string {
+  return channelIndex === 0 ? `${NOTIFIED_PREFIX}${factId}` : `${NOTIFIED_PREFIX}${factId}:${channelIndex}`
+}
+
+/**
+ * Sends one pure reminder to every channel on the fact. Each channel is idempotent on its own key, so a partial Outbox
+ * failure retries only the destination that failed; the fact is marked emitted only after the whole fanout succeeds.
+ */
 export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact): NotifyResult {
   const current = facts.get(fact.id)
   if (!current || current.status === 'cancelled') return 'skipped'
   if (current.status === 'done') return 'sent'
-  if (ctx.state.get<boolean>(`${NOTIFIED_PREFIX}${fact.id}`)) {
-    facts.markEmitted(fact.id)
-    describe(ctx, fact, '已直接提醒')
+  const channels = factChannels(current)
+  const targets = channels.length === 0 ? [factChannel(ctx, current)] : channels
+  let pending = 0
+  let sent = 0
+  for (const [index, channel] of targets.entries()) {
+    if (ctx.state.get<boolean>(reminderStateKey(current.id, index))) continue
+    pending += 1
+    try {
+      ctx.notify({
+        id: index === 0 ? `kairos-reminder:${current.id}` : `kairos-reminder:${current.id}:${index}`,
+        channel,
+        text: reminderText(current),
+        kind: 'notice',
+      })
+      ctx.state.set(reminderStateKey(current.id, index), true)
+      sent += 1
+    } catch (error) {
+      facts.attempt(current.id)
+      ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${current.subject}”发送失败：${String(error)}` })
+      return 'failed'
+    }
+  }
+  if (pending === 0) {
+    facts.markEmitted(current.id)
+    describe(ctx, current, '已直接提醒')
     return 'sent'
   }
-  try {
-    ctx.notify({
-      id: `kairos-reminder:${fact.id}`,
-      channel: factChannel(ctx, fact),
-      text: reminderText(fact),
-      kind: 'notice',
-    })
-  } catch (error) {
-    facts.attempt(fact.id)
-    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${fact.subject}”发送失败：${String(error)}` })
-    return 'failed'
+  if (sent > 0) {
+    facts.markEmitted(current.id)
+    describe(ctx, current, targets.length > 1 ? `已直接提醒（${targets.length} 个渠道）` : '已直接提醒')
   }
-  ctx.state.set(`${NOTIFIED_PREFIX}${fact.id}`, true)
-  facts.markEmitted(fact.id)
-  describe(ctx, fact, '已直接提醒')
   return 'sent'
 }
 
@@ -224,7 +246,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, signal, intervalMs = 2_000 }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000 }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -238,11 +260,15 @@ export async function watchMemory({ ctx, facts, signal, intervalMs = 2_000 }: Wa
         const ticketTemplate = await readPrompt(ctx.deployment.stateDir, 'ticket')
         for (const fact of due) {
           if (signal.aborted) break
+          const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
+          if (unit !== undefined && !unitAllowsDelivery(unit)) continue
           if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact)
           else await emitFact(ctx, facts, fact, ticketTemplate)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {
           if (signal.aborted) break
+          const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
+          if (unit !== undefined && !unitAllowsDelivery(unit)) continue
           deliverCompleted(ctx, fact)
         }
         const waiting = facts.list().filter(fact => fact.status === 'waiting').length

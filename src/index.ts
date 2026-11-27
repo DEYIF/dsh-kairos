@@ -9,6 +9,8 @@ import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { watchMemory } from './source.ts'
 import { registerFactTools } from './tools.ts'
+import { UnitStore } from './units.ts'
+import { watchUnits } from './unit-watch.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 
@@ -37,6 +39,7 @@ export function apply(ctx: PluginContext): void {
   const source: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const facts = new FactStore(source.state)
   const events = new EventStore(source.state)
+  const units = new UnitStore(source.state)
   const inbox: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
   const agenda: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
   const esp32: SourceContextLike = host.context({ kind: ESP32_KIND, health: esp32Kind.health })
@@ -55,9 +58,15 @@ export function apply(ctx: PluginContext): void {
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchMemory({ ctx: source, facts, signal: controller.signal })
+    void watchMemory({ ctx: source, facts, units, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
+
+  ctx.effect(() => {
+    const controller = new AbortController()
+    void watchUnits({ ctx: source, host, units, events, signal: controller.signal })
+    return () => controller.abort()
+  }, 'dsh-kairos: proactive unit watch')
 
   ctx.effect(() => {
     const controller = new AbortController()
@@ -77,6 +86,6 @@ export function apply(ctx: PluginContext): void {
     return () => controller.abort()
   }, 'dsh-kairos: Worker timebox')
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, source.deployment.stateDir), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, source.deployment.stateDir, units), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
 }
