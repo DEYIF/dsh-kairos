@@ -82,10 +82,10 @@ bridge 端点：
 
 | 端点 | 作用 |
 |---|---|
-| `GET /health` | 设备、UI listener、voiceDir、cameraUrl 状态 |
+| `GET /health` | 设备、UI listener、voiceDir、cameraUrl、最近快照 `likelyBlank` 状态 |
 | `POST /say` | SAPI 中文 WAV + `Display Text` + announcement |
 | `POST /display` | 只更新屏幕文字 |
-| `POST /camera/snapshot` | 抓一张 JPEG 到 `data/observations/` |
+| `POST /camera/snapshot` | 抓一张 JPEG 到 `data/observations/`，小于 5 KB 时返回 `likelyBlank` 和排查提示 |
 | `POST /listen` | 触发 `Listen voice 8s`，收 WAV 到 `data/voice/` |
 
 PowerShell 5.1 发送中文 JSON 时可能按本地代码页编码；用 UTF-8 字节发送：
@@ -117,7 +117,11 @@ Invoke-WebRequest http://127.0.0.1:8790/display -Method Post `
 
 - 扬声器、`/display`、`/listen`、`/say`、UI listener、device API 已实测。
 - `test_pattern: true` 能拿到 6,866 B 标准彩条，证明采集/JPEG/8081 正常；关闭后真实
-  GC0308 仍是 1,828 B 单色黑图，需继续排查镜头遮挡、排线、传感器初始化或供电。
+  GC0308 仍是 1,828 B 单色黑图。已尝试提高曝光/增益（`aec2`、`ae_level`、`agc_gain_ceiling`、
+  brightness/contrast），结果不变；优先检查镜头保护膜/镜头盖、FPC 排线方向和连接、环境光。
+  若彩条正常但真实画面一直黑，暂不建议继续改软件参数。
+- 桥接 `/camera/snapshot` 会在黑图时返回 `likelyBlank: true`，`/health` 的 `camera`
+  字段保留最近一次大小与提示；这是诊断提示，不是图像理解。
 - FT5x06 触摸和物理 SENSE 按钮尚未做人工验证；不要把它当作已验收。
 - 麦克风只采集，没有转写；`kairos_device_observe` 只保存快照，没有视觉理解。
 - `pca9554` 按 PCA9557 兼容寄存器使用；换板/改版前先核对原理图。
