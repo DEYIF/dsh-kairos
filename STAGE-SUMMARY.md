@@ -23,7 +23,7 @@
 | 重要程度 → 渠道策略 | 显式 channels/targets 优先；high/critical 纯提醒可加 ESP32 语音，normal/low 只发消息 | **H/L**（单测 + 一条 high live） |
 | 隐藏需求自动开 Ticket | “还没准备材料”→ Router 记录 ticket 任务事实 → Trigger → Ticket | **L**（V16 live；Worker 收尾未完成） |
 | 转账/删除成员安全黑名单 | 工具和 `emitFact` 两层降级为提醒，不自动执行 | **H/L** |
-| 可手工编辑 prompt | `dataDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
+| 可手工编辑 prompt | `configDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
 | ESP32 音箱/屏幕输出（M1a） | ESPHome 固件已刷入 COM7；短语音、LVGL 屏幕、`/listen` 已实测；真实摄像头仍黑图；触摸待确认 | **L**（真实板 + 真实 Channel；摄像头未完成） |
@@ -535,11 +535,13 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 
 **实际发生**
 
-1. `src/data.ts` 解析 `Config.dataDir`（默认 `%LOCALAPPDATA%\Kairos\data` 等）或
-   `KAIROS_DATA_DIR`，创建 `state.json`、prompts/work/tts/voice/observations/inbox/
-   outbox/logs/run；旧 `kairos-memory:*` 等键一次性迁移，旧 prompt 文件缺失才复制。
+1. `src/data.ts` 解析 `Config.dataDir`（默认 `%LOCALAPPDATA%\Kairos\data` 等）和
+   `Config.configDir`（默认 `%APPDATA%\Kairos\config` 等），data 创建 `state.json`、
+   work/tts/voice/observations/inbox/outbox/logs/run；可编辑 prompts 与
+   `kairos-memory-rules.md` 放 config。旧 `kairos-memory:*` 等键和旧 prompt 文件一次性迁移。
 2. `src/index.ts` 用 `JsonState` 支撑 FactStore/EventStore/UnitStore，并用 scoped
-   Context 把 `deployment.stateDir` 指到 data；`source.state` 不再直接使用 host DB。
+   Context 把 `deployment.stateDir` 指到 data、`configDir` 指到 config；`source.state`
+   不再直接使用 host DB。
 3. `Fact.speech`/Unit service `speech` 由 Router 在 record/rebuild 时填写；ESP32 用
    `speech` 或 subject（默认 60 字），飞书用完整 text。短语音不改变事实内容。
 4. ESP32 LVGL 三按钮、FT5x06、SENSE → `text_sensor.ui_action` → bridge listener →
@@ -548,12 +550,12 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 
 **已验证证据**
 
-- data 迁移 60 keys/16 facts、14 个 prompt 文件；四个 Source health ready。
+- data 迁移 60 keys/16 facts；14 个 prompt 文件迁到 configDir；四个 Source health ready。
 - `/display` 中文 200；`/listen` 返回 255,020 B、7,968 ms WAV；SENSE device API 返回
   `{"ok":true,"action":"sense"}`。
 - 摄像头 `test_pattern: true` 得到 6,866 B 标准彩条，证明采集/JPEG/8081 正常；关闭后
   真实 GC0308 仍是 1,828 B 单色黑图，尚需硬件排查。
-- 81 tests、build 117.28 kB。
+- 82 tests、build 119.11 kB。
 
 **边界**
 
@@ -744,8 +746,8 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 117.28 kB
-- 12 个测试文件，合计 **81 tests passed**
+- `lib/index.js` 119.11 kB
+- 12 个测试文件，合计 **82 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
@@ -977,7 +979,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 3,412 行 + Client 349 行。
+- 上游 `src/` 0 改动，插件生产代码 3,443 行 + Client 349 行。
 
 还没有证明的部分：
 

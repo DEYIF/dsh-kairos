@@ -393,7 +393,7 @@ export function registerFactTools(
   host: RuntimeLike,
   store: FactStore,
   events?: EventStore,
-  dataDir?: string,
+  configDir?: string,
   units?: UnitStore,
 ): () => void {
   const disposers: (() => void)[] = []
@@ -402,7 +402,7 @@ export function registerFactTools(
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
     for (const spec of tools(store, events, units)) {
-      const exposed = applyToolPrompts(dataDir, {
+      const exposed = applyToolPrompts(configDir, {
         name: spec.name,
         description: spec.description,
         parameters: z.toJSONSchema(spec.schema) as Record<string, unknown>,

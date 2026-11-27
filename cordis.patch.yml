@@ -5,4 +5,6 @@
       config:
         # 留空时使用 %LOCALAPPDATA%\Kairos\data (Windows) / XDG data dir (Linux/macOS)。
         dataDir: ''
+        # 可编辑 prompts 与规则文件；留空使用 %APPDATA%\Kairos\config (Windows) / XDG config dir。
+        configDir: ''
         voiceMaxChars: 60

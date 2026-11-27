@@ -274,7 +274,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
       } else {
         const all = facts.list()
         const due = facts.due()
-        const ticketTemplate = await readPrompt(ctx.deployment.stateDir, 'ticket')
+        const ticketTemplate = await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'ticket')
         for (const fact of due) {
           if (signal.aborted) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)

@@ -21,6 +21,8 @@ $logDir = Join-Path $dataDir 'logs'
 $statePath = Join-Path $runDir 'state.json'
 $stopPath = Join-Path $runDir 'stop.request'
 $lockPath = Join-Path $runDir 'kairos.lock'
+# dsh-superagent uses proper-lockfile next to its stateDir; a killed server leaves this directory behind.
+$upstreamLockPath = "$stateDir.lock"
 
 $serverOut = Join-Path $logDir 'server.out.log'
 $serverErr = Join-Path $logDir 'server.err.log'
@@ -423,6 +425,10 @@ function Invoke-Supervisor {
     }
     if (Test-Path -LiteralPath $lockPath) {
       Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $upstreamLockPath) {
+      Append-Log "removing stale upstream lock $upstreamLockPath"
+      Remove-Item -LiteralPath $upstreamLockPath -Recurse -Force -ErrorAction SilentlyContinue
     }
     $server = Start-ServerProcess
     Write-State -Status 'starting' -ServerPid $server.Id -SupervisorPid $PID

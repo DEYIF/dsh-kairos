@@ -83,7 +83,7 @@ export interface TriggerLike {
 export type ScopeResult = { listened: true; observed: boolean; row?: string } | { listened: false; reason: string }
 
 export interface SourceContextLike {
-  deployment: { stateDir: string }
+  deployment: { stateDir: string; configDir?: string }
   ready: Promise<void>
   configured(): boolean
   config<C extends Record<string, unknown>>(kind: string): C | undefined

@@ -82,7 +82,7 @@ export async function watchUnits({
   while (!signal.aborted) {
     try {
       if (ctx.configured() && ctx.config(MEMORY_KIND) !== undefined) {
-        const template = (await readPrompt(ctx.deployment.stateDir, 'unit')) ?? DEFAULT_UNIT_REVIEW_TEMPLATE
+        const template = (await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'unit')) ?? DEFAULT_UNIT_REVIEW_TEMPLATE
         for (const unit of units.stale()) {
           if (signal.aborted) break
           const current = units.get(unit.id)

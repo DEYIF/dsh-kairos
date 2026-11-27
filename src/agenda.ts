@@ -140,7 +140,7 @@ export async function watchAgenda({ ctx, host, facts, events: eventStore, signal
           } else {
             const ids = candidates.map(fact => `${fact.id}:${fact.updatedAt}`).join('|')
             const requestId = `kairos-agenda:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
-            const template = await readPrompt(ctx.deployment?.stateDir, 'agenda')
+            const template = await readPrompt(ctx.deployment?.configDir ?? ctx.deployment?.stateDir, 'agenda')
             const related = candidates
               .flatMap(fact => fact.eventId === undefined || eventStore === undefined ? [] : [eventStore.get(fact.eventId)])
               .filter((event): event is EventMemory => event !== undefined)

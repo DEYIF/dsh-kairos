@@ -1,15 +1,16 @@
 # Kairos Personal — 交接说明
 
 > 版本 v20 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
-> v20 变更：**独立 dataDir + 短语音 + ESP32 UI/按需感知**。插件导出 `Config`
-> （`dataDir` 默认用户数据目录、`voiceMaxChars` 默认 60），事实/事件/Unit/inbox seen
-> 迁到 `data/state.json`，旧 `E:\dsh-kairos-state` 只做一次性迁移；提示文件、work、tts、
-> voice、observations、inbox/outbox/logs/run 都在 data，venv/编译缓存不进 data。
+> v20 变更：**独立 dataDir/configDir + 短语音 + ESP32 UI/按需感知**。插件导出 `Config`
+> （`dataDir` 默认用户数据目录、`configDir` 默认用户配置目录、`voiceMaxChars` 默认 60），
+> 事实/事件/Unit/inbox seen 迁到 `data/state.json`，旧 `E:\dsh-kairos-state` 只做一次性
+> 迁移；work、tts、voice、observations、inbox/outbox/logs/run 在 data，可编辑
+> prompts/kairos-memory-rules 在 config；venv/编译缓存不进 data 或 config。
 > `Fact.speech` 只给 ESP32 读一句，飞书保留全文。ESP32 增加 LVGL 三按钮 + FT5x06、
 > SENSE → device API → Router、GC0308 snapshot、ES7210 + voice_assistant listen。
 > 真实摄像头仍黑图；触摸/物理按钮仍需实机确认。v20 代码提交 `f98c979`。
-> 当前 **24 个源文件 3,412 行生产 + client.js 349 行 + 12 个测试文件 1,610 行、81 tests**，
-> build `lib/index.js` 117.28 kB；上游 `src/` 仍 0 改动。
+> 当前 **24 个源文件 3,443 行生产 + client.js 349 行 + 12 个测试文件 1,629 行、82 tests**，
+> build `lib/index.js` 119.11 kB；上游 `src/` 仍 0 改动。v20 补丁提交见下方。
 > v19 变更：**主动服务单元 + 多 Channel 投递**。`Event → ProactiveUnit → ServiceAction(Fact)`：
 > 事件有 revision，Unit 有 `draft/active/stale/cancelled`；事件更新/取消后 Unit 变 stale，
 > 暂停所有子服务，`watchUnits` 直接 prompt Router，用 `kairos_unit_rebuild` 按 `serviceKey`
@@ -316,7 +317,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 ## 10. 当前状态（v20）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**24 个源文件 3,412 行生产 + Client 半边 `client.js` 349 行 + 12 个测试文件 1,610 行、81 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**24 个源文件 3,443 行生产 + Client 半边 `client.js` 349 行 + 12 个测试文件 1,629 行、82 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -330,7 +331,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/workers.ts` | 5 分钟 Worker 时间盒看门狗（只 steer） |
 | `src/tool-prompts.ts` | 工具 description/顶层参数说明外置与 fallback |
-| `src/data.ts` | dataDir 解析、JsonState 原子存储、旧 state/文件迁移、scoped Context |
+| `src/data.ts` | dataDir/configDir 解析、JsonState 原子存储、旧 state/文件迁移、scoped Context |
 | `src/device-api.ts` | `POST /kairos/api/esp32/event`（SENSE/proactive）→ Router prompt |
 | `src/esp32-kind.ts` | output-only `kairos-esp32` Channel；`/say`、`/camera/snapshot`、`/listen` |
 | `src/prompts.ts` | 可编辑 prompt 读取、占位符填充、缺文件回退 |
@@ -354,7 +355,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `tests/channel.spec.ts` | 6 个 channel 持久化/evidence 兜底/`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `tests/data.spec.ts` | 8 个 dataDir/JsonState/迁移/scoped context 测试 |
+| `tests/data.spec.ts` | 9 个 dataDir/configDir/JsonState/迁移/scoped context 测试 |
 | `tests/device-api.spec.ts` | 4 个 SENSE/proactive/prompt/路由测试 |
 | `tests/esp32.spec.ts` | 6 个 ESP32 Channel POST/token/404/白名单/listen 测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send`（文字 + 文件）出站 |
@@ -377,7 +378,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 `/kairos/api/esp32/event` 返回 `{"ok":true,"action":"sense"}`。摄像头 `test_pattern: true`
 得到 6,866 B 标准彩条，关闭后真实 GC0308 仍是 1,828 B 单色黑图；`/health` 的 UI listener
 connected，但物理触摸/按钮尚未验证。短语音见 `Fact.speech` 与 `voiceMaxChars`；ESP32 只读
-一句，飞书全文。`pnpm check` 12 files/81 tests、build 117.28 kB。
+一句，飞书全文。`pnpm check` 12 files/82 tests、build 119.11 kB。
 
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；

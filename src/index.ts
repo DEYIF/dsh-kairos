@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { z } from 'zod'
-import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareDataDir, resolveDataDir, scopedContext } from './data.ts'
+import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext } from './data.ts'
 import { FactStore } from './facts.ts'
 import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
@@ -24,6 +24,7 @@ export const inject = ['orchestrator', 'agents', 'webServer']
 /** Settings exposed by DSH's plugin config editor. An empty path means the OS per-user data directory. */
 export const Config = z.object({
   dataDir: z.string().trim().default('').describe('Kairos 数据目录；留空使用系统用户数据目录'),
+  configDir: z.string().trim().default('').describe('Kairos 配置目录；留空使用系统用户配置目录'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
 })
 
@@ -44,7 +45,9 @@ interface PluginContext {
 export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({})): void {
   const options = Config.parse(config)
   const dataDir = resolveDataDir(options.dataDir)
+  const configDir = resolveConfigDir(options.configDir)
   prepareDataDir(dataDir)
+  prepareConfigDir(configDir)
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
 
   // Register first: a SourceContext captures its health entries when it is built. Building the contexts before these
@@ -61,12 +64,12 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const agendaBase: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
   const esp32Base: SourceContextLike = host.context({ kind: ESP32_KIND, health: esp32Kind.health })
   const state = new JsonState(join(dataDir, 'state.json'))
-  migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir)
+  migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir, configDir)
   migrateLegacyState([memoryBase.state, inboxBase.state, agendaBase.state, esp32Base.state], state)
-  const source = scopedContext(memoryBase, dataDir, state)
-  const inbox = scopedContext(inboxBase, dataDir, state)
-  const agenda = scopedContext(agendaBase, dataDir, state)
-  const esp32 = scopedContext(esp32Base, dataDir, state)
+  const source = scopedContext(memoryBase, dataDir, state, configDir)
+  const inbox = scopedContext(inboxBase, dataDir, state, configDir)
+  const agenda = scopedContext(agendaBase, dataDir, state, configDir)
+  const esp32 = scopedContext(esp32Base, dataDir, state, configDir)
 
   const facts = new FactStore(state)
   const events = new EventStore(state)
@@ -114,7 +117,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     return () => controller.abort()
   }, 'dsh-kairos: Worker timebox')
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, dataDir, units), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
   ctx.effect(() => registerDeviceApi(ctx.webServer, host), 'dsh-kairos: ESP32 device event API')
 }

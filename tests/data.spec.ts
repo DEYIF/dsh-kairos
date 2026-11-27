@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareDataDir, resolveDataDir, scopedContext, type KeyValueState } from '../src/data.ts'
+import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext, type KeyValueState } from '../src/data.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
 
 class MemoryState implements KeyValueState {
@@ -57,13 +57,26 @@ describe('resolveDataDir', () => {
   })
 })
 
+describe('resolveConfigDir', () => {
+  it('uses the platform per-user config directory by default', () => {
+    const win = resolveConfigDir('', { APPDATA: 'C:\\Users\\me\\AppData\\Roaming' }, 'win32')
+    expect(win).toContain('Kairos')
+    expect(win).toContain('config')
+    const linux = resolveConfigDir('', { XDG_CONFIG_HOME: '/home/me/.config' }, 'linux')
+    expect(linux).toContain('kairos')
+  })
+})
+
 describe('prepareDataDir', () => {
-  it('creates only runtime directories', () => {
+  it('creates only runtime directories and leaves prompts to configDir', () => {
     const dir = tempDir()
     prepareDataDir(join(dir, 'data'))
-    for (const name of ['prompts', 'prompts/tools', 'work', 'tts', 'kairos-inbox', 'outbox', 'logs', 'run']) {
+    for (const name of ['work', 'tts', 'kairos-inbox', 'outbox', 'logs', 'run']) {
       expect(existsSync(join(dir, 'data', name))).toBe(true)
     }
+    expect(existsSync(join(dir, 'data', 'prompts'))).toBe(false)
+    prepareConfigDir(join(dir, 'config'))
+    expect(existsSync(join(dir, 'config', 'prompts', 'tools'))).toBe(true)
   })
 })
 
@@ -105,19 +118,25 @@ describe('migrateLegacyState', () => {
 })
 
 describe('migrateLegacyFiles', () => {
-  it('copies prompt overrides once without overwriting new edits', () => {
+  it('copies prompt overrides to config once and removes the old data copy', () => {
     const source = tempDir()
     const data = tempDir()
+    const config = tempDir()
     mkdirSync(join(source, 'prompts', 'tools'), { recursive: true })
     writeFileSync(join(source, 'prompts', 'inbox.md'), 'old-inbox', 'utf8')
     writeFileSync(join(source, 'prompts', 'tools', 'kairos_fact_record.md'), 'old-tool', 'utf8')
     writeFileSync(join(source, 'kairos-memory-rules.md'), 'old-rules', 'utf8')
+    mkdirSync(join(data, 'prompts'), { recursive: true })
+    writeFileSync(join(data, 'prompts', 'legacy.md'), 'legacy-data', 'utf8')
     prepareDataDir(data)
-    expect(migrateLegacyFiles(source, data)).toBe(3)
-    expect(readFileSync(join(data, 'prompts', 'inbox.md'), 'utf8')).toBe('old-inbox')
-    writeFileSync(join(data, 'prompts', 'inbox.md'), 'new-inbox', 'utf8')
-    expect(migrateLegacyFiles(source, data)).toBe(0)
-    expect(readFileSync(join(data, 'prompts', 'inbox.md'), 'utf8')).toBe('new-inbox')
+    prepareConfigDir(config)
+    expect(migrateLegacyFiles(source, data, config)).toBe(4)
+    expect(readFileSync(join(config, 'prompts', 'inbox.md'), 'utf8')).toBe('old-inbox')
+    expect(readFileSync(join(config, 'prompts', 'legacy.md'), 'utf8')).toBe('legacy-data')
+    expect(existsSync(join(data, 'prompts'))).toBe(false)
+    writeFileSync(join(config, 'prompts', 'inbox.md'), 'new-inbox', 'utf8')
+    expect(migrateLegacyFiles(source, data, config)).toBe(0)
+    expect(readFileSync(join(config, 'prompts', 'inbox.md'), 'utf8')).toBe('new-inbox')
   })
 })
 
@@ -126,8 +145,9 @@ describe('scopedContext', () => {
     const state = new MemoryState()
     const base = fakeContext(new MemoryState(), 'E:\\old-state')
     base.notify = () => { throw new Error('not used') }
-    const scoped = scopedContext(base, 'D:\\Kairos\\data', state)
+    const scoped = scopedContext(base, 'D:\\Kairos\\data', state, 'D:\\Kairos\\config')
     expect(scoped.deployment.stateDir).toBe('D:\\Kairos\\data')
+    expect(scoped.deployment.configDir).toBe('D:\\Kairos\\config')
     expect(scoped.state).toBe(state)
     expect(scoped.ready).toBe(base.ready)
     expect(scoped.configured()).toBe(true)

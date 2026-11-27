@@ -288,7 +288,7 @@ export async function watchInbox({ ctx, host, events: providedEvents, signal, in
             const batch = fresh.slice(0, Math.max(1, Math.min(20, config.batchSize)))
             const ids = batch.map(inboxMessageKey).join('|')
             const requestId = `kairos-inbox:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
-            const rules = await readMemoryRules(ctx.deployment.stateDir)
+            const rules = await readMemoryRules(ctx.deployment.configDir ?? ctx.deployment.stateDir)
             const extra = [config.prompt?.trim(), rules?.trim()].filter((text): text is string => Boolean(text)).join('\n\n')
             const batchIds = new Set(batch.map(inboxMessageKey))
             const recent = scan.messages
@@ -299,7 +299,7 @@ export async function watchInbox({ ctx, host, events: providedEvents, signal, in
               { text: message.conversation },
             ])
             const related = relatedEvents(events, queries, 8)
-            const template = await readPrompt(ctx.deployment.stateDir, 'inbox')
+            const template = await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'inbox')
             const prompt = memoryPrompt(batch, extra || undefined, { recent, events: related, template })
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
             for (const message of batch) ctx.state.set(seenKey(message), true)
