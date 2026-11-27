@@ -85,9 +85,10 @@ spi:
   mosi_pin: GPIO40
 
 font:
-  - file: "gfonts://Roboto"
+  - file: "gfonts://Noto Sans SC"
     id: display_font
     size: 20
+    glyphs: "0123456789:：，。！？、/-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz 实际测试提醒你准备会议材料主动服务项目讨论大纲六点半还没写中文显示收到下一步"
 
 display:
   - platform: mipi_spi

@@ -6,10 +6,10 @@
 > `esphome config` 与 `esphome compile` 已通过），主机桥
 > `scripts/esp32-bridge.py`（SAPI 中文 WAV + ESPHome 原生 API），Kairos 的
 > output-only `kairos-esp32` Channel 与 Router 工具 `kairos_device_say`。M1a 只做
-> 输出，不把 ESP32 变成持续感知 Source；麦克风/摄像头/唤醒词留给 M1b/M2。真实刷机
-> 尚未进行（需要接板）。
-> 当前 **18 个源文件 2,197 行生产 + client.js 349 行 + 9 个测试文件 1,147 行、57 tests**，
-> build `lib/index.js` 74.08 kB；上游 `src/` 仍 0 改动。
+> 输出，不把 ESP32 变成持续感知 Source；麦克风/摄像头/唤醒词留给 M1b/M2。已实刷
+> COM7，扬声器可用；屏幕字库/音量问题暂缓。
+> 当前 **18 个源文件 2,410 行生产 + client.js 367 行 + 9 个测试文件 1,261 行、57 tests**，
+> build `lib/index.js` 74.61 kB；上游 `src/` 仍 0 改动。
 > v17 变更：**Worker 收尾、完成回投和工具说明外置**。`memory-due` 规则加 5 分钟时间盒：
 > 优先 Markdown，主交付物存在就 `orchestrator_report`，不继续做 DOCX/PDF/校验循环。
 > 新增 `src/workers.ts` 的 `watchWorkers`：open Ticket 的 running assignment 超过 5 分钟
@@ -298,7 +298,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 ## 10. 当前状态（v18/M1a）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**18 个源文件 2,197 行生产 + Client 半边 `client.js` 349 行 + 9 个测试文件 1,147 行、57 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**18 个源文件 2,410 行生产 + Client 半边 `client.js` 367 行 + 9 个测试文件 1,261 行、57 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -333,7 +333,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send`（文字 + 文件）出站 |
 | `scripts/esp32-bridge.py` | M1a host bridge：SAPI 中文 WAV + ESPHome 原生 API 播报/显示；`/say`、`/display`、`/health` |
 | `scripts/esp32-bridge.cmd` | M1a bridge 的默认 venv/stateDir/设备/PSK 封装 |
-| `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、编译说明、secrets 模板；编译通过，未真实刷机 |
+| `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、编译说明、secrets 模板；已实刷 COM7，扬声器可用；屏幕字库/音量待处理 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
@@ -342,6 +342,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `scripts/windows-portability.mjs` | §9 的 4 处构建产物 shim |
 
 **V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **74.08 kB**，**57 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3 + esp32 4），tsc 无错；`node --check client.js` 通过）。ESPHome 单独验证：`esphome config` 通过，`esphome compile` 生成 1,076,016 B OTA 镜像与 1,141,552 B factory 镜像；真实板未刷。
+**M1a live（2026-11-27）**：ESP32-S3 已刷入 COM7，`192.168.137.105` 上线；bridge `8790` ready；扬声器实测播放中文 TTS（音量偏大），屏幕能点亮但字库/可读性仍有问题（暂缓）。Kairos `kairos-esp32` health 已置 `ready`。提醒链路实测：到期 `delivery='notify'` 测试事实 `6a4d6950-d15c-4088-9278-4f79649a49c4` → fact `done`、`emissions=1`，bridge 生成 592,310 B WAV；测试事实/提醒键已清理。路由器 `kairos_device_say` 工具未单独做 live prompt，验证的是更关键的自动提醒 Channel 路径。
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；

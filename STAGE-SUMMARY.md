@@ -23,7 +23,7 @@
 | 可手工编辑 prompt | `stateDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
-| ESP32 音箱/屏幕输出（M1a） | ESPHome 配置/固件编译通过；host bridge dry-run 生成中文 WAV 并可显示文字；真实板未接 | **H**（编译/HTTP/TTS；未上板） |
+| ESP32 音箱/屏幕输出（M1a） | ESPHome 固件已刷入 COM7；扬声器实测播放；屏幕字库/可读性待修；Kairos 到期 notify 事实已验证路由到 bridge | **L**（真实板 + 真实 Channel；屏幕未完成） |
 | 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群，完成 Ticket 的交付件可随结果发回 | **E**（V13/V14 live） |
 | 手动后台常驻 | `kairos.cmd start/stop/status/logs` 控制 Task Scheduler 里的 3083 + bridge；脱离当前 DSH 会话 | **L**（V15 live；无开机自启） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
@@ -484,7 +484,8 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 
 - dry-run 生成 213,850 B 中文 WAV；`display` 字段与请求文本一致。
 - `tests/esp32.spec.ts` 4 个测试覆盖 POST、token/URL、404/502、白名单。
-- **未验证**：真实板刷机、扬声器/屏幕、PCA9557 上电时序；本机没有 ESP32 串口。
+- **已验证**：真实板刷机（COM7）、扬声器播放、PCA9557/屏幕点亮；到期 `delivery='notify'` 事实 → `kairos-esp32` Channel → bridge 生成 WAV 的完整提醒链路。
+- **未完成**：屏幕字库/可读性、音量调节、长期运行；本机串口/板子批次差异仍需复核。
 
 ---
 
@@ -669,7 +670,7 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 74.08 kB
+- `lib/index.js` 74.61 kB
 - 9 个测试文件，合计 **57 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
@@ -893,7 +894,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 2,197 行 + Client 349 行。
+- 上游 `src/` 0 改动，插件生产代码 2,410 行 + Client 367 行。
 
 还没有证明的部分：
 

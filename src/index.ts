@@ -3,7 +3,7 @@ import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
-import { esp32Kind } from './esp32-kind.ts'
+import { ESP32_HEALTH, ESP32_KIND, esp32Kind } from './esp32-kind.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
@@ -39,6 +39,19 @@ export function apply(ctx: PluginContext): void {
   const events = new EventStore(source.state)
   const inbox: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
   const agenda: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
+  const esp32: SourceContextLike = host.context({ kind: ESP32_KIND, health: esp32Kind.health })
+
+  ctx.effect(() => {
+    const controller = new AbortController()
+    void esp32.ready
+      .then(() => {
+        if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'ready', detail: 'ESP32 输出端点已注册' })
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'error', detail: String(error) })
+      })
+    return () => controller.abort()
+  }, 'dsh-kairos: ESP32 output health')
 
   ctx.effect(() => {
     const controller = new AbortController()

@@ -57,6 +57,47 @@ def local_ip() -> str:
         return "127.0.0.1"
 
 
+def local_ip_for(destination: str) -> str:
+    """Pick the host address on the interface that can reach the device."""
+    try:
+        socket.inet_aton(destination)
+    except OSError:
+        return local_ip()
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect((destination, 9))
+        address = sock.getsockname()[0]
+        sock.close()
+        return address
+    except OSError:
+        return local_ip()
+
+
+def resolve_device(device: str) -> str:
+    """Resolve an ESPHome .local name before using it for API + URL routing."""
+    if not device.endswith(".local"):
+        return device
+    hostname = device[: -len(".local")]
+    service = f"{hostname}._esphomelib._tcp.local."
+    try:
+        from zeroconf import Zeroconf
+
+        zeroconf = Zeroconf()
+        try:
+            info = zeroconf.get_service_info(
+                "_esphomelib._tcp.local.", service, timeout=3000
+            )
+        finally:
+            zeroconf.close()
+        if info:
+            addresses = info.parsed_scoped_addresses()
+            if addresses:
+                return addresses[0]
+    except Exception:
+        pass
+    return device
+
+
 def ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -102,7 +143,7 @@ def announce(
     text: str,
     media_url: str,
 ) -> None:
-    from aioesphomeapi import APIClient, MediaPlayerCommand, MediaPlayerInfo, TextInfo
+    from aioesphomeapi import APIClient, MediaPlayerInfo, TextInfo
 
     async def run() -> None:
         client = APIClient(host, port, None, noise_psk=psk or None)
@@ -133,10 +174,9 @@ def announce(
                 None,
             )
             if text_entity is not None:
-                await client.text_command(text_entity.key, text)
-            await client.media_player_command(
+                client.text_command(text_entity.key, text)
+            client.media_player_command(
                 player.key,
-                command=MediaPlayerCommand.PLAY,
                 media_url=media_url,
                 announcement=True,
             )
@@ -152,7 +192,11 @@ class Bridge:
         self.args = args
         self.tts_dir = Path(args.tts_dir).resolve()
         self.tts_dir.mkdir(parents=True, exist_ok=True)
-        self.public_url = (args.public_url or f"http://{local_ip()}:{args.port}").rstrip("/")
+        self.device_host = resolve_device(args.device)
+        if args.public_url:
+            self.public_url = args.public_url.rstrip("/")
+        else:
+            self.public_url = f"http://{local_ip_for(self.device_host)}:{args.port}"
         self.psk = args.psk or psk_from_file(args.psk_file)
         self.lock = threading.Lock()
 
@@ -160,6 +204,7 @@ class Bridge:
         return {
             "ok": True,
             "device": self.args.device,
+            "deviceHost": self.device_host,
             "apiPort": self.args.api_port,
             "dryRun": bool(self.args.dry_run),
             "ttsDir": str(self.tts_dir),
@@ -198,7 +243,7 @@ class Bridge:
                 "display": display,
             }
         announce(
-            self.args.device,
+            self.device_host,
             self.args.api_port,
             self.psk,
             display,
@@ -221,7 +266,7 @@ class Bridge:
         from aioesphomeapi import APIClient, TextInfo
 
         async def run() -> None:
-            client = APIClient(self.args.device, self.args.api_port, None, noise_psk=self.psk or None)
+            client = APIClient(self.device_host, self.args.api_port, None, noise_psk=self.psk or None)
             await client.connect(login=False)
             try:
                 entities, _services = await client.list_entities_services()
@@ -236,7 +281,7 @@ class Bridge:
                 )
                 if entity is None:
                     raise RuntimeError("ESPHome text entity 'display_text' was not found")
-                await client.text_command(entity.key, text)
+                client.text_command(entity.key, text)
             finally:
                 await client.disconnect()
 

@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 18 个源文件（2,197 行生产）+ Client 半边
-`client.js`（349 行）+ 9 个测试文件（1,147 行，57 tests）；build `lib/index.js` 74.08 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 18 个源文件（2,410 行生产）+ Client 半边
+`client.js`（367 行）+ 9 个测试文件（1,261 行，57 tests）；build `lib/index.js` 74.61 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -33,7 +33,7 @@ Channel 链路上。
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
 | 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果（含交付件）可回群；无飞书会话的事实仍只写文件 Outbox |
-| ESP32 音箱/屏幕输出（M1a） | ✅ ESPHome 配置与固件编译通过；host bridge dry-run 已验证 TTS WAV；真实板未接，尚未出声 |
+| ESP32 音箱/屏幕输出（M1a） | ✅ ESPHome 固件已刷入 COM7；扬声器实测可用，屏幕字库/可读性待修；Kairos 到期 notify 事实已实际路由到 bridge |
 | 后台常驻（手动启停） | ✅ V15：Task Scheduler + `kairos.cmd start\|stop\|status\|logs`；无开机自启 |
 | ESP32 显式 observe / 摄像头 / 语音 | ❌ M1b/M2 |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
@@ -148,12 +148,20 @@ E:\dsh-kairos-state\esphome-venv\Scripts\esphome.exe run `
   E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml --device COMx
 ```
 
-已验证：`esphome config` 通过；`esphome compile` 完成，生成
-`firmware.ota.bin` / `kairos-szpi.bin`（1,076,016 B）与
-`firmware.factory.bin`（1,141,552 B）；bridge dry-run
-生成 213,850 B 中文 WAV。**未验证**：真实板刷机、扬声器/屏幕、PCA9557 上电时序、
-不同批次板子的引脚差异。真实刷机前先对照原理图；若 `pca9554` 对 0x19 的读写不通，
-退回 ESP-IDF/ESP-ADF 薄适配层，不重写整套协议。
+已验证：`esphome config` 通过；`esphome compile` 完成；真实板已刷入 COM7，
+扬声器能播放 SAPI 中文 WAV，屏幕能点亮但字库/可读性仍有问题（暂缓处理），
+音量偏大（暂缓）。PCA9557 在实测板上可用。bridge 修了 `.local` 解析与
+`publicUrl` 选错网卡的问题，并移除了对非 awaitable 的 `text_command`/
+`media_player_command` 的错误 `await`。
+
+提醒链路实测（2026-11-27 16:46）：向 `FactStore` 注入一条到期
+`delivery='notify'`、`channel.source='kairos-esp32'` 的测试事实，Kairos 的
+`watchMemory` 自动调用 `notifyFact`，事实变为 `done`、`emissions=1`，
+并写入 `kairos-memory:notified:<id>`；bridge 在 16:46:11 生成 592,310 B
+中文 WAV。测试事实随后已清理。**未验证**：屏幕可读性/长期运行、不同批次
+板子的引脚差异；ESP32 仍不是持续感知 Source。真实刷机前先对照原理图；
+若 `pca9554` 对 0x19 的读写不通，退回 ESP-IDF/ESP-ADF 薄适配层，不重写
+整套协议。
 
 ## 只读面板（v12）
 
