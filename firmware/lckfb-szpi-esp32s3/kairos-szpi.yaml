@@ -159,6 +159,9 @@ touchscreen:
     display: main_display
     on_touch:
       - lambda: |-
+          char point[32];
+          snprintf(point, sizeof(point), "%d,%d", touch.x, touch.y);
+          id(last_touch).publish_state(point);
           ESP_LOGI("touch", "touch x=%d y=%d state=%d", touch.x, touch.y, touch.state);
 
 text:
@@ -179,6 +182,10 @@ text_sensor:
   - platform: template
     id: ui_action
     name: "UI Action"
+    update_interval: never
+  - platform: template
+    id: last_touch
+    name: "Last touch"
     update_interval: never
 
 lvgl:

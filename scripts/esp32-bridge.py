@@ -202,6 +202,7 @@ class UiListener(threading.Thread):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
         self.text_sensor_key: int | None = None
+        self.touch_sensor_key: int | None = None
 
     def stop(self) -> None:
         loop = self.loop
@@ -229,6 +230,9 @@ class UiListener(threading.Thread):
         from aioesphomeapi import TextSensorState
 
         if not isinstance(state, TextSensorState):
+            return
+        if self.touch_sensor_key is not None and state.key == self.touch_sensor_key:
+            self.bridge.mark_touch(state.state.strip())
             return
         if self.text_sensor_key is None or state.key != self.text_sensor_key:
             return
@@ -269,6 +273,19 @@ class UiListener(threading.Thread):
                 if sensor is None:
                     raise RuntimeError("ESPHome text_sensor 'ui_action' was not found")
                 self.text_sensor_key = sensor.key
+                touch_sensor = next(
+                    (
+                        entity
+                        for entity in entities
+                        if isinstance(entity, TextSensorInfo)
+                        and (
+                            entity.object_id == "last_touch"
+                            or entity.name == "Last touch"
+                        )
+                    ),
+                    None,
+                )
+                self.touch_sensor_key = touch_sensor.key if touch_sensor is not None else None
                 client.subscribe_states(self._on_state)
                 self.bridge.mark_ui_connected(True)
                 sys.stderr.write("[esp32-bridge] ui listener connected\n")
@@ -313,6 +330,8 @@ class Bridge:
         self.camera_last_bytes = 0
         self.camera_last_at: float | None = None
         self.camera_likely_blank = False
+        self.touch_last: str | None = None
+        self.touch_last_at: float | None = None
 
     def mark_ui_connected(self, connected: bool) -> None:
         with self.ui_lock:
@@ -322,6 +341,13 @@ class Bridge:
         with self.ui_lock:
             self.ui_last_action = action
             self.ui_last_action_at = time.time()
+
+    def mark_touch(self, point: str) -> None:
+        if not point:
+            return
+        with self.ui_lock:
+            self.touch_last = point
+            self.touch_last_at = time.time()
 
     def mark_ui_error(self, error: str) -> None:
         with self.ui_lock:
@@ -354,6 +380,10 @@ class Bridge:
                 "hint": "检查镜头盖/保护膜、排线和环境光" if self.camera_likely_blank else None,
             },
             "ui": ui,
+            "touch": {
+                "last": self.touch_last,
+                "lastAt": self.touch_last_at,
+            },
         }
 
     def _name_for(self, text: str, ident: str) -> str:
