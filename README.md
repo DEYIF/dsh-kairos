@@ -10,22 +10,126 @@ Channel 链路上。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
-## 数据目录（v20）
+## 目录布局（v20 最终）
 
-Kairos 的代码和运行数据是**两个独立目录**。插件不再把 `deployment.stateDir` 当作自己的
-数据库；事实、事件、Unit、inbox seen、通知幂等标记和各类运行文件都在 `dataDir` 下。
+Kairos 的代码、配置和运行数据是**三个独立边界**。插件不再把 `deployment.stateDir`
+当作自己的数据库；事实、事件、Unit、inbox seen、通知幂等标记和各类运行文件都在
+`dataDir` 下。
 
-- 默认：Windows `%LOCALAPPDATA%\Kairos\data`；macOS
-  `~/Library/Application Support/Kairos/data`；Linux `$XDG_DATA_HOME/kairos/data`。
-- 配置：DSH 插件设置 `dataDir`（留空用默认）、`configDir`（可编辑策略，留空用默认）
-  和 `voiceMaxChars`（20–120，默认 60）；`KAIROS_DATA_DIR`/`KAIROS_CONFIG_DIR` 只作为
-  本地调试覆盖。
+本机当前部署：
+
+```text
+E:\dsh-kairos\              # Git：代码 + 默认 config
+├─ config\                  # tracked：prompts、tools、kairos-memory-rules.md
+├─ src\                     # Host 插件
+├─ firmware\                # ESPHome 配置
+├─ scripts\                 # supervisor / bridge
+└─ tests\
+E:\Kairos\
+├─ data\                    # dataDir：只放运行状态
+├─ archive\                 # 旧 state 归档，不参与运行
+└─ tools\esphome-venv\      # ESPHome 工具链，不属 data
+E:\dsh-kairos-state\        # DSH host 自己的 stateDir
+├─ orchestrator.sqlite
+├─ worker-bin\
+└─ dsh-kairos-state.lock    # proper-lockfile 的临时目录锁
+```
+
+- `dataDir` 默认 Windows `%LOCALAPPDATA%\Kairos\data`、macOS
+  `~/Library/Application Support/Kairos/data`、Linux `$XDG_DATA_HOME/kairos/data`；
+  `configDir` 默认对应用户配置目录。两者都可在 DSH 插件设置里显式指定，
+  `KAIROS_DATA_DIR`/`KAIROS_CONFIG_DIR` 只作为本地调试覆盖。
+- 当前部署通过 `scripts/kairos.config.json` 和 `kairos` profile 把
+  `dataDir` 指到 `E:/Kairos/data`、`configDir` 指到 `E:/dsh-kairos/config`。
+  **不保留便携模式**；升级/重装插件不会覆盖 data。
+- `config/` 是项目强依赖，进 Git；`data/` 只放运行后产生的东西：`state.json`、
+  `work/`、`tts/`、`voice/`、`observations/`、`kairos-inbox/`、`outbox/`、`logs/`、`run/`。
+  venv、编译缓存、临时脚本和测试文件既不进 data 也不进 config。
 - 首次运行自动建目录；`dataDir/state.json` 是原子写入的 JSON 键值库，损坏时保留
-  `.corrupt-*` 备份并重建。旧 `E:\dsh-kairos-state` 只做一次性迁移，不覆盖已有文件。
-- `data/` 下只放运行状态：`state.json`、`work/`、`tts/`、`voice/`、`observations/`、
-  `kairos-inbox/`、`outbox/`、`logs/`、`run/`。可编辑的 `prompts/` 和
-  `kairos-memory-rules.md` 在 `configDir`；**venv、编译缓存、临时脚本和测试文件既不进
-  data 也不进 config**。
+  `.corrupt-*` 备份并重建。旧 `E:\dsh-kairos-state` 的 prompts/work/tts 只做一次性归档；
+  宿主 `orchestrator.sqlite`/`worker-bin` 不迁，避免破坏 DSH 会话。
+
+## 它能怎么用
+
+不是“再做一个聊天机器人”，而是把**一句话留下的记忆**变成会自己推进、会自己改期的
+主动服务。下面四个场景按“用户说 → 系统做什么 → 用户得到什么”展开；标注 live 的部分
+已有真实运行证据，其余是当前代码支持范围。
+
+### 场景 1：一句“下午三点评审会，我还没准备材料”
+
+> 你在飞书里顺手说了一句，没有建日历，也没有 @ 任何人。
+
+- Kairos 把这句话合并成一条 **Event**：时间、主题、“材料未准备”的事实和 cue 挂在一起；
+  如果同一场会的后续消息出现，会补进同一个事件，而不是散成多条记忆。
+- Router 生成一个 **ProactiveUnit**：`reminder`（会前提醒）+ `outline`/`review-material`
+  （交付物子服务）；每个子服务有独立 `serviceKey`、dueAt 和 channel。
+- 到点后，提醒走飞书 + ESP32 短语音，交付物走 Worker → Markdown/附件 → 飞书；
+  语音只播一句摘要，完整内容留在消息和文件里。
+
+**live**：v19 的受控 Event/Unit/Fact 已跑通 stale → Router rebuild → `active`；
+飞书 + ESP32 双渠道提醒和短语音有实测；`test_pattern` 证明摄像头管线正常。
+
+### 场景 2：会改到四点，或者“我不开了”
+
+> 你不需要说“请更新之前那条提醒”，只说“会改到四点”或“算了不开了”。
+
+- `kairos_event_upsert` 更新 Event 并让 `revision + 1`；关联 Unit 立刻变 `stale`，
+  所有子服务暂停，避免旧提醒先响。
+- Router 收到 review prompt，用 `kairos_unit_rebuild` 按 `serviceKey` 重建：
+  同 key 更新、缺失创建、不再需要的取消；已完成的交付物作为历史保留。
+- 取消会走 `kairos_unit_cancel`，旧提醒 Fact 被取消，不会再触发；不会出现“会都取消了，
+  音箱还在喊准备材料”。
+
+**live**：v19 把会议 10:00 改到 14:00，Event revision 2、Unit 从 stale 重建为 active
+revision 3，提醒 dueAt 从 `01:30Z` 更新到 `05:30Z`，旧状态已清理。
+
+### 场景 3：家里的水喝完了
+
+> 一句低优先级的“水喝完了”，没有明确时间。
+
+- 它成为一条 `stored` 的长期事实，不进到期调度；`kairos-agenda` 在后续 tick 中审视，
+  由 Router 判断是否生成补水采购清单任务。
+- 这类事默认只走消息渠道，不默认开语音；重要/硬 due 的事才升级为语音提醒。
+
+**live**：V10 的 agenda → 任务事实 → Ticket → Worker 已有历史证据；v19 的
+`importance` 策略现在把“开会/考试”和“买水”分开。
+
+### 场景 4：按下设备上的一个键
+
+> 你走到桌前，按一下 ESP32 的 SENSE；或直接说“帮我看一眼”。
+
+- 设备屏幕显示音量、在线状态和最近一次动作；SENSE 发一个 `ui_action` 事件，
+  bridge 转成 `POST /kairos/api/esp32/event`，Router 被真正叫醒。
+- Router 需要时显式调用 `kairos_device_observe` 抓一张摄像头快照，或调用
+  `kairos_device_listen` 录一段 8 秒 WAV；**不持续采集，不自动写记忆**。
+- 需要回话时，ESP32 只播一句短摘要；完整解释回到飞书/面板。
+
+**live**：`/display`、`/listen`、device API 200 已实测；真实 GC0308 仍是黑图，
+触摸/物理按钮还需要在板子上人工确认。摄像头开启 `test_pattern` 时能出标准彩条，
+说明采集/JPEG/HTTP 管线本身是通的。
+
+## 项目结构
+
+```text
+dsh-kairos/                      # Git 仓库（应用代码）
+├─ src/                          # Host 插件：Source / Channel / Unit / tools / data
+│  ├─ index.ts                   # Config、Source 注册、health、device API
+│  ├─ data.ts                    # dataDir/configDir、JsonState、迁移
+│  ├─ facts.ts / events.ts       # Fact / Event 记忆
+│  ├─ units.ts / unit-service.ts # 主动服务单元与重建
+│  ├─ source.ts                  # 到期扫描、多 Channel fanout
+│  ├─ unit-watch.ts              # stale Unit → Router review
+│  ├─ device-api.ts              # ESP32 SENSE → Router
+│  └─ esp32-kind.ts              # say / listen / snapshot Channel
+├─ config/                       # tracked：prompts、tools、记忆规则
+├─ firmware/lckfb-szpi-esp32s3/  # ESPHome YAML、secrets 模板
+├─ scripts/                      # supervisor、飞书 bridge、ESP32 bridge
+├─ tests/                        # 12 个 hermetic 测试文件
+└─ docs/                         # 面板截图、阶段总结
+```
+
+运行时边界：`<dataDir>` 只放状态和现场文件，`<configDir>` 只放可编辑策略，`stateDir`
+只放 DSH host 自己的数据库/锁；三者不互相嵌套。
 
 ## 当前能力（诚实边界）
 
@@ -106,7 +210,7 @@ v16 把「一条消息一条事实」升级为事件节点：同一场会议、�
   文件存在时覆盖内置模板；缺失或缺少 `{{messages}}` 等必需占位符时回退默认值。
   `inbox.md` 是 Router 记忆整理的主要策略入口，`agenda.md` 控制议程审视，
   `ticket.md` 控制 Worker 的任务指令。`kairos-inbox` 的 `prompt` 配置与旧
-  `E:\dsh-kairos-state\kairos-memory-rules.md` 仍会作为补充指令追加，只能进一步收窄，
+  `<configDir>/kairos-memory-rules.md` 仍会作为补充指令追加，只能进一步收窄，
   不能改变硬边界。
 - 边界：`relatedEvents` 目前是关键词/CJK bigram + 参与人 + 同日 + 一跳 link，
   没有 embedding；prompt 只能约束判断，不能替代代码级权限边界；上游 Router/Worker
@@ -133,7 +237,7 @@ live 证据：Ticket `a87fea587c148bceceaf1197f54a1fc0` 在 Worker 报告后 com
 
 工具说明外置：
 
-- `E:\dsh-kairos-state\prompts\tools\<tool>.md` 替换工具主 description；
+- `<configDir>/prompts/tools/<tool>.md` 替换工具主 description；
 - `<tool>.json` 可选，覆盖已知顶层参数的 description；
 - 缺文件/空文件/无效 JSON 回退内置；参数名、类型、枚举仍由 Zod schema 决定。
 - 这里只影响模型判断，不是权限边界；转账/删除成员仍由 `safety.ts` 拦截。
@@ -189,13 +293,13 @@ M1a 把 ESP32 变成一个**被动输出端点**，不是新的记忆 Source：K
 ```powershell
 E:\dsh-kairos\scripts\esp32-bridge.cmd
 # 或在没有板子时验证 TTS/HTTP：
-E:\dsh-kairos-state\esphome-venv\Scripts\python.exe E:\dsh-kairos\scripts\esp32-bridge.py --dry-run --port 8791
+E:\Kairos\tools\esphome-venv\Scripts\python.exe E:\dsh-kairos\scripts\esp32-bridge.py --dry-run --port 8791
 ```
 
 刷机（需要 USB 接板）：
 
 ```powershell
-E:\dsh-kairos-state\esphome-venv\Scripts\esphome.exe run `
+E:\Kairos\tools\esphome-venv\Scripts\python.exe -m esphome run `
   E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml --device COMx
 ```
 
@@ -325,8 +429,8 @@ profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
     stateDir: '//?/E:/dsh-kairos-state'
 - id: dsh-kairos
   config:
-    dataDir: ''          # 空 = %LOCALAPPDATA%\Kairos\data
-    configDir: ''        # 空 = %APPDATA%\Kairos\config
+    dataDir: 'E:/Kairos/data'
+    configDir: 'E:/dsh-kairos/config'
     voiceMaxChars: 60
 ```
 
@@ -363,10 +467,10 @@ profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
 
 ```powershell
 node scripts/feishu-bridge.mjs `
-  --inbox 'E:\dsh-kairos-state\kairos-inbox' `
+  --inbox 'E:\Kairos\data\kairos-inbox' `
   --chats 'oc_a7016b6071a8e14c3312cfe0537c0f60' `
   --send-port 8788 `
-  --files-root 'E:\dsh-kairos-state\work'
+  --files-root 'E:\Kairos\data\work'
 ```
 
 - **入站（B）**：桥保持一个 `lark-cli event consume im.message.receive_v1 --as bot`
@@ -384,7 +488,7 @@ node scripts/feishu-bridge.mjs `
   和常见图片，最多 5 个、单个 ≤20MB，跳过 `_`/`.` 开头的辅助文件和 `node_modules`；
   这些绝对路径随 `OutboundMessage.attachments` 进入 Outbox。bridge 先发结果文字，再用
   `lark-cli im +messages-send --file <相对路径>` 逐个上传（每个文件独立幂等键）。
-  `--files-root` 默认是 `<stateDir>/work`；bridge 只接受该根目录内的真实文件，越界直接
+  `--files-root` 默认是 `<dataDir>/work`；bridge 只接受该根目录内的真实文件，越界直接
   502，不会变成任意文件读取接口。**注意**：`kairos-outbox` 里的 JSON 是通知回执，不是
   交付件；真正要发的文档/表格在 Worker 的任务目录里。
 - **策略**：编辑 `<stateDir>/kairos-memory-rules.md`，或设置 `kairos-inbox.prompt`。

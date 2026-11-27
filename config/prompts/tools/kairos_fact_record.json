@@ -1,0 +1,14 @@
+{
+  "kind": "need=未满足的需求；schedule=有时间的日程；preference=长期偏好；note=其他事实",
+  "subject": "一句话概括，例如“周五 14:00 评审会”或“家里饮用水不足”",
+  "text": "完整事实，含时间、地点、条件、相关人；不要写推测",
+  "speech": "只给语音渠道的一句短摘要（40–80 个中文字）；省略时用 subject；完整内容仍写 text",
+  "delivery": "ticket=到期进入 Policy/Eval，可能创建 Ticket 做交付物；notify=纯提醒，直接发通知，不创建 Ticket",
+  "dueAt": "ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒",
+  "eventId": "关联的事件 ID；从已有事件产生的提醒/任务必须带上它",
+  "channel": "旧版单渠道；从飞书/微信消息提取事实时原样传入消息行里的 channel",
+  "channels": "显式投递渠道数组，纯提醒会逐个发送；与 channel 同时存在时去重，第一个是主渠道",
+  "targets": "渠道意图：feishu 消息、esp32 语音；由代码按 importance 展开，不要自己编造 chatId",
+  "importance": "low/normal/high/critical；high/critical 的纯提醒默认加语音，normal/low 只发消息；用户显式要求优先",
+  "evidence": "触发这条事实的用户原话或消息引用，便于审计"
+}

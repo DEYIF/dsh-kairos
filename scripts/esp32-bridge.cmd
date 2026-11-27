@@ -1,9 +1,9 @@
 @echo off
 setlocal
 set "PYTHON=%KAIROS_ESP32_PYTHON%"
-if not defined PYTHON set "PYTHON=E:\dsh-kairos-state\esphome-venv\Scripts\python.exe"
+if not defined PYTHON set "PYTHON=E:\Kairos\tools\esphome-venv\Scripts\python.exe"
 set "DATA=%KAIROS_DATA_DIR%"
-if not defined DATA set "DATA=%LOCALAPPDATA%\Kairos\data"
+if not defined DATA set "DATA=E:\Kairos\data"
 set "DEVICE=%KAIROS_ESP32_DEVICE%"
 if not defined DEVICE set "DEVICE=kairos-szpi.local"
 set "PSK_FILE=%KAIROS_ESP32_PSK_FILE%"

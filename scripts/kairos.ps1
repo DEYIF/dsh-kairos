@@ -16,6 +16,8 @@ $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 $stateDir = [string]$cfg.stateDir
 $dataDir = [string]$cfg.dataDir
 if ([string]::IsNullOrWhiteSpace($dataDir)) { $dataDir = $stateDir }
+$configDir = [string]$cfg.configDir
+if ([string]::IsNullOrWhiteSpace($configDir)) { $configDir = Join-Path ([string]$cfg.repoDir) 'config' }
 $runDir = Join-Path $dataDir 'run'
 $logDir = Join-Path $dataDir 'logs'
 $statePath = Join-Path $runDir 'state.json'
@@ -35,7 +37,7 @@ $bridgePattern = 'feishu-bridge\.mjs'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
-  foreach ($dir in @($dataDir, $runDir, $logDir, (Join-Path $dataDir 'kairos-inbox'), (Join-Path $dataDir 'work'), (Join-Path $dataDir 'tts'))) {
+  foreach ($dir in @($dataDir, $runDir, $logDir, $configDir, (Join-Path $dataDir 'kairos-inbox'), (Join-Path $dataDir 'work'), (Join-Path $dataDir 'tts'))) {
     if (-not (Test-Path -LiteralPath $dir)) {
       New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
@@ -174,10 +176,12 @@ function Start-ServerProcess {
   $previousRunAsNode = $env:ELECTRON_RUN_AS_NODE
   $previousPath = $env:PATH
   $previousDataDir = $env:KAIROS_DATA_DIR
+  $previousConfigDir = $env:KAIROS_CONFIG_DIR
   $gitUsrBin = 'D:\Git\usr\bin'
   try {
     $env:ELECTRON_RUN_AS_NODE = '1'
     $env:KAIROS_DATA_DIR = $dataDir
+    $env:KAIROS_CONFIG_DIR = $configDir
     if (Test-Path -LiteralPath $gitUsrBin) {
       $env:PATH = $gitUsrBin + ';' + $env:PATH
     }
@@ -199,6 +203,11 @@ function Start-ServerProcess {
       Remove-Item Env:\KAIROS_DATA_DIR -ErrorAction SilentlyContinue
     } else {
       $env:KAIROS_DATA_DIR = $previousDataDir
+    }
+    if ($null -eq $previousConfigDir) {
+      Remove-Item Env:\KAIROS_CONFIG_DIR -ErrorAction SilentlyContinue
+    } else {
+      $env:KAIROS_CONFIG_DIR = $previousConfigDir
     }
   }
   Append-Log "server started pid=$($process.Id)"
@@ -368,6 +377,7 @@ function Show-Status {
   Write-Host "Kairos status"
   Write-Host "  profile:       kairos (independent)"
   Write-Host "  dataDir:       $dataDir"
+  Write-Host "  configDir:     $configDir"
   Write-Host "  stateDir:      $stateDir"
   Write-Host "  scheduledTask: $($cfg.taskName)"
   if ($task) {

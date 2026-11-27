@@ -35,7 +35,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 81 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 83 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 
@@ -536,7 +536,8 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 **实际发生**
 
 1. `src/data.ts` 解析 `Config.dataDir`（默认 `%LOCALAPPDATA%\Kairos\data` 等）和
-   `Config.configDir`（默认 `%APPDATA%\Kairos\config` 等），data 创建 `state.json`、
+   `Config.configDir`（默认 `%APPDATA%\Kairos\config` 等）；当前部署显式用
+   `E:\Kairos\data` + `E:\dsh-kairos\config`，config 进 Git。data 创建 `state.json`、
    work/tts/voice/observations/inbox/outbox/logs/run；可编辑 prompts 与
    `kairos-memory-rules.md` 放 config。旧 `kairos-memory:*` 等键和旧 prompt 文件一次性迁移。
 2. `src/index.ts` 用 `JsonState` 支撑 FactStore/EventStore/UnitStore，并用 scoped

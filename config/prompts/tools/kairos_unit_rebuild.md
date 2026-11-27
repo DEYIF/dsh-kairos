@@ -1,0 +1,1 @@
+用一份完整的子服务列表重建某个事件的主动服务单元。事件或用户意图变化后，旧单元会先暂停（stale），用它一次性提交提醒、交付物、材料等全部子服务；serviceKey 必须稳定（reminder/outline/materials），工具会按它匹配旧 Fact、更新或取消未提交的服务。不要分别改多个 Fact，也不要只提交部分列表。纯提醒服务填 speech（40–80 个中文字、一句），ESP32 只播这一句，完整内容放 text。importance 和 targets 决定默认渠道；如果这批消息带 channel，把它原样作为 fallbackChannel，否则普通提醒没有飞书会话可投。需要附件交付物的服务用 delivery=ticket。

@@ -2,10 +2,12 @@
 
 > 版本 v20 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
 > v20 变更：**独立 dataDir/configDir + 短语音 + ESP32 UI/按需感知**。插件导出 `Config`
-> （`dataDir` 默认用户数据目录、`configDir` 默认用户配置目录、`voiceMaxChars` 默认 60），
-> 事实/事件/Unit/inbox seen 迁到 `data/state.json`，旧 `E:\dsh-kairos-state` 只做一次性
-> 迁移；work、tts、voice、observations、inbox/outbox/logs/run 在 data，可编辑
-> prompts/kairos-memory-rules 在 config；venv/编译缓存不进 data 或 config。
+> （`dataDir` 默认用户数据目录、`configDir` 默认用户配置目录、`voiceMaxChars` 默认 60）。
+> **最终部署**：`dataDir=E:\Kairos\data`，`configDir=E:\dsh-kairos\config`；
+> config 作为项目强依赖进 Git；旧 `E:\dsh-kairos-state` 的 prompts/work/tts 只做一次性归档，
+> 宿主 `orchestrator.sqlite`/`worker-bin` 保留；venv 在 `E:\Kairos\tools\esphome-venv`。
+> 事实/事件/Unit/inbox seen 在 `data/state.json`；work、tts、voice、observations、
+> inbox/outbox/logs/run 在 data；可编辑 prompts/kairos-memory-rules 在 config。
 > `Fact.speech` 只给 ESP32 读一句，飞书保留全文。ESP32 增加 LVGL 三按钮 + FT5x06、
 > SENSE → device API → Router、GC0308 snapshot、ES7210 + voice_assistant listen。
 > 真实摄像头仍黑图；触摸/物理按钮仍需实机确认。v20 代码提交 `f98c979`，
@@ -372,14 +374,17 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **74.08 kB**，**57 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3 + esp32 4），tsc 无错；`node --check client.js` 通过）。ESPHome 单独验证：`esphome config` 通过，`esphome compile` 生成 1,076,016 B OTA 镜像与 1,141,552 B factory 镜像；真实板未刷。
 **M1a live（2026-11-27）**：ESP32-S3 已刷入 COM7，`192.168.137.105` 上线；bridge `8790` ready；扬声器实测播放中文 TTS（音量偏大），屏幕能点亮但字库/可读性仍有问题（暂缓）。Kairos `kairos-esp32` health 已置 `ready`。提醒链路实测：到期 `delivery='notify'` 测试事实 `6a4d6950-d15c-4088-9278-4f79649a49c4` → fact `done`、`emissions=1`，bridge 生成 592,310 B WAV；测试事实/提醒键已清理。路由器 `kairos_device_say` 工具未单独做 live prompt，验证的是更关键的自动提醒 Channel 路径。
-**V20 live（2026-11-27）**：dataDir `C:\Users\deyif\AppData\Local\Kairos\data`；
-首次启动从旧 state 迁移 60 个键（16 facts）和 14 个 prompt 文件；四个 Source health
+**V20 live（2026-11-27）**：dataDir `E:\Kairos\data`、configDir `E:\dsh-kairos\config`；
+首次启动从旧 state 迁移 60 个键（16 facts）和 14 个 prompt/工具说明文件；四个 Source health
 均 ready。ESP32 已刷入含 LVGL/FT5x06/GC0308/ES7210/voice_assistant 的固件：
 `/display` 中文 200、`/listen` 返回 255,020 B / 7,968 ms WAV；SENSE 直接 POST
 `/kairos/api/esp32/event` 返回 `{"ok":true,"action":"sense"}`。摄像头 `test_pattern: true`
 得到 6,866 B 标准彩条，关闭后真实 GC0308 仍是 1,828 B 单色黑图；`/health` 的 UI listener
 connected，但物理触摸/按钮尚未验证。短语音见 `Fact.speech` 与 `voiceMaxChars`；ESP32 只读
 一句，飞书全文。`pnpm check` 12 files/83 tests、build 119.54 kB。
+最终 E 盘迁移后：`data` 无 `prompts/`，`config/prompts` 17 个文件；`kairos.ps1` 状态输出
+dataDir/configDir；Task Scheduler 与 3083/8788/8790 均已复验。`E:\dsh-kairos-state.lock`
+是 proper-lockfile 的目录锁，正常 stop 会释放，kill/崩溃会残留空目录，supervisor 启动前清理。
 
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
