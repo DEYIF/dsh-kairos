@@ -41,6 +41,7 @@ web_server:
   port: 80
 
 i2c:
+  id: bus_a
   sda: GPIO1
   scl: GPIO2
   scan: true
@@ -79,6 +80,47 @@ switch:
     name: "Display Backlight"
     output: backlight
     restore_mode: ALWAYS_ON
+  - platform: gpio
+    id: camera_power
+    name: "Camera Power"
+    pin:
+      pca9554: pca
+      number: 2
+      mode: output
+    restore_mode: ALWAYS_OFF
+
+esp32_camera:
+  id: cam
+  name: "Camera"
+  external_clock:
+    pin: GPIO5
+    frequency: 20MHz
+  i2c_id: bus_a
+  data_pins:
+    - GPIO16
+    - GPIO18
+    - GPIO8
+    - GPIO17
+    - GPIO15
+    - GPIO6
+    - GPIO4
+    - GPIO9
+  vsync_pin: GPIO3
+  href_pin: GPIO46
+  pixel_clock_pin: GPIO7
+  resolution: 320x240
+  pixel_format: RGB565
+  jpeg_quality: 10
+  frame_buffer_count: 1
+  frame_buffer_location: PSRAM
+  max_framerate: 10 fps
+  idle_framerate: 0 fps
+  vertical_flip: true
+  horizontal_mirror: true
+
+esp32_camera_web_server:
+  - port: 8081
+    mode: snapshot
 
 spi:
   clk_pin: GPIO41
@@ -88,7 +130,7 @@ font:
   - file: "gfonts://Noto Sans SC"
     id: display_font
     size: 20
-    glyphs: "0123456789:：，。！？、/-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz 实际测试提醒你准备会议材料主动服务项目讨论大纲六点半还没写中文显示收到下一步"
+    glyphs: "0123456789:：，。！？、/-+ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz 实际测试提醒你准备会议材料主动服务项目讨论大纲六点半还没写中文显示收到下一步音量状态在线感知"
 
 display:
   - platform: mipi_spi
@@ -101,27 +143,149 @@ display:
       mode: output
     dc_pin: GPIO39
     data_rate: 20MHz
-    update_interval: 1s
-    lambda: |-
-      it.fill(Color::BLACK);
-      it.print(12, 10, id(display_font), Color::WHITE, "Kairos");
-      it.print(12, 42, id(display_font), Color(120, 220, 210), id(display_text).state.c_str());
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: ft5x06
+    id: touch
+    i2c_id: bus_a
+    address: 0x38
+    display: main_display
+    on_touch:
+      - lambda: |-
+          ESP_LOGI("touch", "touch x=%d y=%d state=%d", touch.x, touch.y, touch.state);
 
 text:
   - platform: template
     id: display_text
     name: "Display Text"
     optimistic: true
-    initial_value: "M1a ready"
+    initial_value: "Kairos ready"
     min_length: 0
     max_length: 160
     mode: text
+    on_value:
+      - lvgl.label.update:
+          id: status_label
+          text: !lambda "return x;"
+
+text_sensor:
+  - platform: template
+    id: ui_action
+    name: "UI Action"
+    update_interval: never
+
+lvgl:
+  displays:
+    - main_display
+  touchscreens:
+    - touch
+  widgets:
+    - label:
+        id: status_label
+        x: 10
+        y: 8
+        width: 300
+        height: 34
+        text: "Kairos ready"
+        text_font: display_font
+    - button:
+        id: vol_down
+        x: 10
+        y: 55
+        width: 90
+        height: 70
+        on_click:
+          - media_player.volume_down: kairos_player
+        widgets:
+          - label:
+              text: "VOL -"
+              align: CENTER
+              text_font: display_font
+    - button:
+        id: vol_up
+        x: 115
+        y: 55
+        width: 90
+        height: 70
+        on_click:
+          - media_player.volume_up: kairos_player
+        widgets:
+          - label:
+              text: "VOL +"
+              align: CENTER
+              text_font: display_font
+    - button:
+        id: sense
+        x: 220
+        y: 55
+        width: 90
+        height: 70
+        on_click:
+          - lambda: |-
+              id(ui_action).publish_state("sense");
+        widgets:
+          - label:
+              text: "SENSE"
+              align: CENTER
+              text_font: display_font
+    - label:
+        id: footer_label
+        x: 10
+        y: 150
+        width: 300
+        height: 30
+        text: "Kairos M1"
+        text_font: display_font
 
 i2s_audio:
   - id: i2s_out
     i2s_lrclk_pin: GPIO13
     i2s_bclk_pin: GPIO14
     i2s_mclk_pin: GPIO38
+
+audio_adc:
+  - platform: es7210
+    id: es7210_adc
+    i2c_id: bus_a
+    address: 0x41
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    mic_gain: 24dB
+
+microphone:
+  - platform: i2s_audio
+    id: mic
+    i2s_audio_id: i2s_out
+    i2s_din_pin: GPIO12
+    adc_type: external
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    on_data:
+      - lambda: |-
+          static uint32_t total = 0;
+          total += x.size();
+          if (total % 32000 == 0) {
+            ESP_LOGI("mic", "captured %u bytes", total);
+          }
+
+button:
+  - platform: template
+    id: listen_button
+    name: "Listen 5s"
+    on_press:
+      - microphone.capture: mic
+      - delay: 5s
+      - microphone.stop_capture: mic
+  - platform: template
+    id: listen_voice_button
+    name: "Listen voice 8s"
+    on_press:
+      - voice_assistant.start
+      - delay: 8s
+      - voice_assistant.stop
 
 audio_dac:
   - platform: es8311
@@ -151,3 +315,12 @@ media_player:
       speaker: media_speaker
       format: WAV
     volume_initial: 0.8
+
+voice_assistant:
+  id: kairos_voice
+  microphone: mic
+  speaker: media_speaker
+  use_wake_word: false
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  volume_multiplier: 2.0

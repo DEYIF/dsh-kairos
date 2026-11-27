@@ -1,6 +1,15 @@
 # Kairos Personal — 交接说明
 
-> 版本 v19 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v20 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v20 变更：**独立 dataDir + 短语音 + ESP32 UI/按需感知**。插件导出 `Config`
+> （`dataDir` 默认用户数据目录、`voiceMaxChars` 默认 60），事实/事件/Unit/inbox seen
+> 迁到 `data/state.json`，旧 `E:\dsh-kairos-state` 只做一次性迁移；提示文件、work、tts、
+> voice、observations、inbox/outbox/logs/run 都在 data，venv/编译缓存不进 data。
+> `Fact.speech` 只给 ESP32 读一句，飞书保留全文。ESP32 增加 LVGL 三按钮 + FT5x06、
+> SENSE → device API → Router、GC0308 snapshot、ES7210 + voice_assistant listen。
+> 真实摄像头仍黑图；触摸/物理按钮仍需实机确认。
+> 当前 **24 个源文件 3,412 行生产 + client.js 349 行 + 12 个测试文件 1,610 行、81 tests**，
+> build `lib/index.js` 117.28 kB；上游 `src/` 仍 0 改动。
 > v19 变更：**主动服务单元 + 多 Channel 投递**。`Event → ProactiveUnit → ServiceAction(Fact)`：
 > 事件有 revision，Unit 有 `draft/active/stale/cancelled`；事件更新/取消后 Unit 变 stale，
 > 暂停所有子服务，`watchUnits` 直接 prompt Router，用 `kairos_unit_rebuild` 按 `serviceKey`
@@ -305,9 +314,9 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；E 盘副本里也有同一文件，但当前 GitHub Source 的 `cli` 仍指向旧 C 路径（source 处于 off；C 回滚副本暂未删除）。只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
-## 10. 当前状态（v19/M1a）
+## 10. 当前状态（v20）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**22 个源文件 2,991 行生产 + Client 半边 `client.js` 367 行 + 10 个测试文件 1,411 行、67 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**24 个源文件 3,412 行生产 + Client 半边 `client.js` 349 行 + 12 个测试文件 1,610 行、81 tests**）：
 
 | 文件 | 作用 |
 |---|---|
@@ -321,7 +330,9 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/workers.ts` | 5 分钟 Worker 时间盒看门狗（只 steer） |
 | `src/tool-prompts.ts` | 工具 description/顶层参数说明外置与 fallback |
-| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel；POST host bridge `/say`；`kairos_device_say` 的发送实现 |
+| `src/data.ts` | dataDir 解析、JsonState 原子存储、旧 state/文件迁移、scoped Context |
+| `src/device-api.ts` | `POST /kairos/api/esp32/event`（SENSE/proactive）→ Router prompt |
+| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel；`/say`、`/camera/snapshot`、`/listen` |
 | `src/prompts.ts` | 可编辑 prompt 读取、占位符填充、缺文件回退 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
@@ -343,11 +354,13 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `tests/channel.spec.ts` | 6 个 channel 持久化/evidence 兜底/`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `tests/esp32.spec.ts` | 4 个 ESP32 Channel POST/token/404/白名单测试 |
+| `tests/data.spec.ts` | 8 个 dataDir/JsonState/迁移/scoped context 测试 |
+| `tests/device-api.spec.ts` | 4 个 SENSE/proactive/prompt/路由测试 |
+| `tests/esp32.spec.ts` | 6 个 ESP32 Channel POST/token/404/白名单/listen 测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli event → inbox/feishu；`--chats` 白名单 + loopback `/send`（文字 + 文件）出站 |
-| `scripts/esp32-bridge.py` | M1a host bridge：SAPI 中文 WAV + ESPHome 原生 API 播报/显示；`/say`、`/display`、`/health` |
-| `scripts/esp32-bridge.cmd` | M1a bridge 的默认 venv/stateDir/设备/PSK 封装 |
-| `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、编译说明、secrets 模板；已实刷 COM7，扬声器可用；屏幕字库/音量待处理 |
+| `scripts/esp32-bridge.py` | host bridge：SAPI 中文 WAV、ESPHome API 播报/显示、UI listener、camera snapshot、mic listen |
+| `scripts/esp32-bridge.cmd` | bridge 默认 venv/dataDir/设备/PSK 封装 |
+| `firmware/lckfb-szpi-esp32s3/` | ESPHome 配置、LVGL/触摸/GC0308/ES7210、编译说明；已实刷 COM7；真实摄像头黑图待查 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
@@ -357,6 +370,15 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **V0**：`cd E:\dsh-kairos; pnpm check` 通过（build `lib/index.js` **74.08 kB**，**57 tests**（memory 16 + events 5 + workers 4 + tool-prompts 4 + inbox 8 + channel 6 + agenda 7 + panel 3 + esp32 4），tsc 无错；`node --check client.js` 通过）。ESPHome 单独验证：`esphome config` 通过，`esphome compile` 生成 1,076,016 B OTA 镜像与 1,141,552 B factory 镜像；真实板未刷。
 **M1a live（2026-11-27）**：ESP32-S3 已刷入 COM7，`192.168.137.105` 上线；bridge `8790` ready；扬声器实测播放中文 TTS（音量偏大），屏幕能点亮但字库/可读性仍有问题（暂缓）。Kairos `kairos-esp32` health 已置 `ready`。提醒链路实测：到期 `delivery='notify'` 测试事实 `6a4d6950-d15c-4088-9278-4f79649a49c4` → fact `done`、`emissions=1`，bridge 生成 592,310 B WAV；测试事实/提醒键已清理。路由器 `kairos_device_say` 工具未单独做 live prompt，验证的是更关键的自动提醒 Channel 路径。
+**V20 live（2026-11-27）**：dataDir `C:\Users\deyif\AppData\Local\Kairos\data`；
+首次启动从旧 state 迁移 60 个键（16 facts）和 14 个 prompt 文件；四个 Source health
+均 ready。ESP32 已刷入含 LVGL/FT5x06/GC0308/ES7210/voice_assistant 的固件：
+`/display` 中文 200、`/listen` 返回 255,020 B / 7,968 ms WAV；SENSE 直接 POST
+`/kairos/api/esp32/event` 返回 `{"ok":true,"action":"sense"}`。摄像头 `test_pattern: true`
+得到 6,866 B 标准彩条，关闭后真实 GC0308 仍是 1,828 B 单色黑图；`/health` 的 UI listener
+connected，但物理触摸/按钮尚未验证。短语音见 `Fact.speech` 与 `voiceMaxChars`；ESP32 只读
+一句，飞书全文。`pnpm check` 12 files/81 tests、build 117.28 kB。
+
 **V1**：实测通过——
 - observe：fact `fact-demo-1` 到期 → Decision `ignore` + `wouldAccept` + rule `memory-due` matched；
 - auto：requeue 后 accept，Ticket `8bb1aa2ba740fb9f9886d28c93a6923a`，Worker 产出 `家庭补水采购清单.md`（5,657 B）+ `.xlsx`（6,963 B），Ticket `ended/completed`；

@@ -2,8 +2,8 @@
 setlocal
 set "PYTHON=%KAIROS_ESP32_PYTHON%"
 if not defined PYTHON set "PYTHON=E:\dsh-kairos-state\esphome-venv\Scripts\python.exe"
-set "STATE=%KAIROS_STATE_DIR%"
-if not defined STATE set "STATE=E:\dsh-kairos-state"
+set "DATA=%KAIROS_DATA_DIR%"
+if not defined DATA set "DATA=%LOCALAPPDATA%\Kairos\data"
 set "DEVICE=%KAIROS_ESP32_DEVICE%"
 if not defined DEVICE set "DEVICE=kairos-szpi.local"
 set "PSK_FILE=%KAIROS_ESP32_PSK_FILE%"
@@ -18,4 +18,4 @@ if not exist "%PYTHON%" (
 set "PSK_ARG="
 if exist "%PSK_FILE%" set PSK_ARG=--psk-file "%PSK_FILE%"
 
-"%PYTHON%" "%~dp0esp32-bridge.py" --device "%DEVICE%" --tts-dir "%STATE%\tts" %PSK_ARG% %*
+"%PYTHON%" "%~dp0esp32-bridge.py" --device "%DEVICE%" --tts-dir "%DATA%\tts" %PSK_ARG% %*

@@ -10,6 +10,7 @@ export interface UnitServiceSnapshot {
   factId: string
   status: FactStatus
   generation: number
+  speech?: string
   channels?: FactChannel[]
 }
 

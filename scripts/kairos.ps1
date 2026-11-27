@@ -14,11 +14,13 @@ if (-not (Test-Path -LiteralPath $configPath)) {
 $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 
 $stateDir = [string]$cfg.stateDir
-$runDir = Join-Path $stateDir 'run'
-$logDir = Join-Path $stateDir 'logs'
+$dataDir = [string]$cfg.dataDir
+if ([string]::IsNullOrWhiteSpace($dataDir)) { $dataDir = $stateDir }
+$runDir = Join-Path $dataDir 'run'
+$logDir = Join-Path $dataDir 'logs'
 $statePath = Join-Path $runDir 'state.json'
 $stopPath = Join-Path $runDir 'stop.request'
-$lockPath = "$stateDir.lock"
+$lockPath = Join-Path $runDir 'kairos.lock'
 
 $serverOut = Join-Path $logDir 'server.out.log'
 $serverErr = Join-Path $logDir 'server.err.log'
@@ -31,7 +33,7 @@ $bridgePattern = 'feishu-bridge\.mjs'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
-  foreach ($dir in @($runDir, $logDir, (Join-Path $stateDir 'kairos-inbox'), (Join-Path $stateDir 'work'))) {
+  foreach ($dir in @($dataDir, $runDir, $logDir, (Join-Path $dataDir 'kairos-inbox'), (Join-Path $dataDir 'work'), (Join-Path $dataDir 'tts'))) {
     if (-not (Test-Path -LiteralPath $dir)) {
       New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
@@ -169,9 +171,11 @@ function Start-ServerProcess {
   # 不设置时 Electron 会按桌面应用启动，误加载 desktop profile 并写入它自己的 cache。
   $previousRunAsNode = $env:ELECTRON_RUN_AS_NODE
   $previousPath = $env:PATH
+  $previousDataDir = $env:KAIROS_DATA_DIR
   $gitUsrBin = 'D:\Git\usr\bin'
   try {
     $env:ELECTRON_RUN_AS_NODE = '1'
+    $env:KAIROS_DATA_DIR = $dataDir
     if (Test-Path -LiteralPath $gitUsrBin) {
       $env:PATH = $gitUsrBin + ';' + $env:PATH
     }
@@ -189,6 +193,11 @@ function Start-ServerProcess {
       $env:ELECTRON_RUN_AS_NODE = $previousRunAsNode
     }
     $env:PATH = $previousPath
+    if ($null -eq $previousDataDir) {
+      Remove-Item Env:\KAIROS_DATA_DIR -ErrorAction SilentlyContinue
+    } else {
+      $env:KAIROS_DATA_DIR = $previousDataDir
+    }
   }
   Append-Log "server started pid=$($process.Id)"
   return $process
@@ -199,10 +208,10 @@ function Start-BridgeProcess {
   Rotate-Log $bridgeErr
   $arguments = @(
     (Join-Path ([string]$cfg.repoDir) 'scripts\feishu-bridge.mjs'),
-    '--inbox', (Join-Path $stateDir 'kairos-inbox'),
+    '--inbox', (Join-Path $dataDir 'kairos-inbox'),
     '--chats', [string]$cfg.feishuChatId,
     '--send-port', [string]$cfg.bridgePort,
-    '--files-root', (Join-Path $stateDir 'work')
+    '--files-root', (Join-Path $dataDir 'work')
   )
   if ($cfg.PSObject.Properties.Name -contains 'feishuSendToken' -and $cfg.feishuSendToken) {
     $arguments += @('--send-token', [string]$cfg.feishuSendToken)
@@ -356,6 +365,7 @@ function Show-Status {
   }
   Write-Host "Kairos status"
   Write-Host "  profile:       kairos (independent)"
+  Write-Host "  dataDir:       $dataDir"
   Write-Host "  stateDir:      $stateDir"
   Write-Host "  scheduledTask: $($cfg.taskName)"
   if ($task) {

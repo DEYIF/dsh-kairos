@@ -20,6 +20,8 @@ export interface Fact {
   kind: FactKind
   subject: string
   text: string
+  /** One short sentence for a voice channel; the full text stays available to text channels. */
+  speech?: string
   status: FactStatus
   /** Missing on facts recorded before v8; treat those as `ticket`. */
   delivery?: FactDelivery
@@ -52,6 +54,7 @@ export interface FactInput {
   kind?: FactKind
   subject: string
   text: string
+  speech?: string
   delivery?: FactDelivery
   channel?: FactChannel
   channels?: FactChannel[]
@@ -132,6 +135,7 @@ export class FactStore {
       kind: input.kind ?? 'note',
       subject: input.subject,
       text: input.text,
+      ...(input.speech === undefined ? {} : { speech: input.speech }),
       delivery: input.delivery ?? 'ticket',
       ...(channel === undefined ? {} : { channel }),
       ...(channels.length === 0 ? {} : { channels }),
@@ -158,6 +162,7 @@ export class FactStore {
     kind?: FactKind
     subject?: string
     text?: string
+    speech?: string
     /** `null` clears the due time (used when a unit rebuild removes a scheduled service). */
     dueAt?: string | null
     status?: FactStatus
@@ -191,6 +196,7 @@ export class FactStore {
       ...(patch.kind === undefined ? {} : { kind: patch.kind }),
       ...(patch.subject === undefined ? {} : { subject: patch.subject }),
       ...(patch.text === undefined ? {} : { text: patch.text }),
+      ...(patch.speech === undefined ? {} : { speech: patch.speech }),
       ...(clearingDue ? { dueAt: undefined } : due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       ...(patch.status === undefined ? {} : { status: patch.status }),
       ...(clearingDue && patch.status === undefined

@@ -1,7 +1,7 @@
-# dsh-kairos 阶段性总结（M1.5 / v19）
+# dsh-kairos 阶段性总结（M1.5 / v20）
 
 > 日期：2026-11-27
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点、v19 主动服务单元/多 Channel；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 代码 `49409fa`；v19 代码 `0104d25`）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点、v19 主动服务单元/多 Channel、v20 独立 dataDir/短语音/ESP32 UI/按需感知；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 代码 `49409fa`；v19 代码 `0104d25`）
 > 性质：阶段性能力总结，不是最终验收报告  
 > 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，完成 Ticket 的文字+文件可回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
@@ -23,10 +23,10 @@
 | 重要程度 → 渠道策略 | 显式 channels/targets 优先；high/critical 纯提醒可加 ESP32 语音，normal/low 只发消息 | **H/L**（单测 + 一条 high live） |
 | 隐藏需求自动开 Ticket | “还没准备材料”→ Router 记录 ticket 任务事实 → Trigger → Ticket | **L**（V16 live；Worker 收尾未完成） |
 | 转账/删除成员安全黑名单 | 工具和 `emitFact` 两层降级为提醒，不自动执行 | **H/L** |
-| 可手工编辑 prompt | `stateDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
+| 可手工编辑 prompt | `dataDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
 | 无到期长期记忆进入议程 | `kairos-agenda` 定时把 `stored` 事实交给 Router；Router 记录任务事实后开 Ticket | **L**（V10 live；Ticket 后人工 stop） |
 | 只读记忆/议程面板 | 侧栏 **Kairos** → 主面板显示事实计数、等待/长期/历史、Ticket 关联 | **L**（V12 live） |
-| ESP32 音箱/屏幕输出（M1a） | ESPHome 固件已刷入 COM7；扬声器实测播放；屏幕字库/可读性待修；Kairos 到期 notify 事实已验证路由到 bridge | **L**（真实板 + 真实 Channel；屏幕未完成） |
+| ESP32 音箱/屏幕输出（M1a） | ESPHome 固件已刷入 COM7；短语音、LVGL 屏幕、`/listen` 已实测；真实摄像头仍黑图；触摸待确认 | **L**（真实板 + 真实 Channel；摄像头未完成） |
 | 飞书事件桥 | 真实群 @ / 非 @ 文本消息进入 inbox；提醒/结果可回原群，完成 Ticket 的交付件可随结果发回 | **E**（V13/V14 live） |
 | 手动后台常驻 | `kairos.cmd start/stop/status/logs` 控制 Task Scheduler 里的 3083 + bridge；脱离当前 DSH 会话 | **L**（V15 live；无开机自启） |
 | 微信消息桥 | HTTP `POST /message` 可写入 inbox，重复 id 去重 | **L**（HTTP mock；无真实微信适配器） |
@@ -35,7 +35,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 67 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 81 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 
@@ -525,6 +525,41 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 这是受控 fixture，不是用户自然语言触发；`kairos_device_say` 仍未 live；屏幕字库/音量
 按用户要求暂缓。Unit 重建依赖 Router 正确调用工具，不是数据库级级联。
 
+### 流程 M：独立 dataDir、短语音与 ESP32 按需能力（v20）
+
+**解决什么问题**
+
+插件上架后，代码包不能把数据库、日志、venv 和用户数据混在一起；设备也不能把整段
+提醒文本读出来，或者持续采集摄像头/麦克风。v20 把 Kairos 自己的状态收进 `dataDir`，
+把口播稿单独成 `speech`，设备只做显式、按需的动作。
+
+**实际发生**
+
+1. `src/data.ts` 解析 `Config.dataDir`（默认 `%LOCALAPPDATA%\Kairos\data` 等）或
+   `KAIROS_DATA_DIR`，创建 `state.json`、prompts/work/tts/voice/observations/inbox/
+   outbox/logs/run；旧 `kairos-memory:*` 等键一次性迁移，旧 prompt 文件缺失才复制。
+2. `src/index.ts` 用 `JsonState` 支撑 FactStore/EventStore/UnitStore，并用 scoped
+   Context 把 `deployment.stateDir` 指到 data；`source.state` 不再直接使用 host DB。
+3. `Fact.speech`/Unit service `speech` 由 Router 在 record/rebuild 时填写；ESP32 用
+   `speech` 或 subject（默认 60 字），飞书用完整 text。短语音不改变事实内容。
+4. ESP32 LVGL 三按钮、FT5x06、SENSE → `text_sensor.ui_action` → bridge listener →
+   `POST /kairos/api/esp32/event` → Router；摄像头 snapshot 和麦克风 `/listen` 都是
+   显式调用，不自动写记忆。
+
+**已验证证据**
+
+- data 迁移 60 keys/16 facts、14 个 prompt 文件；四个 Source health ready。
+- `/display` 中文 200；`/listen` 返回 255,020 B、7,968 ms WAV；SENSE device API 返回
+  `{"ok":true,"action":"sense"}`。
+- 摄像头 `test_pattern: true` 得到 6,866 B 标准彩条，证明采集/JPEG/8081 正常；关闭后
+  真实 GC0308 仍是 1,828 B 单色黑图，尚需硬件排查。
+- 81 tests、build 117.28 kB。
+
+**边界**
+
+真实触摸/物理按钮未验证；麦克风只有采集，没有转写；摄像头黑图未解决；
+`kairos_device_listen`/`kairos_device_observe` 不等同于视觉/语音理解。
+
 ---
 
 ## 3. 系统是怎么搭起来的
@@ -709,8 +744,8 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 101.89 kB
-- 10 个测试文件，合计 **67 tests passed**
+- `lib/index.js` 117.28 kB
+- 12 个测试文件，合计 **81 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
@@ -942,7 +977,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 2,991 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 3,412 行 + Client 349 行。
 
 还没有证明的部分：
 

@@ -60,11 +60,12 @@ describe('reminder fanout', () => {
     const fact = facts.record({
       subject: '多通道提醒',
       text: '飞书和语音都要收到',
+      speech: '一句话语音提醒',
       delivery: 'notify',
       channels: [feishu, esp32Channel()],
       dueAt: new Date(Date.now() - 1_000).toISOString(),
     })
-    const sent: string[] = []
+    const sent: { id: string; source: string; text: string }[] = []
     const ctx = {
       deployment: { stateDir: '/nonexistent' },
       ready: Promise.resolve(),
@@ -75,14 +76,14 @@ describe('reminder fanout', () => {
       threads: { get: () => undefined, describe: () => {} },
       tickets: { get: () => undefined, open: () => [] },
       triggers: { get: () => undefined, latest: () => undefined },
-      notify: (message: { id: string; channel: FactChannel }) => { sent.push(`${message.id}:${message.channel.source}`) },
+      notify: (message: { id: string; channel: FactChannel; text: string }) => { sent.push({ id: message.id, source: message.channel.source, text: message.text }) },
       report: () => {},
     } as unknown as SourceContextLike
 
     expect(notifyFact(ctx, facts, fact)).toBe('sent')
     expect(sent).toEqual([
-      `kairos-reminder:${fact.id}:kairos-inbox`,
-      `kairos-reminder:${fact.id}:1:kairos-esp32`,
+      { id: `kairos-reminder:${fact.id}`, source: 'kairos-inbox', text: '提醒：多通道提醒\n飞书和语音都要收到' },
+      { id: `kairos-reminder:${fact.id}:1`, source: 'kairos-esp32', text: '一句话语音提醒' },
     ])
     expect(facts.get(fact.id)?.status).toBe('done')
     expect(notifyFact(ctx, facts, fact)).toBe('sent')

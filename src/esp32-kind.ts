@@ -20,6 +20,20 @@ export interface Esp32Say {
   display?: string
 }
 
+export interface Esp32Snapshot {
+  path: string
+  bytes: number
+  contentType: string
+}
+
+export interface Esp32Listen {
+  path: string
+  bytes: number
+  audioBytes: number
+  durationMs: number
+  sampleRate: number
+}
+
 /**
  * Sends one announcement to the ESP32 bridge. The bridge renders TTS and calls
  * the ESPHome native API; this function only knows the HTTP contract, so it is
@@ -42,6 +56,70 @@ export async function sayOnEsp32(
   if (response.status === 400 || response.status === 404) return 'gone'
   if (!response.ok) throw new Error(`ESP32 bridge send failed: ${response.status} ${await response.text()}`)
   return 'sent'
+}
+
+/** Ask the bridge for one camera frame; the bridge owns the device URL and local file. */
+export async function snapshotOnEsp32(
+  options: { bridgeUrl?: string; token?: string } = {},
+): Promise<Esp32Snapshot | 'gone'> {
+  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const url = base.replace(/\/say$/, '/camera/snapshot')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
+    },
+    body: '{}',
+    signal: AbortSignal.timeout(20_000),
+  })
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`ESP32 camera snapshot failed: ${response.status} ${await response.text()}`)
+  const body = await response.json() as Partial<Esp32Snapshot>
+  if (typeof body.path !== 'string' || typeof body.bytes !== 'number') {
+    throw new Error('ESP32 camera snapshot returned an invalid payload')
+  }
+  return {
+    path: body.path,
+    bytes: body.bytes,
+    contentType: typeof body.contentType === 'string' ? body.contentType : 'image/jpeg',
+  }
+}
+
+/** Ask the bridge to trigger the device's one-shot listen button and save WAV. */
+export async function listenOnEsp32(
+  options: { bridgeUrl?: string; token?: string } = {},
+): Promise<Esp32Listen | 'gone'> {
+  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const url = base.replace(/\/say$/, '/listen')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
+    },
+    body: '{}',
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`ESP32 listen failed: ${response.status} ${await response.text()}`)
+  const body = await response.json() as Partial<Esp32Listen>
+  if (
+    typeof body.path !== 'string'
+    || typeof body.bytes !== 'number'
+    || typeof body.audioBytes !== 'number'
+    || typeof body.durationMs !== 'number'
+    || typeof body.sampleRate !== 'number'
+  ) {
+    throw new Error('ESP32 listen returned an invalid payload')
+  }
+  return {
+    path: body.path,
+    bytes: body.bytes,
+    audioBytes: body.audioBytes,
+    durationMs: body.durationMs,
+    sampleRate: body.sampleRate,
+  }
 }
 
 const channel: SourceChannel<Esp32Config> = {

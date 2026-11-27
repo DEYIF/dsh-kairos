@@ -1,6 +1,7 @@
 {
   "repoDir": "E:\\dsh-kairos",
   "stateDir": "E:\\dsh-kairos-state",
+  "dataDir": "C:\\Users\\deyif\\AppData\\Local\\Kairos\\data",
   "dshExe": "D:\\deepseekharness\\DeepSeek Harness.exe",
   "dshCli": "D:\\deepseekharness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
   "nodeExe": "C:\\Program Files\\nodejs\\node.exe",

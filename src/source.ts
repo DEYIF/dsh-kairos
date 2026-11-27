@@ -17,6 +17,8 @@ export interface WatchOptions {
   intervalMs?: number
   /** Optional in unit-less deployments; when present, stale/cancelled units pause their child actions. */
   units?: UnitStore
+  /** Maximum length of the one-sentence text sent to a voice endpoint. */
+  voiceMaxChars?: number
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -101,6 +103,21 @@ export function reminderText(fact: Fact): string {
   return fact.text === fact.subject ? head : `${head}\n${fact.text}`
 }
 
+const VOICE_CHANNEL = 'kairos-esp32'
+const DEFAULT_VOICE_MAX_CHARS = 60
+
+/** Voice gets one short sentence; text channels keep the full reminder. */
+export function speechText(fact: Fact, maxChars = DEFAULT_VOICE_MAX_CHARS): string {
+  const raw = (fact.speech?.trim() || fact.subject.trim()).replace(/\s+/g, ' ')
+  const chars = Array.from(raw)
+  if (chars.length <= maxChars) return raw
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`
+}
+
+function textForChannel(fact: Fact, channel: FactChannel, maxChars: number): string {
+  return channel.source === VOICE_CHANNEL ? speechText(fact, maxChars) : reminderText(fact)
+}
+
 export type NotifyResult = 'sent' | 'failed' | 'skipped'
 
 /**
@@ -116,7 +133,7 @@ function reminderStateKey(factId: string, channelIndex: number): string {
  * Sends one pure reminder to every channel on the fact. Each channel is idempotent on its own key, so a partial Outbox
  * failure retries only the destination that failed; the fact is marked emitted only after the whole fanout succeeds.
  */
-export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact): NotifyResult {
+export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS): NotifyResult {
   const current = facts.get(fact.id)
   if (!current || current.status === 'cancelled') return 'skipped'
   if (current.status === 'done') return 'sent'
@@ -131,7 +148,7 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact)
       ctx.notify({
         id: index === 0 ? `kairos-reminder:${current.id}` : `kairos-reminder:${current.id}:${index}`,
         channel,
-        text: reminderText(current),
+        text: textForChannel(current, channel, voiceMaxChars),
         kind: 'notice',
       })
       ctx.state.set(reminderStateKey(current.id, index), true)
@@ -246,12 +263,12 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000 }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
       if (!ctx.configured()) {
-        ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '等待部署配置（stateDir）' })
+        ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '等待部署配置（dataDir）' })
       } else if (ctx.config<Record<string, never>>(MEMORY_KIND) === undefined) {
         ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '记忆 Source 未启用' })
       } else {
@@ -262,7 +279,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (signal.aborted) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
-          if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact)
+          if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact, voiceMaxChars)
           else await emitFact(ctx, facts, fact, ticketTemplate)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {

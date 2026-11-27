@@ -21,6 +21,7 @@ export interface UnitServiceInput {
   kind?: FactKind
   subject: string
   text: string
+  speech?: string
   delivery?: FactDelivery
   dueAt?: string
   /** Direct advanced channel selection; takes precedence over targets. */
@@ -50,6 +51,7 @@ interface PreparedService {
   kind: FactKind
   subject: string
   text: string
+  speech?: string
   delivery: FactDelivery
   dueAt?: string
   dueTime?: number
@@ -98,6 +100,7 @@ function prepare(
       kind: service.kind ?? 'note',
       subject: service.subject.trim(),
       text,
+      ...(service.speech === undefined || service.speech.trim() === '' ? {} : { speech: service.speech.trim() }),
       delivery: guard.delivery,
       ...(dueTime === undefined ? {} : { dueAt: new Date(dueTime).toISOString(), dueTime }),
       generation,
@@ -112,6 +115,7 @@ function statusFor(prepared: PreparedService, existing: Fact | undefined, now: D
   const sameContent = existing !== undefined
     && existing.subject === prepared.subject
     && existing.text === prepared.text
+    && existing.speech === prepared.speech
     && existing.delivery === prepared.delivery
   // A completed service is historical only while its definition is unchanged. A real content/time change means the
   // event was revised, so the unit must form that action again instead of silently keeping the old deliverable.
@@ -157,6 +161,7 @@ export function rebuildUnit(
       const factsPatch = {
         subject: service.subject,
         text: service.text,
+        ...(service.speech === undefined ? {} : { speech: service.speech }),
         delivery: service.delivery,
         dueAt: service.dueAt ?? null,
         eventId: input.event.id,
@@ -174,6 +179,7 @@ export function rebuildUnit(
           kind: service.kind,
           subject: service.subject,
           text: service.text,
+          ...(service.speech === undefined ? {} : { speech: service.speech }),
           delivery: service.delivery,
           ...(service.dueAt === undefined ? {} : { dueAt: service.dueAt }),
           eventId: input.event.id,
@@ -206,6 +212,7 @@ export function rebuildUnit(
       factId: fact.id,
       status: fact.status,
       generation: fact.generation ?? 0,
+      ...(fact.speech === undefined ? {} : { speech: fact.speech }),
       ...(fact.channels === undefined || fact.channels.length === 0 ? {} : { channels: fact.channels }),
     }))
     const active = units.activate(unit.id, {

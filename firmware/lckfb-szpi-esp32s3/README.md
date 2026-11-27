@@ -1,106 +1,105 @@
-# Kairos ESP32 M1a：立创实战派 ESP32-S3
+# Kairos ESP32：立创实战派 ESP32-S3
 
-这是一份 **ESPHome 设备配置**，不是完整固件工程。它把板子变成一个被动端点：
-
-- 收到 Kairos 的播报请求后，用扬声器播放 TTS WAV；
-- 在 2.0 寸屏上显示同一句短文本；
-- 不需要唤醒词、麦克风、摄像头或持续音频流。
-
-这样做的原因是：M1a 先验证“Kairos → 设备”的最后一公里；持续感知和语音会话留到 M1b/M2，避免把设备变成新的记忆噪声源。
+这是 ESPHome 2026.11.1 设备配置，配合 `scripts/esp32-bridge.py` 使用。设备不再是纯输出端点：
+它可以在 Kairos 显式调用时显示短文本、播放短语音、拍照、录一段语音，也可以由屏幕上的
+SENSE 按钮触发一次主动感知。
 
 ## 硬件假设
 
 - 立创实战派 ESP32-S3（LCKFB SZPI ESP32-S3）
 - ESP32-S3-WROOM-1-N16R8：16 MB flash / 8 MB octal PSRAM
-- 2.0 寸 ST7789 320×240 IPS
-- ES8311 DAC + NS4150B 功放
+- 2.0 寸 ST7789 320×240 IPS + FT5x06 触摸
+- ES8311 DAC + NS4150B 功放；ES7210 ADC + 麦克风
+- GC0308 摄像头（DVP）
 - PCA9557 I2C 扩展：bit0=LCD_CS，bit1=PA_EN，bit2=CAM_PWDN
 
-引脚取自小智同板配置（`main/boards/lckfb/szpi-esp32s3/config.h`）。如果买到的板子有改版，先对照原理图，不要直接刷。
+引脚来自小智同板配置和 NuttX 板级头文件；如果板子改版，先对照原理图。
 
 ## 一次性配置
 
 ```powershell
 cd E:\dsh-kairos\firmware\lckfb-szpi-esp32s3
 Copy-Item secrets.yaml.example secrets.yaml
-# 编辑 secrets.yaml：WiFi SSID/密码；ap_password；ota_password；api_encryption_key
+# 编辑 secrets.yaml：WiFi SSID/密码、ap_password、ota_password、api_encryption_key
 ```
 
-`api_encryption_key` 必须是 32 字节随机数的 base64。生成方式：
+`api_encryption_key` 必须是 32 字节随机数的 base64；`secrets.yaml` 已被 `.gitignore`
+忽略，不要提交。
 
-```powershell
-$bytes = New-Object byte[] 32
-$rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::Create()
-$rng.GetBytes($bytes); $rng.Dispose()
-[Convert]::ToBase64String($bytes)
-```
+## 校验、编译、刷机
 
-`secrets.yaml` 已被 `.gitignore` 忽略，不要提交。
-
-## 校验与编译
-
-ESPHome 已安装在隔离环境 `E:\dsh-kairos-state\esphome-venv`：
+ESPHome 在隔离环境 `E:\dsh-kairos-state\esphome-venv`：
 
 ```powershell
 $esphome = 'E:\dsh-kairos-state\esphome-venv\Scripts\esphome.exe'
-& $esphome config E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml
+& $esphome config  E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml
 & $esphome compile E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml
+& $esphome upload  E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml --device COM7
 ```
 
-刷机需要板子通过 USB 连接。查看串口：
+首次刷机若没有自动进入下载模式，按住 BOOT 再复位。刷完后在路由器里找
+`kairos-szpi.local`，或从串口日志读 IP。当前板实测 COM7、MAC
+`e4:b0:63:b8:82:84`、IP `192.168.137.105`。
 
-```powershell
-Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Name
-```
+## 设备上有什么
 
-然后：
-
-```powershell
-& $esphome run E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\kairos-szpi.yaml --device COMx
-```
-
-首次刷机建议先按住 BOOT 再复位进入下载模式。刷完后在路由器里找 `kairos-szpi.local`，或从串口日志读取 IP。
+- **屏幕**：LVGL 极简界面，三个按钮 `VOL-`、`VOL+`、`SENSE`；`Display Text` 更新状态标签。
+- **触摸**：FT5x06，`address: 0x38`。组件会校验 vendor ID（0x51/0x11/0xCD），若失败
+  需要先确认实际触摸芯片/地址。
+- **音量**：`VOL-`/`VOL+` 调 `media_player.volume_down/up`。
+- **SENSE**：点击后 `ui_action` text_sensor 发布 `sense`；bridge 的 UI listener 收到后
+  POST `http://127.0.0.1:3083/kairos/api/esp32/event`，由 Kairos 的 Router 决定是否观察。
+- **摄像头**：GC0308，RGB565 + 软转 JPEG，8081 提供 snapshot；空闲 `idle_framerate: 0 fps`。
+  `Camera Power` 是 PCA9557 bit2 的电源开关（false=上电）。
+- **麦克风**：ES7210（`0x41`）+ `voice_assistant` + `Listen voice 8s` 按钮；bridge 的
+  `POST /listen` 订阅音频并保存 WAV，不做转写。
 
 ## 启动主机侧桥接
-
-桥接不是 ESPHome 固件的一部分，它负责：
-
-1. 接收 Kairos 的 `/say`；
-2. 用 Windows SAPI 生成中文 WAV；
-3. 通过 ESPHome 原生 API 设置 `Display Text`，并让 `Kairos Speaker` 播放 WAV；
-4. 在本机 HTTP 上把 WAV 暴露给 ESP32。
 
 ```powershell
 E:\dsh-kairos\scripts\esp32-bridge.cmd
 ```
 
-或显式指定：
+或显式指定（开发/排查时）：
 
 ```powershell
 E:\dsh-kairos-state\esphome-venv\Scripts\python.exe `
   E:\dsh-kairos\scripts\esp32-bridge.py `
   --device kairos-szpi.local `
   --psk-file E:\dsh-kairos\firmware\lckfb-szpi-esp32s3\secrets.yaml `
-  --tts-dir E:\dsh-kairos-state\tts
+  --tts-dir C:\Users\deyif\AppData\Local\Kairos\data\tts
 ```
 
-先做不接设备的自检：
+不接设备时用 `--dry-run` 验证 TTS/HTTP：
 
 ```powershell
 E:\dsh-kairos-state\esphome-venv\Scripts\python.exe `
   E:\dsh-kairos\scripts\esp32-bridge.py --dry-run --port 8791 `
   --public-url http://127.0.0.1:8791
-Invoke-RestMethod -Method Post http://127.0.0.1:8791/say `
-  -ContentType 'application/json' `
-  -Body '{"id":"demo","text":"Kairos M1a 测试，提醒你准备会议材料。"}'
 ```
 
-注意：Windows PowerShell 5.1 的 `Invoke-RestMethod` 对中文请求体可能按本地代码页发送；如果返回的 display 出现问号，请改用 Python/curl 发送 UTF-8 JSON。桥接本身按 UTF-8 处理。
+bridge 端点：
+
+| 端点 | 作用 |
+|---|---|
+| `GET /health` | 设备、UI listener、voiceDir、cameraUrl 状态 |
+| `POST /say` | SAPI 中文 WAV + `Display Text` + announcement |
+| `POST /display` | 只更新屏幕文字 |
+| `POST /camera/snapshot` | 抓一张 JPEG 到 `data/observations/` |
+| `POST /listen` | 触发 `Listen voice 8s`，收 WAV 到 `data/voice/` |
+
+PowerShell 5.1 发送中文 JSON 时可能按本地代码页编码；用 UTF-8 字节发送：
+
+```powershell
+$body = [Text.Encoding]::UTF8.GetBytes('{"text":"Kairos 已连接，按钮测试"}')
+Invoke-WebRequest http://127.0.0.1:8790/display -Method Post `
+  -ContentType 'application/json; charset=utf-8' -Body $body -UseBasicParsing
+```
 
 ## 接入 Kairos
 
-- 设备 Channel 的 kind 是 `kairos-esp32`，默认桥接地址 `http://127.0.0.1:8790/say`。
-- 给一条事实写 channel：
+- 设备 Channel kind 是 `kairos-esp32`，默认 `/say` 地址 `http://127.0.0.1:8790/say`。
+- 给事实写 channel：
 
 ```json
 {
@@ -110,20 +109,16 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8791/say `
 }
 ```
 
-- 也可以在 Router 里调用 `kairos_device_say` 直接播报/显示。它只输出，不写记忆。
+- Router 工具：`kairos_device_say`、`kairos_device_observe`、`kairos_device_listen`。
+- ESP32 必须能访问 bridge 的 `publicUrl`；bridge 默认绑定 `0.0.0.0:8790`，防火墙放行
+  8790；设备地址可用 `kairos-szpi.local` 或 IP。
 
-ESP32 侧必须能访问桥接的 `publicUrl`，所以：
+## 当前边界（实机状态 2026-11-27）
 
-- 桥接默认绑定 `0.0.0.0:8790`；
-- `publicUrl` 默认取本机局域网 IP；
-- Windows 防火墙需要放行 8790 入站，或把桥接和 ESP32 放在同一网段；
-- 设备地址可用 `kairos-szpi.local`，也可用路由器分配的 IP。
-
-## 当前边界
-
-- 这是 M1a：**输出 + 不做持续感知**。麦克风、摄像头、唤醒词都不启用。
-- `pca9554` 驱动按 PCA9557 的兼容寄存器映射使用；配置层已通过，真实硬件仍需实测。
-- 显示屏/功放/ES8311 的引脚来自小智同板配置；若实际板卡不同，需要先核对原理图。
-- TTS 依赖 Windows 已安装的中文语音（本机为 `Microsoft Huihui Desktop`）。
-- 没有做设备端缓存、离线播放、音量按键、配网 UI；这些属于 M1b/M2。
-- 桥接只允许本机/局域网访问；生产环境应加 token 和 TLS，M1a 先只做 loopback 风险控制。
+- 扬声器、`/display`、`/listen`、`/say`、UI listener、device API 已实测。
+- `test_pattern: true` 能拿到 6,866 B 标准彩条，证明采集/JPEG/8081 正常；关闭后真实
+  GC0308 仍是 1,828 B 单色黑图，需继续排查镜头遮挡、排线、传感器初始化或供电。
+- FT5x06 触摸和物理 SENSE 按钮尚未做人工验证；不要把它当作已验收。
+- 麦克风只采集，没有转写；`kairos_device_observe` 只保存快照，没有视觉理解。
+- `pca9554` 按 PCA9557 兼容寄存器使用；换板/改版前先核对原理图。
+- 没有设备端缓存、离线播放、配网 UI、OTA 自动回滚；音量仍偏大。

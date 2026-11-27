@@ -2,3 +2,7 @@
     - id: dsh-kairos
       name: dsh-kairos
       disabled: false
+      config:
+        # 留空时使用 %LOCALAPPDATA%\Kairos\data (Windows) / XDG data dir (Linux/macOS)。
+        dataDir: ''
+        voiceMaxChars: 60

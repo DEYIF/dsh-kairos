@@ -5,10 +5,25 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 22 个源文件（2,991 行生产）+ Client 半边
-`client.js`（367 行）+ 10 个测试文件（1,411 行，67 tests）；build `lib/index.js` 101.89 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 24 个源文件（3,412 行生产）+ Client 半边
+`client.js`（349 行）+ 12 个测试文件（1,610 行，81 tests）；build `lib/index.js` 117.28 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
+
+## 数据目录（v20）
+
+Kairos 的代码和运行数据是**两个独立目录**。插件不再把 `deployment.stateDir` 当作自己的
+数据库；事实、事件、Unit、inbox seen、通知幂等标记和各类运行文件都在 `dataDir` 下。
+
+- 默认：Windows `%LOCALAPPDATA%\Kairos\data`；macOS
+  `~/Library/Application Support/Kairos/data`；Linux `$XDG_DATA_HOME/kairos/data`。
+- 配置：DSH 插件设置 `dataDir`（留空用默认）和 `voiceMaxChars`（20–120，默认 60）；
+  `KAIROS_DATA_DIR` 只作为本地调试覆盖。
+- 首次运行自动建目录；`dataDir/state.json` 是原子写入的 JSON 键值库，损坏时保留
+  `.corrupt-*` 备份并重建。旧 `E:\dsh-kairos-state` 只做一次性迁移，不覆盖已有文件。
+- `data/` 下的 `prompts/` 是可编辑策略，`work/`、`tts/`、`voice/`、`observations/`、
+  `kairos-inbox/`、`outbox/`、`logs/`、`run/` 是运行产物；**venv、编译缓存、临时脚本和
+  测试文件不放进 data**。
 
 ## 当前能力（诚实边界）
 
@@ -24,9 +39,10 @@ Channel 链路上。
 | 一个事实多 Channel 投递 | ✅ V19：`Fact.channels[]` 逐渠道 fanout、独立幂等；live 同时发飞书 + ESP32 |
 | 重要程度 → 渠道策略 | ✅ V19：`importance` 显式优先，high/critical 提醒默认加 ESP32 语音，normal/low 只发消息 |
 | Worker 时间盒与卡住提示 | ✅ V17：memory-due 规则要求 5 分钟内交付；`watchWorkers` 超过 5 分钟发 `steer`，要求立即报告现有交付物 |
-| 工具 description 外置 | ✅ V17：`stateDir/prompts/tools/<tool>.md` + 可选 `<tool>.json` 参数说明，缺文件回退 |
+| 工具 description 外置 | ✅ V17：`dataDir/prompts/tools/<tool>.md` + 可选 `<tool>.json` 参数说明，缺文件回退 |
 | 事件/事实关联修改与安全黑名单 | ✅ `kairos_event_upsert`、`kairos_fact_update`；转账/支付、删除成员降级为提醒 |
-| 可手工编辑的 prompt 文件 | ✅ `E:\dsh-kairos-state\prompts\{inbox,agenda,ticket}.md`；缺文件回退内置模板 |
+| 可手工编辑的 prompt 文件 | ✅ `dataDir/prompts/{inbox,agenda,ticket}.md`；缺文件回退内置模板 |
+| 插件设置与独立 dataDir | ✅ V20：`dataDir`/`voiceMaxChars`；默认用户数据目录；旧 state 一次性迁移 |
 | 到期事实 → Policy/Eval → Ticket → Worker → 文件 Channel | ✅ V1 live |
 | `delivery='notify'` 纯提醒直发，不建 Ticket | ✅ V8 live |
 | 聊天消息 → 记忆事实（飞书/微信桥 → inbox → Router → `kairos_fact_record`） | ✅ V13：真实飞书群全量文本消息；微信仍是契约 |
@@ -36,9 +52,10 @@ Channel 链路上。
 | 微信消息桥 | ✅ HTTP 契约 + 去重；真实微信需 Wechaty/企业微信等适配器，个人微信无官方 API |
 | 只读记忆/议程面板（左侧 Kairos + 主面板） | ✅ V12 live（`docs/panel.png`） |
 | 可见通知（桌面/手机/语音） | ⚠️ 飞书来源的提醒/结果（含交付件）可回群；无飞书会话的事实仍只写文件 Outbox |
-| ESP32 音箱/屏幕输出（M1a） | ✅ ESPHome 固件已刷入 COM7；扬声器实测可用，屏幕字库/可读性待修；Kairos 到期 notify 事实已实际路由到 bridge |
+| ESP32 音箱/屏幕输出（M1a） | ✅ ESPHome 固件已刷入 COM7；扬声器、LVGL 屏幕显示和短语音已实测；触控仍待实机确认；真实摄像头仍为黑图 |
 | 后台常驻（手动启停） | ✅ V15：Task Scheduler + `kairos.cmd start\|stop\|status\|logs`；无开机自启 |
-| ESP32 显式 observe / 摄像头 / 语音 | ❌ M1b/M2 |
+| ESP32 显式 observe / 麦克风 listen | ✅ `/camera/snapshot`、`/listen` 已实机返回；摄像头需继续排查，listen 不做转写 |
+| ESP32 极简 UI / 按钮主动感知 | ✅ LVGL 三按钮 + FT5x06；SENSE 经 device API 进入 Router；物理触摸仍待实机确认 |
 | 持续视觉/音频感知、设备动作 | ❌ M2 |
 | 冷却/安静时段、跨 Thread 全局议程、7x24 守护 | ❌ 部分只有 `lastEmittedAt`；无开机自启与故障后自动恢复 |
 | 自动总结历史消息、遗忘/冲突消解 | ❌ 仍由 Router 判断，未做独立记忆引擎 |
@@ -47,7 +64,7 @@ Channel 链路上。
 
 ```
 飞书 lark-cli ─┐
-微信 adapter ──┼─→ <stateDir>/kairos-inbox/<source>/*.json
+微信 adapter ──┼─→ <dataDir>/kairos-inbox/<source>/*.json
                │        │
                │        ▼
                │  kairos-inbox Source（每 5s 扫描，按 message id 去重）
@@ -83,7 +100,7 @@ v16 把「一条消息一条事实」升级为事件节点：同一场会议、�
   `kairos_fact_update` 补全已有事实；`kairos_fact_record` 接受 `eventId`。
 - 安全闸：`转账/支付`、`删除/移除成员` 等操作在工具层和 `emitFact` 层都会被降级为
   提醒或拒绝，不会进入 Ticket 自动执行。
-- prompt 文件：`E:\dsh-kairos-state\prompts\inbox.md` / `agenda.md` / `ticket.md`。
+- prompt 文件：`<dataDir>\prompts\inbox.md` / `agenda.md` / `ticket.md`。
   文件存在时覆盖内置模板；缺失或缺少 `{{messages}}` 等必需占位符时回退默认值。
   `inbox.md` 是 Router 记忆整理的主要策略入口，`agenda.md` 控制议程审视，
   `ticket.md` 控制 Worker 的任务指令。`kairos-inbox` 的 `prompt` 配置与旧
@@ -119,7 +136,36 @@ live 证据：Ticket `a87fea587c148bceceaf1197f54a1fc0` 在 Worker 报告后 com
 - 缺文件/空文件/无效 JSON 回退内置；参数名、类型、枚举仍由 Zod schema 决定。
 - 这里只影响模型判断，不是权限边界；转账/删除成员仍由 `safety.ts` 拦截。
 
+## v20：独立 data、短语音与按需设备能力
+
+M1a 从「只播长文本」扩展成可配置的设备端点；代码/data 分离的细节见上面的
+「数据目录」一节。
+
+- **短语音**：`Fact.speech` / Unit service 的 `speech` 是 120 字以内的口播稿；ESP32
+  channel 优先用它，缺失时退回 subject，默认再截到 `voiceMaxChars=60`；飞书仍收到完整
+  `text`。`notifyFact` 按 channel 选择文本，不再把整段提醒读出来。
+- **极简屏**：ST7789 + LVGL 三按钮 VOL-/VOL+/SENSE；状态标签显示 `Display Text`。
+  SENSE 通过 `text_sensor.ui_action` → bridge `/health` 的 UI listener →
+  `POST /kairos/api/esp32/event` → Router。物理触控/按钮仍需实机确认。
+- **摄像头**：`esp32_camera`（GC0308，RGB565 + 软转 JPEG）在 8081 提供 snapshot；
+  bridge `POST /camera/snapshot` 保存到 `data/observations/`。打开 `test_pattern` 时
+  能拿到正常彩条，证明采集/JPEG/HTTP 管线；真实传感器目前仍返回 1,828 B 单色黑图，
+  需要继续查镜头/排线/传感器初始化。
+- **麦克风 listen**：固件有 `Listen voice 8s` 按钮和 `voice_assistant`；bridge
+  `POST /listen` 订阅 voice assistant 音频，保存 16 kHz/16-bit/mono WAV 到 `data/voice/`，
+  返回时长/字节数。它只采集，不做转写，也不自动写记忆；Router 工具是
+  `kairos_device_listen`。
+- **显式 observe**：`kairos_device_observe` 只返回快照路径/大小，不假装理解图片；是否
+  交给视觉模型由上层决定。
+
+live 边界：短语音 channel、LVGL 显示、`/listen`、`/display` 和 device API 已实测；
+真实摄像头黑图、物理触摸/按钮、麦克风转写尚未完成。`/camera/snapshot` 使用设备 8081，
+不经过 ESPHome native API。
+
 ## M1a：ESP32 输出端点（ESPHome）
+
+> 以下为 v18 的初始 M1a 范围；v20 的 UI、摄像头、麦克风和短语音扩展见上一节。
+> 初始 M1a 只做被动输出，不把设备变成持续感知 Source。
 
 M1a 把 ESP32 变成一个**被动输出端点**，不是新的记忆 Source：Kairos 的 notify / 显式
 工具调用 → host bridge → ESP32 播放中文 TTS + 屏幕显示短文本。它不做唤醒词、麦克风、
@@ -257,12 +303,12 @@ cd E:\dsh-kairos
 
 - 任务名 `Kairos-Supervisor`，无 trigger；`start` 只是手动触发一次。登录后可手动启动，
   但**没有开机自启**，也没有在 DSH 关闭时自动拉起另一个实例。
-- Supervisor 在 `E:\dsh-kairos-state\run\state.json` 记录 PID/状态，在
-  `E:\dsh-kairos-state\logs\` 记录日志；它守护 3083 与 bridge，子进程退出会重启。
+- Supervisor 在 `<dataDir>\run\state.json` 记录 PID/状态，在
+  `<dataDir>\logs\` 记录日志；它守护 3083 与 bridge，子进程退出会重启。
 - 计划任务环境不继承当前会话的 `ELECTRON_RUN_AS_NODE=1`，launcher 启动 server 前会显式设置；
   同时把 `D:\Git\usr\bin` 前置到 `PATH`，否则上游用 `env` 做 GitHub 账号探测会失败。
-- 启动前会清掉 `E:\dsh-kairos-state.lock`。它是 proper-lockfile 的**目录**，不是空文件；
-  上次进程没释放时，server 会卡在 setup，面板 API 也会报错。
+- 启动前会清掉旧 lock；proper-lockfile 用的是**目录**，不是空文件。上次进程没释放时，
+  server 会卡在 setup，面板 API 也会报错。
 - 只读面板仍由同一进程提供；v15 live 的 `GET /kairos/api/overview` 返回 200。
 
 profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
@@ -275,11 +321,16 @@ profile 的 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml`：
 - id: dsh-superagent
   config:
     stateDir: '//?/E:/dsh-kairos-state'
+- id: dsh-kairos
+  config:
+    dataDir: ''          # 空 = %LOCALAPPDATA%\Kairos\data
+    voiceMaxChars: 60
 ```
 
-`//?/` 不是噱头：上游 schema 要求 `/^\//`，而 `dsh-workspace` 在 win32 又要求 workspace
-root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯一同时满足的形式。
-详见 `HANDOFF.md` §9。
+`stateDir` 是 DSH host 自己的状态目录，Kairos 只把它当旧数据迁移来源；插件的运行状态
+全部在 `dataDir`。`//?/` 不是噱头：上游 schema 要求 `/^\//`，而 `dsh-workspace` 在 win32
+又要求 workspace root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯一
+同时满足的形式。详见 `HANDOFF.md` §9。
 
 ## 配置
 
@@ -291,8 +342,8 @@ root 不是 `/`；`C:\...` 和 `/Users/...` 各挂一边，extended 路径是唯
    `memory-due`: “A recorded long-term memory fact is due; produce a concrete
    deliverable in the task directory, not merely a reminder.”
 4. 先用 `eval.mode = observe` 看 `ignore + wouldAccept`；再切 `auto`。
-5. inbox 的 `dir` 默认 `<stateDir>/kairos-inbox`，`batchSize` 默认 8，
-   `intervalSeconds` 默认 5。可选的 `<stateDir>/kairos-memory-rules.md` 会被每次整理读取，
+5. inbox 的 `dir` 默认 `<dataDir>/kairos-inbox`，`batchSize` 默认 8，
+   `intervalSeconds` 默认 5。可选的 `<dataDir>/kairos-memory-rules.md` 会被每次整理读取，
    用来收窄“什么值得记住”（只收窄，不改变硬边界）；`kairos-inbox.prompt` 也会追加。
 6. agenda 只审视 `status='stored'`（没有 `dueAt`）且 `delivery!='notify'` 的长期记忆；
    到期事实由 memory Source 负责，agenda 不重复处理。默认每 900 秒一次、每次最多 8 条；
@@ -528,8 +579,10 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `src/agenda.ts` | stored 事实筛选、议程 prompt、reviewed 键、`watchAgenda` |
 | `src/panel.ts` | 只读投影 `buildOverview` 与 `GET /kairos/api/overview` 路由 |
 | `src/tools.ts` | Router 工具，只装 master；含 fact/event/unit/device 工具 |
-| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel，POST host bridge `/say` |
-| `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
+| `src/esp32-kind.ts` | output-only `kairos-esp32` Channel，POST host bridge `/say`、`/camera/snapshot`、`/listen` |
+| `src/data.ts` | dataDir 解析、JsonState、旧 state 迁移、scoped context |
+| `src/device-api.ts` | `POST /kairos/api/esp32/event`（SENSE/proactive）与 Router prompt |
+| `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']`，Config/dataDir 注册 |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
 | `tests/units.spec.ts` | 10 个 Unit 重建/取消/stale/渠道策略/多 Channel 幂等测试 |
@@ -540,12 +593,14 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | `tests/channel.spec.ts` | 6 个来源 channel 持久化、evidence 兜底、`/send` 与附件测试 |
 | `tests/agenda.spec.ts` | 7 个议程候选/prompt/reviewed/失败重试测试 |
 | `tests/panel.spec.ts` | 3 个面板计数/审视状态/Ticket/路由测试 |
-| `tests/esp32.spec.ts` | 4 个 ESP32 Channel POST/token/404/白名单测试 |
+| `tests/data.spec.ts` | 8 个 dataDir/JsonState/迁移/scoped context 测试 |
+| `tests/device-api.spec.ts` | 4 个 SENSE/proactive/prompt/路由测试 |
+| `tests/esp32.spec.ts` | 6 个 ESP32 Channel POST/token/404/白名单/listen 测试 |
 | `scripts/feishu-bridge.mjs` | lark-cli 事件 → inbox/feishu；白名单过滤 + loopback `/send`（文字 + 文件）出站；Windows `\\?\` 路径归一化 |
 | `scripts/wechat-bridge.mjs` | HTTP POST → inbox/wechat |
 | `scripts/inbox-file.mjs` | 桥共用的 JSON 落盘与时间归一化 |
-| `scripts/esp32-bridge.py` | M1a host bridge：SAPI WAV + ESPHome 原生 API 播报/显示 |
-| `scripts/esp32-bridge.cmd` | M1a bridge 的默认 venv/设备/密钥封装 |
+| `scripts/esp32-bridge.py` | host bridge：SAPI WAV、ESPHome API 播报/显示、UI listener、camera snapshot、mic listen |
+| `scripts/esp32-bridge.cmd` | bridge 默认 venv/dataDir/设备/密钥封装 |
 | `firmware/lckfb-szpi-esp32s3/` | ESPHome 设备配置、硬件说明与 secrets 模板 |
 | `scripts/kairos.ps1` | Task Scheduler supervisor：start/stop/status/logs、子进程守护、锁与环境修复 |
 | `scripts/kairos.cmd` | Windows launcher 薄封装 |

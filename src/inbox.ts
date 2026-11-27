@@ -166,7 +166,7 @@ export const DEFAULT_INBOX_TEMPLATE = [
   '处理顺序：',
   '1. 先判断这批消息是否属于已有事件；能合并就调用 kairos_event_upsert 更新事件，不要为同一件事重复建事件。',
   '2. 事件里要分别写清楚：时间、主题、参与人、明确承诺、未满足需求，以及未来何时应该再想起它（cue）。',
-  '3. 事件写完后，判断它是否需要主动服务（提醒、准备材料、整理清单、写草稿、核对信息）。需要时调用 kairos_unit_rebuild，传入 eventId 和**完整** services 列表；每个服务用稳定的 serviceKey（reminder/outline/materials 等），unit 服务本身会写成 Fact，不要对同一服务再调用 kairos_fact_record。',
+  '3. 事件写完后，判断它是否需要主动服务（提醒、准备材料、整理清单、写草稿、核对信息）。需要时调用 kairos_unit_rebuild，传入 eventId 和**完整** services 列表；每个服务用稳定的 serviceKey（reminder/outline/materials 等），unit 服务本身会写成 Fact，不要对同一服务再调用 kairos_fact_record。纯提醒服务要填 speech：40–80 个中文字、只播一句，完整内容仍写 text；这是 ESP32 语音的唯一来源。',
   '   如果事件还没发生但需要提前准备，服务 dueAt 用 {{now}}，不要等到事件时间；任务和事件时间的关系写进 text。',
   '4. 事件更新、取消或时间/主题变化后，同一轮用 kairos_unit_rebuild 重建整个 unit，或用 kairos_unit_cancel 取消；不要只改 unit 里的一个 Fact。没有主动服务需求的普通事件不必建 unit。',
   '5. 不属于事件的纯提醒用 kairos_fact_record delivery=notify；需要产出材料用 delivery=ticket。没有明确时间、只是长期知识的事实不要填 dueAt。',
@@ -194,6 +194,7 @@ export const DEFAULT_INBOX_TEMPLATE = [
   '- dueAt 只在明确时间时填写（ISO-8601，UTC）；纯提醒用 delivery=notify，需要产出材料用 delivery=ticket。',
   '- 消息行带 channel=... 时，记录事实必须原样传给 kairos_fact_record 的 channel 参数；使用 kairos_unit_rebuild 时把它原样作为 fallbackChannel，不要编造 chat id。',
   '- 用户明确说“语音/消息/都提醒”时，在服务或事实上填 targets；没明确时填 importance（会议、考试等硬 due 用 high/critical，买水等柔和事项用 normal/low），由代码决定渠道。',
+  '- speech 只写一句语音摘要，不能把整段 text 复制进去；没有语音渠道或不适合朗读时可省略，代码会用 subject 兜底。',
   '- 没有值得记录的内容就回复“记录 0 条”。处理完只回复一行：记录 N 条，跳过 M 条。',
 ].join('\n')
 

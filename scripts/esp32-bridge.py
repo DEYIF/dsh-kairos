@@ -29,16 +29,22 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import unquote, urlparse
+from urllib.request import Request, urlopen
 
 DEFAULT_PORT = 8790
 DEFAULT_DEVICE = "kairos-szpi.local"
 DEFAULT_API_PORT = 6053
+DEFAULT_KAIROS_URL = "http://127.0.0.1:3083"
 MAX_BODY = 64 * 1024
+UI_RETRY_SECONDS = 5
 POWERSHELL = os.environ.get(
     "KAIROS_POWERSHELL",
     r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -187,11 +193,111 @@ def announce(
     asyncio.run(run())
 
 
+class UiListener(threading.Thread):
+    """Keep one ESPHome API subscription open so the device can push UI events."""
+
+    def __init__(self, bridge: "Bridge") -> None:
+        super().__init__(name="kairos-esp32-ui", daemon=True)
+        self.bridge = bridge
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.stop_event: asyncio.Event | None = None
+        self.text_sensor_key: int | None = None
+
+    def stop(self) -> None:
+        loop = self.loop
+        event = self.stop_event
+        if loop is not None and event is not None:
+            loop.call_soon_threadsafe(event.set)
+
+    def _post_action(self, action: str) -> None:
+        url = self.bridge.args.kairos_url.rstrip("/") + "/kairos/api/esp32/event"
+        body = json.dumps({"action": action}, ensure_ascii=False).encode("utf-8")
+        request = Request(
+            url,
+            data=body,
+            headers={"content-type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                response.read()
+            self.bridge.mark_ui_event(action)
+        except (OSError, URLError) as error:
+            self.bridge.mark_ui_error(f"event POST failed: {type(error).__name__}: {error}")
+
+    def _on_state(self, state: Any) -> None:
+        from aioesphomeapi import TextSensorState
+
+        if not isinstance(state, TextSensorState):
+            return
+        if self.text_sensor_key is None or state.key != self.text_sensor_key:
+            return
+        action = state.state.strip()
+        if not action:
+            return
+        self.bridge.mark_ui_event(action)
+        asyncio.create_task(asyncio.to_thread(self._post_action, action))
+
+    async def _run(self) -> None:
+        from aioesphomeapi import APIClient, TextSensorInfo
+
+        self.loop = asyncio.get_running_loop()
+        self.stop_event = asyncio.Event()
+        while not self.stop_event.is_set():
+            client: APIClient | None = None
+            try:
+                client = APIClient(
+                    self.bridge.device_host,
+                    self.bridge.args.api_port,
+                    None,
+                    noise_psk=self.bridge.psk or None,
+                )
+                await client.connect(login=False)
+                entities, _services = await client.list_entities_services()
+                sensor = next(
+                    (
+                        entity
+                        for entity in entities
+                        if isinstance(entity, TextSensorInfo)
+                        and (
+                            entity.object_id == "ui_action"
+                            or entity.name == "UI Action"
+                        )
+                    ),
+                    None,
+                )
+                if sensor is None:
+                    raise RuntimeError("ESPHome text_sensor 'ui_action' was not found")
+                self.text_sensor_key = sensor.key
+                client.subscribe_states(self._on_state)
+                self.bridge.mark_ui_connected(True)
+                sys.stderr.write("[esp32-bridge] ui listener connected\n")
+                await self.stop_event.wait()
+            except Exception as error:  # noqa: BLE001 - a disconnected device is normal
+                self.bridge.mark_ui_error(f"{type(error).__name__}: {error}")
+            finally:
+                self.bridge.mark_ui_connected(False)
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not self.stop_event.is_set():
+                await asyncio.sleep(UI_RETRY_SECONDS)
+
+    def run(self) -> None:
+        asyncio.run(self._run())
+
+
 class Bridge:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.tts_dir = Path(args.tts_dir).resolve()
         self.tts_dir.mkdir(parents=True, exist_ok=True)
+        self.observations_dir = self.tts_dir.parent / "observations"
+        self.observations_dir.mkdir(parents=True, exist_ok=True)
+        self.voice_dir = self.tts_dir.parent / "voice"
+        self.voice_dir.mkdir(parents=True, exist_ok=True)
         self.device_host = resolve_device(args.device)
         if args.public_url:
             self.public_url = args.public_url.rstrip("/")
@@ -199,8 +305,33 @@ class Bridge:
             self.public_url = f"http://{local_ip_for(self.device_host)}:{args.port}"
         self.psk = args.psk or psk_from_file(args.psk_file)
         self.lock = threading.Lock()
+        self.ui_lock = threading.Lock()
+        self.ui_connected = False
+        self.ui_last_action: str | None = None
+        self.ui_last_action_at: float | None = None
+        self.ui_last_error: str | None = None
+
+    def mark_ui_connected(self, connected: bool) -> None:
+        with self.ui_lock:
+            self.ui_connected = connected
+
+    def mark_ui_event(self, action: str) -> None:
+        with self.ui_lock:
+            self.ui_last_action = action
+            self.ui_last_action_at = time.time()
+
+    def mark_ui_error(self, error: str) -> None:
+        with self.ui_lock:
+            self.ui_last_error = error
 
     def health(self) -> dict[str, Any]:
+        with self.ui_lock:
+            ui = {
+                "connected": self.ui_connected,
+                "lastAction": self.ui_last_action,
+                "lastActionAt": self.ui_last_action_at,
+                "lastError": self.ui_last_error,
+            }
         return {
             "ok": True,
             "device": self.args.device,
@@ -208,8 +339,12 @@ class Bridge:
             "apiPort": self.args.api_port,
             "dryRun": bool(self.args.dry_run),
             "ttsDir": str(self.tts_dir),
+            "voiceDir": str(self.voice_dir),
             "publicUrl": self.public_url,
             "hasPsk": self.psk is not None,
+            "kairosUrl": self.args.kairos_url,
+            "cameraUrl": f"http://{self.device_host}:8081/",
+            "ui": ui,
         }
 
     def _name_for(self, text: str, ident: str) -> str:
@@ -254,6 +389,126 @@ class Bridge:
             "mediaUrl": media_url,
             "ttsFile": str(output),
             "display": display,
+        }
+
+    def snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Fetch one JPEG from the ESP32 camera's snapshot-only web server."""
+        del payload
+        url = f"http://{self.device_host}:8081/"
+        try:
+            with urlopen(url, timeout=10) as response:
+                data = response.read(4 * 1024 * 1024)
+                content_type = response.headers.get("content-type", "")
+        except (OSError, URLError) as error:
+            raise RuntimeError(f"camera snapshot failed: {type(error).__name__}: {error}") from error
+        if not data or not content_type.startswith("image/"):
+            raise RuntimeError(f"camera snapshot returned {content_type or 'unknown content type'}")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        output = self.observations_dir / f"camera-{stamp}-{hashlib.sha1(data).hexdigest()[:8]}.jpg"
+        output.write_bytes(data)
+        return {
+            "ok": True,
+            "path": str(output),
+            "bytes": len(data),
+            "contentType": content_type,
+        }
+
+    def listen(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ask the device to record one short utterance and persist it as WAV."""
+        del payload
+        if self.args.dry_run:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "message": "dry-run does not capture audio",
+                "voiceDir": str(self.voice_dir),
+            }
+
+        from aioesphomeapi import APIClient, ButtonInfo
+
+        audio = bytearray()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        max_bytes = 2 * 1024 * 1024
+
+        async def run() -> None:
+            client = APIClient(
+                self.device_host,
+                self.args.api_port,
+                None,
+                noise_psk=self.psk or None,
+            )
+            await client.connect(login=False)
+            try:
+                entities, _services = await client.list_entities_services()
+                button = next(
+                    (
+                        entity
+                        for entity in entities
+                        if isinstance(entity, ButtonInfo)
+                        and (
+                            entity.object_id == "listen_voice_button"
+                            or entity.name == "Listen voice 8s"
+                        )
+                    ),
+                    None,
+                )
+                if button is None:
+                    raise RuntimeError("ESPHome button 'listen_voice_button' was not found")
+
+                async def handle_start(
+                    conversation_id: str,
+                    flags: int,
+                    settings: Any,
+                    wake_word_phrase: str | None,
+                ) -> int | None:
+                    del conversation_id, flags, settings, wake_word_phrase
+                    started.set()
+                    return 0
+
+                async def handle_stop(finished: bool) -> None:
+                    del finished
+                    stopped.set()
+
+                async def handle_audio(data: bytes, data2: bytes | None) -> None:
+                    del data2
+                    if len(audio) + len(data) > max_bytes:
+                        raise RuntimeError("voice capture exceeded the bridge limit")
+                    audio.extend(data)
+
+                unsubscribe = client.subscribe_voice_assistant(
+                    handle_start=handle_start,
+                    handle_stop=handle_stop,
+                    handle_audio=handle_audio,
+                )
+                try:
+                    client.button_command(button.key)
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    await asyncio.wait_for(stopped.wait(), timeout=20)
+                finally:
+                    unsubscribe()
+            finally:
+                await client.disconnect()
+
+        asyncio.run(run())
+        if len(audio) < 2:
+            raise RuntimeError("voice assistant returned no audio")
+        if len(audio) % 2:
+            del audio[-1]
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        output = self.voice_dir / f"listen-{stamp}-{hashlib.sha1(audio).hexdigest()[:8]}.wav"
+        with wave.open(str(output), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            handle.writeframes(bytes(audio))
+        return {
+            "ok": True,
+            "path": str(output),
+            "bytes": output.stat().st_size,
+            "audioBytes": len(audio),
+            "durationMs": round(len(audio) / 2 / 16000 * 1000),
+            "sampleRate": 16000,
         }
 
     def display(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -339,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        self._json(HTTPStatus.OK, {"service": "kairos-esp32", "endpoints": ["/health", "/say", "/display"]})
+        self._json(HTTPStatus.OK, {"service": "kairos-esp32", "endpoints": ["/health", "/say", "/display", "/camera/snapshot", "/listen"]})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -352,6 +607,10 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.bridge.say(payload)
             elif path == "/display":
                 value = self.bridge.display(payload)
+            elif path == "/camera/snapshot":
+                value = self.bridge.snapshot(payload)
+            elif path == "/listen":
+                value = self.bridge.listen(payload)
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
@@ -373,18 +632,24 @@ def main() -> None:
     parser.add_argument("--public-url", default=os.environ.get("KAIROS_ESP32_PUBLIC_URL"))
     parser.add_argument("--tts-dir", default=str(Path(os.environ.get("KAIROS_STATE_DIR", ".")) / "tts"))
     parser.add_argument("--token", default=os.environ.get("KAIROS_ESP32_TOKEN"))
+    parser.add_argument("--kairos-url", default=os.environ.get("KAIROS_URL", DEFAULT_KAIROS_URL))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     Bridge.args = args  # type: ignore[attr-defined]
     Handler.bridge = Bridge(args)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    listener = None if args.dry_run else UiListener(Handler.bridge)
+    if listener is not None:
+        listener.start()
     print(json.dumps(Handler.bridge.health(), ensure_ascii=False), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if listener is not None:
+            listener.stop()
         server.server_close()
 
 

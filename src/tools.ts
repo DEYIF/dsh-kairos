@@ -3,7 +3,7 @@ import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
-import { sayOnEsp32 } from './esp32-kind.ts'
+import { listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
@@ -34,6 +34,7 @@ const recordSchema = z.object({
     .describe('need=未满足的需求；schedule=有时间的日程；preference=长期偏好；note=其他事实'),
   subject: z.string().min(1).max(200).describe('一句话概括，例如“周五 14:00 评审会”或“家里饮用水不足”'),
   text: z.string().min(1).max(4000).describe('完整事实，含时间、地点、条件、相关人；不要写推测'),
+  speech: z.string().trim().min(1).max(120).optional().describe('只给语音渠道的一句短摘要（40–80 个中文字）；省略时用 subject。完整内容仍放 text，供飞书等文字渠道使用'),
   delivery: z.enum(['ticket', 'notify']).default('ticket')
     .describe('ticket=到期进入 Policy/Eval，可能创建 Ticket 做交付物；notify=纯提醒，到期由记忆 Source 直接发通知，不经过 Policy，也不创建 Ticket。纯提醒（如“提醒我打印合同”）用 notify；需要产出材料的工作用 ticket'),
   dueAt: z.string().optional().describe('ISO-8601 时间；省略表示只存入长期记忆，不会主动提醒。需要到点提醒时再给时间，不要只写在 text 里'),
@@ -60,10 +61,19 @@ const deviceSaySchema = z.object({
   device: z.string().max(200).optional().describe('ESPHome 设备名或局域网地址；省略用桥接默认值'),
 }).strict()
 
+const deviceObserveSchema = z.object({
+  reason: z.string().max(200).optional().describe('为什么现在要观察；只用于审计，不写记忆'),
+}).strict()
+
+const deviceListenSchema = z.object({
+  reason: z.string().max(200).optional().describe('为什么现在要听；只用于审计，不写记忆'),
+}).strict()
+
 const updateSchema = z.object({
   id: z.string().min(1).describe('要修改的事实 ID'),
   subject: z.string().min(1).max(200).optional().describe('新的标题'),
   text: z.string().min(1).max(4000).optional().describe('新的完整内容'),
+  speech: z.string().trim().min(1).max(120).optional().describe('新的语音短摘要；只影响 ESP32 语音，不影响文字渠道'),
   dueAt: z.string().optional().describe('新的 ISO-8601 到期时间；不要用它清空时间'),
   status: z.enum(['stored', 'waiting', 'due', 'done', 'cancelled']).optional().describe('显式改状态；一般不用手改 done'),
   delivery: z.enum(['ticket', 'notify']).optional().describe('ticket=可能形成工作；notify=纯提醒'),
@@ -116,6 +126,7 @@ const unitServiceSchema = z.object({
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note'),
   subject: z.string().min(1).max(200).describe('子服务一句话目标'),
   text: z.string().min(1).max(4000).describe('子服务完整内容，含时间、交付物要求或提醒话术'),
+  speech: z.string().trim().min(1).max(120).optional().describe('纯提醒的语音短摘要（40–80 中文字）；省略时用 subject'),
   delivery: z.enum(['ticket', 'notify']).default('ticket').describe('notify=纯提醒；ticket=需要产出交付物的工作'),
   dueAt: z.string().optional().describe('子服务到期 ISO-8601；省略表示只存长期记忆'),
   channels: z.array(channelSchema).max(5).optional().describe('显式指定投递渠道；优先级最高'),
@@ -318,6 +329,48 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
           : { ok: false, error: 'ESP32 bridge 找不到该设备或请求无效' }
       },
     },
+    {
+      name: 'kairos_device_observe',
+      description: '按需从 ESP32 摄像头抓取一张快照，保存为本地 JPEG，返回路径和大小。只在用户明确要求“看看/观察/拍照”时调用；它不会自动写记忆，也不会假装看懂图片。',
+      schema: deviceObserveSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof deviceObserveSchema>
+        const result = await snapshotOnEsp32()
+        if (result === 'gone') {
+          return { ok: false, error: 'ESP32 bridge 找不到摄像头，或设备未开启 snapshot 服务' }
+        }
+        return {
+          ok: true,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          path: result.path,
+          bytes: result.bytes,
+          contentType: result.contentType,
+          message: '快照已保存；需要理解图片时请把路径交给支持图像的 host 工具/人工查看。',
+        }
+      },
+    },
+    {
+      name: 'kairos_device_listen',
+      description: '按需让 ESP32 麦克风录一小段语音（约 8 秒），保存为本地 WAV，返回路径和时长。只在用户明确要求“听一下/录音/语音输入”时调用；它不会自动写记忆，也不做语音转写。',
+      schema: deviceListenSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof deviceListenSchema>
+        const result = await listenOnEsp32()
+        if (result === 'gone') {
+          return { ok: false, error: 'ESP32 bridge 找不到麦克风，或设备未开启 voice assistant' }
+        }
+        return {
+          ok: true,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          path: result.path,
+          bytes: result.bytes,
+          audioBytes: result.audioBytes,
+          durationMs: result.durationMs,
+          sampleRate: result.sampleRate,
+          message: '语音片段已保存；需要内容时请交给支持音频转写的 host 工具/人工处理。',
+        }
+      },
+    },
   ]
 }
 
@@ -340,7 +393,7 @@ export function registerFactTools(
   host: RuntimeLike,
   store: FactStore,
   events?: EventStore,
-  stateDir?: string,
+  dataDir?: string,
   units?: UnitStore,
 ): () => void {
   const disposers: (() => void)[] = []
@@ -349,7 +402,7 @@ export function registerFactTools(
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
     for (const spec of tools(store, events, units)) {
-      const exposed = applyToolPrompts(stateDir, {
+      const exposed = applyToolPrompts(dataDir, {
         name: spec.name,
         description: spec.description,
         parameters: z.toJSONSchema(spec.schema) as Record<string, unknown>,

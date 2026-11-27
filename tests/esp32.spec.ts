@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ESP32_SEND_URL, esp32Kind, sayOnEsp32 } from '../src/esp32-kind.ts'
+import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32 } from '../src/esp32-kind.ts'
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -52,6 +52,35 @@ describe('ESP32 output channel', () => {
 
     fetchMock.mockResolvedValueOnce(new Response('boom', { status: 502 }))
     await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).rejects.toThrow('ESP32 bridge send failed: 502')
+    vi.unstubAllGlobals()
+  })
+
+  it('requests a one-shot voice recording from the bridge', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      path: 'C:\\data\\voice\\listen.wav',
+      bytes: 44,
+      audioBytes: 0,
+      durationMs: 0,
+      sampleRate: 16000,
+    }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(listenOnEsp32({ bridgeUrl: 'http://127.0.0.1:9999/say', token: 'secret' }))
+      .resolves.toMatchObject({ path: 'C:\\data\\voice\\listen.wav', sampleRate: 16000 })
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:9999/listen',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ 'x-kairos-token': 'secret' }),
+      }),
+    )
+    vi.unstubAllGlobals()
+  })
+
+  it('treats a missing listen endpoint as gone', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(listenOnEsp32()).resolves.toBe('gone')
     vi.unstubAllGlobals()
   })
 
