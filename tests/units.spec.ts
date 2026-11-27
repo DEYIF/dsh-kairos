@@ -142,7 +142,7 @@ describe('proactive units', () => {
       fallbackChannel: feishu,
       importance: 'high',
       services: [
-        { serviceKey: 'reminder', subject: '会前提醒', text: '提前十分钟提醒', delivery: 'notify', dueAt, targets: ['esp32'] },
+        { serviceKey: 'reminder', subject: '会前提醒', text: '提前十分钟提醒', delivery: 'notify', dueAt, targets: ['esp32'], observationIds: ['obs-1'] },
         { serviceKey: 'outline', subject: '准备大纲', text: '写一份会议大纲', delivery: 'ticket', dueAt },
       ],
     })
@@ -151,6 +151,8 @@ describe('proactive units', () => {
     const reminder = first.facts.find(fact => fact.serviceKey === 'reminder')
     const outline = first.facts.find(fact => fact.serviceKey === 'outline')
     expect(reminder?.channels?.map(channel => channel.source)).toEqual(['kairos-esp32'])
+    expect(reminder?.observationIds).toEqual(['obs-1'])
+    expect(first.unit.services.find(service => service.serviceKey === 'reminder')?.observationIds).toEqual(['obs-1'])
     expect(outline?.channels?.map(channel => channel.source)).toEqual(['kairos-inbox'])
 
     const second = rebuildUnit(facts, units, {

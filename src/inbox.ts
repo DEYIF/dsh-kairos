@@ -6,6 +6,7 @@ import type { InboxConfig } from './inbox-kind.ts'
 import { INBOX_HEALTH, INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import type { FactChannel } from './facts.ts'
 import { EventStore, relatedEvents, type EventMemory } from './events.ts'
+import { renderObservation, type ObservationStore } from './observations.ts'
 import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
 
 export interface InboxMessage {
@@ -27,6 +28,7 @@ export interface InboxWatchOptions {
   host: RuntimeLike
   signal: AbortSignal
   events?: EventStore
+  observations?: ObservationStore
   intervalMs?: number
 }
 
@@ -195,6 +197,7 @@ export const DEFAULT_INBOX_TEMPLATE = [
   '- 消息行带 channel=... 时，记录事实必须原样传给 kairos_fact_record 的 channel 参数；使用 kairos_unit_rebuild 时把它原样作为 fallbackChannel，不要编造 chat id。',
   '- 用户明确说“语音/消息/都提醒”时，在服务或事实上填 targets；没明确时填 importance（会议、考试等硬 due 用 high/critical，买水等柔和事项用 normal/low），由代码决定渠道。',
   '- speech 只写一句语音摘要，不能把整段 text 复制进去；没有语音渠道或不适合朗读时可省略，代码会用 subject 兜底。',
+  '- 若提供了“最近的结构化观察”，它只是证据；只有与当前消息相关、且 summary/transcript 中明确出现的内容才能写进事实/事件，并把 observation id 填进 observationIds。不要复制未观察到的内容。',
   '- 没有值得记录的内容就回复“记录 0 条”。处理完只回复一行：记录 N 条，跳过 M 条。',
 ].join('\n')
 
@@ -263,7 +266,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-export async function watchInbox({ ctx, host, events: providedEvents, signal, intervalMs }: InboxWatchOptions): Promise<void> {
+export async function watchInbox({ ctx, host, events: providedEvents, observations, signal, intervalMs }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {
@@ -300,7 +303,16 @@ export async function watchInbox({ ctx, host, events: providedEvents, signal, in
             ])
             const related = relatedEvents(events, queries, 8)
             const template = await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'inbox')
-            const prompt = memoryPrompt(batch, extra || undefined, { recent, events: related, template })
+            const observationContext = observations?.recent(5) ?? []
+            const observationSection = observationContext.length === 0
+              ? ''
+              : [
+                '',
+                '## 最近的结构化观察（证据，不是已确认事实）',
+                ...observationContext.map(renderObservation),
+                '引用规则：只有与当前消息相关、且 summary/transcript 中明确出现的内容才能引用；写 Event/Fact 时把 observation id 填进 observationIds，不要复制未观察到的内容。',
+              ].join('\n')
+            const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template })}${observationSection}`
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
             for (const message of batch) ctx.state.set(seenKey(message), true)
             ctx.report(INBOX_HEALTH, {

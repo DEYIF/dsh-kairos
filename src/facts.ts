@@ -29,6 +29,8 @@ export interface Fact {
   channel?: FactChannel
   /** All destinations for a pure reminder/notice. `channel` is the primary entry when both exist. */
   channels?: FactChannel[]
+  /** Structured observations that support this fact; they remain evidence, not facts themselves. */
+  observationIds?: string[]
   /** The event this action fact belongs to; lets an event update/resolution reach its reminders and tasks. */
   eventId?: string
   /** The proactive unit this action belongs to. Facts without a unit keep the pre-unit behavior. */
@@ -58,6 +60,7 @@ export interface FactInput {
   delivery?: FactDelivery
   channel?: FactChannel
   channels?: FactChannel[]
+  observationIds?: string[]
   eventId?: string
   unitId?: string
   serviceKey?: string
@@ -139,6 +142,7 @@ export class FactStore {
       delivery: input.delivery ?? 'ticket',
       ...(channel === undefined ? {} : { channel }),
       ...(channels.length === 0 ? {} : { channels }),
+      ...(input.observationIds === undefined ? {} : { observationIds: [...new Set(input.observationIds)] }),
       ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
       ...(input.unitId === undefined ? {} : { unitId: input.unitId }),
       ...(input.serviceKey === undefined ? {} : { serviceKey: input.serviceKey }),
@@ -169,6 +173,7 @@ export class FactStore {
     delivery?: FactDelivery
     eventId?: string
     evidence?: string
+    observationIds?: string[]
     channel?: FactChannel
     channels?: FactChannel[]
     unitId?: string
@@ -207,6 +212,7 @@ export class FactStore {
       ...(patch.delivery === undefined ? {} : { delivery: patch.delivery }),
       ...(patch.eventId === undefined ? {} : { eventId: patch.eventId }),
       ...(patch.evidence === undefined ? {} : { evidence: patch.evidence }),
+      ...(patch.observationIds === undefined ? {} : { observationIds: [...new Set(patch.observationIds)] }),
       ...(replacingChannels
         ? {
           ...(primary === undefined ? { channel: undefined } : { channel: primary }),

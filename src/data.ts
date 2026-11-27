@@ -11,7 +11,7 @@ export interface KeyValueState {
 }
 
 /** Per-plugin runtime data. Only runtime state, never editable prompts, code, or dependencies. */
-export const DATA_DIRS = ['work', 'tts', 'kairos-inbox', 'outbox', 'logs', 'run'] as const
+export const DATA_DIRS = ['work', 'tts', 'voice', 'observations', 'kairos-inbox', 'outbox', 'logs', 'run'] as const
 
 /** Editable policy/configuration files. Kept out of dataDir so data contains runtime state only. */
 export const CONFIG_DIRS = ['prompts', 'prompts/tools'] as const

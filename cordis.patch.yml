@@ -8,3 +8,8 @@
         # 可编辑 prompts 与规则文件；留空使用 %APPDATA%\Kairos\config (Windows) / XDG config dir。
         configDir: ''
         voiceMaxChars: 60
+        # 可选：OpenAI-compatible 视觉/音频端点；留空则不启用语义理解。
+        vlmUrl: ''
+        vlmModel: ''
+        asrUrl: ''
+        asrModel: ''

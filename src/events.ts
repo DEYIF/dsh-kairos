@@ -10,6 +10,8 @@ export interface EventFact {
   text: string
   kind: EventFactKind
   status: EventFactStatus
+  /** Structured observations that support this event fact. */
+  observationIds?: string[]
 }
 
 /** A prospective cue answers "when should this event be recalled again?" */
@@ -53,7 +55,7 @@ export interface EventInput {
   time?: string
   participants?: string[]
   context?: string
-  facts?: { text: string; kind?: EventFactKind; status?: EventFactStatus }[]
+  facts?: { text: string; kind?: EventFactKind; status?: EventFactStatus; observationIds?: string[] }[]
   cues?: EventCue[]
   links?: { toEventId: string; relation: EventLinkRelation; evidence?: string }[]
   status?: EventStatus
@@ -148,6 +150,7 @@ export class EventStore {
       text: clean(fact.text),
       kind: fact.kind ?? 'note',
       status: fact.status ?? 'active',
+      ...(fact.observationIds === undefined ? {} : { observationIds: [...new Set(fact.observationIds)] }),
     }))
     const facts = dedupeFacts([...(existing?.facts ?? []), ...nextFacts])
     const cues = dedupeCues([...(existing?.cues ?? []), ...(input.cues ?? [])])

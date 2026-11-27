@@ -10,5 +10,6 @@
   "channels": "显式投递渠道数组，纯提醒会逐个发送；与 channel 同时存在时去重，第一个是主渠道",
   "targets": "渠道意图：feishu 消息、esp32 语音；由代码按 importance 展开，不要自己编造 chatId",
   "importance": "low/normal/high/critical；high/critical 的纯提醒默认加语音，normal/low 只发消息；用户显式要求优先",
+  "observationIds": "支持这条事实的 Observation ID；只能引用真实观察，不能凭图片/音频猜测",
   "evidence": "触发这条事实的用户原话或消息引用，便于审计"
 }

@@ -34,4 +34,5 @@
 - 消息行带 channel=... 时，记录事实必须原样传给 kairos_fact_record 的 channel 参数；使用 kairos_unit_rebuild 时把它原样作为 fallbackChannel，不要编造 chat id。
 - 用户明确说“语音/消息/都提醒”时，在服务或事实上填 targets；没明确时填 importance（会议、考试等硬 due 用 high/critical，买水等柔和事项用 normal/low），由代码决定渠道。
 - speech 只写一句语音摘要，不能把整段 text 复制进去；没有语音渠道或不适合朗读时可省略，代码会用 subject 兜底。
+- 若提供了“最近的结构化观察”，它只是证据；只有与当前消息相关、且 summary/transcript 中明确出现的内容才能写进事实/事件，并把 observation id 填进 observationIds。不要复制未观察到的内容。
 - 没有值得记录的内容就回复“记录 0 条”。处理完只回复一行：记录 N 条，跳过 M 条。

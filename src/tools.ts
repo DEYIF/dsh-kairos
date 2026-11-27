@@ -5,6 +5,8 @@ import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import { listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import { EventStore, relatedEvents } from './events.ts'
+import type { ObservationStore } from './observations.ts'
+import type { PerceptionProvider } from './perception.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
 import { resolveChannelPlan } from './delivery.ts'
@@ -28,6 +30,7 @@ const channelSchema = z.object({
 
 const targetSchema = z.enum(['feishu', 'esp32'])
 const importanceSchema = z.enum(['low', 'normal', 'high', 'critical'])
+const observationIdsSchema = z.array(z.string().min(1)).max(3)
 
 const recordSchema = z.object({
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note')
@@ -43,6 +46,7 @@ const recordSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('一条事实的多个投递目的地；纯提醒会逐个发送，旧 channel 仍作为主渠道'),
   targets: z.array(targetSchema).max(2).optional().describe('Router 的渠道意图：feishu 消息、esp32 语音；只决定渠道，不决定是否执行'),
   importance: importanceSchema.optional().describe('事情重要性：high/critical 的纯提醒默认可加语音，normal/low 默认只发消息；用户显式指定时优先'),
+  observationIds: observationIdsSchema.optional().describe('支持这条事实的 Observation ID；只能引用 kairos_observation_list 中真实存在的观察'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
 
@@ -78,6 +82,7 @@ const updateSchema = z.object({
   status: z.enum(['stored', 'waiting', 'due', 'done', 'cancelled']).optional().describe('显式改状态；一般不用手改 done'),
   delivery: z.enum(['ticket', 'notify']).optional().describe('ticket=可能形成工作；notify=纯提醒'),
   eventId: z.string().min(1).optional().describe('关联的事件 ID'),
+  observationIds: observationIdsSchema.optional().describe('替换该事实引用的 Observation ID'),
   channels: z.array(channelSchema).max(5).optional().describe('替换该事实的全部投递目的地；纯提醒会逐个发送'),
   targets: z.array(targetSchema).max(2).optional().describe('按 Router 意图重算投递渠道：feishu / esp32'),
   importance: importanceSchema.optional().describe('重新判断重要性；影响纯提醒是否默认加语音'),
@@ -88,6 +93,7 @@ const eventFactSchema = z.object({
   text: z.string().min(1).max(2000).describe('事件内的一条事实'),
   kind: z.enum(['schedule', 'topic', 'need', 'preference', 'note']).default('note'),
   status: z.enum(['active', 'resolved']).default('active'),
+  observationIds: observationIdsSchema.optional().describe('支持这条事件事实的 Observation ID'),
 })
 
 const eventCueSchema = z.object({
@@ -132,6 +138,7 @@ const unitServiceSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('显式指定投递渠道；优先级最高'),
   targets: z.array(targetSchema).max(2).optional().describe('渠道意图：feishu / esp32'),
   importance: importanceSchema.optional(),
+  observationIds: observationIdsSchema.optional().describe('支持该服务的 Observation ID'),
 })
 
 const unitRebuildSchema = z.object({
@@ -140,6 +147,15 @@ const unitRebuildSchema = z.object({
   importance: importanceSchema.optional().describe('整个单元的重要性，子服务可覆盖'),
   fallbackChannel: channelSchema.optional().describe('没有显式 channels 的子服务的默认会话；通常传当前飞书消息的 channel'),
 }).describe('用一个完整服务列表重建主动单元；先校验全部服务，失败时单元保持 stale')
+
+const observationListSchema = z.object({
+  modality: z.enum(['image', 'audio']).optional().describe('只看图像或音频观察'),
+  limit: z.number().int().min(1).max(50).default(10),
+})
+
+const observationGetSchema = z.object({
+  id: z.string().min(1).describe('Observation ID'),
+})
 
 const unitCancelSchema = z.object({
   unitId: z.string().min(1).optional().describe('主动单元 ID；与 eventId 二选一'),
@@ -160,7 +176,13 @@ export function channelFromEvidence(evidence: string | undefined): FactChannel |
   }
 }
 
-function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTool[] {
+export function tools(
+  store: FactStore,
+  events?: EventStore,
+  units?: UnitStore,
+  observations?: ObservationStore,
+  perception?: PerceptionProvider,
+): FactTool[] {
   const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
@@ -331,7 +353,7 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
     },
     {
       name: 'kairos_device_observe',
-      description: '按需从 ESP32 摄像头抓取一张快照，保存为本地 JPEG，返回路径和大小。只在用户明确要求“看看/观察/拍照”时调用；它不会自动写记忆，也不会假装看懂图片。',
+      description: '按需从 ESP32 摄像头抓取一张快照，保存为本地 JPEG；如果配置了视觉 provider，会把图像转成一句客观观察并写入 Observation。返回 observationId、summary、路径和大小。只在用户明确要求“看看/观察/拍照”时调用；不要把观察当成已经确认的事实，写 Event/Fact 时必须引用 observationId。',
       schema: deviceObserveSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceObserveSchema>
@@ -339,7 +361,7 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
         if (result === 'gone') {
           return { ok: false, error: 'ESP32 bridge 找不到摄像头，或设备未开启 snapshot 服务' }
         }
-        return {
+        const base = {
           ok: true,
           ...(input.reason === undefined ? {} : { reason: input.reason }),
           path: result.path,
@@ -347,15 +369,56 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
           contentType: result.contentType,
           ...(result.likelyBlank === undefined ? {} : { likelyBlank: result.likelyBlank }),
           ...(result.hint === undefined ? {} : { hint: result.hint }),
-          message: result.likelyBlank
-            ? '快照已保存，但画面很小、很可能是黑图；请检查镜头盖/保护膜、排线和环境光。'
-            : '快照已保存；需要理解图片时请把路径交给支持图像的 host 工具/人工查看。',
+        }
+        if (result.likelyBlank === true) {
+          return {
+            ...base,
+            perception: 'skipped-blank',
+            message: '快照已保存，但画面很小、很可能是黑图；请检查镜头盖/保护膜、排线和环境光。',
+          }
+        }
+        if (observations === undefined || perception?.describeImage === undefined) {
+          return {
+            ...base,
+            perception: 'unconfigured',
+            message: '快照已保存；尚未配置视觉 provider，因此没有生成语义观察，也没有写记忆。',
+          }
+        }
+        try {
+          const analysis = await perception.describeImage({ path: result.path, contentType: result.contentType })
+          const observation = observations.record({
+            modality: 'image',
+            ...(input.reason === undefined ? {} : { trigger: input.reason }),
+            summary: analysis.summary,
+            ...(analysis.tags === undefined ? {} : { tags: analysis.tags }),
+            ...(analysis.confidence === undefined ? {} : { confidence: analysis.confidence }),
+            ...(analysis.model === undefined ? {} : { model: analysis.model }),
+            artifactPath: result.path,
+            artifactBytes: result.bytes,
+            contentType: result.contentType,
+          })
+          return {
+            ...base,
+            perception: 'ok',
+            observationId: observation.id,
+            summary: observation.summary,
+            ...(observation.tags === undefined ? {} : { tags: observation.tags }),
+            ...(observation.confidence === undefined ? {} : { confidence: observation.confidence }),
+            message: '已生成结构化观察；只有真实看到的 summary 可以写进 Event/Fact，并带上 observationId。',
+          }
+        } catch (error) {
+          return {
+            ...base,
+            perception: 'error',
+            error: String(error),
+            message: '快照已保存，但视觉理解失败；不要编造观察内容，也不要把它写成事实。',
+          }
         }
       },
     },
     {
       name: 'kairos_device_listen',
-      description: '按需让 ESP32 麦克风录一小段语音（约 8 秒），保存为本地 WAV，返回路径和时长。只在用户明确要求“听一下/录音/语音输入”时调用；它不会自动写记忆，也不做语音转写。',
+      description: '按需让 ESP32 麦克风录一小段语音（约 8 秒），保存为本地 WAV；如果配置了音频转写 provider，会生成 transcript 并写入 Observation。返回 observationId、summary、路径和时长。只在用户明确要求“听一下/录音/语音输入”时调用；不要把未转写或没听清的内容写进记忆。',
       schema: deviceListenSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceListenSchema>
@@ -363,7 +426,7 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
         if (result === 'gone') {
           return { ok: false, error: 'ESP32 bridge 找不到麦克风，或设备未开启 voice assistant' }
         }
-        return {
+        const base = {
           ok: true,
           ...(input.reason === undefined ? {} : { reason: input.reason }),
           path: result.path,
@@ -371,10 +434,74 @@ function tools(store: FactStore, events?: EventStore, units?: UnitStore): FactTo
           audioBytes: result.audioBytes,
           durationMs: result.durationMs,
           sampleRate: result.sampleRate,
-          message: '语音片段已保存；需要内容时请交给支持音频转写的 host 工具/人工处理。',
+        }
+        if (observations === undefined || perception?.transcribeAudio === undefined) {
+          return {
+            ...base,
+            perception: 'unconfigured',
+            message: '语音片段已保存；尚未配置音频转写 provider，因此没有生成语义观察，也没有写记忆。',
+          }
+        }
+        try {
+          const analysis = await perception.transcribeAudio({ path: result.path, contentType: 'audio/wav' })
+          const summary = analysis.transcript.length <= 240
+            ? analysis.transcript
+            : `${analysis.transcript.slice(0, 240)}…`
+          const observation = observations.record({
+            modality: 'audio',
+            ...(input.reason === undefined ? {} : { trigger: input.reason }),
+            summary,
+            transcript: analysis.transcript,
+            ...(analysis.language === undefined ? {} : { tags: [analysis.language] }),
+            ...(analysis.confidence === undefined ? {} : { confidence: analysis.confidence }),
+            ...(analysis.model === undefined ? {} : { model: analysis.model }),
+            artifactPath: result.path,
+            artifactBytes: result.bytes,
+            contentType: 'audio/wav',
+          })
+          return {
+            ...base,
+            perception: 'ok',
+            observationId: observation.id,
+            summary: observation.summary,
+            transcript: observation.transcript,
+            message: '已生成语音观察；只有 transcript 中真实出现的内容可以写进 Event/Fact，并带上 observationId。',
+          }
+        } catch (error) {
+          return {
+            ...base,
+            perception: 'error',
+            error: String(error),
+            message: '语音片段已保存，但转写失败；不要编造听到的内容，也不要把它写成事实。',
+          }
         }
       },
     },
+    ...(observations === undefined ? [] : [
+      {
+        name: 'kairos_observation_list',
+        description: '列出最近的结构化 Observation（图像 summary / 音频 transcript），用于确认设备看到/听到了什么。Observation 只是证据，不是已确认事实；写 Event/Fact 时把它的 id 放进 observationIds。',
+        schema: observationListSchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof observationListSchema>
+          const items = observations.list(input.limit)
+            .filter(observation => input.modality === undefined || observation.modality === input.modality)
+          return { ok: true, observations: items }
+        },
+      },
+      {
+        name: 'kairos_observation_get',
+        description: '按 id 读取一条结构化 Observation，包含 summary/transcript、artifact 路径、时间和模型。用于核对记忆引用的原始观察；不要用它编造未记录的内容。',
+        schema: observationGetSchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof observationGetSchema>
+          const observation = observations.get(input.id)
+          return observation === undefined
+            ? { ok: false, error: `没有找到观察 ${input.id}` }
+            : { ok: true, observation }
+        },
+      },
+    ]),
   ]
 }
 
@@ -399,13 +526,15 @@ export function registerFactTools(
   events?: EventStore,
   configDir?: string,
   units?: UnitStore,
+  observations?: ObservationStore,
+  perception?: PerceptionProvider,
 ): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
-    for (const spec of tools(store, events, units)) {
+    for (const spec of tools(store, events, units, observations, perception)) {
       const exposed = applyToolPrompts(configDir, {
         name: spec.name,
         description: spec.description,

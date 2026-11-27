@@ -12,6 +12,7 @@ export interface UnitServiceSnapshot {
   generation: number
   speech?: string
   channels?: FactChannel[]
+  observationIds?: string[]
 }
 
 /**

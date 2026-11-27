@@ -29,6 +29,7 @@ export interface UnitServiceInput {
   /** Router-facing channel intent. */
   targets?: ChannelTarget[]
   importance?: FactImportance
+  observationIds?: string[]
 }
 
 export interface RebuildUnitInput {
@@ -58,6 +59,7 @@ interface PreparedService {
   generation: number
   importance: FactImportance
   channelPlan: ReturnType<typeof resolveChannelPlan>
+  observationIds?: string[]
 }
 
 function cleanKey(value: string): string {
@@ -106,6 +108,7 @@ function prepare(
       generation,
       importance,
       channelPlan,
+      ...(service.observationIds === undefined ? {} : { observationIds: [...new Set(service.observationIds)] }),
     }
   })
 }
@@ -117,6 +120,7 @@ function statusFor(prepared: PreparedService, existing: Fact | undefined, now: D
     && existing.text === prepared.text
     && existing.speech === prepared.speech
     && existing.delivery === prepared.delivery
+    && JSON.stringify(existing.observationIds ?? []) === JSON.stringify(prepared.observationIds ?? [])
   // A completed service is historical only while its definition is unchanged. A real content/time change means the
   // event was revised, so the unit must form that action again instead of silently keeping the old deliverable.
   if (existing?.status === 'done' && sameDue && sameContent) return 'done'
@@ -169,6 +173,7 @@ export function rebuildUnit(
         serviceKey: service.serviceKey,
         generation,
         importance: service.importance,
+        ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
         channels,
         ...(channel === undefined ? {} : { channel }),
         channelSource: service.channelPlan.source,
@@ -187,6 +192,7 @@ export function rebuildUnit(
           serviceKey: service.serviceKey,
           generation,
           importance: service.importance,
+          ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
           channels,
           ...(channel === undefined ? {} : { channel }),
           channelSource: service.channelPlan.source,
@@ -214,6 +220,7 @@ export function rebuildUnit(
       generation: fact.generation ?? 0,
       ...(fact.speech === undefined ? {} : { speech: fact.speech }),
       ...(fact.channels === undefined || fact.channels.length === 0 ? {} : { channels: fact.channels }),
+      ...(fact.observationIds === undefined ? {} : { observationIds: fact.observationIds }),
     }))
     const active = units.activate(unit.id, {
       eventRevision: input.event.revision,

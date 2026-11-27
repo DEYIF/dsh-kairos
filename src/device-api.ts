@@ -6,7 +6,8 @@ const MAX_BODY_BYTES = 8 * 1024
 const SENSE_PROMPT = [
   '用户刚刚在 ESP32 的屏幕上按下了主动感知按钮。',
   '请结合当前记忆判断：现在是否有值得主动观察或询问的事情。',
-  '如果需要观察，调用 kairos_device_observe（不要编造观察结果）。',
+  '如果需要观察，调用 kairos_device_observe（不要编造观察结果）；如果用户要你听，调用 kairos_device_listen。',
+  '工具返回的 observationId 是证据编号：只有观察 summary/transcript 中明确出现的内容才能写入 Event/Fact，并带上 observationIds。',
   '如果没有必要观察，简短回复“现在不用感知”即可。',
 ].join('\n')
 

@@ -1,0 +1,195 @@
+import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
+
+/** Small, transport-neutral contract so the plugin can be tested with a fake provider and later swap HTTP/local models. */
+export interface ImagePerception {
+  summary: string
+  tags?: string[]
+  confidence?: number
+  model?: string
+}
+
+export interface AudioPerception {
+  transcript: string
+  language?: string
+  confidence?: number
+  model?: string
+}
+
+export interface PerceptionProvider {
+  describeImage?(input: { path: string; contentType: string }): Promise<ImagePerception>
+  transcribeAudio?(input: { path: string; contentType: string }): Promise<AudioPerception>
+}
+
+export interface PerceptionOptions {
+  vlmUrl?: string
+  vlmModel?: string
+  asrUrl?: string
+  asrModel?: string
+}
+
+export interface PerceptionEnvironment {
+  KAIROS_VLM_API_KEY?: string
+  KAIROS_ASR_API_KEY?: string
+}
+
+type FetchLike = typeof fetch
+
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024
+const MAX_AUDIO_BYTES = 30 * 1024 * 1024
+const IMAGE_PROMPT = [
+  '你是一个本地感知器，不是聊天助手。请只描述这张图片里能直接看到的事实，不要推测人物身份、动机或图片外的信息。',
+  '输出 JSON，不要 Markdown：',
+  '{"summary":"一句中文客观摘要","tags":["短标签"],"confidence":0.0}',
+  'confidence 是 0 到 1 的数值；看不清就降低 confidence，不要编造。',
+].join('\n')
+
+function endpoint(base: string, suffix: string): string {
+  const trimmed = base.trim().replace(/\/+$/, '')
+  return trimmed.endsWith('/v1') ? `${trimmed}${suffix}` : trimmed
+}
+
+function authHeaders(key: string | undefined): Record<string, string> {
+  return key === undefined || key.trim() === '' ? {} : { authorization: `Bearer ${key.trim()}` }
+}
+
+function finiteConfidence(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  return Math.max(0, Math.min(1, value))
+}
+
+function strings(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const tags = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map(item => item.trim())
+    .slice(0, 12)
+  return tags.length === 0 ? undefined : tags
+}
+
+/** Models often wrap JSON in a code fence or add a short sentence. Keep the parser deliberately forgiving. */
+export function parseJsonObject(text: string): Record<string, unknown> {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+  const start = cleaned.indexOf('{')
+  const end = cleaned.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1)) as unknown
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      // Fall through to the plain-text summary.
+    }
+  }
+  return { summary: cleaned }
+}
+
+function responseText(payload: unknown): string {
+  if (payload === null || typeof payload !== 'object') return ''
+  const choices = (payload as { choices?: unknown }).choices
+  if (!Array.isArray(choices) || choices.length === 0) return ''
+  const message = (choices[0] as { message?: unknown }).message
+  if (message === null || typeof message !== 'object') return ''
+  const content = (message as { content?: unknown }).content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map(part => part !== null && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+        ? (part as { text: string }).text
+        : '')
+      .join('\n')
+  }
+  return ''
+}
+
+async function checkedFile(path: string, maxBytes: number): Promise<Buffer> {
+  const bytes = await readFile(path)
+  if (bytes.length > maxBytes) throw new Error(`perception input is too large: ${bytes.length} bytes`)
+  return bytes
+}
+
+/**
+ * OpenAI-compatible perception adapter.
+ *
+ * VLM: `vlmUrl` should point at a chat-completions endpoint (or an `/v1` base, which gets `/chat/completions` appended).
+ * ASR: `asrUrl` should point at an audio-transcriptions endpoint (or an `/v1` base, which gets `/audio/transcriptions`).
+ * Keys are read from the environment, never from the tracked config file.
+ */
+export function createPerception(
+  options: PerceptionOptions,
+  env: PerceptionEnvironment = process.env,
+  fetchImpl: FetchLike = fetch,
+): PerceptionProvider | undefined {
+  const vlmUrl = options.vlmUrl?.trim() ?? ''
+  const asrUrl = options.asrUrl?.trim() ?? ''
+  if (vlmUrl === '' && asrUrl === '') return undefined
+  const vlmModel = options.vlmModel?.trim() ?? ''
+  const asrModel = options.asrModel?.trim() ?? ''
+
+  const describeImage: PerceptionProvider['describeImage'] = vlmUrl === ''
+    ? undefined
+    : async ({ path, contentType }) => {
+      if (vlmModel === '') throw new Error('vlmModel is not configured')
+      const bytes = await checkedFile(path, MAX_IMAGE_BYTES)
+      const response = await fetchImpl(endpoint(vlmUrl, '/chat/completions'), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...authHeaders(env.KAIROS_VLM_API_KEY),
+        },
+        body: JSON.stringify({
+          model: vlmModel,
+          temperature: 0,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: IMAGE_PROMPT },
+              { type: 'image_url', image_url: { url: `data:${contentType};base64,${bytes.toString('base64')}` } },
+            ],
+          }],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      })
+      if (!response.ok) throw new Error(`VLM request failed: ${response.status} ${await response.text()}`)
+      const text = responseText(await response.json() as unknown)
+      const parsed = parseJsonObject(text)
+      const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
+      if (summary === '') throw new Error('VLM returned no summary')
+      return {
+        summary,
+        ...(strings(parsed.tags) === undefined ? {} : { tags: strings(parsed.tags) }),
+        ...(finiteConfidence(parsed.confidence) === undefined ? {} : { confidence: finiteConfidence(parsed.confidence) }),
+        model: vlmModel,
+      }
+    }
+
+  const transcribeAudio: PerceptionProvider['transcribeAudio'] = asrUrl === ''
+    ? undefined
+    : async ({ path, contentType }) => {
+      if (asrModel === '') throw new Error('asrModel is not configured')
+      const bytes = await checkedFile(path, MAX_AUDIO_BYTES)
+      const form = new FormData()
+      form.append('file', new Blob([new Uint8Array(bytes)], { type: contentType }), basename(path))
+      form.append('model', asrModel)
+      const response = await fetchImpl(endpoint(asrUrl, '/audio/transcriptions'), {
+        method: 'POST',
+        headers: authHeaders(env.KAIROS_ASR_API_KEY),
+        body: form,
+        signal: AbortSignal.timeout(60_000),
+      })
+      if (!response.ok) throw new Error(`ASR request failed: ${response.status} ${await response.text()}`)
+      const payload = await response.json() as { text?: unknown; transcript?: unknown; language?: unknown }
+      const transcript = typeof payload.text === 'string'
+        ? payload.text
+        : typeof payload.transcript === 'string' ? payload.transcript : ''
+      if (transcript.trim() === '') throw new Error('ASR returned no transcript')
+      return {
+        transcript: transcript.trim(),
+        ...(typeof payload.language === 'string' ? { language: payload.language } : {}),
+        model: asrModel,
+      }
+    }
+
+  return {
+    ...(describeImage === undefined ? {} : { describeImage }),
+    ...(transcribeAudio === undefined ? {} : { transcribeAudio }),
+  }
+}
