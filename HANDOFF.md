@@ -1,6 +1,17 @@
 # Kairos Personal — 交接说明
 
-> 版本 v18 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> 版本 v19 · 2026-11-27 · 来自「Kairos / dsh-superagent 方案讨论」会话
+> v19 变更：**主动服务单元 + 多 Channel 投递**。`Event → ProactiveUnit → ServiceAction(Fact)`：
+> 事件有 revision，Unit 有 `draft/active/stale/cancelled`；事件更新/取消后 Unit 变 stale，
+> 暂停所有子服务，`watchUnits` 直接 prompt Router，用 `kairos_unit_rebuild` 按 `serviceKey`
+> 全量重建（或 `kairos_unit_cancel`），已完成服务保留历史。`Fact.channels[]` 支持逐渠道
+> fanout 和独立幂等；`resolveChannelPlan` 按显式 channels/targets 或 importance 决定实际渠道，
+> high/critical 的纯提醒可加 ESP32 语音，normal/low 只发消息，交付物不自动加语音。
+> 新增 `src/units.ts`、`src/delivery.ts`、`src/unit-service.ts`、`src/unit-watch.ts`。
+> v19 代码提交：`0104d25`。
+> live：受控 Unit 从 stale 重建为 active；事件改期后再次重建；high 提醒同时发飞书 + ESP32。
+> 当前 **22 个源文件 2,991 行生产 + client.js 367 行 + 10 个测试文件 1,411 行、67 tests**，
+> build `lib/index.js` 101.89 kB；上游 `src/` 仍 0 改动。
 > v18 变更：**M1a ESP32 输出端点**。新增 ESPHome 设备配置和固件工程
 > `firmware/lckfb-szpi-esp32s3/`（立创实战派 ESP32-S3；ST7789/ES8311/PCA9557；
 > `esphome config` 与 `esphome compile` 已通过），主机桥
@@ -8,8 +19,6 @@
 > output-only `kairos-esp32` Channel 与 Router 工具 `kairos_device_say`。M1a 只做
 > 输出，不把 ESP32 变成持续感知 Source；麦克风/摄像头/唤醒词留给 M1b/M2。已实刷
 > COM7，扬声器可用；屏幕字库/音量问题暂缓。
-> 当前 **18 个源文件 2,410 行生产 + client.js 367 行 + 9 个测试文件 1,261 行、57 tests**，
-> build `lib/index.js` 74.61 kB；上游 `src/` 仍 0 改动。
 > v17 变更：**Worker 收尾、完成回投和工具说明外置**。`memory-due` 规则加 5 分钟时间盒：
 > 优先 Markdown，主交付物存在就 `orchestrator_report`，不继续做 DOCX/PDF/校验循环。
 > 新增 `src/workers.ts` 的 `watchWorkers`：open Ticket 的 running assignment 超过 5 分钟
@@ -296,15 +305,19 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 
 **fake gh**：`gh` 本机不在 PATH。V1 用 `C:\Users\deyif\.dsh\state\kairos\bin\gh.exe`（C# 编译的本地替身）过 setup 的 `gh api user`/`gh api repos/<repo>`；E 盘副本里也有同一文件，但当前 GitHub Source 的 `cli` 仍指向旧 C 路径（source 处于 off；C 回滚副本暂未删除）。只支持 `api user`、`api repos/...`、`notifications`、`pr create`。**它证明链路，不证明真实 GitHub 凭证**；真实 GitHub 场景仍需真 `gh`。
 
-## 10. 当前状态（v18/M1a）
+## 10. 当前状态（v19/M1a）
 
-**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**18 个源文件 2,410 行生产 + Client 半边 `client.js` 367 行 + 9 个测试文件 1,261 行、57 tests**）：
+**已实现**：`E:\dsh-kairos` 的 `dsh-kairos` bundle（**22 个源文件 2,991 行生产 + Client 半边 `client.js` 367 行 + 10 个测试文件 1,411 行、67 tests**）：
 
 | 文件 | 作用 |
 |---|---|
 | `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
-| `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，stored/waiting/due/done/cancelled；`delivery: ticket \| notify`；`channel` 来源会话；`eventId`） |
-| `src/events.ts` | `EventStore`：Event 节点、facts/cues/links、向前 link、词法相关检索 |
+| `src/facts.ts` | `FactStore`（`ctx.state`，前缀 `kairos-memory:fact:`，5 分钟重试，stored/waiting/due/done/cancelled；`delivery: ticket \| notify`；`channels[]`、importance、unitId/serviceKey/generation；`eventId`） |
+| `src/events.ts` | `EventStore`：Event 节点、facts/cues/links、向前 link、词法相关检索、revision |
+| `src/units.ts` | `UnitStore`：每个事件一个 ProactiveUnit，`draft/active/stale/cancelled` |
+| `src/delivery.ts` | `resolveChannelPlan`：显式渠道/目标或 importance → channels |
+| `src/unit-service.ts` | `rebuildUnit` / `cancelUnit`：按 `serviceKey` 重建/取消子 Fact |
+| `src/unit-watch.ts` | `watchUnits`：stale Unit 直接 prompt Router 重审 |
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/workers.ts` | 5 分钟 Worker 时间盒看门狗（只 steer） |
 | `src/tool-prompts.ts` | 工具 description/顶层参数说明外置与 fallback |
@@ -312,16 +325,17 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 | `src/prompts.ts` | 可编辑 prompt 读取、占位符填充、缺文件回退 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 命名 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、memory admission row、`fileChannel` |
-| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted`（收集任务目录交付件） |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、多 Channel `notifyFact`、`deliverCompleted`（收集任务目录交付件） |
 | `src/inbox-kind.ts` | `kairos-inbox` SourceKind、`dir`/`batchSize`/`intervalSeconds`/`prompt` 配置；loopback `/send` channel |
 | `src/inbox.ts` | JSON 收件箱扫描、BOM 兼容、事件上下文 prompt、`{{now}}`、可编辑 inbox 模板、`watchInbox` |
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind、`intervalSeconds`/`maxFacts` 配置 |
 | `src/agenda.ts` | `stored` 事实筛选、`agendaPrompt`、`reviewed` 键、`watchAgenda` |
 | `src/panel.ts` | 只读投影 `buildOverview` 与 `GET /kairos/api/overview` 路由 |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板（8 秒轮询） |
-| `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel/update`、`kairos_event_upsert/list`；`delivery`/`channel`/`eventId`，写前过安全黑名单 |
+| `src/tools.ts` | Router 工具 `kairos_fact_record/list/cancel/update`、`kairos_event_upsert/list`、`kairos_unit_rebuild/cancel`、`kairos_device_say`；`delivery`/`channels`/`eventId`，写前过安全黑名单 |
 | `src/index.ts` | 注册 memory/inbox/agenda Source、watch、tools、panel API；`inject=['orchestrator','agents','webServer']` |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
+| `tests/units.spec.ts` | 10 个 Unit 重建/取消/stale/渠道策略/多 Channel 幂等测试 |
 | `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
 | `tests/workers.spec.ts` | 4 个时间盒候选/去重/steer 失败重试测试 |
 | `tests/tool-prompts.spec.ts` | 4 个工具说明覆盖/参数说明/无效 JSON 回退测试 |
@@ -474,7 +488,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
 - `outbox` JSON：`E:\dsh-kairos-state\kairos-outbox\c32b6be74225fd96ead19e6e2d21c5b642f144df.json`（v11 迁移后的副本；旧 C 路径保留为回滚副本）。
 - inbox 证据：mock 文件 `...\kairos-inbox\feishu\inbox-demo-1.json` → fact `e0551067-6c3e-46f0-a39b-2c311a3ac335`（waiting、due `2026-12-02T07:00:00Z`、delivery notify、evidence 完整）；`kv` 有 `kairos-inbox:seen:feishu:inbox-demo-1`；`trigger` 0 行。测试后已删除 fact/seen/mock 文件；README 与 HANDOFF 记录的是这次 live 样本。
 - notify 证据：测试时 `kairos-outbox\c38184b527410c7416f9ad3175938590e93c49c4.json` 为 `kairos-reminder:notify-live-1`、`kind:'notice'`；`trigger`/`ticket` 表 0 行；测试 fact/outbox/state 已清理，测试脚本已随 `.tmp/` 删除。
-- 当前事实（v17 回投测试后）：共 14 条，2 条 stored、1 条 waiting（`quarterly-report-20261202`，due 2026-12-01T01:00Z，notify）、10 条 done、1 条 cancelled。V17 测试事实「写一份 3 行测试说明」已 done，对应 Ticket `a87fea...` completed。合同/三点/四点的提醒均已发送。
+- 当前事实（v19 live 测试清理后）：共 16 条，2 条 stored、1 条 waiting（`quarterly-report-20261202`，due 2026-12-01T01:00Z，notify）、12 条 done、1 条 cancelled。v19 的测试 Event/Unit/Fact 已删除；V17 测试事实「写一份 3 行测试说明」已 done，对应 Ticket `a87fea...` completed。合同/三点/四点的提醒均已发送。
 - agenda 证据：`agenda-live-1`（stored、无 dueAt）→ reviewed 键 `kairos-agenda:reviewed:agenda-live-1:2026-11-26T02:26:43.311Z` → 任务事实 `62207a53-a05d-4478-8c12-5844dc601a1f`（done、delivery ticket、dueAt 2026-11-26T02:28:25.183Z）→ Trigger `kairos-memory:62207a53-...:2026-11-26T02:28:31.975Z` → Ticket `5f2739e7135bdd9f14e72542352ee066`（“准备周末观展计划”，后被人工 stop，`outcome='stopped'`）；Worker 目录 `...\work\weekend-exhibition-plan-5f2739e7135b`。
 - 面板证据：`GET http://127.0.0.1:3083/kairos/api/overview` 返回 200 JSON（v12 时 `counts.total=8`；v13 当前 `total=9`、`stored=1`、`waiting=2`、`done=5`、`cancelled=1`、`reviewed=1`、`pendingReview=0`；`agenda.intervalSeconds=60`、`maxFacts=8`）；3083 boot graph 含 `dsh-kairos` 且 `immediately:true`；Client bundle 13,969 B；截图 `docs/panel.png`；headless Chrome console 无 error。
 - V13 飞书证据：真实群 `oc_a7016b6071a8e14c3312cfe0537c0f60`；bridge 命令带 `--chats`/`--send-port 8788`。@ 消息 `om_x100b7f4ec74b4cb4c4e72f71c7de019` → 事实 `496a5ea3-...`；非 @ 消息 `om_x100b7f4ea97ef0a0c1d06c4f7695743` → inbox + seen、Router 处理但无事实。`/send` 自检 `messageId om_x100b7f4eb3ae5ca8dfc5f143ac32627`；带 channel 的种子事实 → outbox `sent` + bridge 发送 `om_x100b7f4f4e0c80acc01f30ff0e3ed2b`；Router 从 mock 消息写入事实 `bca5e715-...` 且 channel 完整（测试数据已清理）。白名单外 chat 返回 403。规则文件 `E:\dsh-kairos-state\kairos-memory-rules.md`。
@@ -483,6 +497,7 @@ cd E:\dsh-kairos; node scripts/windows-portability.mjs E:\dsh-superagent-prototy
   `om_x100b7f4f946358b0c0f663237503205`；`E:\dsh-kairos\README.md`（`--files-root` 外）
   返回 502。测试文件已删除。附件收集单测在 `tests/memory.spec.ts`；未跑真实完成 Ticket 整段。
 - V17 Worker 回投证据：Ticket `a87fea587c148bceceaf1197f54a1fc0` completed；outbox `kairos-result:a87fea...` 状态 sent；文字 `om_x100b7fb45b0814b0c0bebc77356e208`，文件 `om_x100b7fb4529e34a0c0862f94da0ee54`（`test-note.md`）。首次失败因 `\\?\` 路径，`plainPath` 修后重试成功。工具说明文件在 `E:\dsh-kairos-state\prompts\tools\`，当前服务重启后加载。
+- V19 主动 Unit/多 Channel 证据：受控 Event `v19-live-event-20261128` + Unit `v19-live-unit-20261128` 从 stale 经 Router 重建为 active（revision 2，services `reminder`/`outline`）；把会议从 10:00 改到 14:00、Event revision 2 后再次重建为 revision 3，提醒 due 从 `2026-11-28T01:30Z` 更新到 `2026-11-28T05:30Z`。另一条 `importance=high`、channels 为飞书 + ESP32 的到期 notify 事实变为 `done`、`emissions=1`，两条 `kairos-memory:notified:v19-live-multichannel-20261128` / `:1` 都存在，bridge 生成 678,050 B WAV（17:33:30）。期间修复 `UnitStore.list()` 把 `prompted` 数值误当 Unit 的 `localeCompare` TypeError，以及 `watchUnits` 只写 Trigger 不 prompt Router。fixture 已删除。边界：受控注入，不是自然语言触发；`kairos_device_say` 未 live。
 - V16 事件记忆证据：回放 5 条截图消息 → 事件 `kairos-memory:event:3e84201a-a1c7-4520-80f2-b110c1b66968`（3 facts、1 cue），任务事实 `0f765068-d210-4755-a6e6-8bd037ab0c01`（ticket、eventId、stored）；第二轮回放未来产品评审会 → 事件 `kairos-memory:event:f361efd2-50ac-4592-9293-db62b7ca5610`，任务事实 `1c8172ad-1e15-46ec-ba4d-816f9cb63b5a`（ticket、dueAt=now、done、emissions=1）→ Ticket `851d2c4e9500b34e4effa08d50ccaabe`。Worker 写出 `新版首页改版方案-产品评审材料-2026-11-27.md`（33,069 B）后长时间未结束，已人工 stop；完成回飞书未在本次整段重跑。
 - V15 后台常驻证据：`scripts\kairos.cmd install` 注册无 trigger 的 `Kairos-Supervisor`；
   `start` 输出 `Kairos is running.`，`status` 显示 supervisor/server/bridge 三个 PID，

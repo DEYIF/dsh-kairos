@@ -5,8 +5,8 @@ Kairos Personal 的 M1 实现：用最小插件把「长期记忆事实」「聊
 Channel 链路上。
 
 **目标不是再造一个 agent runtime，而是证明：开源 harness + 插件可以做出 7x24 主动服务的
-个人 Agent。** 上游 `src/` 改动 0 行；本仓库 18 个源文件（2,410 行生产）+ Client 半边
-`client.js`（367 行）+ 9 个测试文件（1,261 行，57 tests）；build `lib/index.js` 74.61 kB。
+个人 Agent。** 上游 `src/` 改动 0 行；本仓库 22 个源文件（2,991 行生产）+ Client 半边
+`client.js`（367 行）+ 10 个测试文件（1,411 行，67 tests）；build `lib/index.js` 101.89 kB。
 
 阶段总结（能真实做什么、具体怎么做到、证据等级）：[STAGE-SUMMARY.md](STAGE-SUMMARY.md)。
 
@@ -20,6 +20,9 @@ Channel 链路上。
 | 无到期时间的 stored 事实 → agenda tick → Router 记录任务事实 → Ticket | ✅ V10 live |
 | 事件记忆：Event 为节点，facts/cues/links 挂节点内，ActionFact 用 `eventId` 关联 | ✅ V16 live：同一会议的多条消息合并为一个事件 |
 | 从聊天里的隐藏需求自动生成任务事实（ticket） | ✅ V16/V17 live：任务事实 → Trigger → Ticket → Worker 完成 → 文字+文件回群 |
+| 主动服务单元：一个事件对应提醒/交付物等多个子服务 | ✅ V19：`Event → ProactiveUnit → ServiceAction`；事件变更后 unit 变 stale，Router 按 `serviceKey` 全量重建 |
+| 一个事实多 Channel 投递 | ✅ V19：`Fact.channels[]` 逐渠道 fanout、独立幂等；live 同时发飞书 + ESP32 |
+| 重要程度 → 渠道策略 | ✅ V19：`importance` 显式优先，high/critical 提醒默认加 ESP32 语音，normal/low 只发消息 |
 | Worker 时间盒与卡住提示 | ✅ V17：memory-due 规则要求 5 分钟内交付；`watchWorkers` 超过 5 分钟发 `steer`，要求立即报告现有交付物 |
 | 工具 description 外置 | ✅ V17：`stateDir/prompts/tools/<tool>.md` + 可选 `<tool>.json` 参数说明，缺文件回退 |
 | 事件/事实关联修改与安全黑名单 | ✅ `kairos_event_upsert`、`kairos_fact_update`；转账/支付、删除成员降级为提醒 |
@@ -162,6 +165,45 @@ E:\dsh-kairos-state\esphome-venv\Scripts\esphome.exe run `
 板子的引脚差异；ESP32 仍不是持续感知 Source。真实刷机前先对照原理图；
 若 `pca9554` 对 0x19 的读写不通，退回 ESP-IDF/ESP-ADF 薄适配层，不重写
 整套协议。
+
+## v19：主动服务单元与多 Channel
+
+v19 把「一条记忆事实」升级成一组可一起失效、一起重建的主动服务，同时把提醒从单一
+Channel 扩展成可 fanout 的渠道列表。它不是第二套调度器：到期仍由 `watchMemory` 按
+`Fact` 执行，Unit 只负责版本、重审和取消边界。
+
+```text
+Event（事件，revision）
+  └─ ProactiveUnit（提醒 + 交付物，status/revision/serviceKeys）
+       └─ ServiceAction = Fact（reminder / outline，带 channels[]）
+```
+
+- `EventMemory.revision`：事件更新自动 +1；`kairos_event_upsert` 更新事件后，关联 Unit
+  标为 `stale`，`watchMemory` 暂停该 Unit 下所有子服务。
+- `UnitStore`：每个事件一个 Unit；`draft/active/stale/cancelled`；重建成功才 `activate`。
+- `watchUnits`：stale Unit 直接向 Router 发一条 review prompt（不会再走
+  `ctx.receive` 只存 Trigger）；Router 用 `kairos_unit_rebuild` 提交完整 services，或
+  `kairos_unit_cancel`。旧服务和 `serviceKey` 匹配：保留同 key、创建缺失、取消未提交；
+  已完成的 Fact 作为历史保留。
+- `Fact.channels[]`：`notifyFact` 逐渠道发送，每个渠道独立 state key 和 message id；
+  部分失败只重试失败渠道，全部成功才 `markEmitted`。
+- `resolveChannelPlan`：显式 `channels` > 显式 `targets` > policy。policy 下
+  high/critical 的纯提醒加 ESP32 语音；normal/low 只发消息；带附件的交付物不会自动加
+  语音，避免只播短摘要而丢失文件。
+
+live 验证（2026-11-27）：
+
+- 受控 Event/Unit/Fact fixture 从 `stale` 经 Router 重建为 `active`（revision 2，
+  services `reminder` + `outline`）；把会议从 10:00 改到 14:00、Event revision 2 后，
+  Unit 再次重建为 revision 3，提醒 `dueAt` 从 `01:30Z` 更新到 `05:30Z`。
+- 一个 `importance=high`、channels 为飞书 + ESP32 的到期提醒事实变为 `done`、
+  `emissions=1`；两个渠道的幂等 key 都存在，bridge 生成 678,050 B 中文 WAV（17:33:30），
+  飞书群收到消息。测试 fixture 已清理。
+- 期间发现并修复：`UnitStore.list()` 把 `kairos-memory:unit:prompted:*` 数值误当 Unit，
+  导致 `localeCompare` TypeError；`watchUnits` 早先只写 Trigger 不 prompt Router。
+
+边界：这次验证使用受控 fixture，不是用户自然语言触发；`kairos_device_say` 仍只有
+hermetic 测试，没有 live prompt 调用；ESP32 屏幕字库/可读性和音量仍按用户要求暂缓。
 
 ## 只读面板（v12）
 
@@ -440,6 +482,9 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
   facts 内的字段）仍由代码 schema 的默认说明决定。
 - 事件记忆是本地 `EventStore`，不是通用图数据库；`relatedEvents` 目前是词法 + 参与人 +
   同日 + 一跳 link，语义相近但用词不同的线索可能漏检，后续再评估 embedding。
+- Unit 重建是「Router 读 prompt 后调工具」，不是数据库级级联；`watchUnits` 只负责在
+  stale 时 prompt Router，失败会 5 分钟重试。Unit 的 live 验证使用受控 fixture，不是
+  用户自然语言改会触发的，仍可能被 Router 误判或漏建服务。
 - 可编辑 prompt 让用户能改判断策略，但**不是权限边界**；转账/删除成员等硬限制在
   `safety.ts` 和工具层，prompt 文件缺失或写错只会回退默认模板。
 - 黑名单是规则匹配，可能误伤正常业务文本（例如“支付方案评审”）；命中只会降级为提醒，
@@ -464,25 +509,30 @@ curl.exe -s -b cookie.txt -H "x-orchestrator-request: 1" http://127.0.0.1:3083/o
 | 文件 | 作用 |
 |---|---|
 | `src/contracts.ts` | 上游结构的本地类型（无运行时依赖） |
-| `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态，`eventId`） |
-| `src/events.ts` | `EventStore`：事件节点、facts/cues/links、向前 link、词法检索 |
+| `src/facts.ts` | `FactStore`（前缀 `kairos-memory:fact:`，`delivery`，`stored` 状态，`eventId`，`channels[]`，unit/importance 元数据） |
+| `src/events.ts` | `EventStore`：事件节点、facts/cues/links、向前 link、词法检索、revision |
+| `src/units.ts` | `UnitStore`：每个事件一个主动服务 Unit，`draft/active/stale/cancelled` |
+| `src/delivery.ts` | `resolveChannelPlan`：显式渠道/目标 + importance → 实际 channels |
+| `src/unit-service.ts` | `rebuildUnit` / `cancelUnit`：按 `serviceKey` 全量重建或取消子服务 |
+| `src/unit-watch.ts` | `watchUnits`：stale Unit 直接 prompt Router 重审 |
 | `src/workers.ts` | Worker 5 分钟时间盒看门狗（只 steer，不强杀） |
 | `src/tool-prompts.ts` | 工具 description/顶层参数说明的外置读取与 fallback |
 | `src/safety.ts` | 自动模式黑名单：转账/支付、删除/移除成员 |
 | `src/prompts.ts` | 可编辑 prompt 读取与占位符填充 |
 | `src/channel.ts` | 文件 Outbox（SHA-1 + `wx` 幂等） |
 | `src/kind.ts` | `kairos-memory` SourceKind、admission row、channel |
-| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、`notifyFact`、`deliverCompleted`（收集交付件附件） |
+| `src/source.ts` | watch 循环、senderless Trigger、`emitFact`、多 Channel `notifyFact`、`deliverCompleted`（收集交付件附件） |
 | `src/inbox-kind.ts` | `kairos-inbox` SourceKind 与配置 schema |
 | `src/inbox.ts` | JSON 收件箱扫描、批次 prompt、`seen` 去重 |
 | `src/agenda-kind.ts` | `kairos-agenda` SourceKind 与 `intervalSeconds`/`maxFacts` schema |
 | `src/agenda.ts` | stored 事实筛选、议程 prompt、reviewed 键、`watchAgenda` |
 | `src/panel.ts` | 只读投影 `buildOverview` 与 `GET /kairos/api/overview` 路由 |
-| `src/tools.ts` | Router 工具，只装 master；含 `kairos_device_say` |
+| `src/tools.ts` | Router 工具，只装 master；含 fact/event/unit/device 工具 |
 | `src/esp32-kind.ts` | output-only `kairos-esp32` Channel，POST host bridge `/say` |
 | `src/index.ts` | bundle 入口，`inject=['orchestrator','agents','webServer']` |
 | `client.js` | DSH Client 半边：Kairos 侧栏图标 + 只读主面板 |
 | `tests/memory.spec.ts` | 16 个 memory/FactStore/Channel/交付件附件测试 |
+| `tests/units.spec.ts` | 10 个 Unit 重建/取消/stale/渠道策略/多 Channel 幂等测试 |
 | `tests/events.spec.ts` | 5 个事件合并/向前 link/非法时间/事实更新/黑名单测试 |
 | `tests/workers.spec.ts` | 4 个时间盒候选/去重/steer 失败重试测试 |
 | `tests/tool-prompts.spec.ts` | 4 个工具说明覆盖/参数说明/无效 JSON 回退测试 |

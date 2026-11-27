@@ -1,7 +1,7 @@
-# dsh-kairos 阶段性总结（M1.5 / v18）
+# dsh-kairos 阶段性总结（M1.5 / v19）
 
 > 日期：2026-11-27
-> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 代码 `49409fa`）
+> 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点、v19 主动服务单元/多 Channel；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 代码 `49409fa`；v19 代码 `0104d25`）
 > 性质：阶段性能力总结，不是最终验收报告  
 > 一句话：**已经能用开源 DSH + 一个插件真实跑通「长期记忆 → 到期主动工作 / 纯提醒」「聊天消息 → 事件记忆 → 隐藏需求自动任务」「无到期记忆 → 议程审视 → 任务事实 → Ticket」「飞书群消息 → 事实 → 提醒/结果回群，完成 Ticket 的文字+文件可回群」多条链路，在 DSH 侧栏提供只读记忆/议程面板，并能用 Task Scheduler 手动常驻 3083 + bridge；但还不能称为完整 Kairos。**
 
@@ -18,6 +18,9 @@
 | 到期后只发提醒、不建 Ticket | 飞书来源的事实回到原群；无来源的事实写文件 Outbox；`trigger`/`ticket` 表不增加 | **L/E**（V8/V13 live） |
 | 聊天消息进入记忆形成 | 飞书群消息进 `kairos-inbox` → Router 调 `kairos_fact_record` → 事实落库 | **E**（V13 真实飞书群） |
 | 事件记忆/关联更新 | 同一会议多条消息合并到 `EventMemory`；任务事实带 `eventId`，可 `kairos_fact_update` | **L**（V16 live） |
+| 主动服务单元重建 | 一个 Event 对应提醒/交付物多个子服务；事件改期后 Unit 变 stale，Router 按 `serviceKey` 重建 | **L**（V19 受控 fixture） |
+| 一个事实多 Channel 投递 | `Fact.channels[]` 逐渠道 fanout，独立幂等；live 同时发飞书 + ESP32 | **L**（V19 live） |
+| 重要程度 → 渠道策略 | 显式 channels/targets 优先；high/critical 纯提醒可加 ESP32 语音，normal/low 只发消息 | **H/L**（单测 + 一条 high live） |
 | 隐藏需求自动开 Ticket | “还没准备材料”→ Router 记录 ticket 任务事实 → Trigger → Ticket | **L**（V16 live；Worker 收尾未完成） |
 | 转账/删除成员安全黑名单 | 工具和 `emitFact` 两层降级为提醒，不自动执行 | **H/L** |
 | 可手工编辑 prompt | `stateDir/prompts/{inbox,agenda,ticket}.md`，缺文件回退默认 | **L**（文件已生效） |
@@ -32,7 +35,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 57 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 67 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 
@@ -50,7 +53,7 @@
 
 ---
 
-## 2. 真实可用的十一条流程
+## 2. 真实可用的十二条流程
 
 ### 流程 A：在 Router 里记一条长期事实
 
@@ -487,6 +490,41 @@ M1a 要证明 Kairos 能把一条已经确认的提醒推到真实房间，而�
 - **已验证**：真实板刷机（COM7）、扬声器播放、PCA9557/屏幕点亮；到期 `delivery='notify'` 事实 → `kairos-esp32` Channel → bridge 生成 WAV 的完整提醒链路。
 - **未完成**：屏幕字库/可读性、音量调节、长期运行；本机串口/板子批次差异仍需复核。
 
+### 流程 L：主动服务单元与多 Channel（v19）
+
+**解决什么问题**
+
+一条“要开会”的记忆不应只是一条提醒：它至少要拆成会前提醒和会议大纲两个子服务。
+用户改期或取消会议时，两个子服务必须一起重审，而不是各自到期才反应。提醒渠道也不能
+写死为飞书：重要的事该出声，次要的事发消息即可。
+
+**实际发生**
+
+1. `EventMemory.revision` 记录事件版本；`kairos_event_upsert` 更新事件后，关联
+   `ProactiveUnit` 变 `stale`，`watchMemory` 暂停该 Unit 下所有 Fact。
+2. `watchUnits` 发现 stale Unit 后直接 `host.sessions.prompt(masterId, ...)`，把事件、
+   Unit、当前子服务和“提交完整 services”的要求交给 Router。
+3. Router 调 `kairos_unit_rebuild`，按 `serviceKey` 更新/创建/取消子 Fact；全部成功才
+   `activate` 新 revision。已完成的服务保留历史，不因重审被删除。
+4. 每个子 Fact 有 `channels[]` 和 `importance`。`resolveChannelPlan` 显式 channels >
+   显式 targets > policy；high/critical 的纯提醒加 ESP32，normal/low 只发消息。
+5. `notifyFact` 逐渠道 fanout，每个渠道独立 state key/message id；部分失败只重试失败
+   渠道。
+
+**已验证证据**
+
+- 受控 Unit 从 `stale` 重建为 `active`（revision 2，`reminder` + `outline`）。
+- 把会议从 10:00 改到 14:00、Event revision 2 后，Unit 再次重建为 revision 3；提醒
+  `dueAt` 从 `01:30Z` 更新到 `05:30Z`。
+- 一条 `importance=high`、channels 为飞书 + ESP32 的到期 notify Fact 变为 `done`、
+  `emissions=1`；两个渠道的幂等 key 都存在，bridge 生成 678,050 B WAV，飞书群收到消息。
+- `tests/units.spec.ts` 10 个测试覆盖重建/取消/stale/渠道策略/多 Channel 幂等。
+
+**边界**
+
+这是受控 fixture，不是用户自然语言触发；`kairos_device_say` 仍未 live；屏幕字库/音量
+按用户要求暂缓。Unit 重建依赖 Router 正确调用工具，不是数据库级级联。
+
 ---
 
 ## 3. 系统是怎么搭起来的
@@ -555,11 +593,12 @@ ctx.agents.get(host.masterId)
 agent.ctx.tools.register({ ... })
 ```
 
-把三个工具装到 master：
+把记忆、事件、Unit 和 ESP32 工具装到 master：
 
-- `kairos_fact_record`
-- `kairos_fact_list`
-- `kairos_fact_cancel`
+- `kairos_fact_record/list/update/cancel`
+- `kairos_event_upsert/list`
+- `kairos_unit_rebuild/cancel`
+- `kairos_device_say`
 
 关键点：
 
@@ -670,8 +709,8 @@ pnpm check
 
 结果：
 
-- `lib/index.js` 74.61 kB
-- 9 个测试文件，合计 **57 tests passed**
+- `lib/index.js` 101.89 kB
+- 10 个测试文件，合计 **67 tests passed**
   - `tests/memory.spec.ts` 16
   - `tests/events.spec.ts` 5
   - `tests/workers.spec.ts` 4
@@ -680,6 +719,8 @@ pnpm check
   - `tests/channel.spec.ts` 6
   - `tests/agenda.spec.ts` 7
   - `tests/panel.spec.ts` 3
+  - `tests/esp32.spec.ts` 4
+  - `tests/units.spec.ts` 10
 - `tsc --noEmit` 无错
 
 覆盖：
@@ -695,6 +736,7 @@ pnpm check
 - 默认 ticket / 显式 notify
 - agenda 候选筛选、reviewed 去重、失败重试
 - panel 计数、审视状态、Ticket 关联、只读路由
+- Unit 重建/取消/stale、渠道策略、多 Channel 幂等、prompt marker 回归
 
 ### 4.2 live evidence
 
@@ -714,18 +756,20 @@ pnpm check
 | V16 隐藏需求 | 任务事实 `0f765068-...`（stored）与 `1c8172ad-...`（ticket/done） |
 | V16 自动 Ticket | Ticket `851d2c4e9500b34e4effa08d50ccaabe`；Worker 产出 33KB 文档后人工 stop |
 | V17 Worker 回投 | Ticket `a87fea...` completed；飞书文字 `om_x100b7fb45b0814b0c0bebc77356e208` + 文件 `om_x100b7fb4529e34a0c0862f94da0ee54` |
+| V19 Unit 重建 | 受控 Event/Unit 从 stale → active revision 2；事件改期后 revision 3，提醒 due 从 01:30Z → 05:30Z（fixture 已清理） |
+| V19 多 Channel | high notify 事实 channels 飞书+ESP32，done/emissions=1；两个幂等 key；678,050 B WAV（17:33:30） |
 
 ### 4.3 当前运行态快照
 
-截至 2026-11-26 17:59 HKT：
+截至 2026-11-27 17:35 HKT：
 
 - 3083 与 8788 由 Task Scheduler 任务 `Kairos-Supervisor` 托管；supervisor 的父进程是
-  `svchost.exe`，已脱离当前 DSH 会话
-- SQLite 中 14 条事实：1 `waiting`、10 `done`、2 `stored`、1 `cancelled`
+  `svchost.exe`，已脱离当前 DSH 会话；ESP32 bridge 独立监听 8790
+- SQLite 中 16 条事实：2 `stored`、1 `waiting`、12 `done`、1 `cancelled`
 - `waiting`：季度提醒 `quarterly-report-20261202`，due `2026-12-01T01:00:00Z`，delivery notify
 - V16 回放的事件/任务事实仍在；Ticket `851d...` 已人工 stop
 - V17 测试 Ticket `a87fea...` 已完成；测试工作目录 `work\test-note-a87fea587c14` 保留
-- `GET /kairos/api/overview` 返回 200；8788 `/health` 正常
+- V19 测试 Event/Unit/Fact 已清理；`GET /kairos/api/overview` 返回 200；8788 `/health` 正常
 
 注意：HTTP API 需要认证 cookie；没有 cookie 时 `GET /` 返回 401 是正常的，不代表 DSH 没运行。Task Scheduler 是手动启动，登录/重启后不会自动恢复。
 
@@ -851,14 +895,18 @@ pnpm check
 
 核心文件：
 
-- `src/facts.ts`：FactStore + eventId + update
-- `src/events.ts`：EventStore、向前 link、相关事件检索
+- `src/facts.ts`：FactStore + eventId + channels/importance/unit 元数据 + update
+- `src/events.ts`：EventStore、向前 link、相关事件检索、revision
+- `src/units.ts`：ProactiveUnit/UnitStore（stale/active/cancelled）
+- `src/delivery.ts`：importance/显式渠道 → channels 策略
+- `src/unit-service.ts`：`rebuildUnit` / `cancelUnit`
+- `src/unit-watch.ts`：stale Unit → Router prompt
 - `src/safety.ts`：转账/删除成员黑名单
 - `src/workers.ts`：Worker 5 分钟时间盒看门狗（只 steer）
 - `src/tool-prompts.ts`：工具 description/顶层参数说明外置与 fallback
 - `src/prompts.ts`：可编辑 prompt 读取与占位符
 - `src/kind.ts`：memory SourceKind + admission row + file channel
-- `src/source.ts`：watch、senderless Trigger、emitFact、notifyFact、deliverCompleted
+- `src/source.ts`：watch、senderless Trigger、emitFact、多 Channel notifyFact、deliverCompleted
 - `src/inbox-kind.ts`：inbox SourceKind
 - `src/inbox.ts`：扫描、prompt、去重
 - `src/tools.ts`：Router 工具
@@ -894,7 +942,7 @@ pnpm check
 - Worker 有 5 分钟时间盒和 `steer` 看门狗；工具 description 可外置编辑；
 - DSH 侧栏可以展示只读的记忆/议程面板；
 - 3083 与 bridge 可由 Task Scheduler 手动常驻，脱离当前会话；
-- 上游 `src/` 0 改动，插件生产代码 2,410 行 + Client 367 行。
+- 上游 `src/` 0 改动，插件生产代码 2,991 行 + Client 367 行。
 
 还没有证明的部分：
 
