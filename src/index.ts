@@ -106,7 +106,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchMemory({ ctx: source, facts, units, voiceMaxChars: options.voiceMaxChars, signal: controller.signal })
+    void watchMemory({ ctx: source, facts, units, host, voiceMaxChars: options.voiceMaxChars, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
 

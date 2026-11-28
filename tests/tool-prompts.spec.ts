@@ -103,7 +103,7 @@ describe('tool description overrides', () => {
       parameters: { properties: Record<string, { description: string }> }
     }
 
-    expect(registered).toHaveLength(4)
+    expect(registered).toHaveLength(5)
     expect(record.description).toBe('注册路径自定义说明。')
     expect(record.parameters.properties.dueAt.description).toBe('注册路径时间说明')
     dispose()

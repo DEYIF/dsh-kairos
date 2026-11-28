@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
-import type { OutboundAttachment, SourceContextLike, TriggerLike } from './contracts.ts'
+import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factChannels, factDelivery, primaryChannel } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
@@ -19,6 +19,8 @@ export interface WatchOptions {
   units?: UnitStore
   /** Maximum length of the one-sentence text sent to a voice endpoint. */
   voiceMaxChars?: number
+  /** Needed only by facts whose interruption policy is `sense`; the Router must choose the channel. */
+  host?: Pick<RuntimeLike, 'masterId' | 'sessions'>
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -255,6 +257,51 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact): void {
   }
 }
 
+const DELIVERY_DECISION_PREFIX = 'kairos-memory:delivery-decision:'
+const DELIVERY_DECISION_RETRY_MS = 5 * 60_000
+
+/**
+ * A due reminder with interruptionPolicy=sense is not sent yet. The Router gets one chance to inspect the environment
+ * and call kairos_fact_deliver; the marker prevents a 2-second poll loop from prompting repeatedly while that turn runs.
+ */
+export function deliveryDecisionPrompt(fact: Fact): string {
+  return [
+    '一条提醒已经到期，需要先判断当前环境，再决定用文字还是语音投递。',
+    `事实 id=${fact.id}`,
+    `标题：${fact.subject}`,
+    `完整内容：${fact.text}`,
+    `语音候选：${speechText(fact)}`,
+    '',
+    '请调用 kairos_device_sense 做一次有边界的多模态观察，然后调用 kairos_fact_deliver 完成投递决策。',
+    '快速策略：画面是会议室/多人或有人说话时，mode="text"；摄像头被遮挡、黑图、unknown 或明显独处且安静时，mode="voice"。',
+    '本次 demo 以摄像头遮挡 → 语音为默认回退，但不要编造没有看到的画面。',
+    '不要直接回复用户；先完成投递决策。',
+  ].join('\n')
+}
+
+function decisionKey(fact: Fact): string {
+  return `${DELIVERY_DECISION_PREFIX}${fact.id}:${fact.dueAt ?? fact.updatedAt}`
+}
+
+async function promptDeliveryDecision(
+  ctx: SourceContextLike,
+  host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
+  fact: Fact,
+): Promise<boolean> {
+  const key = decisionKey(fact)
+  const promptedAt = ctx.state.get<number>(key)
+  if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
+  try {
+    await host.sessions.prompt(host.masterId, `kairos-delivery:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, deliveryDecisionPrompt(fact), 'queue')
+    ctx.state.set(key, Date.now())
+    describe(ctx, fact, '等待 Router 感知并选择投递渠道')
+    return true
+  } catch (error) {
+    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${fact.subject}”的投递决策未能唤起 Router：${String(error)}` })
+    return false
+  }
+}
+
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return }
@@ -263,7 +310,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -279,8 +326,13 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (signal.aborted) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
-          if (factDelivery(fact) === 'notify') notifyFact(ctx, facts, fact, voiceMaxChars)
-          else await emitFact(ctx, facts, fact, ticketTemplate)
+          if (factDelivery(fact) === 'notify') {
+            if (fact.interruptionPolicy === 'sense' && host !== undefined) {
+              await promptDeliveryDecision(ctx, host, fact)
+            } else {
+              notifyFact(ctx, facts, fact, voiceMaxChars)
+            }
+          } else await emitFact(ctx, facts, fact, ticketTemplate)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {
           if (signal.aborted) break

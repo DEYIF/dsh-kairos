@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { FactChannel, FactImportance, FactStore } from './facts.ts'
-import { primaryChannel } from './facts.ts'
+import { factChannels, primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import { listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
@@ -10,7 +10,7 @@ import type { ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
-import { resolveChannelPlan } from './delivery.ts'
+import { esp32Channel, resolveChannelPlan } from './delivery.ts'
 import type { ChannelTarget } from './delivery.ts'
 import { cancelUnit, rebuildUnit } from './unit-service.ts'
 import type { UnitServiceInput } from './unit-service.ts'
@@ -31,6 +31,7 @@ const channelSchema = z.object({
 
 const targetSchema = z.enum(['feishu', 'esp32'])
 const importanceSchema = z.enum(['low', 'normal', 'high', 'critical'])
+const interruptionPolicySchema = z.enum(['direct', 'sense'])
 const observationIdsSchema = z.array(z.string().min(1)).max(3)
 
 const recordSchema = z.object({
@@ -47,6 +48,7 @@ const recordSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('一条事实的多个投递目的地；纯提醒会逐个发送，旧 channel 仍作为主渠道'),
   targets: z.array(targetSchema).max(2).optional().describe('Router 的渠道意图：feishu 消息、esp32 语音；只决定渠道，不决定是否执行'),
   importance: importanceSchema.optional().describe('事情重要性：high/critical 的纯提醒默认可加语音，normal/low 默认只发消息；用户显式指定时优先'),
+  interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送（默认）；sense=到期先让 Router 调 kairos_device_sense 观察环境，再用 kairos_fact_deliver 选择文字/语音。用于“到点看情况再提醒”的会议场景'),
   observationIds: observationIdsSchema.optional().describe('支持这条事实的 Observation ID；只能引用 kairos_observation_list 中真实存在的观察'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
@@ -93,8 +95,16 @@ const updateSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('替换该事实的全部投递目的地；纯提醒会逐个发送'),
   targets: z.array(targetSchema).max(2).optional().describe('按 Router 意图重算投递渠道：feishu / esp32'),
   importance: importanceSchema.optional().describe('重新判断重要性；影响纯提醒是否默认加语音'),
+  interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=到期先感知再选择投递渠道'),
   evidence: z.string().max(4000).optional().describe('修改依据：新消息、用户原话或事件 id'),
 }).describe('至少提供 id 和一个要改的字段')
+
+const factDeliverSchema = z.object({
+  factId: z.string().min(1).describe('已到期、interruptionPolicy=sense 的 Fact ID'),
+  mode: z.enum(['text', 'voice', 'both']).describe('text=只发文字渠道；voice=只发 ESP32 语音；both=两者都发'),
+  observationIds: observationIdsSchema.optional().describe('做出判断所依据的 Observation ID；没有可靠观察时省略'),
+  reason: z.string().max(1200).optional().describe('为什么选择这个渠道；例如“摄像头遮挡、音频安静，按 demo 回退语音”'),
+}).strict()
 
 const eventFactSchema = z.object({
   text: z.string().min(1).max(2000).describe('事件内的一条事实'),
@@ -237,6 +247,44 @@ export function tools(
         const input = raw as z.infer<typeof cancelSchema>
         const fact = store.cancel(input.id)
         return fact === undefined ? { ok: false, error: `没有找到事实 ${input.id}` } : { ok: true, fact }
+      },
+    },
+    {
+      name: 'kairos_fact_deliver',
+      description: '为一条已到期、interruptionPolicy=sense 的提醒做最终投递决策。通常先调用 kairos_device_sense，再按观察结果选择 text（会议/有人说话）、voice（摄像头遮挡、unknown 或独处安静）或 both。它只记录决策并更新渠道，下一次 memory watch 才发送；不要伪造观察，也不要用它直接回复用户。',
+      schema: factDeliverSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof factDeliverSchema>
+        const fact = store.get(input.factId)
+        if (fact === undefined) return { ok: false, error: `没有找到事实 ${input.factId}` }
+        if (fact.status === 'done' || fact.status === 'cancelled') {
+          return { ok: false, error: `事实 ${input.factId} 已经是 ${fact.status}` }
+        }
+        const existing = factChannels(fact)
+        const textChannel = existing.find(channel => channel.source !== 'kairos-esp32')
+        const voiceChannel = existing.find(channel => channel.source === 'kairos-esp32') ?? esp32Channel()
+        const channels = input.mode === 'voice'
+          ? [voiceChannel]
+          : input.mode === 'text'
+            ? textChannel === undefined ? [] : [textChannel]
+            : textChannel === undefined ? [] : [textChannel, voiceChannel]
+        if (channels.length === 0) {
+          return { ok: false, error: '这条事实没有可用的文字渠道；请先补 channel，或选择 voice' }
+        }
+        const updated = store.update(fact.id, {
+          channels,
+          channel: channels[0],
+          interruptionPolicy: 'direct',
+          ...(input.observationIds === undefined ? {} : { observationIds: input.observationIds }),
+          ...(input.reason === undefined ? {} : { evidence: `${fact.evidence ?? ''}\n[投递决策] ${input.reason}`.trim() }),
+        })
+        return {
+          ok: true,
+          fact: updated,
+          mode: input.mode,
+          channels,
+          message: '投递决策已记录；memory Source 将在下一次轮询按选定渠道发送。',
+        }
       },
     },
     {

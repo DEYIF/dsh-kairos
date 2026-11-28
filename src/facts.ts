@@ -7,6 +7,8 @@ export type FactStatus = 'stored' | 'waiting' | 'due' | 'done' | 'cancelled'
 export type FactDelivery = 'ticket' | 'notify'
 /** Router judgment used by the delivery policy; it is intentionally not tied to any one Channel. */
 export type FactImportance = 'low' | 'normal' | 'high' | 'critical'
+/** `sense` pauses a due reminder so the Router can inspect the environment and choose a channel. */
+export type FactInterruptionPolicy = 'direct' | 'sense'
 
 /** The conversation a fact came from, so a reminder or result can go back where it was spoken. */
 export interface FactChannel {
@@ -42,6 +44,8 @@ export interface Fact {
   importance?: FactImportance
   channelSource?: 'explicit' | 'policy'
   channelReason?: string
+  /** `sense` asks the Router for a delivery decision before the reminder is sent. */
+  interruptionPolicy?: FactInterruptionPolicy
   dueAt?: string
   createdAt: string
   updatedAt: string
@@ -68,6 +72,7 @@ export interface FactInput {
   importance?: FactImportance
   channelSource?: 'explicit' | 'policy'
   channelReason?: string
+  interruptionPolicy?: FactInterruptionPolicy
   dueAt?: string
   evidence?: string
 }
@@ -150,6 +155,7 @@ export class FactStore {
       ...(input.importance === undefined ? {} : { importance: input.importance }),
       ...(input.channelSource === undefined ? {} : { channelSource: input.channelSource }),
       ...(input.channelReason === undefined ? {} : { channelReason: input.channelReason }),
+      interruptionPolicy: input.interruptionPolicy ?? 'direct',
       status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       createdAt: at,
@@ -182,6 +188,7 @@ export class FactStore {
     importance?: FactImportance
     channelSource?: 'explicit' | 'policy'
     channelReason?: string
+    interruptionPolicy?: FactInterruptionPolicy
   }): Fact | undefined {
     const fact = this.get(id)
     if (!fact) return undefined
@@ -225,6 +232,7 @@ export class FactStore {
       ...(patch.importance === undefined ? {} : { importance: patch.importance }),
       ...(patch.channelSource === undefined ? {} : { channelSource: patch.channelSource }),
       ...(patch.channelReason === undefined ? {} : { channelReason: patch.channelReason }),
+      ...(patch.interruptionPolicy === undefined ? {} : { interruptionPolicy: patch.interruptionPolicy }),
       updatedAt: new Date().toISOString(),
     }
     this.state.set(this.key(id), next)
