@@ -4,7 +4,7 @@
 
 Kairos 是 DeepSeek Harness 的一个 Host 插件：它不重新实现 agent runtime，而是把长期记忆、聊天入口、主动服务单元、定时/到期调度、Ticket/Worker 和通知渠道接到上游 `dsh-superagent` 已有能力上。上游 `src/` 不需要改一行，插件通过公开的 Source、Channel、Tool 和 Web API 扩展。
 
-当前代码规模：**26 个 Host 源文件、3,910 行**，Client 面板 `client.js` 349 行，15 个测试文件/94 tests，构建产物约 136.5 kB。版本历史和逐版本证据放在 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，本文只描述**最新版本的实际结构和使用方式**。
+当前代码规模：**26 个 Host 源文件、3,953 行**，Client 面板 `client.js` 349 行，15 个测试文件/95 tests，构建产物约 138.6 kB。版本历史和逐版本证据放在 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，本文只描述**最新版本的实际结构和使用方式**。
 
 ---
 
@@ -275,8 +275,8 @@ pnpm check
 | `voiceMaxChars` | 60 | ESP32 只播短摘要的最大长度 |
 | `vlmUrl` | 空 | OpenAI-compatible chat completions 地址，或 `/v1` 基址 |
 | `vlmModel` | 空 | 视觉模型名；留空不启用图像理解 |
-| `asrUrl` | 空 | OpenAI-compatible transcriptions 地址，或 `/v1` 基址 |
-| `asrModel` | 空 | 音频转写模型名；留空不启用语音转写 |
+| `asrUrl` | 空 | OpenAI-compatible transcriptions 地址，或 Qwen chat-completions 的 `/v1` 基址 |
+| `asrModel` | 空 | 音频转写模型名；`qwen3-asr-*` 自动走 chat/completions；留空不启用语音转写 |
 
 API key 不写进 `config/`，通过环境变量提供：
 
@@ -285,7 +285,16 @@ $env:KAIROS_VLM_API_KEY = '...'
 $env:KAIROS_ASR_API_KEY = '...'
 ```
 
-模型只负责把图片/音频变成文本；写不写记忆由 Router 决定。
+Qwen 一套配置示例（同一把 key 也可以分别提供）：
+
+```yaml
+vlmUrl: 'https://maas.qianwenaiapi.com/compatible-mode/v1'
+vlmModel: 'qwen3-vl-plus'
+asrUrl: 'https://maas.qianwenaiapi.com/compatible-mode/v1'
+asrModel: 'qwen3-asr-flash'
+```
+
+VLM 走 `/chat/completions`；ASR 对 `qwen3-asr-*` 也走 `/chat/completions` 的 `input_audio`，其他 ASR 模型仍走 `/audio/transcriptions`。模型只负责把图片/音频变成文本；写不写记忆由 Router 决定。
 
 ### Prompt 文件
 

@@ -30,8 +30,8 @@ export const Config = z.object({
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
   vlmUrl: z.string().trim().default('').describe('视觉模型地址（OpenAI-compatible chat completions，或 /v1 基址）'),
   vlmModel: z.string().trim().default('').describe('视觉模型名；留空则不启用图像理解'),
-  asrUrl: z.string().trim().default('').describe('音频转写地址（OpenAI-compatible transcriptions，或 /v1 基址）'),
-  asrModel: z.string().trim().default('').describe('音频转写模型名；留空则不启用语音转写'),
+  asrUrl: z.string().trim().default('').describe('音频转写地址（OpenAI-compatible transcriptions，或 Qwen chat-completions 的 /v1 基址）'),
+  asrModel: z.string().trim().default('').describe('音频转写模型名；qwen3-asr-* 自动走 chat/completions；留空则不启用语音转写'),
 })
 
 export type KairosConfig = z.infer<typeof Config>

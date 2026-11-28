@@ -100,6 +100,35 @@ function responseText(payload: unknown): string {
   return ''
 }
 
+/** Qwen3-ASR is exposed through chat/completions, not OpenAI's /audio/transcriptions route. */
+function isQwenAsr(model: string, url: string): boolean {
+  const name = model.toLowerCase()
+  return name.startsWith('qwen3-asr')
+    || name.startsWith('qwen-audio-asr')
+    || (url.toLowerCase().includes('qianwenaiapi.com') && name.includes('asr'))
+}
+
+function audioFormat(path: string, contentType: string): string {
+  const ext = basename(path).split('.').pop()?.toLowerCase() ?? ''
+  if (['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'webm'].includes(ext)) return ext
+  if (contentType.includes('wav')) return 'wav'
+  if (contentType.includes('mpeg') || contentType.includes('mp3')) return 'mp3'
+  if (contentType.includes('mp4') || contentType.includes('m4a')) return 'm4a'
+  return 'wav'
+}
+
+function audioMime(format: string): string {
+  switch (format) {
+    case 'mp3': return 'audio/mpeg'
+    case 'm4a': return 'audio/mp4'
+    case 'aac': return 'audio/aac'
+    case 'flac': return 'audio/flac'
+    case 'ogg': return 'audio/ogg'
+    case 'webm': return 'audio/webm'
+    default: return 'audio/wav'
+  }
+}
+
 async function checkedFile(path: string, maxBytes: number): Promise<Buffer> {
   const bytes = await readFile(path)
   if (bytes.length > maxBytes) throw new Error(`perception input is too large: ${bytes.length} bytes`)
@@ -166,6 +195,38 @@ export function createPerception(
     : async ({ path, contentType }) => {
       if (asrModel === '') throw new Error('asrModel is not configured')
       const bytes = await checkedFile(path, MAX_AUDIO_BYTES)
+
+      if (isQwenAsr(asrModel, asrUrl)) {
+        // Qwen's OpenAI-compatible endpoint accepts at most 10 MB of Base64 data.
+        if (bytes.length > 7 * 1024 * 1024) throw new Error('Qwen ASR audio exceeds the 7 MB raw input limit')
+        const format = audioFormat(path, contentType)
+        const response = await fetchImpl(endpoint(asrUrl, '/chat/completions'), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...authHeaders(env.KAIROS_ASR_API_KEY),
+          },
+          body: JSON.stringify({
+            model: asrModel,
+            temperature: 0,
+            messages: [{
+              role: 'user',
+              content: [{
+                type: 'input_audio',
+                input_audio: {
+                  data: `data:${audioMime(format)};base64,${bytes.toString('base64')}`,
+                },
+              }],
+            }],
+          }),
+          signal: AbortSignal.timeout(60_000),
+        })
+        if (!response.ok) throw new Error(`ASR request failed: ${response.status} ${await response.text()}`)
+        const transcript = responseText(await response.json() as unknown).trim()
+        if (transcript === '') throw new Error('ASR returned no transcript')
+        return { transcript, model: asrModel }
+      }
+
       const form = new FormData()
       form.append('file', new Blob([new Uint8Array(bytes)], { type: contentType }), basename(path))
       form.append('model', asrModel)

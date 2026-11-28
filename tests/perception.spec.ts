@@ -85,4 +85,37 @@ describe('perception adapter', () => {
     expect(capturedForm?.get('file')).toBeInstanceOf(Blob)
     expect(result).toMatchObject({ transcript: '下午三点开会', language: 'zh', model: 'asr-test' })
   })
+
+  it('transcribes audio through Qwen chat completions with input_audio', async () => {
+    const path = await fixture('clip.wav', Buffer.from('RIFFtest'))
+    let capturedUrl = ''
+    let capturedBody: Record<string, unknown> = {}
+    let capturedAuth = ''
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      capturedUrl = String(url)
+      capturedAuth = String((init?.headers as Record<string, string> | undefined)?.authorization)
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '下午三点开会' } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const provider = createPerception(
+      {
+        asrUrl: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
+        asrModel: 'qwen3-asr-flash',
+      },
+      { KAIROS_ASR_API_KEY: 'asr-secret' },
+      fakeFetch,
+    )
+    const result = await provider?.transcribeAudio?.({ path, contentType: 'audio/wav' })
+
+    expect(capturedUrl).toBe('https://maas.qianwenaiapi.com/compatible-mode/v1/chat/completions')
+    expect(capturedAuth).toBe('Bearer asr-secret')
+    expect(capturedBody.model).toBe('qwen3-asr-flash')
+    expect(JSON.stringify(capturedBody)).toContain('input_audio')
+    expect(JSON.stringify(capturedBody)).toContain('data:audio/wav;base64,')
+    expect(JSON.stringify(capturedBody)).not.toContain('"format"')
+    expect(result).toMatchObject({ transcript: '下午三点开会', model: 'qwen3-asr-flash' })
+  })
 })
