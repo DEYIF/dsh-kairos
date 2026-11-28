@@ -240,6 +240,8 @@ script:
       - lvgl.label.update:
           id: status_label
           text: "Kairos ready"
+      - lambda: |-
+          id(ui_action).publish_state("");
 
 binary_sensor:
   - platform: gpio
