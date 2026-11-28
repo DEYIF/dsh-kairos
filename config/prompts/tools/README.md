@@ -18,6 +18,7 @@
 - kairos_unit_rebuild.md / .json
 - kairos_unit_cancel.md / .json
 - kairos_device_say.md / .json
+- kairos_device_sense.md / .json
 - kairos_device_observe.md / .json
 - kairos_device_listen.md / .json
 - kairos_observation_list.md / .json

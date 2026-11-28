@@ -4,6 +4,7 @@ import { primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import { listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
+import type { SenseOutcome } from './sense-service.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import type { ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
@@ -72,6 +73,12 @@ const deviceObserveSchema = z.object({
 const deviceListenSchema = z.object({
   reason: z.string().max(200).optional().describe('为什么现在要听；只用于审计，不写记忆'),
 }).strict()
+
+const deviceSenseSchema = z.object({
+  reason: z.string().max(200).optional().describe('为什么现在要 Sense；只用于审计，不写记忆'),
+}).strict()
+
+export type SenseRunner = (trigger: 'user' | 'router' | 'schedule') => Promise<SenseOutcome>
 
 const updateSchema = z.object({
   id: z.string().min(1).describe('要修改的事实 ID'),
@@ -182,6 +189,7 @@ export function tools(
   units?: UnitStore,
   observations?: ObservationStore,
   perception?: PerceptionProvider,
+  sense?: SenseRunner,
 ): FactTool[] {
   const facts: FactTool[] = [
     {
@@ -349,6 +357,34 @@ export function tools(
         return result === 'sent'
           ? { ok: true, message: 'ESP32 播报已提交' }
           : { ok: false, error: 'ESP32 bridge 找不到该设备或请求无效' }
+      },
+    },
+    {
+      name: 'kairos_device_sense',
+      description: '采集一次有边界的主动感知窗口：约 5 秒内 5 帧图像 + 1 段音频，保存原始文件并生成结构化 Observation（图像理解 + 语音转写）；不会直接写 Event/Fact。用户按下 ESP32 SENSE、明确说“感知一下”，或 Router 判断需要一次多模态观察时调用。黑图/空音频会记录为 no_content，但不会编造内容。',
+      schema: deviceSenseSchema,
+      async execute(raw) {
+        const input = raw as z.infer<typeof deviceSenseSchema>
+        if (sense === undefined) {
+          return { ok: false, error: 'Sense 采集器未注册' }
+        }
+        try {
+          const outcome = await sense('router')
+          return {
+            ok: true,
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            session: outcome.session,
+            observations: outcome.observations,
+            status: outcome.status,
+            message: outcome.message,
+          }
+        } catch (error) {
+          return {
+            ok: false,
+            error: String(error),
+            message: 'Sense 采集失败；没有生成观察，也不要编造看到或听到的内容。',
+          }
+        }
       },
     },
     {
@@ -528,13 +564,14 @@ export function registerFactTools(
   units?: UnitStore,
   observations?: ObservationStore,
   perception?: PerceptionProvider,
+  sense?: SenseRunner,
 ): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
-    for (const spec of tools(store, events, units, observations, perception)) {
+    for (const spec of tools(store, events, units, observations, perception, sense)) {
       const exposed = applyToolPrompts(configDir, {
         name: spec.name,
         description: spec.description,

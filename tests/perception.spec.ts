@@ -60,6 +60,49 @@ describe('perception adapter', () => {
     expect(result).toMatchObject({ summary: '桌面上有一杯水', tags: ['水杯'], confidence: 0.9, model: 'vision-test' })
   })
 
+  it('sends multiple frames in one VLM request and parses changes', async () => {
+    const first = await fixture('frame-1.jpg', Buffer.from([1, 2, 3]))
+    const second = await fixture('frame-2.jpg', Buffer.from([4, 5, 6]))
+    let capturedBody: Record<string, unknown> = {}
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({
+          summary: '桌面上有一杯水，随后有人把杯子拿起来',
+          tags: ['水杯'],
+          changes: ['杯子从桌面被拿起'],
+          entities: ['杯子', '人'],
+          uncertain: ['人物身份不可见'],
+          confidence: 0.7,
+        }) } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const provider = createPerception(
+      { vlmUrl: 'http://127.0.0.1:9000/v1', vlmModel: 'vision-test' },
+      {},
+      fakeFetch,
+    )
+    const result = await provider?.describeImages?.({
+      frames: [
+        { path: first, contentType: 'image/jpeg', capturedAt: '2026-11-28T01:00:00Z' },
+        { path: second, contentType: 'image/jpeg', capturedAt: '2026-11-28T01:00:01Z' },
+      ],
+    })
+
+    const content = (capturedBody.messages as Array<{ content: unknown[] }>)[0]!.content
+    expect(content.filter(part => (part as { type?: string }).type === 'image_url')).toHaveLength(2)
+    expect(JSON.stringify(capturedBody)).toContain('第 1 帧')
+    expect(result).toMatchObject({
+      summary: '桌面上有一杯水，随后有人把杯子拿起来',
+      changes: ['杯子从桌面被拿起'],
+      entities: ['杯子', '人'],
+      uncertain: ['人物身份不可见'],
+      confidence: 0.7,
+      model: 'vision-test',
+    })
+  })
+
   it('transcribes audio through an OpenAI-compatible endpoint', async () => {
     const path = await fixture('clip.wav', Buffer.from('RIFFtest'))
     let capturedUrl = ''

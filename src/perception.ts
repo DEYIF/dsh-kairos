@@ -2,11 +2,20 @@ import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
 
 /** Small, transport-neutral contract so the plugin can be tested with a fake provider and later swap HTTP/local models. */
+export interface ImageFrameInput {
+  path: string
+  contentType: string
+  capturedAt?: string
+}
+
 export interface ImagePerception {
   summary: string
   tags?: string[]
   confidence?: number
   model?: string
+  changes?: string[]
+  entities?: string[]
+  uncertain?: string[]
 }
 
 export interface AudioPerception {
@@ -18,6 +27,7 @@ export interface AudioPerception {
 
 export interface PerceptionProvider {
   describeImage?(input: { path: string; contentType: string }): Promise<ImagePerception>
+  describeImages?(input: { frames: ImageFrameInput[] }): Promise<ImagePerception>
   transcribeAudio?(input: { path: string; contentType: string }): Promise<AudioPerception>
 }
 
@@ -43,6 +53,18 @@ const IMAGE_PROMPT = [
   '{"summary":"一句中文客观摘要","tags":["短标签"],"confidence":0.0}',
   'confidence 是 0 到 1 的数值；看不清就降低 confidence，不要编造。',
 ].join('\n')
+
+const MULTI_IMAGE_PROMPT = [
+  '你是一个本地感知器，不是聊天助手。你收到的是同一次感知在 5 秒内按顺序采集的 5 帧。',
+  '请联合比较这些帧，不要只逐帧复述；只写能直接看到的事实，不推测人物身份、动机或画面外的信息。',
+  '输出 JSON，不要 Markdown：',
+  '{"summary":"一句中文客观摘要","tags":["短标签"],"changes":["从早到晚可确认的变化"],"entities":["人物/物体"],"uncertain":["看不清或不确定的地方"],"confidence":0.0}',
+  'confidence 是 0 到 1 的数值；看不清就降低 confidence，不要编造。',
+].join('\n')
+
+function imagePrompt(frameCount: number): string {
+  return frameCount > 1 ? MULTI_IMAGE_PROMPT : IMAGE_PROMPT
+}
 
 function endpoint(base: string, suffix: string): string {
   const trimmed = base.trim().replace(/\/+$/, '')
@@ -153,11 +175,17 @@ export function createPerception(
   const vlmModel = options.vlmModel?.trim() ?? ''
   const asrModel = options.asrModel?.trim() ?? ''
 
-  const describeImage: PerceptionProvider['describeImage'] = vlmUrl === ''
+  const analyzeImages = vlmUrl === ''
     ? undefined
-    : async ({ path, contentType }) => {
+    : async (frames: ImageFrameInput[]): Promise<ImagePerception> => {
       if (vlmModel === '') throw new Error('vlmModel is not configured')
-      const bytes = await checkedFile(path, MAX_IMAGE_BYTES)
+      if (frames.length === 0) throw new Error('at least one image frame is required')
+      if (frames.length > 8) throw new Error('too many image frames')
+      const images = await Promise.all(frames.map(async frame => ({
+        frame,
+        bytes: await checkedFile(frame.path, MAX_IMAGE_BYTES),
+      })))
+      const labels = frames.map((frame, index) => `第 ${index + 1} 帧${frame.capturedAt === undefined ? '' : `，拍摄于 ${frame.capturedAt}`}`)
       const response = await fetchImpl(endpoint(vlmUrl, '/chat/completions'), {
         method: 'POST',
         headers: {
@@ -170,12 +198,15 @@ export function createPerception(
           messages: [{
             role: 'user',
             content: [
-              { type: 'text', text: IMAGE_PROMPT },
-              { type: 'image_url', image_url: { url: `data:${contentType};base64,${bytes.toString('base64')}` } },
+              { type: 'text', text: `${imagePrompt(frames.length)}\n\n帧顺序：${labels.join('；')}` },
+              ...images.map(({ frame, bytes }) => ({
+                type: 'image_url',
+                image_url: { url: `data:${frame.contentType};base64,${bytes.toString('base64')}` },
+              })),
             ],
           }],
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(90_000),
       })
       if (!response.ok) throw new Error(`VLM request failed: ${response.status} ${await response.text()}`)
       const text = responseText(await response.json() as unknown)
@@ -185,10 +216,21 @@ export function createPerception(
       return {
         summary,
         ...(strings(parsed.tags) === undefined ? {} : { tags: strings(parsed.tags) }),
+        ...(strings(parsed.changes) === undefined ? {} : { changes: strings(parsed.changes) }),
+        ...(strings(parsed.entities) === undefined ? {} : { entities: strings(parsed.entities) }),
+        ...(strings(parsed.uncertain) === undefined ? {} : { uncertain: strings(parsed.uncertain) }),
         ...(finiteConfidence(parsed.confidence) === undefined ? {} : { confidence: finiteConfidence(parsed.confidence) }),
         model: vlmModel,
       }
     }
+
+  const describeImages: PerceptionProvider['describeImages'] = analyzeImages === undefined
+    ? undefined
+    : async ({ frames }) => analyzeImages(frames)
+
+  const describeImage: PerceptionProvider['describeImage'] = analyzeImages === undefined
+    ? undefined
+    : async ({ path, contentType }) => analyzeImages([{ path, contentType }])
 
   const transcribeAudio: PerceptionProvider['transcribeAudio'] = asrUrl === ''
     ? undefined
@@ -251,6 +293,7 @@ export function createPerception(
 
   return {
     ...(describeImage === undefined ? {} : { describeImage }),
+    ...(describeImages === undefined ? {} : { describeImages }),
     ...(transcribeAudio === undefined ? {} : { transcribeAudio }),
   }
 }

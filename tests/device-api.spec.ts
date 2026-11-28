@@ -38,6 +38,25 @@ describe('ESP32 device event API', () => {
     expect(promptText).not.toContain('user text')
   })
 
+  it('captures a Sense window before prompting the Router', async () => {
+    const prompt = vi.fn().mockResolvedValue(undefined)
+    const sense = vi.fn(async () => ({
+      sessionId: 'sense-1',
+      status: 'ok',
+      observations: [{ id: 'obs-1', modality: 'audio', summary: '下午三点开会', transcript: '下午三点开会' }],
+      message: 'Sense 完成',
+    }))
+    const response = await handleDeviceEvent({ action: 'sense' }, runtime(prompt), { sense })
+    expect(response.status).toBe(200)
+    expect(sense).toHaveBeenCalledTimes(1)
+    expect(prompt).toHaveBeenCalledTimes(1)
+    const promptText = prompt.mock.calls[0]![2] as string
+    expect(promptText).toContain('sense-1')
+    expect(promptText).toContain('obs-1')
+    expect(promptText).toContain('下午三点开会')
+    await expect(response.json()).resolves.toMatchObject({ ok: true, action: 'sense', sessionId: 'sense-1', status: 'ok' })
+  })
+
   it('accepts the proactive action', async () => {
     const prompt = vi.fn().mockResolvedValue(undefined)
     const response = await handleDeviceEvent({ action: 'proactive' }, runtime(prompt))

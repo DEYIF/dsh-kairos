@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import wave
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -249,6 +250,7 @@ class UiListener(threading.Thread):
         self.stop_event = asyncio.Event()
         while not self.stop_event.is_set():
             client: APIClient | None = None
+            disconnected = asyncio.Event()
             try:
                 client = APIClient(
                     self.bridge.device_host,
@@ -256,7 +258,10 @@ class UiListener(threading.Thread):
                     None,
                     noise_psk=self.bridge.psk or None,
                 )
-                await client.connect(login=False)
+                await client.connect(
+                    login=False,
+                    on_stop=disconnected.set,
+                )
                 entities, _services = await client.list_entities_services()
                 sensor = next(
                     (
@@ -289,7 +294,19 @@ class UiListener(threading.Thread):
                 client.subscribe_states(self._on_state)
                 self.bridge.mark_ui_connected(True)
                 sys.stderr.write("[esp32-bridge] ui listener connected\n")
-                await self.stop_event.wait()
+                stop_task = asyncio.create_task(self.stop_event.wait())
+                disconnect_task = asyncio.create_task(disconnected.wait())
+                try:
+                    await asyncio.wait(
+                        (stop_task, disconnect_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_task, disconnect_task):
+                        if not task.done():
+                            task.cancel()
+                if disconnected.is_set() and not self.stop_event.is_set():
+                    raise RuntimeError("ESPHome API connection closed")
             except Exception as error:  # noqa: BLE001 - a disconnected device is normal
                 self.bridge.mark_ui_error(f"{type(error).__name__}: {error}")
             finally:
@@ -315,6 +332,8 @@ class Bridge:
         self.observations_dir.mkdir(parents=True, exist_ok=True)
         self.voice_dir = self.tts_dir.parent / "voice"
         self.voice_dir.mkdir(parents=True, exist_ok=True)
+        self.perceptions_dir = self.tts_dir.parent / "perceptions"
+        self.perceptions_dir.mkdir(parents=True, exist_ok=True)
         self.device_host = resolve_device(args.device)
         if args.public_url:
             self.public_url = args.public_url.rstrip("/")
@@ -369,6 +388,7 @@ class Bridge:
             "dryRun": bool(self.args.dry_run),
             "ttsDir": str(self.tts_dir),
             "voiceDir": str(self.voice_dir),
+            "perceptionsDir": str(self.perceptions_dir),
             "publicUrl": self.public_url,
             "hasPsk": self.psk is not None,
             "kairosUrl": self.args.kairos_url,
@@ -430,9 +450,7 @@ class Bridge:
             "display": display,
         }
 
-    def snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Fetch one JPEG from the ESP32 camera's snapshot-only web server."""
-        del payload
+    def _camera_frame(self) -> tuple[bytes, str]:
         url = f"http://{self.device_host}:8081/"
         try:
             with urlopen(url, timeout=10) as response:
@@ -442,6 +460,12 @@ class Bridge:
             raise RuntimeError(f"camera snapshot failed: {type(error).__name__}: {error}") from error
         if not data or not content_type.startswith("image/"):
             raise RuntimeError(f"camera snapshot returned {content_type or 'unknown content type'}")
+        return data, content_type
+
+    def snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Fetch one JPEG from the ESP32 camera's snapshot-only web server."""
+        del payload
+        data, content_type = self._camera_frame()
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         output = self.observations_dir / f"camera-{stamp}-{hashlib.sha1(data).hexdigest()[:8]}.jpg"
         output.write_bytes(data)
@@ -460,23 +484,16 @@ class Bridge:
             "hint": "检查镜头盖/保护膜、排线和环境光" if likely_blank else None,
         }
 
-    def listen(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Ask the device to record one short utterance and persist it as WAV."""
-        del payload
-        if self.args.dry_run:
-            return {
-                "ok": True,
-                "dryRun": True,
-                "message": "dry-run does not capture audio",
-                "voiceDir": str(self.voice_dir),
-            }
-
+    def _capture_audio(
+        self,
+        candidates: list[tuple[str, str]],
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> bytes:
         from aioesphomeapi import APIClient, ButtonInfo
 
         audio = bytearray()
         started = asyncio.Event()
         stopped = asyncio.Event()
-        max_bytes = 2 * 1024 * 1024
 
         async def run() -> None:
             client = APIClient(
@@ -493,15 +510,15 @@ class Bridge:
                         entity
                         for entity in entities
                         if isinstance(entity, ButtonInfo)
-                        and (
-                            entity.object_id == "listen_voice_button"
-                            or entity.name == "Listen voice 8s"
+                        and any(
+                            entity.object_id == object_id or entity.name == name
+                            for object_id, name in candidates
                         )
                     ),
                     None,
                 )
                 if button is None:
-                    raise RuntimeError("ESPHome button 'listen_voice_button' was not found")
+                    raise RuntimeError(f"ESPHome voice button was not found: {candidates}")
 
                 async def handle_start(
                     conversation_id: str,
@@ -542,13 +559,28 @@ class Bridge:
             raise RuntimeError("voice assistant returned no audio")
         if len(audio) % 2:
             del audio[-1]
+        return bytes(audio)
+
+    def listen(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ask the device to record one short utterance and persist it as WAV."""
+        del payload
+        if self.args.dry_run:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "message": "dry-run does not capture audio",
+                "voiceDir": str(self.voice_dir),
+            }
+        audio = self._capture_audio([
+            ("listen_voice_button", "Listen voice 8s"),
+        ])
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         output = self.voice_dir / f"listen-{stamp}-{hashlib.sha1(audio).hexdigest()[:8]}.wav"
         with wave.open(str(output), "wb") as handle:
             handle.setnchannels(1)
             handle.setsampwidth(2)
             handle.setframerate(16000)
-            handle.writeframes(bytes(audio))
+            handle.writeframes(audio)
         return {
             "ok": True,
             "path": str(output),
@@ -556,6 +588,103 @@ class Bridge:
             "audioBytes": len(audio),
             "durationMs": round(len(audio) / 2 / 16000 * 1000),
             "sampleRate": 16000,
+        }
+
+    def sense(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Capture one bounded session: five frames at 1 fps plus one 5-second audio clip."""
+        del payload
+        if self.args.dry_run:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "message": "dry-run does not capture a perception session",
+            }
+
+        started = datetime.now(timezone.utc)
+        stamp = started.strftime("%Y%m%d-%H%M%S")
+        session_id = f"sense-{stamp}-{hashlib.sha1(str(time.time_ns()).encode()).hexdigest()[:8]}"
+        session_dir = self.perceptions_dir / session_id
+        session_dir.mkdir(parents=True, exist_ok=False)
+
+        frames: list[dict[str, Any]] = []
+        camera_error: str | None = None
+        audio_result: dict[str, Any] = {}
+        audio_error: str | None = None
+
+        def capture_audio() -> None:
+            try:
+                audio_result["raw"] = self._capture_audio([
+                    ("sense_voice_button", "Sense voice 5s"),
+                    ("listen_voice_button", "Listen voice 8s"),
+                ])
+            except Exception as error:  # noqa: BLE001 - camera may still be useful without audio
+                audio_result["error"] = f"{type(error).__name__}: {error}"
+
+        audio_thread = threading.Thread(target=capture_audio, name="kairos-sense-audio", daemon=True)
+        audio_thread.start()
+
+        for index in range(5):
+            captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            try:
+                data, content_type = self._camera_frame()
+                path = session_dir / f"frame-{index + 1}.jpg"
+                path.write_bytes(data)
+                likely_blank = len(data) < 5000
+                frames.append({
+                    "path": str(path),
+                    "bytes": len(data),
+                    "contentType": content_type,
+                    "capturedAt": captured_at,
+                    "likelyBlank": likely_blank,
+                })
+            except Exception as error:  # noqa: BLE001 - one bad frame should not abort the session
+                camera_error = f"{type(error).__name__}: {error}"
+            if index < 4:
+                time.sleep(1)
+
+        audio_thread.join(timeout=12)
+        if audio_thread.is_alive():
+            audio_error = "audio capture did not finish before the session deadline"
+        if "error" in audio_result:
+            audio_error = str(audio_result["error"])
+        audio: dict[str, Any] | None = None
+        raw_audio = audio_result.get("raw")
+        if isinstance(raw_audio, bytes) and len(raw_audio) > 0:
+            # A fallback 8-second button may have produced extra audio; keep the requested 5 seconds.
+            max_audio = 16000 * 2 * 5
+            raw_audio = raw_audio[:max_audio]
+            audio_path = session_dir / "audio.wav"
+            with wave.open(str(audio_path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(raw_audio)
+            audio = {
+                "path": str(audio_path),
+                "bytes": audio_path.stat().st_size,
+                "audioBytes": len(raw_audio),
+                "durationMs": round(len(raw_audio) / 2 / 16000 * 1000),
+                "sampleRate": 16000,
+            }
+
+        ended = datetime.now(timezone.utc)
+        visible = [frame for frame in frames if not frame["likelyBlank"]]
+        if visible and audio is not None:
+            status = "ok"
+        elif visible or audio is not None:
+            status = "partial"
+        else:
+            status = "no_content"
+        return {
+            "ok": True,
+            "sessionId": session_id,
+            "dir": str(session_dir),
+            "startedAt": started.isoformat().replace("+00:00", "Z"),
+            "endedAt": ended.isoformat().replace("+00:00", "Z"),
+            "status": status,
+            "frames": frames,
+            "audio": audio,
+            "error": "; ".join(error for error in (camera_error, audio_error) if error) or None,
         }
 
     def display(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -641,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        self._json(HTTPStatus.OK, {"service": "kairos-esp32", "endpoints": ["/health", "/say", "/display", "/camera/snapshot", "/listen"]})
+        self._json(HTTPStatus.OK, {"service": "kairos-esp32", "endpoints": ["/health", "/say", "/display", "/camera/snapshot", "/listen", "/sense"]})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -658,6 +787,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.bridge.snapshot(payload)
             elif path == "/listen":
                 value = self.bridge.listen(payload)
+            elif path == "/sense":
+                value = self.bridge.sense(payload)
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return

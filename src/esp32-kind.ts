@@ -37,6 +37,24 @@ export interface Esp32Listen {
   sampleRate: number
 }
 
+export interface Esp32SenseFrame {
+  path: string
+  bytes: number
+  contentType: string
+  capturedAt: string
+  likelyBlank: boolean
+}
+
+export interface Esp32Sense {
+  sessionId: string
+  dir: string
+  startedAt: string
+  endedAt: string
+  status: 'ok' | 'partial' | 'no_content'
+  frames: Esp32SenseFrame[]
+  audio: Esp32Listen | null
+}
+
 /**
  * Sends one announcement to the ESP32 bridge. The bridge renders TTS and calls
  * the ESPHome native API; this function only knows the HTTP contract, so it is
@@ -124,6 +142,62 @@ export async function listenOnEsp32(
     audioBytes: body.audioBytes,
     durationMs: body.durationMs,
     sampleRate: body.sampleRate,
+  }
+}
+
+/** One bounded Sense window: five frames and one short audio clip, captured by the bridge. */
+export async function senseOnEsp32(
+  options: { bridgeUrl?: string; token?: string } = {},
+): Promise<Esp32Sense | 'gone'> {
+  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const url = base.replace(/\/say$/, '/sense')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
+    },
+    body: '{}',
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`ESP32 sense failed: ${response.status} ${await response.text()}`)
+  const body = await response.json() as Partial<Esp32Sense>
+  if (
+    typeof body.sessionId !== 'string'
+    || typeof body.startedAt !== 'string'
+    || typeof body.endedAt !== 'string'
+    || !Array.isArray(body.frames)
+    || (body.audio !== null && typeof body.audio !== 'object')
+  ) {
+    throw new Error('ESP32 sense returned an invalid payload')
+  }
+  const frames = body.frames.map(frame => ({
+    path: String((frame as Partial<Esp32SenseFrame>).path ?? ''),
+    bytes: Number((frame as Partial<Esp32SenseFrame>).bytes ?? 0),
+    contentType: String((frame as Partial<Esp32SenseFrame>).contentType ?? 'image/jpeg'),
+    capturedAt: String((frame as Partial<Esp32SenseFrame>).capturedAt ?? body.startedAt),
+    likelyBlank: (frame as Partial<Esp32SenseFrame>).likelyBlank === true,
+  })).filter(frame => frame.path.length > 0)
+  if (frames.length === 0) throw new Error('ESP32 sense returned no frames')
+  return {
+    sessionId: body.sessionId,
+    dir: String(body.dir ?? ''),
+    startedAt: body.startedAt,
+    endedAt: body.endedAt,
+    status: body.status === 'ok' || body.status === 'partial' || body.status === 'no_content'
+      ? body.status
+      : 'partial',
+    frames,
+    audio: body.audio === null || body.audio === undefined
+      ? null
+      : {
+        path: String(body.audio.path ?? ''),
+        bytes: Number(body.audio.bytes ?? 0),
+        audioBytes: Number(body.audio.audioBytes ?? 0),
+        durationMs: Number(body.audio.durationMs ?? 0),
+        sampleRate: Number(body.audio.sampleRate ?? 16000),
+      },
   }
 }
 

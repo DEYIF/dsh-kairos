@@ -6,15 +6,18 @@ import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
-import { ESP32_HEALTH, ESP32_KIND, esp32Kind } from './esp32-kind.ts'
+import { ESP32_HEALTH, ESP32_KIND, esp32Kind, senseOnEsp32 } from './esp32-kind.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
+import { PerceptionSessionStore } from './perception-sessions.ts'
+import { runSense } from './sense-service.ts'
 import { watchMemory } from './source.ts'
 import { registerFactTools } from './tools.ts'
+import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { watchWorkers } from './workers.ts'
@@ -81,6 +84,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const events = new EventStore(state)
   const units = new UnitStore(state)
   const observations = new ObservationStore(state)
+  const sessions = new PerceptionSessionStore(state)
   const perception = createPerception({
     vlmUrl: options.vlmUrl,
     vlmModel: options.vlmModel,
@@ -130,7 +134,32 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     return () => controller.abort()
   }, 'dsh-kairos: Worker timebox')
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception), 'dsh-kairos: Router fact tools')
+  const sense: SenseRunner = async trigger => {
+    const raw = await senseOnEsp32()
+    if (raw === 'gone') throw new Error('ESP32 bridge 找不到设备，或设备未开启 Sense 服务')
+    return runSense(trigger, raw, {
+      observations,
+      sessions,
+      ...(perception === undefined ? {} : { perception }),
+    })
+  }
+
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
-  ctx.effect(() => registerDeviceApi(ctx.webServer, host), 'dsh-kairos: ESP32 device event API')
+  ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
+    sense: async () => {
+      const outcome = await sense('user')
+      return {
+        sessionId: outcome.session.id,
+        status: outcome.status,
+        observations: outcome.observations.map(observation => ({
+          id: observation.id,
+          modality: observation.modality,
+          summary: observation.summary,
+          ...(observation.transcript === undefined ? {} : { transcript: observation.transcript }),
+        })),
+        message: outcome.message,
+      }
+    },
+  }), 'dsh-kairos: ESP32 device event API')
 }

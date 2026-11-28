@@ -3,7 +3,7 @@ import type { RuntimeLike } from './contracts.ts'
 
 const DEVICE_EVENT_PATH = '/kairos/api/esp32/event'
 const MAX_BODY_BYTES = 8 * 1024
-const SENSE_PROMPT = [
+const DEVICE_PROMPT = [
   '用户刚刚在 ESP32 的屏幕上按下了主动感知按钮。',
   '请结合当前记忆判断：现在是否有值得主动观察或询问的事情。',
   '如果需要观察，调用 kairos_device_observe（不要编造观察结果）；如果用户要你听，调用 kairos_device_listen。',
@@ -13,6 +13,34 @@ const SENSE_PROMPT = [
 
 export interface DeviceEventBody {
   action?: unknown
+}
+
+/** A compact, text-only view of one already-captured Sense window. */
+export interface DeviceSenseSummary {
+  sessionId: string
+  status: string
+  observations: Array<{
+    id: string
+    modality: string
+    summary: string
+    transcript?: string
+  }>
+  message: string
+}
+
+export interface DeviceEventOptions {
+  sense?: () => Promise<DeviceSenseSummary>
+}
+
+function sensePrompt(summary: DeviceSenseSummary): string {
+  return [
+    '用户刚刚在 ESP32 的屏幕上按下了 Sense，系统已经完成 5 秒 / 5 帧 / 1 段音频的采集。',
+    '下面是这次采集的结构化观察；它们只是证据，不是已确认事实：',
+    JSON.stringify(summary, null, 2),
+    '请结合当前记忆判断是否值得形成主动服务。',
+    '只有 summary/transcript 中明确出现的内容才能写进 Event/Fact，并带上对应 observationIds；没有内容时不要编造。',
+    '不要重复调用 kairos_device_observe/listen 去重采同一窗口。',
+  ].join('\n')
 }
 
 /** The exact webServer route form that owns arbitrary HTTP methods, including POST. */
@@ -38,14 +66,29 @@ function json(value: unknown, status = 200): Response {
  * Validate one device event. The route adapter below reads the JSON body directly from the Node
  * request; this pure part remains testable without an HTTP carrier.
  */
-export async function handleDeviceEvent(body: DeviceEventBody, host: Pick<RuntimeLike, 'masterId' | 'sessions'>): Promise<Response> {
+export async function handleDeviceEvent(
+  body: DeviceEventBody,
+  host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
+  options: DeviceEventOptions = {},
+): Promise<Response> {
   const action = typeof body.action === 'string' ? body.action.trim() : ''
   if (action !== 'sense' && action !== 'proactive') {
     return json({ error: 'unsupported action' }, 400)
   }
   const requestId = `esp32-sense-${Date.now().toString(36)}`
   try {
-    await host.sessions.prompt(host.masterId, requestId, SENSE_PROMPT, 'queue')
+    if (action === 'sense' && options.sense !== undefined) {
+      const summary = await options.sense()
+      await host.sessions.prompt(host.masterId, requestId, sensePrompt(summary), 'queue')
+      return json({
+        ok: true,
+        action,
+        sessionId: summary.sessionId,
+        status: summary.status,
+        observationIds: summary.observations.map(observation => observation.id),
+      })
+    }
+    await host.sessions.prompt(host.masterId, requestId, DEVICE_PROMPT, 'queue')
     return json({ ok: true, action })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -79,7 +122,11 @@ async function writeResponse(res: ServerResponse, response: Response): Promise<v
  * It must use a WebRoute handler rather than a WebResourceRoute: DSH answers non-GET/HEAD
  * methods on resource routes with 405 before the route callback runs.
  */
-export function registerDeviceApi(webServer: DeviceApiHost, host: RuntimeLike): () => void {
+export function registerDeviceApi(
+  webServer: DeviceApiHost,
+  host: RuntimeLike,
+  options: DeviceEventOptions = {},
+): () => void {
   return webServer.register({
     kind: 'exact',
     path: DEVICE_EVENT_PATH,
@@ -97,7 +144,7 @@ export function registerDeviceApi(webServer: DeviceApiHost, host: RuntimeLike): 
         return
       }
       try {
-        await writeResponse(res, await handleDeviceEvent(body, host))
+        await writeResponse(res, await handleDeviceEvent(body, host, options))
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         await writeResponse(res, json({ error: message }, 500))

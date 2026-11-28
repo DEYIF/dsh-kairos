@@ -4,12 +4,19 @@
 
 Kairos 是 DeepSeek Harness 的一个 Host 插件：它不重新实现 agent runtime，而是把长期记忆、聊天入口、主动服务单元、定时/到期调度、Ticket/Worker 和通知渠道接到上游 `dsh-superagent` 已有能力上。上游 `src/` 不需要改一行，插件通过公开的 Source、Channel、Tool 和 Web API 扩展。
 
-当前代码规模：**26 个 Host 源文件、3,953 行**，Client 面板 `client.js` 349 行，15 个测试文件/95 tests，构建产物约 138.6 kB。版本历史和逐版本证据放在 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，本文只描述**最新版本的实际结构和使用方式**。
+当前代码规模：**28 个 Host 源文件、4,487 行**，Client 面板 `client.js` 349 行，16 个测试文件/101 tests，构建产物约 154.2 kB。版本历史和逐版本证据放在 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，本文只描述**最新版本的实际结构和使用方式**。
+
+## News
+
+- **Sense 多模态窗口**：ESP32 的 `SENSE` 现在是一次 5 秒窗口，采 5 帧 + 1 段音频；bridge 并发取流，Kairos 生成 `PerceptionSession`，再由 VLM/ASR 生成可引用的 Observation。原始媒体只落 `dataDir`，不塞进 `state.json`。
+- **Qwen provider**：VLM 走 `qwen3-vl-plus`，ASR 走 `qwen3-asr-flash`；ASR 使用 Qwen 的 `/chat/completions` + `input_audio`，同时保留 OpenAI `/audio/transcriptions` 适配。
+- **可追溯证据**：EventFact、Fact、UnitService 都可以引用 `observationIds[]`；模型看到/听到的内容先成为 Observation，是否变成记忆仍由 Router 决定。
 
 ---
 
 ## 目录
 
+- [News](#news)
 - [它是什么](#它是什么)
 - [当前状态](#当前状态)
 - [架构](#架构)
@@ -53,12 +60,12 @@ Kairos 处理的不是“再做一个聊天窗口”，而是这样一类问题�
 | 多 Channel | ✅ 飞书 + ESP32 语音 + 文件 Outbox；按 importance/targets 选择 |
 | 聊天入口 | ✅ 飞书真实群；微信是契约适配层 |
 | Ticket/Worker | ✅ 上游链路；Worker 完成回投文字和附件 |
-| 设备输出 | ✅ ESP32 音箱 TTS、LVGL 屏幕、SENSE/音量按钮 |
-| 设备输入 | ✅ 摄像头 snapshot、麦克风 8 秒 WAV；需要显式触发 |
-| 多模态理解 | ✅ 可配置 OpenAI-compatible VLM/ASR；未配置时不生成语义 Observation |
+| 设备输出 | ✅ ESP32 音箱 TTS、LVGL 屏幕、SENSE/音量按钮；按钮有状态和音量条反馈 |
+| 设备输入 | ✅ SENSE 5 秒窗口（5 帧 + 音频）、单张 snapshot、8 秒 listen；都需要显式触发 |
+| 多模态理解 | ✅ Qwen VLM/ASR 或 OpenAI-compatible provider；生成带 sessionId 的 Observation，空内容不编造 |
 | 真实摄像头画面 | ⚠️ 当前板子 GC0308 仍输出单色黑图；`test_pattern` 彩条正常，管线本身通过 |
-| 触摸/物理按钮 | ⚠️ LVGL 已配置，FT5x06 坐标观测已接入；尚未在真机确认按下事件 |
-| 持续感知/唤醒词 | ❌ 不在当前范围；当前是显式 observe/listen |
+| 触摸/物理按钮 | ⚠️ 显示和触摸坐标已验证；最新按钮映射已刷入，等待人工确认 SENSE/VOL |
+| 持续感知/唤醒词 | ❌ 不在当前范围；当前是显式 SENSE/observe/listen |
 
 > 现状诚实说明：多模态代码路径、provider 适配和证据链已经可测试；真实摄像头黑图和触摸验收受硬件状态影响，不能因为 `test_pattern` 通过就宣称真实拍摄已恢复。
 
@@ -98,11 +105,13 @@ Kairos 处理的不是“再做一个聊天窗口”，而是这样一类问题�
 │ ESP32 LVGL SENSE ──► bridge UI listener                        │
 │   └─ POST /kairos/api/esp32/event ──► Router                  │
 │                                                               │
-│ Router 调用 kairos_device_observe / kairos_device_listen      │
-│   ├─ snapshot → <dataDir>/observations/*.jpg                  │
-│   ├─ listen   → <dataDir>/voice/*.wav                         │
-│   └─ VLM/ASR → Observation（text + artifact path）            │
-│        └─ Router 写 Event/Fact，并用 observationIds 引用证据   │
+│ Router 调用 kairos_device_sense / observe / listen           │
+│   ├─ SENSE  → bridge /sense → 5 帧 + 音频                       │
+│   │          → <dataDir>/perceptions/<sessionId>/               │
+│   ├─ observe→ <dataDir>/observations/*.jpg                      │
+│   ├─ listen → <dataDir>/voice/*.wav                             │
+│   └─ VLM 多帧 + ASR → Observation（带 sessionId）               │
+│        └─ Router 写 Event/Fact，并用 observationIds 引用证据     │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -161,23 +170,24 @@ Unit 不是第二套调度器；到期仍由 `watchMemory` 按 Fact 执行。
 
 ### Observation：模型看到/听到的证据
 
-Observation 是**文本化的观察**，不是原始媒体，也不是已确认事实：
+Observation 是**文本化的观察**，不是原始媒体，也不是已确认事实。一次 SENSE 会产生一个 `PerceptionSession`，图像和音频分别成为该 session 下的 Observation：
 
 ```text
-artifact（data/observations、data/voice）
-  → VLM 摘要 / ASR transcript
-  → Observation（summary、transcript、model、confidence、artifactPath）
+5 秒 Sense 窗口（5 帧 + 1 段音频）
+  → data/perceptions/<sessionId>/frame-*.jpg + audio.wav
+  → VLM 多帧联合理解 / ASR
+  → Observation(sessionId, summary, transcript, confidence, frames, audio)
   → Router 判断是否写 Fact/EventFact
   → observationIds[] 指向证据
 ```
 
 约束：
 
-- 原始图片/音频只存 `dataDir`，不塞进 `state.json`；
-- 没有配置 provider 时，observe/listen 只保存文件并返回 `unconfigured`，不会假装理解；
-- 黑图（过小的 JPEG）会跳过视觉理解并提示检查镜头；
-- Router 仍是唯一记忆写入者，Observation 本身不会自动变成 Fact；
-- prompt 和工具输出都要求只引用 summary/transcript 中真实出现的内容。
+- 原始图片/音频只存 `dataDir`，不塞进 `state.json`；5 帧在同一个 VLM 请求中批量理解，不做流式。
+- Session 状态为 `ok`、`partial`、`no_content` 或 `failed`；黑图、静音音频会记录 session 状态，但不会生成伪造观察。
+- 没有配置 provider、或 provider 返回空结果时，只保存原始文件并如实返回 `unconfigured`/空 transcript，不会假装理解。
+- Router 仍是唯一记忆写入者，Observation 本身不会自动变成 Fact；prompt 和工具输出都要求只引用 summary/transcript 中真实出现的内容。
+- 当前只在显式 SENSE、observe、listen 或 Router 明确需要时采集，不做常开摄像头/麦克风。
 
 ### 事件关联与证据
 
@@ -207,13 +217,15 @@ artifact（data/observations、data/voice）
 
 ### 设备按钮与按需感知
 
-ESP32 屏幕上有三个 LVGL 按钮：
+ESP32 屏幕上有三个 LVGL 按钮，另有 GPIO0 用户键：
 
-- `VOL-` / `VOL+`：调音量；
-- `SENSE`：发布 `ui_action=sense`，bridge 转成 `POST /kairos/api/esp32/event`，Router 被真正叫醒。
+- `VOL-` / `VOL+`：调音量，屏幕上有百分比和音量条反馈；
+- `SENSE`：发布 `ui_action=sense`，bridge 转成 `POST /kairos/api/esp32/event`，Kairos 强制开启一次 5 秒 Sense 窗口；
+- GPIO0：与 `SENSE` 复用同一套 `Sensing...` 状态和采集脚本。
 
 Router 可以调用：
 
+- `kairos_device_sense`：采 5 帧 + 1 段音频，写 PerceptionSession；有 provider 时生成图像/音频 Observation；
 - `kairos_device_observe`：抓一张快照；配置 VLM 时生成 Observation；
 - `kairos_device_listen`：录约 8 秒 WAV；配置 ASR 时生成 transcript；
 - `kairos_observation_list/get`：核对已有证据。
@@ -345,10 +357,13 @@ bridge 提供：
 - `POST /say`：TTS + 屏幕短文本；
 - `POST /display`：只更新屏幕；
 - `POST /camera/snapshot`：保存快照并返回 `likelyBlank`；
-- `POST /listen`：录约 8 秒 WAV。
+- `POST /listen`：录约 8 秒 WAV；
+- `POST /sense`：并发采 5 帧 + 5 秒音频，返回 `sessionId`、`frames`、`audio`、`status`。
 
 bridge 的 UI listener 发现 `ui_action=sense` 后，调用 Kairos 的
-`POST /kairos/api/esp32/event` 唤起 Router；这个 API 由 Kairos 提供，不是 bridge 自己。
+`POST /kairos/api/esp32/event`；Kairos 再强制调用 `kairos_device_sense`，不是转成普通聊天。
+这个 API 由 Kairos 提供，不是 bridge 自己。`/sense` 创建的 session 默认写入
+`<dataDir>/perceptions/<sessionId>/`，不会自动播放任何音频。
 
 ### 已知硬件问题
 
@@ -373,7 +388,8 @@ Router 只通过以下工具写记忆/调用设备。完整说明在 `<configDir
 | `kairos_unit_rebuild` | 用完整 services 列表重建主动服务单元 |
 | `kairos_unit_cancel` | 取消整个主动服务单元 |
 | `kairos_device_say` | ESP32 播报 + 屏幕短文本；不写记忆 |
-| `kairos_device_observe` | 抓取快照；有 VLM 时生成 Observation |
+| `kairos_device_sense` | 5 秒窗口采 5 帧 + 音频，生成 PerceptionSession/Observation |
+| `kairos_device_observe` | 抓取单张快照；有 VLM 时生成 Observation |
 | `kairos_device_listen` | 录 8 秒音频；有 ASR 时生成 transcript |
 | `kairos_observation_list` | 列出最近 Observation |
 | `kairos_observation_get` | 读取单条 Observation |
@@ -401,7 +417,7 @@ Supervisor 负责 3083 server、Feishu bridge 和 ESP32 bridge；它不会自动
 ### 数据与锁
 
 - `data/state.json` 是原子写的 JSON 状态库，损坏时保留 `.corrupt-*` 备份。
-- `data/work/` 是 Ticket 任务目录；`data/outbox/` 是无会话渠道的兜底输出；`data/observations/`、`data/voice/` 是原始媒体。
+- `data/work/` 是 Ticket 任务目录；`data/outbox/` 是无会话渠道的兜底输出；`data/observations/`、`data/voice/`、`data/perceptions/` 是原始媒体和一次 Sense 的帧/音频。
 - `E:\dsh-kairos-state.lock` 这类 `<stateDir>.lock` 是 proper-lockfile 的**目录锁**：目录存在即锁；正常停止会删除，进程被强杀/崩溃会留下空目录。不要在服务运行时手动删除。
 
 ### 迁移
@@ -430,7 +446,9 @@ src/
   units.ts           UnitStore
   unit-service.ts    rebuild/cancel
   observations.ts    ObservationStore
-  perception.ts      VLM/ASR 适配层
+  perception-sessions.ts  PerceptionSessionStore
+  perception.ts      VLM/ASR 适配层（含多图）
+  sense-service.ts   5 秒 Sense 编排
   source.ts          memory due / notify fanout
   inbox.ts           聊天整理上下文
   unit-watch.ts      stale Unit review
@@ -463,7 +481,7 @@ scripts/
 下一步优先级：
 
 1. 解决真实 GC0308 黑图（镜头/FPC/供电）并在真机确认触摸和物理 SENSE；
-2. 为 VLM/ASR 增加真实 provider 配置示例和 live 验收；
+2. 为 Sense/PerceptionSession 增加更明确的 live 验收样例和 provider 失败告警；
 3. 增加 Observation 的保留/清理策略和敏感数据删除入口；
 4. 记录关联检索从“关键词 + 一跳”升级到预算化多跳；
 5. 继续完善跨 Thread 议程、冷却时间和故障恢复。
