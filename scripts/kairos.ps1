@@ -177,6 +177,15 @@ function Start-ServerProcess {
   $previousPath = $env:PATH
   $previousDataDir = $env:KAIROS_DATA_DIR
   $previousConfigDir = $env:KAIROS_CONFIG_DIR
+  $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY')
+  $previousSecrets = @{}
+  foreach ($name in $secretNames) {
+    $previousSecrets[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    if (-not $previousSecrets[$name]) {
+      $userValue = [Environment]::GetEnvironmentVariable($name, 'User')
+      if ($userValue) { Set-Item -Path "Env:$name" -Value $userValue }
+    }
+  }
   $gitUsrBin = 'D:\Git\usr\bin'
   try {
     $env:ELECTRON_RUN_AS_NODE = '1'
@@ -208,6 +217,14 @@ function Start-ServerProcess {
       Remove-Item Env:\KAIROS_CONFIG_DIR -ErrorAction SilentlyContinue
     } else {
       $env:KAIROS_CONFIG_DIR = $previousConfigDir
+    }
+    foreach ($name in $secretNames) {
+      $old = $previousSecrets[$name]
+      if ($null -eq $old) {
+        Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+      } else {
+        Set-Item -Path "Env:$name" -Value $old
+      }
     }
   }
   Append-Log "server started pid=$($process.Id)"

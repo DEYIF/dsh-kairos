@@ -49,6 +49,15 @@ function harness() {
   return { facts, ctx, host, sent, prompts }
 }
 
+async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error('timed out waiting for condition')
+}
+
 describe('delivery decision gate', () => {
   it('pauses a sense reminder, prompts the Router once, and sends after the delivery choice', async () => {
     const h = harness()
@@ -70,8 +79,7 @@ describe('delivery decision gate', () => {
       intervalMs: 20,
     })
 
-    await new Promise(resolve => setTimeout(resolve, 80))
-    expect(h.prompts).toHaveLength(1)
+    await waitFor(() => h.prompts.length === 1)
     expect(h.prompts[0]?.mode).toBe('queue')
     expect(h.prompts[0]?.text).toContain('kairos_device_sense')
     expect(h.prompts[0]?.text).toContain('kairos_fact_deliver')
@@ -84,7 +92,7 @@ describe('delivery decision gate', () => {
     expect(result).toMatchObject({ ok: true, mode: 'text' })
     expect(h.facts.get(fact.id)).toMatchObject({ interruptionPolicy: 'direct' })
 
-    await new Promise(resolve => setTimeout(resolve, 80))
+    await waitFor(() => h.sent.length === 1)
     controller.abort()
     await watching
     expect(h.sent).toHaveLength(1)
