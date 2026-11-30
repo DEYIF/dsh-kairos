@@ -207,6 +207,101 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function AvailabilitySection({ availability }) {
+      const data = availability || { busy: false, nextAvailableAt: '', items: [] }
+      const items = Array.isArray(data.items) ? data.items : []
+      return h(
+        'section',
+        { style: { marginTop: '24px' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', marginBottom: '10px' } },
+          h('h2', { style: { margin: 0, fontSize: '15px', fontWeight: 650, color: COLORS.primary } }, '忙碌时段'),
+          h('span', { style: { color: COLORS.secondary, fontSize: '12px' } }, '全局可用性，与单个事件无关'),
+        ),
+        h(
+          'div',
+          {
+            style: {
+              padding: '15px 16px',
+              borderRadius: '12px',
+              background: COLORS.panel,
+              border: '1px solid ' + COLORS.border,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' } },
+            h(
+              'span',
+              {
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '3px 9px',
+                  borderRadius: '999px',
+                  border: '1px solid ' + COLORS.border,
+                  background: COLORS.soft,
+                  color: data.busy ? COLORS.warning : COLORS.success,
+                  fontSize: '12px',
+                  lineHeight: '18px',
+                },
+              },
+              h('span', {
+                style: {
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  background: data.busy ? COLORS.warning : COLORS.success,
+                },
+              }),
+              data.busy ? '当前忙碌' : '当前空闲',
+            ),
+            h(
+              'span',
+              { style: { color: COLORS.secondary, fontSize: '12px' } },
+              data.busy && data.nextAvailableAt
+                ? '下一个可用时间：' + formatTime(data.nextAvailableAt)
+                : '没有正在生效的忙碌限制',
+            ),
+          ),
+          items.length
+            ? h(
+                'div',
+                { style: { display: 'grid', gap: '8px', marginTop: '12px' } },
+                items.map((item) =>
+                  h(
+                    'div',
+                    {
+                      key: item.id,
+                      style: {
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '10px 12px',
+                        borderRadius: '9px',
+                        background: COLORS.soft,
+                        border: '1px solid ' + COLORS.border,
+                        fontSize: '12px',
+                      },
+                    },
+                    h('span', { style: { color: COLORS.primary, fontWeight: 600 } }, item.title || '忙碌'),
+                    h('span', { style: { color: COLORS.secondary } },
+                      formatTime(item.startAt) + ' – ' + formatTime(item.endAt)),
+                  ),
+                ),
+              )
+            : h(
+                'div',
+                { style: { marginTop: '10px', color: COLORS.secondary, fontSize: '12px' } },
+                '暂无手动设置的忙碌时段',
+              ),
+        ),
+      )
+    }
+
     function Panel() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
@@ -343,6 +438,7 @@ window.__ModuleLoader__.load({
             h('span', null, '共 ' + (counts.total || 0) + ' 条事实'),
             data.stateDir ? h('span', { title: data.stateDir }, '本地记忆库') : null,
           ),
+          h(AvailabilitySection, { availability: data.availability }),
           h(Section, { title: '接下来的提醒', hint: '按到期时间排序', facts: upcoming }),
           h(Section, { title: '长期记忆', hint: '尚无到期时间；由议程审视决定是否安排', facts: memories }),
           h(Section, { title: '最近完成与取消', hint: '最多显示 20 条', facts: history }),

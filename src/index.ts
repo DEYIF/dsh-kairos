@@ -185,7 +185,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   }
 
   ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, { availability, reports, workspaceDir, dataDir }), 'dsh-kairos: Router fact tools')
-  ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
+  ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability), 'dsh-kairos: read-only panel API')
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     sense: async () => {
       const outcome = await sense('user')

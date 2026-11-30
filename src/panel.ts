@@ -1,5 +1,6 @@
 import { AGENDA_KIND, type AgendaConfig } from './agenda-kind.ts'
 import { reviewedKey } from './agenda.ts'
+import type { Availability, AvailabilityStore } from './availability.ts'
 import type { SourceContextLike } from './contracts.ts'
 import { factDelivery, type Fact, type FactDelivery } from './facts.ts'
 import { factThreadKey } from './source.ts'
@@ -29,6 +30,12 @@ export interface PanelCounts {
   pendingReview: number
 }
 
+export interface PanelAvailability {
+  busy: boolean
+  nextAvailableAt: string
+  items: Availability[]
+}
+
 export interface PanelOverview {
   generatedAt: string
   stateDir: string
@@ -39,6 +46,7 @@ export interface PanelOverview {
     reviewed: number
     pendingReview: number
   }
+  availability: PanelAvailability
   facts: PanelFact[]
 }
 
@@ -90,7 +98,12 @@ function count(facts: readonly PanelFact[]): PanelCounts {
  * Build the panel's read-only projection. It deliberately reads only Source-scoped state and upstream Thread/Ticket
  * facts; it never writes a fact or changes agenda review state.
  */
-export function buildOverview(source: SourceContextLike, facts: readonly Fact[], now = new Date()): PanelOverview {
+export function buildOverview(
+  source: SourceContextLike,
+  facts: readonly Fact[],
+  now = new Date(),
+  availability?: AvailabilityStore,
+): PanelOverview {
   const rows: PanelFact[] = facts.map(fact => {
     const reviewed = Boolean(source.state.get<boolean>(reviewedKey(fact)))
     const tickets = ticketIds(source.threads.get(factThreadKey(fact))).map(id => ticketView(source, id))
@@ -104,6 +117,9 @@ export function buildOverview(source: SourceContextLike, facts: readonly Fact[],
 
   const counts = count(rows)
   const agenda = source.config<AgendaConfig>(AGENDA_KIND)
+  const availabilityItems = (availability?.list() ?? [])
+    .filter(item => Date.parse(item.endAt) > now.getTime())
+    .sort((a, b) => a.startAt.localeCompare(b.startAt))
   return {
     generatedAt: now.toISOString(),
     stateDir: source.deployment.stateDir,
@@ -113,6 +129,11 @@ export function buildOverview(source: SourceContextLike, facts: readonly Fact[],
       maxFacts: agenda?.maxFacts ?? 8,
       reviewed: counts.reviewed,
       pendingReview: counts.pendingReview,
+    },
+    availability: {
+      busy: (availability?.busy(now).length ?? 0) > 0,
+      nextAvailableAt: availability?.nextAvailableAt(now) ?? now.toISOString(),
+      items: availabilityItems,
     },
     facts: rows,
   }
@@ -127,13 +148,18 @@ export interface PanelApiHost {
 }
 
 /** Register the one same-origin read-only JSON endpoint the Client half fetches. */
-export function registerPanelApi(webServer: PanelApiHost, source: SourceContextLike, facts: { list(): Fact[] }): () => void {
+export function registerPanelApi(
+  webServer: PanelApiHost,
+  source: SourceContextLike,
+  facts: { list(): Fact[] },
+  availability?: AvailabilityStore,
+): () => void {
   return webServer.register({
     kind: 'exact',
     path: '/kairos/api/overview',
     resource: () => {
       try {
-        return new Response(JSON.stringify(buildOverview(source, facts.list())), {
+        return new Response(JSON.stringify(buildOverview(source, facts.list(), new Date(), availability)), {
           headers: {
             'content-type': 'application/json; charset=utf-8',
             'cache-control': 'no-store',

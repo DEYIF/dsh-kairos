@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { reviewedKey } from '../src/agenda.ts'
+import type { Availability, AvailabilityStore } from '../src/availability.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
 import type { Fact } from '../src/facts.ts'
 import { buildOverview, registerPanelApi, type PanelApiHost } from '../src/panel.ts'
@@ -109,6 +110,43 @@ describe('panel overview', () => {
     expect(overview.counts.pendingReview).toBe(1)
     expect(overview.agenda.reviewed).toBe(1)
     expect(overview.agenda.pendingReview).toBe(1)
+  })
+
+  it('projects the active busy window and next available time', () => {
+    const busy: Availability = {
+      id: 'busy-1',
+      title: '部门会议',
+      startAt: '2026-11-26T02:00:00.000Z',
+      endAt: '2026-11-26T04:00:00.000Z',
+      status: 'active',
+      source: 'manual',
+      createdAt: '2026-11-26T01:00:00.000Z',
+      updatedAt: '2026-11-26T01:00:00.000Z',
+    }
+    const past: Availability = {
+      ...busy,
+      id: 'past-1',
+      startAt: '2026-11-25T02:00:00.000Z',
+      endAt: '2026-11-25T04:00:00.000Z',
+    }
+    const availability = {
+      list: () => [past, busy],
+      busy: () => [busy],
+      nextAvailableAt: () => '2026-11-26T04:10:00.000Z',
+    } as unknown as AvailabilityStore
+
+    const overview = buildOverview(
+      sourceWith({}),
+      [],
+      new Date('2026-11-26T03:00:00.000Z'),
+      availability,
+    )
+
+    expect(overview.availability).toEqual({
+      busy: true,
+      nextAvailableAt: '2026-11-26T04:10:00.000Z',
+      items: [busy],
+    })
   })
 
   it('registers one exact read-only route and returns JSON', async () => {
