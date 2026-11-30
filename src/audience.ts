@@ -33,7 +33,7 @@ function ownerChannel(principal: Principal): FactChannel | undefined {
   return undefined
 }
 
-function isDeliverable(fact: Fact): boolean {
+export function isDeliverable(fact: Fact): boolean {
   return fact.delivery === 'ticket' || fact.reportId !== undefined || (fact.attachments?.length ?? 0) > 0
 }
 

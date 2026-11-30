@@ -13,7 +13,7 @@ import { unitAllowsDelivery } from './units.ts'
 import type { AvailabilityStore } from './availability.ts'
 import type { ReportStore } from './reports.ts'
 import type { Principal } from './audience.ts'
-import { resolveDeliveryChannels } from './audience.ts'
+import { isDeliverable, resolveDeliveryChannels } from './audience.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
@@ -279,7 +279,14 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
   if (!trigger?.channel) return
   let destination: FactChannel
   try {
-    destination = resolveDeliveryChannels(fact, principal, [trigger.channel])[0] as FactChannel
+    // A completed ticket is a deliverable. Even if the ticket inherited the origin group as its
+    // fallback channel, never publish the result back to that group unless the user explicitly
+    // approved a group audience. The private DM path is the safe default and fails closed when
+    // no owner binding exists.
+    const resultAudience = principal !== undefined && isDeliverable(fact) && fact.audience !== 'owner_approved_group'
+      ? { ...fact, audience: 'owner_private' as const }
+      : fact
+    destination = resolveDeliveryChannels(resultAudience, principal, [trigger.channel])[0] as FactChannel
   } catch (error) {
     ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${fact.subject}”未投递：${String(error)}` })
     return

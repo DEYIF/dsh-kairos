@@ -154,6 +154,43 @@ describe('memory Source', () => {
     expect(sent[0]).toMatchObject({ id: 'kairos-result:t1', kind: 'reply', text: '已完成', ticketId: 't1' })
   })
 
+  it('never sends a completed ticket result back to the origin group when the owner is bound', () => {
+    const map = new Map<string, unknown>()
+    const state = {
+      get: <V,>(key: string) => map.get(key) as V | undefined,
+      set: <V,>(key: string, value: V | undefined) => { if (value === undefined) map.delete(key); else map.set(key, value) },
+      keys: (prefix: string) => [...map.keys()].filter(key => key.startsWith(prefix)),
+    }
+    const fact: Fact = {
+      id: 'ticket-origin-group', kind: 'task', subject: '交付件', text: '交付件', status: 'done',
+      delivery: 'ticket', audience: 'origin_thread',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', attempts: 0, emissions: 1,
+    }
+    const sent: Array<{ channel?: { address?: { userId?: string; chatId?: string } } }> = []
+    const thread = factThreadKey(fact)
+    const ctx = {
+      deployment: { stateDir: 'C:/tmp' },
+      state,
+      threads: {
+        get: (key: string) => key === thread ? { subscriptions: ['t1'] } : undefined,
+        describe: () => {},
+      },
+      triggers: {
+        latest: () => ({ channel: { source: 'kairos-inbox', thread: 'oc_group', address: { chatId: 'oc_group' } } }),
+      },
+      tickets: {
+        get: (id: string) => id === 't1'
+          ? { id, ended: { outcome: 'completed' }, assignments: [{ report: { summary: '已完成' } }] }
+          : undefined,
+      },
+      notify: (message: { channel?: { address?: { userId?: string; chatId?: string } } }) => { sent.push(message) },
+    } as unknown as SourceContextLike
+    deliverCompleted(ctx, fact, undefined, undefined, { feishuUserId: 'ou_owner' })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.channel?.address?.userId).toBe('ou_owner')
+    expect(sent[0]?.channel?.address?.chatId).toBeUndefined()
+  })
+
   it('attaches documents and tables from a completed ticket workspace', () => {
     const dir = mkdtempSync(join(tmpdir(), 'kairos-deliverable-'))
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
