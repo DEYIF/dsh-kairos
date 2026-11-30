@@ -58,7 +58,7 @@ describe('fact channels', () => {
     }])
     expect(prompt).toContain('channel={"source":"kairos-inbox"')
     expect(prompt).toContain('"chatId":"oc_demo"')
-    expect(prompt).toContain('原样传给 kairos_fact_record')
+    expect(prompt).toContain('原样作为 fallbackChannel')
   })
 
   it('recovers the channel from the evidence convention when the model omits it', () => {

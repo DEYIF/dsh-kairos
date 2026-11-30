@@ -77,8 +77,8 @@ describe('tool description overrides', () => {
 
   it('passes the editable descriptions through the real tool registration path', () => {
     const dir = state()
-    writeFileSync(toolPromptPath(dir, 'kairos_fact_record'), '注册路径自定义说明。', 'utf8')
-    writeFileSync(toolParameterPath(dir, 'kairos_fact_record'), JSON.stringify({ dueAt: '注册路径时间说明' }), 'utf8')
+    writeFileSync(toolPromptPath(dir, 'kairos_fact_list'), '注册路径自定义说明。', 'utf8')
+    writeFileSync(toolParameterPath(dir, 'kairos_fact_list'), JSON.stringify({ limit: '注册路径数量说明' }), 'utf8')
 
     const registered: Record<string, unknown>[] = []
     const agent = {
@@ -98,14 +98,14 @@ describe('tool description overrides', () => {
     } as unknown as Parameters<typeof registerFactTools>[0]
     const host = { masterId: 'master' } as RuntimeLike
     const dispose = registerFactTools(ctx, host, {} as FactStore, undefined, dir)
-    const record = registered.find(tool => tool.name === 'kairos_fact_record') as {
+    const record = registered.find(tool => tool.name === 'kairos_fact_list') as {
       description: string
       parameters: { properties: Record<string, { description: string }> }
     }
 
-    expect(registered).toHaveLength(5)
+    expect(registered).toHaveLength(3)
     expect(record.description).toBe('注册路径自定义说明。')
-    expect(record.parameters.properties.dueAt.description).toBe('注册路径时间说明')
+    expect(record.parameters.properties.limit.description).toBe('注册路径数量说明')
     dispose()
   })
 })

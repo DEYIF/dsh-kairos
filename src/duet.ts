@@ -73,9 +73,9 @@ function routerPrompt(text: string, observationId: string): string {
     text,
     '',
     `这句话已经登记为 Observation（id=${observationId}）。请按 Kairos 的规则处理：`,
-    '1. 能长期复用的内容（需求、日程、偏好、笔记）用 kairos_event_upsert / kairos_fact_record 写入记忆，并在 observationIds 里带上这个 id。',
-    '2. 需要产出材料或到点交付的事，用 kairos_fact_record（delivery="ticket"）登记；只需提醒的用 delivery="notify"。',
-    '3. 登记事实时把 channel 设为 {"source":"duet","thread":"duet:local","address":{}}，这样到点提醒和完工结果会自动从这个语音通道播出来。',
+    '1. 能长期复用的内容（需求、日程、偏好、笔记）必须先 upsert Event，再用 kairos_memory_apply 的 services 写入；在 observationIds 里带上这个 id。不要使用裸 Fact 工具。',
+    '2. 需要产出材料或到点交付的事，也通过 kairos_memory_apply 的 service 设置 delivery="ticket"；只需提醒的用 delivery="notify"。',
+    '3. 写记忆时把 service 的 channels 设为 [{"source":"duet","thread":"duet:local","address":{}}]，这样到点提醒和完工结果会自动从这个语音通道播出来。',
     '4. 要对用户说话时调用 kairos_duet_say，一到两句口语即可，不要朗读整段文字；不需要回应就不说。',
     '5. 转写不确定时先问一句，不要猜；不要声称已经完成还没做的事。',
   ].join('\n')

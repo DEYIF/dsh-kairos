@@ -52,7 +52,7 @@ export const DEFAULT_AGENDA_TEMPLATE = [
   '',
   '你的任务：判断其中是否有值得现在安排的具体工作（需要产出文档、材料、清单、代码或其他交付物）。',
   '先看相关事件，判断这件事是否已经解决、是否已经安排过；不要为同一件事重复建任务。',
-  '如果有：调用 kairos_fact_record 记录一条任务事实，参数要求：',
+  '如果有：先找到这些长期事实对应的 Event；没有 Event 就先 upsert 一个，然后调用 kairos_memory_apply 或 kairos_unit_rebuild 增加一个服务，参数要求：',
   '- delivery="ticket"；dueAt="{{now}}"；',
   '- subject 写具体交付物，不要写“审视记忆”；',
   '- text 写背景、范围、验收标准；',

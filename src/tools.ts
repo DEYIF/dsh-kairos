@@ -20,6 +20,7 @@ import type { UnitServiceSnapshot, UnitStore } from './units.ts'
 import type { AvailabilityStore } from './availability.ts'
 import { searchWorkspace, readWorkspaceText } from './workspace.ts'
 import type { ReportStore } from './reports.ts'
+import { MemoryGateway } from './memory.ts'
 
 export interface ToolExtras {
   availability?: AvailabilityStore
@@ -177,6 +178,14 @@ const unitServiceSchema = z.object({
   importance: importanceSchema.optional(),
   interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=到期先让 Router Sense 环境再选文字/语音。会议、考试等硬 due 提醒默认 sense。'),
   observationIds: observationIdsSchema.optional().describe('支持该服务的 Observation ID'),
+})
+
+const memoryApplySchema = z.object({
+  event: eventUpsertSchema,
+  services: z.array(unitServiceSchema).max(20).default([])
+    .describe('该 Event 的完整子服务列表；可以为空，表示这件事情暂时没有要执行的动作'),
+  importance: importanceSchema.optional().describe('整个单元的重要性，子服务可覆盖'),
+  fallbackChannel: channelSchema.optional().describe('子服务未显式指定渠道时的默认来源会话'),
 })
 
 const unitRebuildSchema = z.object({
@@ -478,6 +487,9 @@ export function tools(
           const input = raw as { factId: string; subject: string; text: string; reportId?: string }
           const previous = store.get(input.factId)
           if (previous === undefined) return { ok: false, error: '没有找到到期事实' }
+          if (events !== undefined && previous.eventId === undefined) {
+            return { ok: false, error: '该事实没有 Event 根；请先用 kairos_memory_apply 或 kairos_fact_link_event 把它归入 Event/Unit，再创建报告任务' }
+          }
           store.update(previous.id, { status: 'done' })
           const inherited = factChannels(previous)
           const fact = store.record({
@@ -488,26 +500,78 @@ export function tools(
             dueAt: new Date().toISOString(),
             ...(inherited.length === 0 ? {} : { channels: inherited, channel: inherited[0] }),
             ...(previous.eventId === undefined ? {} : { eventId: previous.eventId }),
+            ...(previous.unitId === undefined ? {} : { unitId: previous.unitId }),
             reportId: input.reportId ?? previous.reportId ?? previous.id,
             ...(previous.observationIds === undefined ? {} : { observationIds: previous.observationIds }),
           })
-          return { ok: true, fact, message: '已创建报告任务；Worker 完成后结果会回到当前会话。' }
+          if (events !== undefined && units !== undefined && previous.eventId !== undefined) {
+            try {
+              const gateway = new MemoryGateway(events, units, store)
+              gateway.linkFact(fact.id, previous.eventId, `work-${fact.id.slice(0, 8)}`)
+            } catch (error) {
+              store.update(fact.id, { status: 'cancelled' })
+              return { ok: false, error: `报告任务无法归入 Event/Unit：${String(error)}` }
+            }
+          }
+          const linked = store.get(fact.id) ?? fact
+          return { ok: true, fact: linked, message: '已创建报告任务；Worker 完成后结果会回到当前会话。' }
         },
       },
     )
   }
-  if (events === undefined) return [...facts, ...extraTools]
+  const memory = events !== undefined && units !== undefined
+    ? new MemoryGateway(events, units, store)
+    : undefined
+  // Bare fact writes are not a Router capability. They remain internal migration primitives only; new memory must be
+  // written through an Event and its Unit so every schedulable Fact has an aggregate root.
+  const durableFacts = facts.filter(tool => tool.name !== 'kairos_fact_record' && tool.name !== 'kairos_fact_update')
+  if (events === undefined) return [...durableFacts, ...extraTools]
   return [
-    ...facts,
+    ...durableFacts,
+    ...(memory === undefined ? [] : [
+      {
+        name: 'kairos_memory_apply',
+        description: '唯一的记忆写入口：创建/更新一个 Event，并用一份完整的 services 列表同步它的 ProactiveUnit。Event 是记忆根；services 可以为空。不要再用裸的 Fact 工具。事件已有服务时，未提交的未完成服务会被取消；重复提交完整列表即可更新。',
+        schema: memoryApplySchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof memoryApplySchema>
+          try {
+            const result = memory.apply({
+              event: input.event,
+              services: input.services,
+              ...(input.importance === undefined ? {} : { importance: input.importance }),
+              ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
+            })
+            return {
+              ok: true,
+              event: result.event,
+              unit: result.unit,
+              facts: result.facts,
+              cancelled: result.cancelled,
+            }
+          } catch (error) {
+            return { ok: false, error: String(error), unitStaysPaused: true }
+          }
+        },
+      },
+    ]),
     {
       name: 'kairos_event_upsert',
       description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。更新会递增 event revision，并把该事件已有的主动单元标为 stale；同轮应调用 kairos_unit_rebuild 或 kairos_unit_cancel，不要只改一个子 Fact。',
       schema: eventUpsertSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof eventUpsertSchema>
+        if (memory !== undefined) {
+          const result = memory.upsertEvent(input)
+          return {
+            ok: true,
+            event: result.event,
+            unit: result.unit,
+            ...(result.createdUnit ? { createdUnit: true } : { unitStaysPaused: true }),
+          }
+        }
         const event = events.upsert(input)
-        const stale = units?.markStaleByEvent(event.id, event.revision, event.title) ?? []
-        return { ok: true, event, ...(stale.length === 0 ? {} : { staleUnits: stale.map(unit => unit.id) }) }
+        return { ok: true, event }
       },
     },
     {

@@ -1,14 +1,15 @@
 # Kairos Personal — 交接说明
 
-> 版本 v23 · 2026-11-30 · 事件关联与硬日程感知
+> 版本 v24 · 2026-11-30 · 统一 Event/Unit/Fact 记忆模型
 
-> v23 变更：**Unit 子服务的 `interruptionPolicy`、Fact→Event/Unit 关联、单主交付物**。
-> `kairos_unit_rebuild` 的每个 service 可以声明 `direct`/`sense`/`plan`；会议、考试等硬日程
-> 的纯提醒在 inbox prompt 中默认 `sense`，到期先让 Router 感知环境。新增
-> `kairos_fact_link_event`，把已有未关联 Fact 收编到 Event/Unit，避免同一件事并行生成
-> 两个 Worker；交付物默认只建一个主报告，汇报提纲并入报告。当前 **32 个 Host 源文件
-> 5,497 行 + client.js 349 行 + 19 个测试文件 2,724 行、122 tests**，build
-> `lib/index.js` 193.73 kB；v23 代码 `15ea5eb`。
+> v24 变更：**Event 是唯一记忆根，Event 必须有且只有一个 Unit，Fact 只能由 Unit
+> 的 services 生成**。新增 `kairos_memory_apply` 原子写入口；`kairos_fact_record/update`
+> 不再暴露给 Router；`kairos_work_request` 必须从已有 Event/Unit 的到期 Fact 建单；
+> 启动时 `migrateMemoryInvariants` 幂等迁移裸 Fact。当前 **33 个 Host 源文件
+> 5,757 行 + client.js 349 行 + 20 个测试文件 2,802 行、126 tests**，build
+> `lib/index.js` 202.87 kB。
+>
+> 版本 v23 · 2026-11-30 · 事件关联与硬日程感知
 >
 > 版本 v22 · 2026-11-30 · 会议调研报告主动服务
 

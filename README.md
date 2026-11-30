@@ -12,6 +12,9 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
+- **2026-11-30 · 统一记忆模型**：所有长期记忆以 Event 为根，Event 必须有且只有一个
+  Unit，Fact 只能由 Unit 的 services 生成；`kairos_memory_apply` 是 Router 唯一记忆
+  写入口，旧裸 Fact 会在启动时自动迁移到合成 Event/Unit。
 - **2026-11-30 · 事件关联与硬日程感知**：Unit 子服务可以声明 `interruptionPolicy`，
   会议/考试等硬日程的纯提醒默认先让 Router 做一次环境感知；新消息可以显式把已有
   Fact 关联到 Event/Unit（`kairos_fact_link_event`），避免同一件事并行生成两个 Worker。
@@ -36,8 +39,8 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 | 领域 | 状态 |
 |---|---|
-| 事件记忆 | Event + facts/cues/links，更新递增 revision |
-| 主动服务单元 | 一个事件可派生多个服务；事件变化后 Unit stale，Router 全量重建 |
+| 事件记忆 | Event 是唯一根；每个 Event 有且只有一个 Unit，Unit 的 services 生成 Fact |
+| 主动服务单元 | Unit 可为空服务；事件变化后 Unit stale，Router 通过 `kairos_memory_apply` 全量重建 |
 | 提醒投递 | `direct` 立即发送；`sense`/`plan` 到期先交给 Router 决策，敏感/动态场景不直接播报 |
 | 忙碌与延后 | 全局忙碌区间在面板可见；忙碌期间暂停投递，计划事实按忙碌结束 + 10 分钟校准 |
 | 工作区与报告 | 只读工作区检索、报告版本链、飞书附件投递 |
@@ -88,7 +91,7 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
                                     Router
                        ┌───────────────┼────────────────┐
                        ▼               ▼                ▼
-               Event/Fact/Unit   ObservationStore   Ticket/Worker
+               Event/Unit/Fact   ObservationStore   Ticket/Worker
               长期记忆与调度      感知证据            执行与回投
                        │
                        │ due / stale
@@ -171,35 +174,114 @@ duet 只作为 profile 的 `insert` 插件，不放进 `dsh.profile.bundles`；a
 ## 记忆模型
 
 ```text
-Event
- ├── EventFact（事件里的事实，可带 observationIds）
- ├── cues（时间/条件线索）
+Event（唯一记忆根）
+ ├── eventKey / title / time / participants / context
+ ├── EventFact[]（事件内事实，可带 observationIds）
+ ├── cues[]（时间/条件线索）
+ ├── links[]（向前关联事件）
  └── revision
 
-ProactiveUnit（事件的服务边界）
- ├── reminder  Fact(delivery=notify)
- ├── outline   Fact(delivery=ticket)
- └── 其他 serviceKey
+ProactiveUnit（与 Event 一对一，允许空 services）
+ ├── status: active | stale | cancelled
+ ├── importance
+ ├── revision
+ └── services[]（serviceKey 稳定）
+      └── Fact（可调度动作）
+           ├── delivery = notify | ticket
+           ├── interruptionPolicy = direct | sense | plan
+           ├── dueAt
+           ├── channels[]
+           └── observationIds[]
 
-Observation（证据，不是确定性记忆）
- ├── sessionId
- ├── frames[] / audio
+Observation（证据，不是记忆根）
+ ├── sessionId / frames / audio
  ├── summary / transcript
- └── model/confidence
-
-Fact（可调度动作）
- ├── delivery = notify | ticket
- ├── interruptionPolicy = direct | sense
- ├── channels[]
- └── observationIds[]
+ ├── model / confidence
+ └── 只能被 Event/Fact 引用，不能自己生成 Fact
 ```
 
-几条规则：
+### 什么时候生成 Event
 
-1. **Router 是唯一记忆写入者**。模型只输出 Observation，事件/事实/服务的写入通过工具完成。
-2. **Observation 是证据，不是事实**。是否从观察变成 Fact，由 Router 决定。
-3. **Unit 是重审边界**。事件更新时 Unit 先 stale，所有子服务暂停；Router 重建后旧服务按 `serviceKey` 取消/更新。
-4. **到期只在一个地方发生**。`watchMemory` 负责 Fact 到期；`sense` 只是把“发不发/怎么发”推迟到 Router 决策，不新增第二套调度器。
+Event 代表“一件事”。出现以下情况时由 Router 调 `kairos_memory_apply.event`
+（底层是 `kairos_event_upsert`）：
+
+- 用户明确提到一个有主题、时间或参与人的事件，例如“15:00 开会”“下周三评审”。
+- 一条消息需要被后续修改/取消/重审，例如改期、取消、补充材料。
+- 多条消息/已有 Fact 指向同一件事，需要收拢成一个根。
+- 即使暂时没有明确的主动服务，也会先生成一个**空 Unit 的 Event**；之后可以再补 services。
+
+Event 不是“每句话都建”。纯偏好、一次性事实、没有事件语义的材料，可以先作为
+Observation/临时上下文；需要长期跟进的才进入 Event。
+
+### 什么时候生成 Fact
+
+Fact 是唯一可调度、可投递、可建 Ticket 的动作单元。它只能通过两种路径产生：
+
+1. `kairos_memory_apply` 的 `services[]`：Router 一次提交完整服务列表，`MemoryGateway`
+   通过 Unit 生成/更新 Fact；这是正常写入口。
+2. `kairos_work_request`：到期服务需要 Worker 产出报告时，在同一个 Event/Unit 下新建
+   一个 ticket Fact；它不是裸 Fact。
+
+`delivery=notify` 表示提醒/通知；`delivery=ticket` 表示需要 Worker 工作。
+`dueAt` 决定 `watchMemory` 何时到期；`interruptionPolicy=direct` 直接发送，
+`sense`/`plan` 先交 Router 决策。没有 `dueAt` 的 Fact 是长期背景，不会被调度。
+
+### 什么时候生成 Observation
+
+Sense/observe/listen 产生 Observation；duet 的语音转写也先成为 Observation。
+Observation 带原始 artifact、summary/transcript、confidence 和 sessionId，只作为证据。
+Router 可以把它写进 EventFact/Fact 的 `observationIds`，但不能让 Observation 直接生成 Fact。
+
+### 写入规则（强不变量）
+
+1. **Router 是唯一记忆写入者**。模型本身不直接改 `state.json`。
+2. **Event 是唯一根**。没有 Event 的 Fact 会在启动迁移中生成 `task:<factId>` 合成 Event。
+3. **Event 必须有且只有一个 Unit**。`MemoryGateway.upsertEvent` 会自动建空 Unit；
+   已有 Unit 的事件更新时会先标 stale。
+4. **Fact 必须属于 Unit**。`Fact.unitId/eventId/serviceKey/generation` 是硬关联。
+5. **Unit 的服务是全量声明**。重建时未提交的旧服务取消；同 `serviceKey` 原地更新。
+6. **到期只有一个调度器**。`watchMemory` 负责 Fact 到期；`sense`/`plan` 只是把
+   “怎么发/要不要建单”推迟给 Router，不新增第二套 timer。
+7. **旧数据兼容**。启动时 `migrateMemoryInvariants` 幂等补齐 Unit、给裸 Fact 建合成
+   Event/Unit；`kairos_fact_record/update` 不再暴露给 Router，只留内部迁移使用。
+
+## 会议调研报告：从消息到文件
+
+这是一个横跨 Event、Unit、Fact、Observation、Report 和 Worker 的完整用例。
+
+```text
+14:00 用户：15:00 开会，要汇报 DeepSeek Harness 工程实现
+  ↓
+Memory：Event(15:00 会议)
+  └── Unit
+       ├── reminder（纯提醒，硬 due → interruptionPolicy=sense）
+       └── report（主交付物，delivery=ticket）
+
+14:00–16:00 用户手工写入 busy 区间
+  ↓
+16:10（busyEnd + 10m）watchMemory 发现 reminder 到期
+  ↓
+Router：kairos_workspace_search 查 E:\kairos-test-workspace
+  ├── 已有报告 → kairos_report_record + kairos_fact_deliver(text/voice, reportId)
+  └── 没有材料 → kairos_work_request
+                    ↓
+             Ticket/Worker 生成报告
+                    ↓
+        ReportStore 登记版本（reportId + version）
+                    ↓
+        deliverCompleted 把附件 staging 到 data/work/kairos-results
+                    ↓
+        飞书文件回投；用户说“太长” → 基于 reportId 生成 v2
+```
+
+关键点：
+
+- busy 区间是全局 `AvailabilityStore`，不挂到某个 Event；面板可直接看到。
+- `kairos_work_request` 只允许从已有 Event/Unit 的到期 Fact 建单，避免裸 Fact。
+- 报告不是一次性文件：`ReportStore` 记录 `reportId`、`currentVersion` 和 `versions[]`，
+  用户反馈可以定位到同一份报告并追加新版本。
+- 附件先从 Worker 目录 staging 到 `dataDir/work/...` 再发送，避免 bridge 的文件根越界。
+- 任何一步失败都不会伪造“已完成”；没有材料就明确提醒或转 Worker。
 
 ## 主要能力
 
@@ -328,11 +410,12 @@ POST /kairos/api/esp32/event
 
 | 工具 | 作用 |
 |---|---|
-| `kairos_event_upsert/list` | 写/查事件 |
-| `kairos_fact_record/update/list` | 写/改/查事实 |
+| `kairos_memory_apply` | **唯一记忆写入口**：upsert Event + 完整 services，生成 Unit/Fact；services 可为空 |
+| `kairos_event_upsert/list` | 写/查 Event（会确保 Event 有 Unit） |
+| `kairos_fact_list` | 查 Fact |
 | `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告 |
-| `kairos_fact_link_event` | 把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
-| `kairos_unit_rebuild/cancel` | 重建/取消主动服务单元 |
+| `kairos_fact_link_event` | 迁移/修复：把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
+| `kairos_unit_rebuild/cancel` | 受控维护：重建/取消已有 Event 的 Unit |
 | `kairos_device_sense` | 触发 5 秒多模态 Sense |
 | `kairos_device_observe` | 单帧快照 + VLM 描述 |
 | `kairos_device_listen` | 录音 + ASR |
@@ -344,6 +427,8 @@ POST /kairos/api/esp32/event
 | `kairos_report_record/list` | 报告版本登记与查询 |
 | `kairos_work_request` | 把到期服务转成报告 Worker |
 
+`kairos_fact_record` / `kairos_fact_update` 不再暴露给 Router；它们只作为迁移和测试内部原语存在。
+
 ## 开发与测试
 
 ```powershell
@@ -353,8 +438,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：32 个 Host 源文件、约 5,497 行；`client.js` 349 行；19 个测试文件、
-约 2,724 行、122 个测试；构建产物约 193.7 kB。版本历史和逐版本证据在
+当前规模：33 个 Host 源文件、约 5,757 行；`client.js` 349 行；20 个测试文件、
+约 2,802 行、126 个测试；构建产物约 202.87 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 

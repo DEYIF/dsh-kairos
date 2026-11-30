@@ -1,7 +1,7 @@
 # dsh-kairos 阶段性总结（M1.5 / v23）
 
 > 日期：2026-11-30
-> v23 关键变化：Unit 子服务可声明 `interruptionPolicy`，硬日程纯提醒默认先走 Router Sense；新增 `kairos_fact_link_event` 把已有 Fact 收编到 Event/Unit；交付物默认只建一个主报告。当前 32 个 Host 源文件 5,497 行、19 个测试文件 2,724 行/122 tests、build 193.73 kB；v23 代码 `15ea5eb`。
+> v24 关键变化：统一记忆不变量 **Event → Unit（一对一，可为空）→ Fact**；新增 `kairos_memory_apply` 作为 Router 唯一记忆写入口，隐藏裸 Fact 写工具；`kairos_work_request` 只能从已有 Event/Unit 的到期 Fact 建单；启动时幂等迁移裸 Fact。当前 33 个 Host 源文件 5,757 行、20 个测试文件 2,802 行/126 tests、build 202.87 kB。
 > 范围：`E:\dsh-kairos` 当前实现（v9 提交 `33baee7`；v10 agenda、v11 E 盘迁移、v12 只读面板、v13 飞书 A/B、v14 飞书交付件、v15 手动后台常驻、v16 事件记忆/自动任务/可编辑 prompt、v17 Worker 时间盒/完成回投/工具说明外置、v18 M1a ESP32 输出端点、v19 主动服务单元/多 Channel、v20 独立 dataDir/短语音/ESP32 UI/按需感知、v21 最小 IDF 多模态 Sense demo、v22 会议调研报告主动服务；v15 代码 `021919f`、文档 `17173bb`；v16 代码 `4a65559`；v17 代码 `7740cc8`、文档 `398a8ff`；v18 代码 `49409fa`；v19 代码 `0104d25`；v20 代码 `f98c979`、configDir 补丁 `d2e6178`；最终 E 盘布局 `7526ceb`；v22 代码 `28e0401`）
 > v22 关键变化：全局 `AvailabilityStore`（busy 结束 + 10 分钟）、只读工作区检索、`interruptionPolicy=plan` 的 Router 到期决策、`ReportStore` 版本链和飞书附件。plan fact → work request → 报告 → 飞书文件已 live 打通；报告“太长”反馈走同一 `reportId` 新版本。
 > v21 关键变化：最小 IDF 固件 `firmware/lckfb-szpi-idf-minimal` 用一路新 I2C 同时驱动 GC0308/ES8311/ES7210；Host 的 `interruptionPolicy=sense` 让到期提醒先 Sense、再由 `kairos_fact_deliver` 选择语音/文字。真实摄像头、5 秒录音、完整 TTS 已实机验证；屏幕/触控不在该固件内。
@@ -38,7 +38,7 @@
 
 证据等级：
 
-- **H = hermetic**：本仓库 122 个测试，不依赖 DSH 进程。
+- **H = hermetic**：本仓库 126 个测试，不依赖 DSH 进程。
 - **L = live local**：真实启动 3083、真实 SQLite、真实 Router/Worker/Channel，但外部服务可能是 mock。
 - **E = real external**：真实飞书/微信/GitHub 账号与服务。飞书群消息、回群与附件发送已 E；微信/GitHub 仍缺。
 

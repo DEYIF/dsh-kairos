@@ -76,7 +76,7 @@ describe('memory agenda', () => {
   it('asks the Router to record a task fact, not to execute anything', () => {
     const prompt = agendaPrompt([fact()], new Date('2026-11-26T04:00:00.000Z'))
     expect(prompt).toContain('不是新的用户请求')
-    expect(prompt).toContain('kairos_fact_record')
+    expect(prompt).toContain('kairos_memory_apply')
     expect(prompt).toContain('delivery="ticket"')
     expect(prompt).toContain('dueAt="2026-11-26T04:00:00.000Z"')
     expect(prompt).toContain('不要调用 orchestrator_route')

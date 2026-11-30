@@ -47,8 +47,8 @@ export const memoryKind: SourceKindLike<Record<string, unknown>> = {
       id: 'memory',
       label: { zh: '记忆事实', en: 'Memory facts' },
       note: {
-        zh: '由 kairos_fact_record 写入。默认值为忽略；要让到期事实成为主动候选，请把「未列出的发送者/未点名」设为推断，并至少启用一条 Policy 规则。',
-        en: 'Written by kairos_fact_record. Ignored by default; set “unlisted sender, unaddressed” to inferred and enable at least one Policy rule to let due facts become proactive candidates.',
+        zh: '由 kairos_memory_apply 通过 Event/Unit 写入。默认值为忽略；要让到期事实成为主动候选，请把「未列出的发送者/未点名」设为推断，并至少启用一条 Policy 规则。',
+        en: 'Written through Event/Unit by kairos_memory_apply. Ignored by default; set “unlisted sender, unaddressed” to inferred and enable at least one Policy rule to let due facts become proactive candidates.',
       },
       cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: true },
     }],

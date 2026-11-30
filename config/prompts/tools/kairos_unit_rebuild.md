@@ -1,1 +1,10 @@
-用一份完整的子服务列表重建某个事件的主动服务单元。事件或用户意图变化后，旧单元会先暂停（stale），用它一次性提交提醒、交付物、材料等全部子服务；serviceKey 必须稳定（reminder/outline/materials），工具会按它匹配旧 Fact、更新或取消未提交的服务。不要分别改多个 Fact，也不要只提交部分列表。纯提醒服务填 speech（40–80 个中文字、一句），ESP32 只播这一句，完整内容放 text。会议、考试等硬 due 的纯提醒默认 interruptionPolicy=sense（到期先 Sense 再选文字/语音）；普通纯提醒默认 direct。默认只保留一个主交付物：调研报告是主交付物，汇报提纲默认并进报告，只有用户明确要单独提纲时才建第二个交付物。importance 和 targets 决定默认渠道；如果这批消息带 channel，把它原样作为 fallbackChannel，否则普通提醒没有飞书会话可投。需要附件交付物的服务用 delivery=ticket。若服务基于摄像头/麦克风观察，在 observationIds 中引用真实 Observation id，不要写未观察到的内容。
+# kairos_unit_rebuild
+
+用一份完整的子服务列表重建某个 Event 的 ProactiveUnit。
+
+- Event 必须已经有 Unit；如果只是创建或更新 Event，先调用 `kairos_memory_apply`（空 services 也可以）。
+- `services` 一旦提交就是全量：未提交的未完成服务会被取消，已完成的历史交付物保留。
+- 每个 service 用稳定 `serviceKey`。Unit 是重审边界，不要逐个改 Fact。
+- 会议/考试等硬 due 的纯提醒设 `interruptionPolicy: "sense"`。
+- 默认只建一个主交付物；汇报提纲默认并进报告。
+- 不要用裸 Fact 写工具绕过 Unit。

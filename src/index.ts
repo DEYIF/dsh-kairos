@@ -23,6 +23,7 @@ import { registerFactTools } from './tools.ts'
 import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
+import { migrateMemoryInvariants } from './memory.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 
@@ -88,6 +89,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const facts = new FactStore(state)
   const events = new EventStore(state)
   const units = new UnitStore(state)
+  migrateMemoryInvariants(events, units, facts)
   const availability = new AvailabilityStore(state)
   const reports = new ReportStore(state)
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
