@@ -12,12 +12,12 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
-- **Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
+- **2026-11-28 · Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
   音频；原始文件落在 dataDir，Qwen VLM/ASR 生成带 `sessionId` 的 Observation。
-- **设备到提醒的闭环**：`Fact.interruptionPolicy = sense` 的提醒到期后不直接
+- **2026-11-28 · 设备到提醒的闭环**：`Fact.interruptionPolicy = sense` 的提醒到期后不直接
   播放，而是先让 Router 调用 `kairos_device_sense`，再由 Router 用
   `kairos_fact_deliver` 选择语音或文字。摄像头遮挡时默认语音。
-- **最小 ESP-IDF 固件**：`firmware/lckfb-szpi-idf-minimal` 只保留摄像头、
+- **2026-11-28 · 最小 ESP-IDF 固件**：`firmware/lckfb-szpi-idf-minimal` 只保留摄像头、
   麦克风、扬声器，共用一条新 I2C 总线；不再依赖完整官方 LVGL 工程。
 
 ## 当前状态
