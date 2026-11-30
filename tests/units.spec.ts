@@ -7,6 +7,7 @@ import { cancelUnit, rebuildUnit } from '../src/unit-service.ts'
 import { UnitStore, unitAllowsDelivery } from '../src/units.ts'
 import { watchUnits } from '../src/unit-watch.ts'
 import { notifyFact } from '../src/source.ts'
+import { tools } from '../src/tools.ts'
 
 function state() {
   const values = new Map<string, unknown>()
@@ -209,6 +210,50 @@ describe('proactive units', () => {
     })
     expect(rebuilt.unit).toMatchObject({ status: 'active', serviceKeys: ['reminder'] })
     expect(units.list()).toHaveLength(1)
+  })
+
+  it('carries a sense interruption policy through the unit and its child fact', () => {
+    const values = state()
+    const facts = new FactStore(values)
+    const units = new UnitStore(values)
+    const event = new EventStore(values).upsert({ eventKey: 'meeting:sense-policy', title: '需要现场感知的会' })
+    const built = rebuildUnit(facts, units, {
+      event,
+      fallbackChannel: feishu,
+      services: [{
+        serviceKey: 'reminder',
+        subject: '会前提醒',
+        text: '到点先感知环境再提醒',
+        delivery: 'notify',
+        dueAt: new Date(Date.now() + 60_000).toISOString(),
+        interruptionPolicy: 'sense',
+      }],
+    })
+    expect(built.facts[0]).toMatchObject({ interruptionPolicy: 'sense' })
+    expect(built.unit.services[0]).toMatchObject({ interruptionPolicy: 'sense' })
+  })
+
+  it('links an existing fact to an event and adopts it into the event unit', async () => {
+    const values = state()
+    const facts = new FactStore(values)
+    const units = new UnitStore(values)
+    const events = new EventStore(values)
+    const event = events.upsert({ eventKey: 'meeting:adopt-fact', title: '需要关联已有调研的会' })
+    const fact = facts.record({
+      subject: 'DeepSeek Harness 调研',
+      text: '已有调研报告',
+      delivery: 'ticket',
+    })
+    const link = tools(facts, events, units).find(tool => tool.name === 'kairos_fact_link_event')
+    expect(link).toBeDefined()
+    await link!.execute({ factId: fact.id, eventId: event.id, serviceKey: 'research' }, undefined)
+    const linked = facts.get(fact.id)
+    expect(linked).toMatchObject({ eventId: event.id, serviceKey: 'research' })
+    expect(linked?.unitId).toBeDefined()
+    expect(units.byEvent(event.id)).toMatchObject({
+      status: 'active',
+      serviceKeys: ['research'],
+    })
   })
 
   it('rejects an invalid complete set before creating a unit', () => {

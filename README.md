@@ -12,6 +12,10 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
+- **2026-11-30 · 事件关联与硬日程感知**：Unit 子服务可以声明 `interruptionPolicy`，
+  会议/考试等硬日程的纯提醒默认先让 Router 做一次环境感知；新消息可以显式把已有
+  Fact 关联到 Event/Unit（`kairos_fact_link_event`），避免同一件事并行生成两个 Worker。
+  交付物默认只建一个主报告，汇报提纲作为报告章节，不再额外建第二个 Ticket。
 - **2026-11-30 · 面板展示忙碌时段**：Kairos 面板新增“忙碌时段”区，显示当前是否
   忙碌、正在/即将生效的区间，以及下一个可用时间；数据仍以 Router 的
   `kairos_availability_*` 工具为准。
@@ -327,6 +331,7 @@ POST /kairos/api/esp32/event
 | `kairos_event_upsert/list` | 写/查事件 |
 | `kairos_fact_record/update/list` | 写/改/查事实 |
 | `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告 |
+| `kairos_fact_link_event` | 把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
 | `kairos_unit_rebuild/cancel` | 重建/取消主动服务单元 |
 | `kairos_device_sense` | 触发 5 秒多模态 Sense |
 | `kairos_device_observe` | 单帧快照 + VLM 描述 |
@@ -348,8 +353,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：32 个 Host 源文件、约 5,372 行；`client.js` 349 行；19 个测试文件、
-约 2,614 行、118 个测试；构建产物约 187.2 kB。版本历史和逐版本证据在
+当前规模：32 个 Host 源文件、约 5,497 行；`client.js` 349 行；19 个测试文件、
+约 2,724 行、122 个测试；构建产物约 193.7 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 

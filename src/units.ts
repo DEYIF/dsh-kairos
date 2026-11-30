@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { FactChannel, FactImportance, FactStatus } from './facts.ts'
+import type { FactChannel, FactImportance, FactInterruptionPolicy, FactStatus } from './facts.ts'
 
 export type UnitStatus = 'draft' | 'active' | 'stale' | 'cancelled'
 
@@ -10,6 +10,7 @@ export interface UnitServiceSnapshot {
   factId: string
   status: FactStatus
   generation: number
+  interruptionPolicy?: FactInterruptionPolicy
   speech?: string
   channels?: FactChannel[]
   observationIds?: string[]

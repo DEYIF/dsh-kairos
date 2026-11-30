@@ -16,7 +16,7 @@ import { esp32Channel, resolveChannelPlan } from './delivery.ts'
 import type { ChannelTarget } from './delivery.ts'
 import { cancelUnit, rebuildUnit } from './unit-service.ts'
 import type { UnitServiceInput } from './unit-service.ts'
-import type { UnitStore } from './units.ts'
+import type { UnitServiceSnapshot, UnitStore } from './units.ts'
 import type { AvailabilityStore } from './availability.ts'
 import { searchWorkspace, readWorkspaceText } from './workspace.ts'
 import type { ReportStore } from './reports.ts'
@@ -157,6 +157,13 @@ const eventListSchema = z.object({
   limit: z.number().int().min(1).max(50).default(8),
 })
 
+const factLinkSchema = z.object({
+  factId: z.string().min(1).describe('已有 Fact ID'),
+  eventId: z.string().min(1).describe('要关联的 Event ID'),
+  serviceKey: z.string().min(1).max(120).optional()
+    .describe('可选，Unit 内稳定键；省略则沿用 Fact 原 serviceKey 或 linked-<factId前8位>'),
+}).strict()
+
 const unitServiceSchema = z.object({
   serviceKey: z.string().min(1).max(120).describe('单元内稳定键，例如 reminder/outline/materials；重审时用它匹配旧服务'),
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note'),
@@ -168,6 +175,7 @@ const unitServiceSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('显式指定投递渠道；优先级最高'),
   targets: z.array(targetSchema).max(2).optional().describe('渠道意图：feishu / esp32'),
   importance: importanceSchema.optional(),
+  interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=到期先让 Router Sense 环境再选文字/语音。会议、考试等硬 due 提醒默认 sense。'),
   observationIds: observationIdsSchema.optional().describe('支持该服务的 Observation ID'),
 })
 
@@ -516,6 +524,73 @@ export function tools(
       },
     },
     ...(units === undefined ? [] : [
+      {
+        name: 'kairos_fact_link_event',
+        description: '把一个已经存在的 Fact 关联到 Event，并把它加入该 Event 的主动单元（没有单元则创建）。用于新消息明确指向前几天已经产生的调研/准备工作，避免重复建 Ticket；证据不明确时先问用户，不要自动合并。',
+        schema: factLinkSchema,
+        async execute(raw: unknown) {
+          const input = raw as z.infer<typeof factLinkSchema>
+          const fact = store.get(input.factId)
+          if (fact === undefined) return { ok: false, error: `没有找到事实 ${input.factId}` }
+          if (fact.status === 'cancelled') return { ok: false, error: '已取消的事实不能关联' }
+          const event = events.get(input.eventId)
+          if (event === undefined) return { ok: false, error: `没有找到事件 ${input.eventId}` }
+          if (fact.eventId !== undefined && fact.eventId !== event.id) {
+            return { ok: false, error: `事实已关联到另一个事件 ${fact.eventId}，不能静默改挂` }
+          }
+          let unit = units.byEvent(event.id)
+          if (unit !== undefined && (unit.status === 'stale' || unit.status === 'cancelled')) {
+            return { ok: false, error: `事件单元当前为 ${unit.status}，请先 rebuild/cancel，再关联事实` }
+          }
+          if (fact.unitId !== undefined && unit?.id !== fact.unitId) {
+            return { ok: false, error: `事实已属于另一个主动单元 ${fact.unitId}` }
+          }
+          const serviceKey = input.serviceKey?.trim()
+            || fact.serviceKey
+            || `linked-${fact.id.slice(0, 8)}`
+          const existingService = unit?.services.find(service => service.serviceKey === serviceKey)
+          if (existingService !== undefined && existingService.factId !== fact.id) {
+            return { ok: false, error: `单元内 ${serviceKey} 已由事实 ${existingService.factId} 占用` }
+          }
+          const sameFact = unit?.services.find(service => service.factId === fact.id)
+          if (sameFact !== undefined && sameFact.serviceKey !== serviceKey) {
+            return { ok: false, error: `事实已在单元内使用 serviceKey=${sameFact.serviceKey}` }
+          }
+          if (unit === undefined) unit = units.ensure(event, fact.importance ?? 'normal')
+          const generation = unit.revision + 1
+          const updated = store.update(fact.id, {
+            eventId: event.id,
+            unitId: unit.id,
+            serviceKey,
+            generation,
+          })
+          if (updated === undefined) return { ok: false, error: '关联事实失败' }
+          const snapshot: UnitServiceSnapshot = {
+            serviceKey,
+            kind: updated.kind,
+            factId: updated.id,
+            status: updated.status,
+            generation,
+            interruptionPolicy: updated.interruptionPolicy ?? 'direct',
+            ...(updated.speech === undefined ? {} : { speech: updated.speech }),
+            ...(updated.channels === undefined || updated.channels.length === 0 ? {} : { channels: updated.channels }),
+            ...(updated.observationIds === undefined ? {} : { observationIds: updated.observationIds }),
+          }
+          const services = [
+            ...unit.services.filter(service => service.serviceKey !== serviceKey),
+            snapshot,
+          ]
+          const active = units.activate(unit.id, {
+            eventRevision: event.revision,
+            title: event.title,
+            importance: unit.importance,
+            services,
+          })
+          return active === undefined
+            ? { ok: false, error: '更新主动单元失败' }
+            : { ok: true, event, unit: active, fact: updated }
+        },
+      },
       {
         name: 'kairos_unit_rebuild',
         description: '用一份完整的子服务列表重建某个事件的主动服务单元。事件更新后，原先的子服务已暂停（stale）；优先用它一次性提交提醒、交付物等全部服务，未提交的未完成服务会被取消。不要只改单个 Fact。',

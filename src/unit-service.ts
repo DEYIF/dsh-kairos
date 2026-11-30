@@ -3,6 +3,7 @@ import type {
   FactChannel,
   FactDelivery,
   FactImportance,
+  FactInterruptionPolicy,
   FactKind,
   FactStatus,
 } from './facts.ts'
@@ -29,6 +30,8 @@ export interface UnitServiceInput {
   /** Router-facing channel intent. */
   targets?: ChannelTarget[]
   importance?: FactImportance
+  /** direct sends at dueAt; sense lets the Router inspect the environment before choosing a channel. */
+  interruptionPolicy?: FactInterruptionPolicy
   observationIds?: string[]
 }
 
@@ -58,6 +61,7 @@ interface PreparedService {
   dueTime?: number
   generation: number
   importance: FactImportance
+  interruptionPolicy: FactInterruptionPolicy
   channelPlan: ReturnType<typeof resolveChannelPlan>
   observationIds?: string[]
 }
@@ -107,6 +111,7 @@ function prepare(
       ...(dueTime === undefined ? {} : { dueAt: new Date(dueTime).toISOString(), dueTime }),
       generation,
       importance,
+      interruptionPolicy: service.interruptionPolicy ?? 'direct',
       channelPlan,
       ...(service.observationIds === undefined ? {} : { observationIds: [...new Set(service.observationIds)] }),
     }
@@ -120,6 +125,7 @@ function statusFor(prepared: PreparedService, existing: Fact | undefined, now: D
     && existing.text === prepared.text
     && existing.speech === prepared.speech
     && existing.delivery === prepared.delivery
+    && existing.interruptionPolicy === prepared.interruptionPolicy
     && JSON.stringify(existing.observationIds ?? []) === JSON.stringify(prepared.observationIds ?? [])
   // A completed service is historical only while its definition is unchanged. A real content/time change means the
   // event was revised, so the unit must form that action again instead of silently keeping the old deliverable.
@@ -173,6 +179,7 @@ export function rebuildUnit(
         serviceKey: service.serviceKey,
         generation,
         importance: service.importance,
+        interruptionPolicy: service.interruptionPolicy,
         ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
         channels,
         ...(channel === undefined ? {} : { channel }),
@@ -192,6 +199,7 @@ export function rebuildUnit(
           serviceKey: service.serviceKey,
           generation,
           importance: service.importance,
+          interruptionPolicy: service.interruptionPolicy,
           ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
           channels,
           ...(channel === undefined ? {} : { channel }),
@@ -218,6 +226,7 @@ export function rebuildUnit(
       factId: fact.id,
       status: fact.status,
       generation: fact.generation ?? 0,
+      interruptionPolicy: fact.interruptionPolicy ?? 'direct',
       ...(fact.speech === undefined ? {} : { speech: fact.speech }),
       ...(fact.channels === undefined || fact.channels.length === 0 ? {} : { channels: fact.channels }),
       ...(fact.observationIds === undefined ? {} : { observationIds: fact.observationIds }),

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
 import { EventStore } from '../src/events.ts'
+import { FactStore } from '../src/facts.ts'
 import { INBOX_HEALTH, INBOX_KIND, type InboxConfig } from '../src/inbox-kind.ts'
 
 const cleanups: (() => void)[] = []
@@ -132,6 +133,39 @@ describe('chat inbox', () => {
     const text = prompt.mock.calls[0]?.[2] as string
     expect(text).toContain('CUSTOM INBOX')
     expect(text).toContain('季度报告准备')
+    controller.abort()
+    await watching
+  })
+
+  it('shows recent unlinked facts and asks the Router to link instead of duplicating work', async () => {
+    const root = temp()
+    mkdirSync(join(root, 'feishu'))
+    writeFileSync(join(root, 'feishu', 'm1.json'), JSON.stringify(message({ id: 'm1' })))
+    const config: InboxConfig = { dir: root, batchSize: 8, intervalSeconds: 5 }
+    const ctx = fakeContext(config, root)
+    const facts = new FactStore(ctx.state as never)
+    const existing = facts.record({
+      subject: '豆包小豆工程实现调研',
+      text: '已经完成的调研报告',
+      delivery: 'ticket',
+    })
+    const prompt = vi.fn(async () => {})
+    const host = { masterId: 'master-1', sessions: { prompt } }
+    const controller = new AbortController()
+    const watching = watchInbox({
+      ctx: ctx as never,
+      host: host as never,
+      facts,
+      signal: controller.signal,
+      intervalMs: 100,
+    })
+
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1))
+    const text = prompt.mock.calls[0]?.[2] as string
+    expect(text).toContain('最近未关联的待办事实')
+    expect(text).toContain(existing.id)
+    expect(text).toContain('豆包小豆工程实现调研')
+    expect(text).toContain('kairos_fact_link_event')
     controller.abort()
     await watching
   })
