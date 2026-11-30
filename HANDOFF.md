@@ -10,7 +10,7 @@
 > 实机已验证：plan fact → work request → 35,759 B 报告 → 飞书附件；旧 ticket 的附件
 > 路径已手工修正并成功发送，自动 staging 代码已随最终构建重启，待下一条 ticket 验证。
 > 当前 **32 个 Host 源文件 5,372 行 + client.js 349 行 + 19 个测试文件 2,614 行、
-> 118 tests**，build `lib/index.js` 187.19 kB。
+> 118 tests**，build `lib/index.js` 187.19 kB；v22 代码提交 `28e0401`。
 >
 > 版本 v21 · 2026-11-30 · 最小 IDF 多模态 Sense demo
 > v21 变更：**最小 ESP-IDF 固件 + 摄像头主信号的提醒决策**。`firmware/lckfb-szpi-idf-minimal`
