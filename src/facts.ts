@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { DeliveryAudience } from './audience.ts'
 
 export type FactKind = 'need' | 'schedule' | 'preference' | 'note'
 /** `stored` is long-lived knowledge with no due time; the other states are reminders and their lifecycle. */
@@ -31,6 +32,8 @@ export interface Fact {
   channel?: FactChannel
   /** All destinations for a pure reminder/notice. `channel` is the primary entry when both exist. */
   channels?: FactChannel[]
+  /** Router-selected delivery boundary. Missing means legacy origin-thread behavior. */
+  audience?: DeliveryAudience
   /** Structured observations that support this fact; they remain evidence, not facts themselves. */
   observationIds?: string[]
   /** Local files that should be delivered with a notify reminder. */
@@ -68,6 +71,7 @@ export interface FactInput {
   delivery?: FactDelivery
   channel?: FactChannel
   channels?: FactChannel[]
+  audience?: DeliveryAudience
   observationIds?: string[]
   attachments?: string[]
   reportId?: string
@@ -153,6 +157,7 @@ export class FactStore {
       delivery: input.delivery ?? 'ticket',
       ...(channel === undefined ? {} : { channel }),
       ...(channels.length === 0 ? {} : { channels }),
+      ...(input.audience === undefined ? {} : { audience: input.audience }),
       ...(input.observationIds === undefined ? {} : { observationIds: [...new Set(input.observationIds)] }),
       ...(input.attachments === undefined ? {} : { attachments: [...new Set(input.attachments)] }),
       ...(input.reportId === undefined ? {} : { reportId: input.reportId }),
@@ -192,6 +197,7 @@ export class FactStore {
     reportId?: string
     channel?: FactChannel
     channels?: FactChannel[]
+    audience?: DeliveryAudience
     unitId?: string
     serviceKey?: string
     generation?: number
@@ -238,6 +244,7 @@ export class FactStore {
           ...(channels === undefined || channels.length === 0 ? { channels: undefined } : { channels }),
         }
         : {}),
+      ...(patch.audience === undefined ? {} : { audience: patch.audience }),
       ...(patch.unitId === undefined ? {} : { unitId: patch.unitId }),
       ...(patch.serviceKey === undefined ? {} : { serviceKey: patch.serviceKey }),
       ...(patch.generation === undefined ? {} : { generation: patch.generation }),

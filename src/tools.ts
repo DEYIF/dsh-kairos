@@ -21,12 +21,14 @@ import type { AvailabilityStore } from './availability.ts'
 import { searchWorkspace, readWorkspaceText } from './workspace.ts'
 import type { ReportStore } from './reports.ts'
 import { MemoryGateway } from './memory.ts'
+import type { DeliveryAudience, Principal } from './audience.ts'
 
 export interface ToolExtras {
   availability?: AvailabilityStore
   reports?: ReportStore
   workspaceDir?: string
   dataDir?: string
+  principal?: Principal
 }
 
 interface FactTool {
@@ -45,6 +47,7 @@ const channelSchema = z.object({
 const targetSchema = z.enum(['feishu', 'esp32'])
 const importanceSchema = z.enum(['low', 'normal', 'high', 'critical'])
 const interruptionPolicySchema = z.enum(['direct', 'sense', 'plan'])
+const audienceSchema = z.enum(['owner_private', 'origin_thread', 'owner_approved_group'])
 const observationIdsSchema = z.array(z.string().min(1)).max(3)
 
 const recordSchema = z.object({
@@ -62,6 +65,7 @@ const recordSchema = z.object({
   targets: z.array(targetSchema).max(2).optional().describe('Router 的渠道意图：feishu 消息、esp32 语音；只决定渠道，不决定是否执行'),
   importance: importanceSchema.optional().describe('事情重要性：high/critical 的纯提醒默认可加语音，normal/low 默认只发消息；用户显式指定时优先'),
   interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送（默认）；sense=到期先让 Router 调 kairos_device_sense 观察环境，再用 kairos_fact_deliver 选择文字/语音。用于“到点看情况再提醒”的会议场景'),
+  audience: audienceSchema.optional().describe('交付边界：owner_private=私聊 owner；origin_thread=回原会话；owner_approved_group=明确允许的群。交付件默认 owner_private；没有私聊绑定时拒绝发送'),
   observationIds: observationIdsSchema.optional().describe('支持这条事实的 Observation ID；只能引用 kairos_observation_list 中真实存在的观察'),
   evidence: z.string().max(4000).optional().describe('触发这条事实的用户原话或消息引用，便于审计'),
 })
@@ -109,12 +113,14 @@ const updateSchema = z.object({
   targets: z.array(targetSchema).max(2).optional().describe('按 Router 意图重算投递渠道：feishu / esp32'),
   importance: importanceSchema.optional().describe('重新判断重要性；影响纯提醒是否默认加语音'),
   interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=先感知再选渠道；plan=先查工作区/报告决定提醒、建单或跳过'),
+  audience: audienceSchema.optional().describe('交付边界；交付件默认 owner_private，缺私聊绑定则拒绝发送'),
   evidence: z.string().max(4000).optional().describe('修改依据：新消息、用户原话或事件 id'),
 }).describe('至少提供 id 和一个要改的字段')
 
 const factDeliverSchema = z.object({
   factId: z.string().min(1).describe('已到期、interruptionPolicy=sense 的 Fact ID'),
   mode: z.enum(['text', 'voice', 'both']).describe('text=只发文字渠道；voice=只发 ESP32 语音；both=两者都发'),
+  audience: audienceSchema.optional().describe('文字结果的交付边界；交付件默认 owner_private，普通提醒默认 origin_thread'),
   reportId: z.string().optional().describe('要随文字消息发送的报告 ID；voice 模式不会发送文件'),
   observationIds: observationIdsSchema.optional().describe('做出判断所依据的 Observation ID；没有可靠观察时省略'),
   reason: z.string().max(1200).optional().describe('为什么选择这个渠道；例如“摄像头遮挡、音频安静，按 demo 回退语音”'),
@@ -177,6 +183,7 @@ const unitServiceSchema = z.object({
   targets: z.array(targetSchema).max(2).optional().describe('渠道意图：feishu / esp32'),
   importance: importanceSchema.optional(),
   interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=到期先让 Router Sense 环境再选文字/语音。会议、考试等硬 due 提醒默认 sense。'),
+  audience: audienceSchema.optional().describe('子服务的交付边界；交付件默认 owner_private，普通提醒默认 origin_thread'),
   observationIds: observationIdsSchema.optional().describe('支持该服务的 Observation ID'),
 })
 
@@ -324,6 +331,7 @@ export function tools(
         const updated = store.update(fact.id, {
           channels,
           channel: channels[0],
+          ...(input.audience === undefined ? {} : { audience: input.audience }),
           interruptionPolicy: 'direct',
           ...(input.observationIds === undefined ? {} : { observationIds: input.observationIds }),
           ...(report === undefined || attachmentPath === undefined
@@ -482,9 +490,10 @@ export function tools(
           subject: z.string().min(1).max(200),
           text: z.string().min(1).max(4000),
           reportId: z.string().optional(),
+          audience: audienceSchema.optional(),
         }),
         async execute(raw) {
-          const input = raw as { factId: string; subject: string; text: string; reportId?: string }
+          const input = raw as { factId: string; subject: string; text: string; reportId?: string; audience?: DeliveryAudience }
           const previous = store.get(input.factId)
           if (previous === undefined) return { ok: false, error: '没有找到到期事实' }
           if (events !== undefined && previous.eventId === undefined) {
@@ -502,6 +511,7 @@ export function tools(
             ...(previous.eventId === undefined ? {} : { eventId: previous.eventId }),
             ...(previous.unitId === undefined ? {} : { unitId: previous.unitId }),
             reportId: input.reportId ?? previous.reportId ?? previous.id,
+            audience: input.audience ?? previous.audience ?? 'owner_private',
             ...(previous.observationIds === undefined ? {} : { observationIds: previous.observationIds }),
           })
           if (events !== undefined && units !== undefined && previous.eventId !== undefined) {

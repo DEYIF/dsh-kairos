@@ -1,3 +1,4 @@
+import type { DeliveryAudience } from './audience.ts'
 import type {
   Fact,
   FactChannel,
@@ -32,6 +33,7 @@ export interface UnitServiceInput {
   importance?: FactImportance
   /** direct sends at dueAt; sense lets the Router inspect the environment before choosing a channel. */
   interruptionPolicy?: FactInterruptionPolicy
+  audience?: DeliveryAudience
   observationIds?: string[]
 }
 
@@ -62,6 +64,7 @@ interface PreparedService {
   generation: number
   importance: FactImportance
   interruptionPolicy: FactInterruptionPolicy
+  audience?: DeliveryAudience
   channelPlan: ReturnType<typeof resolveChannelPlan>
   observationIds?: string[]
 }
@@ -112,6 +115,7 @@ function prepare(
       generation,
       importance,
       interruptionPolicy: service.interruptionPolicy ?? 'direct',
+      ...(service.audience === undefined ? {} : { audience: service.audience }),
       channelPlan,
       ...(service.observationIds === undefined ? {} : { observationIds: [...new Set(service.observationIds)] }),
     }
@@ -126,6 +130,7 @@ function statusFor(prepared: PreparedService, existing: Fact | undefined, now: D
     && existing.speech === prepared.speech
     && existing.delivery === prepared.delivery
     && existing.interruptionPolicy === prepared.interruptionPolicy
+    && existing.audience === prepared.audience
     && JSON.stringify(existing.observationIds ?? []) === JSON.stringify(prepared.observationIds ?? [])
   // A completed service is historical only while its definition is unchanged. A real content/time change means the
   // event was revised, so the unit must form that action again instead of silently keeping the old deliverable.
@@ -180,6 +185,7 @@ export function rebuildUnit(
         generation,
         importance: service.importance,
         interruptionPolicy: service.interruptionPolicy,
+        ...(service.audience === undefined ? {} : { audience: service.audience }),
         ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
         channels,
         ...(channel === undefined ? {} : { channel }),
@@ -200,6 +206,7 @@ export function rebuildUnit(
           generation,
           importance: service.importance,
           interruptionPolicy: service.interruptionPolicy,
+          ...(service.audience === undefined ? {} : { audience: service.audience }),
           ...(service.observationIds === undefined ? {} : { observationIds: service.observationIds }),
           channels,
           ...(channel === undefined ? {} : { channel }),
@@ -227,6 +234,7 @@ export function rebuildUnit(
       status: fact.status,
       generation: fact.generation ?? 0,
       interruptionPolicy: fact.interruptionPolicy ?? 'direct',
+      ...(fact.audience === undefined ? {} : { audience: fact.audience }),
       ...(fact.speech === undefined ? {} : { speech: fact.speech }),
       ...(fact.channels === undefined || fact.channels.length === 0 ? {} : { channels: fact.channels }),
       ...(fact.observationIds === undefined ? {} : { observationIds: fact.observationIds }),

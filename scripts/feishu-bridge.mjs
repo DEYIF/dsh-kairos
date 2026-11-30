@@ -182,13 +182,14 @@ function attachmentArg(file) {
   return { cwd: dirname(real), name: basename(real) }
 }
 
-async function sendReply({ chatId, text, id, files = [] }) {
+async function sendReply({ chatId, userId, text, id, files = [] }) {
   const key = createHash('sha1').update(id).digest('hex').slice(0, 40)
+  const target = userId ? ['--user-id', userId] : ['--chat-id', chatId]
   let messageId = null
   if (text) {
     const stdout = await runLark([
       'im', '+messages-send',
-      '--chat-id', chatId,
+      ...target,
       '--text', text,
       '--as', 'bot',
       '--idempotency-key', key,
@@ -201,7 +202,7 @@ async function sendReply({ chatId, text, id, files = [] }) {
     const attachment = attachmentArg(file)
     const stdout = await runLark([
       'im', '+messages-send',
-      '--chat-id', chatId,
+      ...target,
       '--file', attachment.name,
       '--as', 'bot',
       '--idempotency-key', `${key}-${index}`,
@@ -241,20 +242,21 @@ function startSendServer() {
       }
       const payload = JSON.parse(body)
       const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
+      const userId = typeof payload.userId === 'string' ? payload.userId : ''
       const text = typeof payload.text === 'string' ? payload.text : ''
       const id = typeof payload.id === 'string' ? payload.id : ''
       const files = Array.isArray(payload.files)
         ? payload.files.filter(item => typeof item === 'string').slice(0, MAX_ATTACHMENTS)
         : []
-      if (!chatId || !id || (!text && files.length === 0)) {
-        sendJson(response, 400, { ok: false, error: 'chatId, id and at least one of text/files are required' })
+      if ((!chatId && !userId) || !id || (!text && files.length === 0)) {
+        sendJson(response, 400, { ok: false, error: 'chatId or userId, id and at least one of text/files are required' })
         return
       }
-      if (allowedChats.size > 0 && !allowedChats.has(chatId)) {
+      if (chatId && allowedChats.size > 0 && !allowedChats.has(chatId)) {
         sendJson(response, 403, { ok: false, error: 'chat is not in --chats' })
         return
       }
-      const result = await sendReply({ chatId, text, id, files })
+      const result = await sendReply({ chatId, userId, text, id, files })
       console.log(`[feishu-bridge] 发送到 ${chatId}：${result.messageId ?? '(no message_id)'}${files.length === 0 ? '' : `，附件 ${files.length} 个`}`)
       sendJson(response, 200, { ok: true, ...result })
     } catch (error) {

@@ -12,6 +12,9 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
+- **2026-11-30 · 交付位置由 Router 决定**：新增 `audience`（owner_private / origin_thread /
+  owner_approved_group）；交付件默认私聊 owner，普通回复回原会话，群任务不自动把交付件发回群；
+  没有私聊绑定则 fail closed。飞书 bridge 支持按 `ou_` open_id 私聊。
 - **2026-11-30 · 统一记忆模型**：所有长期记忆以 Event 为根，Event 必须有且只有一个
   Unit，Fact 只能由 Unit 的 services 生成；`kairos_memory_apply` 是 Router 唯一记忆
   写入口，旧裸 Fact 会在启动时自动迁移到合成 Event/Unit。
@@ -24,7 +27,7 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
   `kairos_availability_*` 工具为准。
 - **2026-11-30 · 会议调研报告主动服务**：全局忙碌区间、只读工作区检索、报告版本与
   `plan` 投递关口接通；16:10（busy 结束 + 10 分钟）由 Router 决定提醒、建 Worker
-  或跳过，报告作为飞书附件回到原会话。
+  或跳过，报告作为飞书附件默认私聊 owner。
 - **2026-11-30 · duet 全双工语音前台**：duet 的转写先写成 Observation，再唤醒 Router；
   Router 用 `kairos_duet_say` 从同一语音前台回复，不把语音回复混进文字 Channel。
 - **2026-11-28 · Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
@@ -42,6 +45,8 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 | 事件记忆 | Event 是唯一根；每个 Event 有且只有一个 Unit，Unit 的 services 生成 Fact |
 | 主动服务单元 | Unit 可为空服务；事件变化后 Unit stale，Router 通过 `kairos_memory_apply` 全量重建 |
 | 提醒投递 | `direct` 立即发送；`sense`/`plan` 到期先交给 Router 决策，敏感/动态场景不直接播报 |
+| 交付位置 | Router 选 audience；ticket/报告默认私聊 owner，普通回复回原会话，群发送需明确批准 |
+| Principal | 单用户绑定 `feishuUserId`（ou_）；无绑定则私聊 fail closed |
 | 忙碌与延后 | 全局忙碌区间在面板可见；忙碌期间暂停投递，计划事实按忙碌结束 + 10 分钟校准 |
 | 工作区与报告 | 只读工作区检索、报告版本链、飞书附件投递 |
 | 多 Channel | 飞书、ESP32 语音、duet 语音、文件 Outbox；按 importance/targets 选择 |
@@ -245,6 +250,22 @@ Router 可以把它写进 EventFact/Fact 的 `observationIds`，但不能让 Obs
 7. **旧数据兼容**。启动时 `migrateMemoryInvariants` 幂等补齐 Unit、给裸 Fact 建合成
    Event/Unit；`kairos_fact_record/update` 不再暴露给 Router，只留内部迁移使用。
 
+### 交付位置（audience）
+
+`channel` 记录“消息从哪来”，`audience` 决定“结果发到哪去”。Router 在创建 Unit service /
+Fact 时声明后者，代码在发送时解析：
+
+| audience | 用途 | 解析结果 |
+|---|---|---|
+| `origin_thread` | 普通回复、群内提醒 | 保留原会话 |
+| `owner_private` | 报告、Ticket 交付件、领导派的活 | 换成 owner 私聊（`ou_` open_id） |
+| `owner_approved_group` | 用户明确同意发群 | 保留已批准的 `oc_` 群 |
+
+默认策略：交付件（ticket / reportId / attachments）走 `owner_private`；普通回复走
+`origin_thread`；群任务不会自动把交付件发回群。没有配置 `feishuUserId` 或 `feishuChatId`
+时，私聊投递 fail closed，不会偷偷退回群。配置项见 `principalName` / `feishuUserId` /
+`feishuChatId`。
+
 ## 会议调研报告：从消息到文件
 
 这是一个横跨 Event、Unit、Fact、Observation、Report 和 Worker 的完整用例。
@@ -413,7 +434,7 @@ POST /kairos/api/esp32/event
 | `kairos_memory_apply` | **唯一记忆写入口**：upsert Event + 完整 services，生成 Unit/Fact；services 可为空 |
 | `kairos_event_upsert/list` | 写/查 Event（会确保 Event 有 Unit） |
 | `kairos_fact_list` | 查 Fact |
-| `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告 |
+| `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告和 audience |
 | `kairos_fact_link_event` | 迁移/修复：把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
 | `kairos_unit_rebuild/cancel` | 受控维护：重建/取消已有 Event 的 Unit |
 | `kairos_device_sense` | 触发 5 秒多模态 Sense |
@@ -438,8 +459,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：33 个 Host 源文件、约 5,757 行；`client.js` 349 行；20 个测试文件、
-约 2,802 行、126 个测试；构建产物约 202.87 kB。版本历史和逐版本证据在
+当前规模：34 个 Host 源文件、约 5,896 行；`client.js` 349 行；21 个测试文件、
+约 2,847 行、131 个测试；构建产物约 208.5 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 

@@ -12,6 +12,8 @@ import type { UnitStore } from './units.ts'
 import { unitAllowsDelivery } from './units.ts'
 import type { AvailabilityStore } from './availability.ts'
 import type { ReportStore } from './reports.ts'
+import type { Principal } from './audience.ts'
+import { resolveDeliveryChannels } from './audience.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
@@ -32,6 +34,8 @@ export interface WatchOptions {
   workspaceDir?: string
   /** Kairos data root. Ticket attachments are copied under data/work so the Feishu bridge can serve them. */
   dataDir?: string
+  /** Owner binding used to resolve private delivery at send time. */
+  principal?: Principal
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -147,12 +151,19 @@ function reminderStateKey(factId: string, channelIndex: number): string {
  * Sends one pure reminder to every channel on the fact. Each channel is idempotent on its own key, so a partial Outbox
  * failure retries only the destination that failed; the fact is marked emitted only after the whole fanout succeeds.
  */
-export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS): NotifyResult {
+export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, principal?: Principal): NotifyResult {
   const current = facts.get(fact.id)
   if (!current || current.status === 'cancelled') return 'skipped'
   if (current.status === 'done') return 'sent'
   const channels = factChannels(current)
-  const targets = channels.length === 0 ? [factChannel(ctx, current)] : channels
+  let targets: FactChannel[]
+  try {
+    targets = resolveDeliveryChannels(current, principal, channels, factChannel(ctx, current))
+  } catch (error) {
+    facts.attempt(current.id)
+    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${current.subject}”未投递：${String(error)}` })
+    return 'failed'
+  }
   let pending = 0
   let sent = 0
   for (const [index, channel] of targets.entries()) {
@@ -260,12 +271,19 @@ function stageAttachments(attachments: OutboundAttachment[], ticketId: string, d
   })
 }
 
-export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string): void {
+export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
   const thread = ctx.threads.get(factThreadKey(fact)) as { subscriptions?: string[] } | undefined
   const ticketIds = thread?.subscriptions ?? []
   if (ticketIds.length === 0) return
   const trigger = ctx.triggers.latest(factThreadKey(fact)) as TriggerLike | undefined
   if (!trigger?.channel) return
+  let destination: FactChannel
+  try {
+    destination = resolveDeliveryChannels(fact, principal, [trigger.channel])[0] as FactChannel
+  } catch (error) {
+    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${fact.subject}”未投递：${String(error)}` })
+    return
+  }
   for (const id of ticketIds) {
     if (ctx.state.get<boolean>(`${DELIVERED_PREFIX}${id}`)) continue
     const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
@@ -284,7 +302,7 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
     }
     ctx.notify({
       id: `kairos-result:${ticket.id}`,
-      channel: trigger.channel,
+      channel: destination,
       text: summary,
       kind: 'reply',
       ticketId: ticket.id,
@@ -396,7 +414,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir, principal }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -423,7 +441,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
             } else if (fact.interruptionPolicy === 'plan' && host !== undefined) {
               await promptPlanDecision(ctx, host, fact, availability?.render(), workspaceDir, reports)
             } else {
-              notifyFact(ctx, facts, fact, voiceMaxChars)
+              notifyFact(ctx, facts, fact, voiceMaxChars, principal)
             }
           } else await emitFact(ctx, facts, fact, ticketTemplate)
         }
@@ -431,7 +449,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (signal.aborted) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
-          deliverCompleted(ctx, fact, reports, dataDir)
+          deliverCompleted(ctx, fact, reports, dataDir, principal)
         }
         const waiting = facts.list().filter(fact => fact.status === 'waiting').length
         ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `${all.length} 条事实，${waiting} 条在等条件` })

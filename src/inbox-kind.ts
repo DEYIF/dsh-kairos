@@ -68,16 +68,26 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
   health: [INBOX_HEALTH],
   channel: {
     allowed(address) {
-      return typeof address.chatId === 'string' && address.chatId.startsWith('oc_')
+      return (typeof address.chatId === 'string' && address.chatId.startsWith('oc_'))
+        || (typeof address.userId === 'string' && address.userId.startsWith('ou_'))
     },
     async send(_host, message) {
       const chatId = message.channel.address.chatId
-      if (chatId === undefined || chatId === '' || !chatId.startsWith('oc_')) return 'gone'
+      const userId = message.channel.address.userId
+      if (chatId !== undefined && chatId !== '' && !chatId.startsWith('oc_')) return 'gone'
+      if (userId !== undefined && userId !== '' && !userId.startsWith('ou_')) return 'gone'
+      if ((chatId === undefined || chatId === '') && (userId === undefined || userId === '')) return 'gone'
       const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
       const response = await fetch(INBOX_SEND_URL, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: message.id, chatId, text: message.text, ...(files.length === 0 ? {} : { files }) }),
+        body: JSON.stringify({
+          id: message.id,
+          ...(chatId === undefined || chatId === '' ? {} : { chatId }),
+          ...(userId === undefined || userId === '' ? {} : { userId }),
+          text: message.text,
+          ...(files.length === 0 ? {} : { files }),
+        }),
         signal: AbortSignal.timeout(60_000),
       })
       if (response.status === 400 || response.status === 404) return 'gone'

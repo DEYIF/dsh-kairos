@@ -199,6 +199,7 @@ export const DEFAULT_INBOX_TEMPLATE = [
   '- dueAt 只在明确时间时填写（ISO-8601，UTC）；纯提醒用 delivery=notify，需要产出材料用 delivery=ticket。',
   '- 消息行带 channel=... 时，使用 kairos_memory_apply 时把当前消息 channel 原样作为 fallbackChannel；使用 kairos_unit_rebuild 时同样原样传入，不要编造 chat id。',
   '- 用户明确说“语音/消息/都提醒”时，在服务或事实上填 targets；没明确时填 importance（会议、考试等硬 due 用 high/critical，买水等柔和事项用 normal/low），由代码决定渠道。',
+  '- 交付位置用 audience 表达：普通回复/提醒用 origin_thread；交付件、报告、领导派的活默认 owner_private（私聊用户），不要默认发回群；只有用户明确同意发群才用 owner_approved_group。channel 仍保留原会话作为来源，代码会在发送时按 audience 解析目标。',
   '- 会议、考试等硬 due 的纯提醒默认填 interruptionPolicy=sense；其它纯提醒默认 direct。默认只建一个主交付物，汇报提纲默认并进报告，只有用户明确要单独提纲时才建第二个交付物。',
   '- speech 只写一句语音摘要，不能把整段 text 复制进去；没有语音渠道或不适合朗读时可省略，代码会用 subject 兜底。',
   '- 若提供了“最近的结构化观察”，它只是证据；只有与当前消息相关、且 summary/transcript 中明确出现的内容才能写进事实/事件，并把 observation id 填进 observationIds。不要复制未观察到的内容。',

@@ -12,3 +12,5 @@
 - 默认只建一个主交付物：报告是主交付物，汇报提纲默认并进报告；只有用户明确要求单独提纲时才建第二个服务。
 - `fallbackChannel` 用当前消息的 channel；不要编造 chat id。
 - 如果新消息明确指向旧 Fact，先用 `kairos_fact_link_event`，不要重复建 Ticket。
+
+- services 的 udience：普通提醒 origin_thread，交付件/报告 owner_private；群任务不自动把交付件发群。

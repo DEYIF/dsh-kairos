@@ -26,6 +26,7 @@ import { watchUnits } from './unit-watch.ts'
 import { migrateMemoryInvariants } from './memory.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
+import type { Principal } from './audience.ts'
 
 export const name = 'dsh-kairos'
 export const inject = ['orchestrator', 'agents', 'webServer']
@@ -40,6 +41,9 @@ export const Config = z.object({
   vlmModel: z.string().trim().default('').describe('视觉模型名；留空则不启用图像理解'),
   asrUrl: z.string().trim().default('').describe('音频转写地址（OpenAI-compatible transcriptions，或 Qwen chat-completions 的 /v1 基址）'),
   asrModel: z.string().trim().default('').describe('音频转写模型名；qwen3-asr-* 自动走 chat/completions；留空则不启用语音转写'),
+  principalName: z.string().trim().default('').describe('Owner display name for this Kairos installation'),
+  feishuUserId: z.string().trim().default('').describe('Owner Feishu open_id (ou_...) for private delivery'),
+  feishuChatId: z.string().trim().default('').describe('Owner private Feishu chat_id (oc_...) if it already exists'),
 })
 
 export type KairosConfig = z.infer<typeof Config>
@@ -61,6 +65,11 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const options = Config.parse(config)
   const dataDir = resolveDataDir(options.dataDir)
   const configDir = resolveConfigDir(options.configDir)
+  const principal: Principal = {
+    ...(options.principalName === '' ? {} : { name: options.principalName }),
+    ...(options.feishuUserId === '' ? {} : { feishuUserId: options.feishuUserId }),
+    ...(options.feishuChatId === '' ? {} : { feishuChatId: options.feishuChatId }),
+  }
   prepareDataDir(dataDir)
   prepareConfigDir(configDir)
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
@@ -148,7 +157,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchMemory({ ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir, voiceMaxChars: options.voiceMaxChars, signal: controller.signal })
+    void watchMemory({ ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir, voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
 
@@ -186,7 +195,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     })
   }
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, { availability, reports, workspaceDir, dataDir }), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, { availability, reports, workspaceDir, dataDir, principal }), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability), 'dsh-kairos: read-only panel API')
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     sense: async () => {
