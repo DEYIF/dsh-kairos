@@ -18,5 +18,9 @@
   "voiceGatewayEnabled": true,
   "voiceGatewayDir": "C:\\Users\\deyif\\.dsh\\work\\voice-front\\gateway",
   "voiceGatewayPort": 3080,
+  "esp32BridgeEnabled": true,
+  "esp32DeviceUrl": "http://192.168.137.101:8080",
+  "esp32BridgePort": 8790,
+  "esp32BridgePython": "E:\\Kairos\\tools\\esphome-venv\\Scripts\\python.exe",
   "taskName": "Kairos-Supervisor"
 }

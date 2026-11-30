@@ -356,12 +356,21 @@ Router：kairos_workspace_search 查 E:\kairos-test-workspace
    . E:\Espressif\frameworks\esp-idf-v5.4.5\export.ps1
    idf.py -C E:\dsh-kairos\firmware\lckfb-szpi-idf-minimal -B E:\Kairos\idf-minimal-build build
    idf.py -C E:\dsh-kairos\firmware\lckfb-szpi-idf-minimal -B E:\Kairos\idf-minimal-build -p COM7 flash
+   ```
 
-   # bridge
+   ESP32 bridge 默认由 `kairos.cmd start` 一并拉起，配置在
+   `scripts/kairos.config.json` 的 `esp32BridgeEnabled`、`esp32DeviceUrl`、
+   `esp32BridgePort`；`kairos.cmd status` 会显示 `esp32Bridge: ready/unavailable`。
+   只有调试时才手工运行：
+
+   ```powershell
    set KAIROS_DEVICE_URL=http://192.168.1.50:8080
    set KAIROS_DATA_DIR=E:\Kairos\data
    E:\dsh-kairos\scripts\esp32-idf-bridge.cmd
    ```
+
+   设备 IP 可能因热点重新连接变化；启动失败时先检查
+   `E:\Kairos\data\logs\esp32-bridge.err.log` 与固件串口日志。
 
 ## 配置
 

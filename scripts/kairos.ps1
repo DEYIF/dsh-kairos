@@ -33,6 +33,9 @@ $bridgeErr = Join-Path $logDir 'bridge.err.log'
 $voiceGatewayOut = Join-Path $logDir 'voice-gateway.out.log'
 $voiceGatewayErr = Join-Path $logDir 'voice-gateway.err.log'
 $voiceGatewayPidPath = Join-Path $runDir 'voice-gateway.pid'
+$esp32BridgeOut = Join-Path $logDir 'esp32-bridge.out.log'
+$esp32BridgeErr = Join-Path $logDir 'esp32-bridge.err.log'
+$esp32BridgePidPath = Join-Path $runDir 'esp32-bridge.pid'
 $supervisorLog = Join-Path $logDir 'supervisor.log'
 
 $voiceGatewayEnabled = $false
@@ -45,9 +48,27 @@ if ($cfg.PSObject.Properties.Name -contains 'voiceGatewayPort') {
   $voiceGatewayPort = [int]$cfg.voiceGatewayPort
 }
 
+$esp32BridgeEnabled = $false
+if ($cfg.PSObject.Properties.Name -contains 'esp32BridgeEnabled') {
+  $esp32BridgeEnabled = [bool]$cfg.esp32BridgeEnabled
+}
+$esp32DeviceUrl = ''
+if ($cfg.PSObject.Properties.Name -contains 'esp32DeviceUrl') {
+  $esp32DeviceUrl = ([string]$cfg.esp32DeviceUrl).TrimEnd('/')
+}
+$esp32BridgePort = 8790
+if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePort') {
+  $esp32BridgePort = [int]$cfg.esp32BridgePort
+}
+$esp32BridgePython = 'E:\Kairos\tools\esphome-venv\Scripts\python.exe'
+if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePython' -and $cfg.esp32BridgePython) {
+  $esp32BridgePython = [string]$cfg.esp32BridgePython
+}
+
 $serverPattern = '--profile\s+kairos'
 $bridgePattern = 'feishu-bridge\.mjs'
 $voiceGatewayPattern = 'src[\\/]index\.mjs'
+$esp32BridgePattern = 'esp32-idf-bridge\.py'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
@@ -170,6 +191,10 @@ function Test-VoiceGatewayReady {
   return (Test-TcpPort $voiceGatewayPort)
 }
 
+function Test-Esp32BridgeReady {
+  return (Test-TcpPort $esp32BridgePort)
+}
+
 function Get-VoiceGatewayPid {
   if (-not (Test-Path -LiteralPath $voiceGatewayPidPath)) { return 0 }
   try {
@@ -238,6 +263,71 @@ function Stop-VoiceGatewayProcess {
 function Wait-VoiceGatewayReady([int]$seconds = 15) {
   for ($i = 0; $i -lt $seconds; $i++) {
     if (Test-VoiceGatewayReady) { return $true }
+    Start-Sleep -Seconds 1
+  }
+  return $false
+}
+
+function Get-Esp32BridgePid {
+  if (-not (Test-Path -LiteralPath $esp32BridgePidPath)) { return 0 }
+  try {
+    return [int](Get-Content -LiteralPath $esp32BridgePidPath -Raw).Trim()
+  } catch {
+    return 0
+  }
+}
+
+function Start-Esp32BridgeProcess {
+  if (-not $esp32BridgeEnabled) { return $null }
+  if ([string]::IsNullOrWhiteSpace($esp32DeviceUrl)) {
+    Append-Log 'esp32 bridge skipped: esp32DeviceUrl is empty'
+    return $null
+  }
+  if (-not (Test-Path -LiteralPath $esp32BridgePython)) {
+    Append-Log "esp32 bridge skipped: missing $esp32BridgePython"
+    return $null
+  }
+  if (Test-Esp32BridgeReady) {
+    Append-Log "esp32 bridge already listening on port $esp32BridgePort"
+    return $null
+  }
+  $scriptPath = Join-Path ([string]$cfg.repoDir) 'scripts\esp32-idf-bridge.py'
+  if (-not (Test-Path -LiteralPath $scriptPath)) {
+    Append-Log "esp32 bridge skipped: missing $scriptPath"
+    return $null
+  }
+  Rotate-Log $esp32BridgeOut
+  Rotate-Log $esp32BridgeErr
+  $arguments = @(
+    $scriptPath,
+    '--device', $esp32DeviceUrl,
+    '--data-dir', $dataDir,
+    '--port', [string]$esp32BridgePort
+  )
+  $process = Start-Process -FilePath $esp32BridgePython `
+    -ArgumentList $arguments `
+    -WorkingDirectory ([string]$cfg.repoDir) `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $esp32BridgeOut `
+    -RedirectStandardError $esp32BridgeErr `
+    -PassThru
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($esp32BridgePidPath, [string]$process.Id, $encoding)
+  Append-Log "esp32 bridge started pid=$($process.Id) device=$esp32DeviceUrl port=$esp32BridgePort"
+  return $process
+}
+
+function Stop-Esp32BridgeProcess {
+  $processId = Get-Esp32BridgePid
+  if ($processId -gt 0) {
+    Stop-Tree $processId $esp32BridgePattern
+  }
+  Remove-Item -LiteralPath $esp32BridgePidPath -Force -ErrorAction SilentlyContinue
+}
+
+function Wait-Esp32BridgeReady([int]$seconds = 20) {
+  for ($i = 0; $i -lt $seconds; $i++) {
+    if (Test-Esp32BridgeReady) { return $true }
     Start-Sleep -Seconds 1
   }
   return $false
@@ -416,6 +506,10 @@ function Start-Kairos {
       $gateway = Start-VoiceGatewayProcess
       if ($gateway -and (Wait-VoiceGatewayReady 10)) { Write-Host "Voice gateway is running." }
     }
+    if ($esp32BridgeEnabled -and -not (Test-Esp32BridgeReady)) {
+      $espBridge = Start-Esp32BridgeProcess
+      if ($espBridge -and (Wait-Esp32BridgeReady 10)) { Write-Host "ESP32 bridge is running." }
+    }
     return
   }
   if ($state -and (Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern)) {
@@ -446,6 +540,11 @@ function Start-Kairos {
         $voiceReady = Test-VoiceGatewayReady
         if (-not $voiceReady) { $voiceReady = Wait-VoiceGatewayReady 10 }
         Write-Host "Voice gateway: http://127.0.0.1:$voiceGatewayPort ($(if ($voiceReady) { 'ready' } else { 'unavailable' }))"
+      }
+      if ($esp32BridgeEnabled) {
+        $espReady = Test-Esp32BridgeReady
+        if (-not $espReady) { $espReady = Wait-Esp32BridgeReady 10 }
+        Write-Host "ESP32 bridge: http://127.0.0.1:$esp32BridgePort ($(if ($espReady) { 'ready' } else { 'unavailable' }))"
       }
       return
     }
@@ -485,6 +584,7 @@ function Stop-Kairos {
     Stop-Tree ([int]$state.serverPid) $serverPattern
   }
   Stop-VoiceGatewayProcess
+  Stop-Esp32BridgeProcess
   Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
   Write-State -Status 'stopped' -ServerPid 0 -BridgePid 0 -LastError $null -SupervisorPid 0
   Write-Host "Kairos stopped."
@@ -497,12 +597,17 @@ function Show-Status {
   $bridgeAlive = $false
   $voicePid = Get-VoiceGatewayPid
   $voiceAlive = $false
+  $esp32Pid = Get-Esp32BridgePid
+  $esp32Alive = $false
   if ($state) {
     $serverAlive = Test-ExpectedProcess ([int]$state.serverPid) $serverPattern
     $bridgeAlive = Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern
   }
   if ($voicePid -gt 0) {
     $voiceAlive = Test-ExpectedProcess $voicePid $voiceGatewayPattern
+  }
+  if ($esp32Pid -gt 0) {
+    $esp32Alive = Test-ExpectedProcess $esp32Pid $esp32BridgePattern
   }
   Write-Host "Kairos status"
   Write-Host "  profile:       kairos (independent)"
@@ -531,6 +636,7 @@ function Show-Status {
   Write-Host "  serverReady:   $(Test-ServerReady)"
   Write-Host "  bridgeReady:   $(Test-BridgeReady)"
   Write-Host "  voiceGateway:  $(if (Test-VoiceGatewayReady) { 'ready' } else { 'unavailable' }) (port $voiceGatewayPort, pid $voicePid, alive $voiceAlive)"
+  Write-Host "  esp32Bridge:  $(if (Test-Esp32BridgeReady) { 'ready' } else { 'unavailable' }) (port $esp32BridgePort, pid $esp32Pid, alive $esp32Alive)"
   $url = Get-ServerUrl
   if ($url) { Write-Host "  url:           $url" }
   Write-Host "  logs:          $logDir"
@@ -551,6 +657,10 @@ function Show-Logs {
   Get-LogTail $voiceGatewayOut 20 | ForEach-Object { Write-Host "  $_" }
   Write-Host "voice gateway stderr: $voiceGatewayErr"
   Get-LogTail $voiceGatewayErr 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "ESP32 bridge stdout: $esp32BridgeOut"
+  Get-LogTail $esp32BridgeOut 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "ESP32 bridge stderr: $esp32BridgeErr"
+  Get-LogTail $esp32BridgeErr 20 | ForEach-Object { Write-Host "  $_" }
 }
 
 function Invoke-Supervisor {
@@ -563,6 +673,7 @@ function Invoke-Supervisor {
   $server = $null
   $bridge = $null
   $voiceGateway = $null
+  $esp32Bridge = $null
   $finalStatus = 'stopped'
   $lastError = $null
   try {
@@ -593,8 +704,13 @@ function Invoke-Supervisor {
       Append-Log "voice gateway did not become ready within 15s"
     }
     $voiceLabel = if ($voiceGateway) { [string]$voiceGateway.Id } else { 'external/none' }
+    $esp32Bridge = Start-Esp32BridgeProcess
+    if ($esp32Bridge -and -not (Wait-Esp32BridgeReady 15)) {
+      Append-Log "esp32 bridge did not become ready within 15s"
+    }
+    $esp32Label = if ($esp32Bridge) { [string]$esp32Bridge.Id } else { 'external/none' }
     Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
-    Append-Log "ready server=$($server.Id) bridge=$($bridge.Id) voice=$voiceLabel"
+    Append-Log "ready server=$($server.Id) bridge=$($bridge.Id) voice=$voiceLabel esp32=$esp32Label"
     while ($true) {
       if (Test-Path -LiteralPath $stopPath) {
         Append-Log "stop requested"
@@ -623,6 +739,16 @@ function Invoke-Supervisor {
           Append-Log "voice gateway restart did not become ready"
         }
       }
+      if ($esp32BridgeEnabled -and -not (Test-Esp32BridgeReady)) {
+        if (-not $esp32Bridge -or $esp32Bridge.HasExited) {
+          $exitCode = if ($esp32Bridge) { $esp32Bridge.ExitCode } else { 'not-running' }
+          Append-Log "esp32 bridge unavailable (exit=$exitCode); restarting"
+          $esp32Bridge = Start-Esp32BridgeProcess
+          if ($esp32Bridge -and -not (Wait-Esp32BridgeReady 15)) {
+            Append-Log "esp32 bridge restart did not become ready"
+          }
+        }
+      }
       Start-Sleep -Seconds 2
     }
   } catch {
@@ -630,6 +756,7 @@ function Invoke-Supervisor {
     $finalStatus = 'error'
     Append-Log "error: $lastError"
   } finally {
+    Stop-Esp32BridgeProcess
     Stop-VoiceGatewayProcess
     if ($bridge) { Stop-Tree $bridge.Id $bridgePattern }
     if ($server) { Stop-Tree $server.Id $serverPattern }
