@@ -12,6 +12,8 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
+- **2026-11-30 · duet 全双工语音前台**：duet 的转写先写成 Observation，再唤醒 Router；
+  Router 用 `kairos_duet_say` 从同一语音前台回复，不把语音回复混进文字 Channel。
 - **2026-11-28 · Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
   音频；原始文件落在 dataDir，Qwen VLM/ASR 生成带 `sessionId` 的 Observation。
 - **2026-11-28 · 设备到提醒的闭环**：`Fact.interruptionPolicy = sense` 的提醒到期后不直接
@@ -27,7 +29,8 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 | 事件记忆 | Event + facts/cues/links，更新递增 revision |
 | 主动服务单元 | 一个事件可派生多个服务；事件变化后 Unit stale，Router 全量重建 |
 | 提醒投递 | `direct` 立即发送；`sense` 先感知再决定语音/文字/两者 |
-| 多 Channel | 飞书、ESP32 语音、文件 Outbox；按 importance/targets 选择 |
+| 多 Channel | 飞书、ESP32 语音、duet 语音、文件 Outbox；按 importance/targets 选择 |
+| 语音前台 | duet 浏览器/桌面：语音转写 → Observation；Router 用 `kairos_duet_say` 回复 |
 | Ticket/Worker | 上游 Policy/Eval/Ticket/Worker，完成后回投文字和附件 |
 | 多模态理解 | Qwen VLM/ASR 或 OpenAI-compatible provider；空内容不伪造 Observation |
 | 设备固件 | 最小 IDF 固件：真实摄像头、录音、5 秒 Sense、TTS 播放 |
@@ -45,51 +48,91 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 ## 架构
 
 ```text
-              飞书群 / 聊天入口
-                    │
-                    ▼
-          kairos-inbox Source（去重、批处理）
-                    │
-                    └── Sessions.prompt(masterId, ..., "queue")
-                                      │
-                                      ▼
-                                   Router
-                     ┌────────────────┼────────────────┐
-                     │                │                │
-                     ▼                ▼                ▼
-              Event/Fact/Unit   ObservationStore   Ticket/Worker
+              语音入口                              文字入口
+      浏览器/桌面 duet 全双工语音               飞书群 / 聊天
+       麦克风 · 字幕 · 扬声器                        │
+               │                                      │
+               ▼                                      ▼
+      dsh-duet（duet-front）                 kairos-inbox Source
+               │ duetAgent                           │
+               ▼                                      │
+    dsh-duet-agent-adapter                            │
+        source.receive                                │
+               │                                      │
+               ├── reply_to ──> 任务通道              │
+               │                                      │
+               └── direct message                      │
+                        │                             │
+                        ▼                             │
+                kairosVoice.accept                    │
+                        │                             │
+                        ▼                             │
+        ObservationStore（voice transcript）          │
+                        └──────────────┬──────────────┘
+                                       ▼
+                             Sessions.prompt(...)
+                                       │
+                                       ▼
+                                    Router
+                       ┌───────────────┼────────────────┐
+                       ▼               ▼                ▼
+               Event/Fact/Unit   ObservationStore   Ticket/Worker
               长期记忆与调度      感知证据            执行与回投
-                     │
-                     │ due / stale
-                     ▼
+                       │
+                       │ due / stale
+                       ▼
           watchMemory / watchUnits / watchAgenda
-                     │
-                     ├── direct：立即 Channel.send
-                     │
-                     └── sense：先 prompt Router
-                              │
-                              ▼
-                    kairos_device_sense
-                              │
-                              ▼
-              ESP32 bridge :8790  ──────────────┐
-                /snapshot /record /sense         │
-                              │                   │
-                              ▼                   │
-              最小 IDF 固件 :8080                 │
-              camera + mic + speaker              │
-                              │                   │
-                              ▼                   │
-              5 帧 + 5 秒音频 → Qwen VLM/ASR      │
-                              │                   │
-                              ▼                   │
-              Observation（summary/transcript）   │
-                              │                   │
-                              ▼                   │
-              Router 调 kairos_fact_deliver ──────┘
-                 ├── voice → ESP32 /say
-                 └── text  → 飞书 / Outbox
+                       │
+                       ├── direct：立即 Channel.send
+                       │
+                       └── sense：先 prompt Router
+                                │
+                                ▼
+                      kairos_device_sense
+                                │
+                                ▼
+                 ESP32 bridge :8790
+                 /snapshot /record /sense
+                                │
+                                ▼
+                 最小 IDF 固件 :8080
+                 camera + mic + speaker
+                                │
+                                ▼
+                 5 帧 + 5 秒音频 → Qwen VLM/ASR
+                                │
+                                ▼
+                 Observation（summary/transcript）
+                                │
+                                ▼
+                 Router 调 kairos_fact_deliver
+                    ├── voice → ESP32 /say
+                    └── text  → 飞书 / Outbox
+
+          Router ── kairos_duet_say ── duet Channel ── duet 前台朗读
+          Fact.channels[source=duet] ──────────────→ duet 前台朗读
 ```
+
+### duet 语音前台（可选）
+
+duet 是浏览器/桌面上的全双工语音入口，不属于 Kairos bundle；它只负责“耳朵和嘴”，
+不替代 Kairos 的记忆、Router 和调度。
+
+- **入口路径**：`dsh-duet` 的麦克风/ASR → `dsh-duet-agent-adapter` 的 `duetAgent`
+  → adapter 的 `source.receive` → Kairos 的 `kairosVoice.accept`。
+- **先证据、后记忆**：`accept` 先把这句话写成 Observation（`dataDir/voice/` 下保存
+  转写文本，summary/transcript 入 ObservationStore），再用 `Sessions.prompt` 唤醒
+  Router；不会直接凭一句转写写 Fact。
+- **出口路径**：Router 调 `kairos_duet_say` → `duet` Channel → duet 前台朗读；
+  Fact 的 `channels` 里如果包含 `source: duet`，到期提醒也走同一条语音通道。
+- **`reply_to` 的边界**：duet 里对工单追问的回答走 adapter 的任务通道，不重复登记为
+  一条新的闲聊 Observation；普通直接说话才会进入 `kairosVoice.accept`。
+- **可选性**：没有安装 adapter 时，飞书、ESP32、文件 Outbox 都不受影响；
+  `kairos_duet_say` 会明确返回“duet 播报通道未就绪”，不会伪造语音回复。
+
+duet 只作为 profile 的 `insert` 插件，不放进 `dsh.profile.bundles`；adapter 通过
+`ctx.provide('duetAgent')` 提供前台服务，Kairos 通过 `ctx.provide('kairosVoice')`
+提供语音入口。两者都只做桥接，不新建第二套 Runtime。
 
 ### 目录边界
 
@@ -151,7 +194,8 @@ Fact（可调度动作）
 - Event 记忆、事件关联修改、向前 links 的有限跳检索。
 - 一个事件派生多个主动服务；`serviceKey` 稳定更新。
 - `interruptionPolicy=sense` 的提醒：先 Sense，再选 voice/text/both。
-- 飞书入站、文字/文件回投；ESP32 TTS；文件 Outbox。
+- 飞书入站、文字/文件回投；ESP32 TTS；duet 全双工语音前台；文件 Outbox。
+- duet 的语音转写先入 Observation，再唤醒 Router；Router 用 `kairos_duet_say` 回答。
 - 显式 `kairos_device_observe` / `kairos_device_listen` / `kairos_device_sense`。
 - Qwen `qwen3-vl-plus` 多图理解、`qwen3-asr-flash` 音频转写；兼容 OpenAI ASR。
 - Ticket/Worker 的完成回投。
@@ -262,6 +306,7 @@ POST /kairos/api/esp32/event
 | `kairos_device_observe` | 单帧快照 + VLM 描述 |
 | `kairos_device_listen` | 录音 + ASR |
 | `kairos_device_say` | 直接让 ESP32 说一句 |
+| `kairos_duet_say` | 让 duet 语音前台朗读一句回复 |
 | `kairos_observation_list/get` | 查 Observation 证据 |
 
 ## 开发与测试
@@ -273,8 +318,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：28 个 Host 源文件、约 4,590 行；`client.js` 349 行；17 个测试文件、
-约 2,242 行、103 个测试；构建产物约 159 kB。版本历史和逐版本证据在
+当前规模：29 个 Host 源文件、约 4,816 行；`client.js` 349 行；18 个测试文件、
+约 2,390 行、109 个测试；构建产物约 166.8 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 

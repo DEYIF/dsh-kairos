@@ -7,9 +7,10 @@
 > `kairos_device_sense`，5 帧 + 5 秒音频经 Qwen VLM/ASR 生成 Observation，再由
 > `kairos_fact_deliver` 选择语音/文字。实机已验证：遮挡摄像头 → Router 判定遮挡 →
 > 语音提醒；`/audio` 曾只读首个 TCP 分片，现已循环读满 `content-length`，完整 TTS 可听。
-> 当前 **28 个 Host 源文件 4,590 行 + client.js 349 行 + 17 个测试文件 2,242 行、103 tests**，
-> build `lib/index.js` 159.35 kB；官方 `14-handheld` 仍因新旧 I2C 驱动冲突不可用，
-> 屏幕/触控不在本固件内；上游 `src/` 仍 0 改动。
+> 当前 **29 个 Host 源文件 4,816 行 + client.js 349 行 + 18 个测试文件 2,390 行、109 tests**，
+> build `lib/index.js` 166.84 kB；duet 全双工语音前台通过 profile insert 接入：
+> 转写先写 Observation，再由 `kairos_duet_say` 回到同一前台；官方 `14-handheld` 仍因
+> 新旧 I2C 驱动冲突不可用，屏幕/触控不在本固件内；上游 `src/` 仍 0 改动。
 > v20 变更：**独立 dataDir/configDir + 短语音 + ESP32 UI/按需感知**。插件导出 `Config`
 > （`dataDir` 默认用户数据目录、`configDir` 默认用户配置目录、`voiceMaxChars` 默认 60）。
 > **最终部署**：`dataDir=E:\Kairos\data`，`configDir=E:\dsh-kairos\config`；

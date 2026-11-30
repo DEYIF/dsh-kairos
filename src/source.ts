@@ -2,6 +2,7 @@ import { readdirSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
 import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
+import { DUET_KIND } from './duet.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factChannels, factDelivery, primaryChannel } from './facts.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
@@ -117,7 +118,8 @@ export function speechText(fact: Fact, maxChars = DEFAULT_VOICE_MAX_CHARS): stri
 }
 
 function textForChannel(fact: Fact, channel: FactChannel, maxChars: number): string {
-  return channel.source === VOICE_CHANNEL ? speechText(fact, maxChars) : reminderText(fact)
+  const voice = channel.source === VOICE_CHANNEL || channel.source === DUET_KIND
+  return voice ? speechText(fact, maxChars) : reminderText(fact)
 }
 
 export type NotifyResult = 'sent' | 'failed' | 'skipped'

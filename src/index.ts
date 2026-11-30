@@ -10,6 +10,7 @@ import { ESP32_HEALTH, ESP32_KIND, esp32Kind, senseOnEsp32 } from './esp32-kind.
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
+import { createDuetVoice, DUET_KIND, registerDuetTools } from './duet.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
@@ -43,6 +44,7 @@ interface PluginContext {
   effect(work: () => (() => void) | void, label?: string): void
   on(event: 'agent/created', listener: (payload: { agent: { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } }) => void): (() => void) | void
   agents: { get(id: string): { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } | undefined }
+  provide?(name: string, value: unknown): (() => void) | void
   webServer: PanelApiHost & DeviceApiHost
 }
 
@@ -91,6 +93,38 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     asrUrl: options.asrUrl,
     asrModel: options.asrModel,
   })
+
+  // The duplex voice front end: every transcript becomes evidence first, then a Router wake-up. Replies ride the same
+  // `duet` Channel the adapter registers, so speech keeps one idempotent Outbox with the text channels.
+  let duetSink: SourceContextLike | undefined
+  const duetChannel = (): SourceContextLike | undefined => {
+    if (duetSink !== undefined) return duetSink
+    try {
+      duetSink = host.context({ kind: DUET_KIND, health: [] })
+    } catch {
+      // The adapter has not registered its SourceKind yet; the next reply retries.
+      return undefined
+    }
+    return duetSink
+  }
+  const duetVoice = createDuetVoice({
+    host,
+    observations,
+    dataDir,
+    state,
+    notify: message => duetChannel()?.notify(message),
+  })
+  ctx.effect(() => {
+    const dispose = ctx.provide?.('kairosVoice', {
+      accept: duetVoice.accept,
+      utterance: duetVoice.utterance,
+      say: duetVoice.say,
+    })
+    return () => {
+      if (typeof dispose === 'function') dispose()
+    }
+  }, 'dsh-kairos: duet voice front end')
+  ctx.effect(() => registerDuetTools(ctx, host, duetVoice), 'dsh-kairos: duet voice tools')
 
   ctx.effect(() => {
     const controller = new AbortController()
