@@ -25,6 +25,20 @@ Invoke-WebRequest http://127.0.0.1:8790/health -UseBasicParsing
 - `ok: true`，`camera: true`；拍一张 `/snapshot` 确认镜头画面正常。
 - 飞书群“Kairos 记忆测试”和你的私聊窗口都打开。
 - 确认 `principal` 已绑定你的 `ou_`（配置在 `C:\Users\deyif\.dsh\profiles\kairos\cordis.patch.yml` 的 `feishuUserId`）。
+- 确认 duet 本地 voice-gateway 在监听 3080：
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 3080
+```
+
+打开 `http://127.0.0.1:3083/duet`（3083 带 token），确认页面不再显示“语音服务不可用”。如果未监听，在**单独终端**启动并保持：
+
+```powershell
+cd C:\Users\deyif\.dsh\work\voice-front\gateway
+.\start-gateway.ps1
+```
+
+启动日志应出现 `voice-gateway 监听 ws://127.0.0.1:3080/ws?protocol=realtime_v2`，再刷新 duet 页面；不要把密钥打印到屏幕。
 - 提前打开已有报告：
   `E:\Kairos\data\work\kairos-results\cc0b058835c5dcdc8fddec718a85b4c0\DeepSeek-Harness-工程实现调研报告.md`
   以及精简版：
@@ -122,7 +136,41 @@ Invoke-WebRequest http://127.0.0.1:8790/health -UseBasicParsing
 
 > 重点不是“它能播语音”，而是“它先观察，再决定播不播、怎么播”。Observation 只是证据，不会直接变成记忆；只有 Router 确认后，才会写入 Event/Fact。
 
-## 4. 讲原理（2 分钟）：三条不变量
+## 4. Use case 3：duet 全双工语音前台（2 分钟）
+
+### 4.1 打开 duet，先确认“能听能说”
+
+在带 token 的 `http://127.0.0.1:3083/duet` 页面授权麦克风，说：
+
+```text
+Kairos，今天还有哪些主动服务？
+```
+
+预期：duet 用语音回答；如果它只是复述已有计划，说明前台在正常工作，不需要它改记忆。
+
+### 4.2 说一句会改变记忆的话
+
+接着说：
+
+```text
+把今天下午那个会改到 16:30，提前十分钟提醒我。
+```
+
+预期链路：
+
+1. duet 负责实时语音识别和对话；
+2. 转写文本通过 `kairosVoice.accept` 生成一条 Observation；
+3. Observation 作为证据进入 Router；
+4. Router 找到对应 Event/Unit，更新会议时间与提醒 Fact；
+5. duet 回复“已修改”，飞书面板/私聊能查到新时间。
+
+### 4.3 收束
+
+> duet 不是第二套记忆系统，也不是另一套调度器。它是 Kairos 的另一个前台：负责“听”和“说”，记忆、判断、投递仍然只有一个 Router。
+
+如果现场网络或麦克风不稳定，直接说明“语音前台是可替换入口”，切回飞书文字演示；不要在台上排查设备。
+
+## 5. 讲原理（2 分钟）：三条不变量
 
 1. **Event 是唯一根**：没有 Event 的 Fact 会在启动迁移中进入 `task:<factId>` 合成事件。
 2. **Event 必须有且只有一个 Unit**：Unit 可以为空，但不可以缺失；事件变化时 Unit stale，先暂停所有子服务。
@@ -133,7 +181,7 @@ Invoke-WebRequest http://127.0.0.1:8790/health -UseBasicParsing
 - Observation 是证据，带 `observationIds` 供 Fact 引用，不直接生成动作。
 - 渠道和交付位置分开：`channel` 是来源，`audience` 是去处；默认私聊是隐私边界，不是 UI 细节。
 
-## 5. 诚实边界（1 分钟）
+## 6. 诚实边界（1 分钟）
 
 主动说，避免领导问出来：
 
@@ -144,20 +192,22 @@ Invoke-WebRequest http://127.0.0.1:8790/health -UseBasicParsing
 - 记忆检索目前是结构化 + 词法/有限跳，不是完整图数据库或向量检索。
 - 评测、自动学习、多人协作还没有做。
 
-## 6. 建议的 15 分钟节奏
+## 7. 建议的 15 分钟节奏
 
 | 时间 | 内容 | 形式 |
 |---|---|---|
 | 0–2 min | 问题与三句话架构 | README 架构图 |
 | 2–4 min | 群消息 → Event/Unit/Fact | 现场发消息 + 面板/终端 |
 | 4–7 min | 报告、版本、私聊交付 | 已有真实文件 + 私聊 |
-| 7–11 min | 遮挡摄像头 → 主动语音 | 现场 Sense |
-| 11–13 min | 三条不变量与隐私边界 | 口述 |
-| 13–15 min | 边界、路线、Q&A | FUTURE-WORK |
+| 7–10 min | 遮挡摄像头 → 主动语音 | 现场 Sense |
+| 10–12 min | duet 全双工语音改记忆 | duet 页面 + 语音 |
+| 12–14 min | 三条不变量与隐私边界 | 口述 |
+| 14–15 min | 边界、路线、Q&A | FUTURE-WORK |
 
-## 7. 现场兜底
+## 8. 现场兜底
 
 - 飞书无响应：直接看 `E:\Kairos\data\logs\bridge.out.log` 和面板；不要反复重启。
 - Sense 无响应：先 `Invoke-WebRequest http://127.0.0.1:8790/health`；再检查 ESP32 电源/COM7。
 - 报告 Worker 超时：不要等；切到已有报告，说明异步 Worker 是正常形态。
 - 私聊没收到：先确认 `feishuUserId` 是当前账号的 `ou_`；私聊失败应 fail closed，不要现场改成群发。
+- duet 显示“语音服务不可用”：先确认 3080 在监听、voice-gateway 终端没有退出；必要时重启 gateway 并刷新 duet 页面，仍不行就跳过 duet，用飞书文字链路完成演示。

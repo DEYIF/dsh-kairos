@@ -138,6 +138,10 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 duet 是浏览器/桌面上的全双工语音入口，不属于 Kairos bundle；它只负责“耳朵和嘴”，
 不替代 Kairos 的记忆、Router 和调度。
 
+- **运行前提**：duet 页面连接本地 voice-gateway（`127.0.0.1:3080`）。启动：
+  `cd C:\Users\deyif\.dsh\work\voice-front\gateway; .\start-gateway.ps1`。
+  若 3080 未监听，duet 会显示“语音服务不可用”；Kairos 的文字链路不受影响。
+
 - **入口路径**：`dsh-duet` 的麦克风/ASR → `dsh-duet-agent-adapter` 的 `duetAgent`
   → adapter 的 `source.receive` → Kairos 的 `kairosVoice.accept`。
 - **先证据、后记忆**：`accept` 先把这句话写成 Observation（`dataDir/voice/` 下保存
