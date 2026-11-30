@@ -1,0 +1,247 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title desc">
+  <title id="title">Kairos 系统架构</title>
+  <desc id="desc">从飞书、duet 语音和 ESP32 感知进入 Router，Router 只通过 MemoryGateway 写入 Event、Unit、Fact，再由调度和投递层把行动送到飞书、duet 与 ESP32。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#74869B"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#138A7E"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2F6FEB"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#12263A" flood-opacity="0.08"/>
+    </filter>
+    <style>
+      .font { font-family: "Microsoft YaHei", "Noto Sans SC", "Segoe UI", sans-serif; }
+      .ink { fill: #10233B; }
+      .muted { fill: #5C6B7F; }
+      .white { fill: #FFFFFF; }
+      .blue { fill: #2F6FEB; }
+      .teal { fill: #138A7E; }
+      .amber { fill: #B45309; }
+      .line { stroke: #74869B; stroke-width: 2; fill: none; }
+      .line-teal { stroke: #138A7E; stroke-width: 2.5; fill: none; }
+      .line-dash { stroke: #8AA0B5; stroke-width: 2; stroke-dasharray: 6 6; fill: none; }
+      .panel { fill: #FFFFFF; stroke: #DCE4EF; stroke-width: 1.5; }
+      .soft-blue { fill: #EDF3FF; stroke: #C9DAFF; }
+      .soft-teal { fill: #E8F6F2; stroke: #A9DCD2; }
+      .soft-amber { fill: #FFF6E8; stroke: #F1D3A2; }
+      .soft-gray { fill: #F2F5F9; stroke: #DCE4EF; }
+      .t11 { font-size: 11px; }
+      .t12 { font-size: 12px; }
+      .t13 { font-size: 13px; }
+      .t14 { font-size: 14px; }
+      .t15 { font-size: 15px; }
+      .t16 { font-size: 16px; }
+      .t17 { font-size: 17px; }
+      .t18 { font-size: 18px; }
+      .t20 { font-size: 20px; }
+      .t22 { font-size: 22px; }
+      .t24 { font-size: 24px; }
+      .b { font-weight: 700; }
+      .m { font-weight: 500; }
+    </style>
+  </defs>
+
+  <rect width="1920" height="1080" fill="#F4F7FB"/>
+
+  <!-- Header -->
+  <text x="64" y="82" class="font ink b" font-size="48">Kairos</text>
+  <text x="64" y="122" class="font muted" font-size="21">从一句话到主动服务 · 记忆驱动的个人 Agent</text>
+  <rect x="1346" y="46" width="510" height="42" rx="21" fill="#FFFFFF" stroke="#DCE4EF"/>
+  <text x="1372" y="72" class="font muted t14 m">DeepSeek Harness · Host Plugin</text>
+  <circle cx="1810" cy="67" r="5" fill="#138A7E"/>
+  <text x="1824" y="72" class="font muted t12">memory-first</text>
+
+  <!-- Left: ingress -->
+  <rect x="48" y="148" width="310" height="864" rx="20" class="panel" filter="url(#shadow)"/>
+  <text x="76" y="190" class="font ink t22 b">入口</text>
+  <text x="76" y="216" class="font muted t13">用户在哪里说话，记忆就从哪里开始</text>
+
+  <rect x="76" y="242" width="254" height="92" rx="14" class="soft-blue"/>
+  <text x="96" y="274" class="font ink t17 b">飞书 · 文字 / 文件</text>
+  <text x="96" y="301" class="font muted t13">私聊、群聊、反馈与会议上下文</text>
+  <text x="96" y="321" class="font muted t12">kairos-inbox</text>
+
+  <rect x="76" y="360" width="254" height="92" rx="14" class="soft-blue"/>
+  <text x="96" y="392" class="font ink t17 b">duet · 全双工语音</text>
+  <text x="96" y="419" class="font muted t13">浏览器/桌面麦克风 · 转写 · 朗读</text>
+  <text x="96" y="439" class="font muted t12">dsh-duet → adapter</text>
+
+  <rect x="76" y="478" width="254" height="92" rx="14" class="soft-blue"/>
+  <text x="96" y="510" class="font ink t17 b">ESP32 · Sense</text>
+  <text x="96" y="537" class="font muted t13">摄像头 · 麦克风 · 设备事件</text>
+  <text x="96" y="557" class="font muted t12">device bridge :8790</text>
+
+  <rect x="76" y="628" width="254" height="98" rx="14" fill="#FFFFFF" stroke="#DCE4EF" stroke-dasharray="5 5"/>
+  <text x="96" y="660" class="font ink t15 b">显式触发，不常驻监听</text>
+  <text x="96" y="685" class="font muted t12">Sense 是 5 秒窗口</text>
+  <text x="96" y="704" class="font muted t12">不采则无 Observation</text>
+
+  <path d="M 330 288 H 398" class="line" marker-end="url(#arrow)"/>
+  <path d="M 330 406 H 398" class="line" marker-end="url(#arrow)"/>
+  <path d="M 330 524 H 398" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Host panel -->
+  <rect x="378" y="148" width="1080" height="864" rx="20" class="panel" filter="url(#shadow)"/>
+  <text x="406" y="190" class="font ink t22 b">Kairos Host · DSH 插件</text>
+  <text x="406" y="216" class="font muted t13">Router 负责理解与决策；记忆只通过 MemoryGateway 写入</text>
+
+  <!-- adapters -->
+  <rect x="404" y="238" width="212" height="68" rx="12" class="soft-gray"/>
+  <text x="422" y="264" class="font ink t15 b">Feishu Source</text>
+  <text x="422" y="287" class="font muted t12">文字 / 文件 / 群聊</text>
+
+  <rect x="644" y="238" width="212" height="68" rx="12" class="soft-gray"/>
+  <text x="662" y="264" class="font ink t15 b">duet Adapter</text>
+  <text x="662" y="287" class="font muted t12">source.receive → kairosVoice</text>
+
+  <rect x="884" y="238" width="232" height="68" rx="12" class="soft-gray"/>
+  <text x="902" y="264" class="font ink t15 b">ESP32 / Device API</text>
+  <text x="902" y="287" class="font muted t12">snapshot · sense · listen</text>
+
+  <path d="M 510 306 L 650 348" class="line" marker-end="url(#arrow)"/>
+  <path d="M 750 306 L 760 348" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1000 306 L 870 348" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Router -->
+  <rect x="590" y="348" width="420" height="104" rx="16" fill="#10233B"/>
+  <text x="616" y="381" class="font white t22 b">Router · master session</text>
+  <text x="616" y="407" class="font t13" fill="#C9D6E8">理解 / 规划 / 工具编排 / 到期决策</text>
+  <text x="616" y="430" class="font t12" fill="#93A8C2">不直接写 state.json；所有记忆写走 MemoryGateway</text>
+
+  <!-- Worker / report -->
+  <rect x="1070" y="348" width="176" height="92" rx="14" class="soft-amber"/>
+  <text x="1088" y="376" class="font ink t15 b">Ticket / Worker</text>
+  <text x="1088" y="400" class="font muted t12">kairos_work_request</text>
+  <text x="1088" y="419" class="font muted t12">执行长任务</text>
+
+  <rect x="1070" y="458" width="176" height="78" rx="14" class="soft-amber"/>
+  <text x="1088" y="485" class="font ink t15 b">ReportStore</text>
+  <text x="1088" y="508" class="font muted t12">reportId + versions[]</text>
+  <text x="1088" y="526" class="font muted t12">“太长” → 新版本</text>
+
+  <path d="M 1010 394 H 1062" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1158 440 V 450" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1158 536 V 676" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Memory Gateway: the interface -->
+  <rect x="500" y="490" width="520" height="154" rx="16" class="soft-teal" stroke="#138A7E" stroke-width="2.5"/>
+  <rect x="500" y="466" width="204" height="30" rx="15" fill="#138A7E"/>
+  <text x="518" y="486" class="font white t13 b">记忆模型对接接口</text>
+
+  <text x="522" y="520" class="font ink t20 b">MemoryGateway</text>
+  <text x="522" y="547" class="font teal t13 b">kairos_memory_apply(event, services[])</text>
+  <text x="522" y="574" class="font ink t14">upsertEvent()  ·  Event 1 — 1 Unit</text>
+  <text x="522" y="598" class="font ink t14">apply()  ·  Unit 1 — N Fact</text>
+  <text x="760" y="574" class="font muted t13">linkFact()</text>
+  <text x="760" y="598" class="font muted t13">migrateInvariants()</text>
+  <text x="760" y="622" class="font muted t12">唯一写入口 · 原子校验</text>
+
+  <path d="M 800 452 V 480" class="line-teal" marker-end="url(#arrowTeal)"/>
+  <text x="812" y="470" class="font teal t12">写入</text>
+
+  <!-- Model row -->
+  <rect x="404" y="680" width="188" height="88" rx="14" fill="#FFFFFF" stroke="#2F6FEB" stroke-width="2"/>
+  <text x="424" y="709" class="font blue t17 b">Event</text>
+  <text x="424" y="732" class="font muted t12">事件 / 时间 / 参与人</text>
+  <text x="424" y="752" class="font muted t12">唯一记忆根</text>
+
+  <rect x="642" y="680" width="188" height="88" rx="14" fill="#FFFFFF" stroke="#2F6FEB" stroke-width="2"/>
+  <text x="662" y="709" class="font blue t17 b">ProactiveUnit</text>
+  <text x="662" y="732" class="font muted t12">版本 / 重审 / 取消边界</text>
+  <text x="662" y="752" class="font muted t12">可为空 services</text>
+
+  <rect x="880" y="680" width="188" height="88" rx="14" fill="#FFFFFF" stroke="#2F6FEB" stroke-width="2"/>
+  <text x="900" y="709" class="font blue t17 b">Fact</text>
+  <text x="900" y="732" class="font muted t12">通知 / 工作 / 交付</text>
+  <text x="900" y="752" class="font muted t12">dueAt · policy · channels</text>
+
+  <path d="M 592 724 H 632" class="line" marker-end="url(#arrow)"/>
+  <path d="M 830 724 H 870" class="line" marker-end="url(#arrow)"/>
+  <text x="600" y="708" class="font muted t11">1 — 1</text>
+  <text x="838" y="708" class="font muted t11">1 — N</text>
+
+  <text x="424" y="796" class="font muted t12">EventStore</text>
+  <text x="662" y="796" class="font muted t12">UnitStore</text>
+  <text x="900" y="796" class="font muted t12">FactStore</text>
+  <text x="1090" y="796" class="font muted t12">JsonState · data/state.json</text>
+
+  <!-- Observation evidence -->
+  <rect x="404" y="822" width="664" height="52" rx="12" fill="#F7FAFC" stroke="#B9CADA" stroke-dasharray="6 5"/>
+  <text x="424" y="845" class="font ink t14 b">ObservationStore</text>
+  <text x="574" y="845" class="font muted t13">Sense / duet 的图像、音频与转写 · 只作证据，不生成 Fact</text>
+  <text x="424" y="864" class="font muted t12">Router 通过 observationIds 引用；证据链可追溯，避免把“看到/听到”直接写成事实</text>
+
+  <path d="M 800 646 V 672" class="line-teal" marker-end="url(#arrowTeal)"/>
+  <text x="812" y="664" class="font teal t12">模型写入</text>
+
+  <!-- Delivery -->
+  <rect x="1090" y="680" width="178" height="88" rx="14" class="soft-amber"/>
+  <text x="1108" y="709" class="font ink t16 b">Delivery</text>
+  <text x="1108" y="732" class="font muted t12">audience → channel</text>
+  <text x="1108" y="752" class="font muted t12">fail closed</text>
+
+  <path d="M 1068 724 H 1082" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1179 536 V 676" class="line" marker-end="url(#arrow)"/>
+
+  <!-- Scheduler band -->
+  <rect x="404" y="894" width="664" height="58" rx="12" class="soft-gray"/>
+  <text x="424" y="917" class="font ink t14 b">调度层</text>
+  <text x="490" y="917" class="font muted t13">watchMemory · watchInbox · watchAgenda · watchUnits · watchWorkers</text>
+  <text x="424" y="939" class="font muted t12">watchMemory 读 Fact.dueAt；busy 顺延；sense/plan 回 Router；direct 直接 Delivery；不新增第二套调度器</text>
+
+  <text x="404" y="982" class="font muted t12">强不变量：Event 1—1 Unit · Fact 必须属于 Unit · Observation 只作证据 · Router 是唯一记忆写入者</text>
+
+  <!-- Left lane outputs? -->
+  <!-- Right: egress -->
+  <rect x="1478" y="148" width="394" height="864" rx="20" class="panel" filter="url(#shadow)"/>
+  <text x="1506" y="190" class="font ink t22 b">出口</text>
+  <text x="1506" y="216" class="font muted t13">记忆最终要变成一句话、一条提醒或一份文件</text>
+
+  <rect x="1506" y="242" width="338" height="88" rx="14" class="soft-blue"/>
+  <text x="1526" y="273" class="font ink t17 b">飞书</text>
+  <text x="1526" y="298" class="font muted t13">owner 私聊 / 原会话 / 批准群</text>
+  <text x="1526" y="318" class="font muted t12">文字 · 文件 · 卡片</text>
+
+  <rect x="1506" y="352" width="338" height="88" rx="14" class="soft-blue"/>
+  <text x="1526" y="383" class="font ink t17 b">duet 语音前台</text>
+  <text x="1526" y="408" class="font muted t13">kairos_duet_say · 实时全双工</text>
+  <text x="1526" y="428" class="font muted t12">同一句话的语音回复</text>
+
+  <rect x="1506" y="462" width="338" height="88" rx="14" class="soft-blue"/>
+  <text x="1526" y="493" class="font ink t17 b">ESP32 TTS</text>
+  <text x="1526" y="518" class="font muted t13">语音提醒 / Sense 结果</text>
+  <text x="1526" y="538" class="font muted t12">short speech · 本地扬声器</text>
+
+  <rect x="1506" y="572" width="338" height="88" rx="14" class="soft-blue"/>
+  <text x="1526" y="603" class="font ink t17 b">文件 · 报告</text>
+  <text x="1526" y="628" class="font muted t13">ReportStore / File Outbox</text>
+  <text x="1526" y="648" class="font muted t12">staging 后发送，版本可追溯</text>
+
+  <!-- Right side notes -->
+  <rect x="1506" y="704" width="338" height="74" rx="12" class="soft-amber"/>
+  <text x="1524" y="730" class="font ink t14 b">Principal</text>
+  <text x="1524" y="752" class="font muted t12">单用户 owner 绑定；无私聊绑定 → fail closed</text>
+
+  <rect x="1506" y="800" width="338" height="74" rx="12" class="soft-amber"/>
+  <text x="1524" y="826" class="font ink t14 b">Availability</text>
+  <text x="1524" y="848" class="font muted t12">全局忙碌区间；busyEnd + 10 分钟再投递</text>
+
+  <text x="1506" y="930" class="font muted t12">Delivery 解析：audience 决定“发到哪”，</text>
+  <text x="1506" y="950" class="font muted t12">channel 只记录“从哪来”。</text>
+
+  <!-- Egress bus -->
+  <path d="M 1268 724 H 1436 V 286" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1436 286 H 1498" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1436 396 H 1498" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1436 506 H 1498" class="line" marker-end="url(#arrow)"/>
+  <path d="M 1436 616 H 1498" class="line" marker-end="url(#arrow)"/>
+  <text x="1282" y="713" class="font amber t12 b">audience → channels</text>
+
+  <!-- Footer legend -->
+  <text x="64" y="1048" class="font muted t12">实线：调用 / 数据流　虚线：证据引用　青色：记忆模型接口　蓝色：记忆模型实体</text>
+</svg>

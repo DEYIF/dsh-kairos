@@ -7,11 +7,15 @@ Kairos 是 DeepSeek Harness 的 Host 插件。它不重写 agent runtime，而�
 Channel。当前版本的重点不是“做一个聊天窗口”，而是回答：
 
 > 用户在聊天里说“下周三下午三点评审，我还没准备材料”。
-> 系统记住这件事，在合适的时间提醒、准备交付物，并把结果送回原会话；
-> 如果用户改期或取消，相关服务要一起调整。
+> 系统记住这件事，在合适的时间提醒、准备交付物，并按 `audience` 把结果送回
+> 原会话或 owner 私聊；如果用户改期或取消，相关服务要一起调整。
 
 ## News
 
+- **2026-11-30 · ESP32 bridge 纳入 Kairos 启停**：`8790` bridge 不再依赖手工常驻，
+  `kairos.cmd start/stop/status/logs` 与 supervisor 会一起管理它；设备 IP 在
+  `scripts/kairos.config.json` 配置。这样 Sense 失败不会再被误判成模型失败，
+  bridge 掉线也能自动重启。
 - **2026-11-30 · 交付位置由 Router 决定**：新增 `audience`（owner_private / origin_thread /
   owner_approved_group）；交付件默认私聊 owner，普通回复回原会话，群任务不自动把交付件发回群；
   没有私聊绑定则 fail closed。飞书 bridge 支持按 `ou_` open_id 私聊。
@@ -51,9 +55,11 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 | 工作区与报告 | 只读工作区检索、报告版本链、飞书附件投递 |
 | 多 Channel | 飞书、ESP32 语音、duet 语音、文件 Outbox；按 importance/targets 选择 |
 | 语音前台 | duet 浏览器/桌面：语音转写 → Observation；Router 用 `kairos_duet_say` 回复 |
-| Ticket/Worker | 上游 Policy/Eval/Ticket/Worker，完成后回投文字和附件 |
+| Ticket/Worker | 上游 Policy/Eval/Ticket/Worker；完成结果默认私聊 owner，带附件 |
 | 多模态理解 | Qwen VLM/ASR 或 OpenAI-compatible provider；空内容不伪造 Observation |
 | 设备固件 | 最小 IDF 固件：真实摄像头、录音、5 秒 Sense、TTS 播放 |
+| 设备连接 | `8790` bridge 由 Kairos supervisor 启停/监控；`status` 显示 ready/unavailable |
+| 记忆接口 | Router 只调 `kairos_memory_apply`；`MemoryGateway` 原子写 Event/Unit/Fact |
 | 屏幕/触控 | 最小固件不含屏幕/触控；官方 BSP 仍在未来工作里 |
 | 持续感知 | 不支持；Sense/observe/listen 都必须显式触发 |
 
@@ -67,71 +73,66 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## 架构
 
-```text
-              语音入口                              文字入口
-      浏览器/桌面 duet 全双工语音               飞书群 / 聊天
-       麦克风 · 字幕 · 扬声器                        │
-               │                                      │
-               ▼                                      ▼
-      dsh-duet（duet-front）                 kairos-inbox Source
-               │ duetAgent                           │
-               ▼                                      │
-    dsh-duet-agent-adapter                            │
-        source.receive                                │
-               │                                      │
-               ├── reply_to ──> 任务通道              │
-               │                                      │
-               └── direct message                      │
-                        │                             │
-                        ▼                             │
-                kairosVoice.accept                    │
-                        │                             │
-                        ▼                             │
-        ObservationStore（voice transcript）          │
-                        └──────────────┬──────────────┘
-                                       ▼
-                             Sessions.prompt(...)
-                                       │
-                                       ▼
-                                    Router
-                       ┌───────────────┼────────────────┐
-                       ▼               ▼                ▼
-               Event/Unit/Fact   ObservationStore   Ticket/Worker
-              长期记忆与调度      感知证据            执行与回投
-                       │
-                       │ due / stale
-                       ▼
-          watchMemory / watchUnits / watchAgenda
-                       │
-                       ├── direct：立即 Channel.send
-                       │
-                       └── sense：先 prompt Router
-                                │
-                                ▼
-                      kairos_device_sense
-                                │
-                                ▼
-                 ESP32 bridge :8790
-                 /snapshot /record /sense
-                                │
-                                ▼
-                 最小 IDF 固件 :8080
-                 camera + mic + speaker
-                                │
-                                ▼
-                 5 帧 + 5 秒音频 → Qwen VLM/ASR
-                                │
-                                ▼
-                 Observation（summary/transcript）
-                                │
-                                ▼
-                 Router 调 kairos_fact_deliver
-                    ├── voice → ESP32 /say
-                    └── text  → 飞书 / Outbox
+![Kairos 系统架构：入口、Router、MemoryGateway、Event → Unit → Fact 与投递出口](docs/architecture-cover.svg)
 
-          Router ── kairos_duet_say ── duet Channel ── duet 前台朗读
-          Fact.channels[source=duet] ──────────────→ duet 前台朗读
+> 这张图可单独作为汇报封面。SVG 无损版：[architecture-cover.svg](docs/architecture-cover.svg)；
+> 16:9 PNG 版：[architecture-cover.png](docs/architecture-cover.png)。
+
+### 一眼看懂
+
+| 层 | 组件 | 职责 |
+|---|---|---|
+| 入口层 | 飞书 Source、duet adapter、ESP32 bridge/device API | 接住文字、语音、图像和设备事件；显式触发才采集 |
+| 编排层 | Router（master session） | 理解、规划、调用工具、做到期决策；不直接改 `state.json` |
+| 记忆层 | `MemoryGateway`、EventStore、UnitStore、FactStore、ObservationStore | 把“一件事”组织成 Event → Unit → Fact；Observation 只作证据 |
+| 行动层 | `watchMemory`、Ticket/Worker、ReportStore、Delivery | 到期、建单、报告版本、按 audience 选 Channel |
+| 支撑层 | `JsonState`、Availability、Principal、duet gateway、archive | 持久化、忙碌顺延、owner 私聊、语音网关、可回滚快照 |
+
+### 记忆模型对接接口
+
+Router 不直接写 Event、Unit 或 Fact。所有记忆变化都先经过
+`MemoryGateway`，由它做同一个事务内的校验和写入：
+
+| 入口 | 底层操作 | 语义 |
+|---|---|---|
+| `kairos_memory_apply(event, services[])` | `MemoryGateway.apply()` | 正常写路径：upsert Event，services 可为空；有 services 时按 `serviceKey` 全量重建 Unit 下的 Fact |
+| `kairos_event_upsert(event)` | `MemoryGateway.upsertEvent()` | 只写事件时自动确保 Event 有且只有一个 Unit；已有 Unit 先标 stale |
+| `kairos_fact_link_event(factId, eventId)` | `MemoryGateway.linkFact()` | 迁移/修复旧 Fact，把已有动作收编到 Event/Unit，不重复建 Ticket |
+| 启动时自动执行 | `migrateMemoryInvariants()` | 幂等补齐空 Unit；给旧裸 Fact 生成 `task:<factId>` 合成 Event/Unit |
+
+```text
+Router
+  │  kairos_memory_apply / event_upsert
+  ▼
+MemoryGateway（唯一写入口，原子校验）
+  ├─ Event  1 ── 1  ProactiveUnit（可为空 services）
+  │                         └─ 1 ── N  Fact（唯一可调度、可投递、可建 Ticket 的动作）
+  └─ Observation 只读证据：Sense / duet 先写 Observation，Router 在 Fact 上引用 observationIds
 ```
+
+强不变量：
+
+1. **Event 是唯一记忆根**，每个 Event 必须有且只有一个 Unit。
+2. **Fact 必须属于 Unit**；正常路径只从 `MemoryGateway.apply` 的 services 生成。
+3. **Observation 不是记忆根**，只能作为 `observationIds` 证据；不能凭它直接生成 Fact。
+4. **到期只有一个调度器**：`watchMemory` 读 `Fact.dueAt`；`direct` 直接投递，
+   `sense`/`plan` 先让 Router 决策，不新增第二套 timer。
+5. **交付位置由 audience 决定**，Channel 只记录消息从哪里来；ticket/报告默认
+   `owner_private`，无 owner 绑定时 fail closed。
+
+### 行动闭环
+
+```text
+watchMemory（dueAt / busy 顺延）
+  ├─ direct  ──────────────▶ Delivery（audience → channel）
+  ├─ sense   ──▶ Router ──▶ kairos_device_sense → Observation → kairos_fact_deliver
+  └─ plan    ──▶ Router ──▶ workspace / report / kairos_work_request → Ticket/Worker
+                                      ▼
+                                  ReportStore（reportId + versions[]）
+                                      ▼
+                                  Delivery（staging 后发文件）
+```
+
 
 ### duet 语音前台（可选）
 
@@ -316,9 +317,11 @@ Router：kairos_workspace_search 查 E:\kairos-test-workspace
 - `interruptionPolicy=sense` 的提醒：先 Sense，再选 voice/text/both。
 - 飞书入站、文字/文件回投；ESP32 TTS；duet 全双工语音前台；文件 Outbox。
 - duet 的语音转写先入 Observation，再唤醒 Router；Router 用 `kairos_duet_say` 回答。
-- 显式 `kairos_device_observe` / `kairos_device_listen` / `kairos_device_sense`。
+- 显式 `kairos_device_observe` / `kairos_device_listen` / `kairos_device_sense`；
+  ESP32 bridge 由 Kairos supervisor 统一启停。
+- `audience` 交付策略：报告/交付件默认私聊 owner，普通回复回原会话，群发送需明确批准。
 - Qwen `qwen3-vl-plus` 多图理解、`qwen3-asr-flash` 音频转写；兼容 OpenAI ASR。
-- Ticket/Worker 的完成回投。
+- Ticket/Worker 完成回投；报告带 `reportId` 版本链，支持“太长”反馈生成新版本。
 
 ## 快速开始
 
@@ -386,6 +389,9 @@ Host 插件配置（`cordis.patch.yml` 或 DSH 设置）：
 | `asrUrl` | 空 | ASR 端点；Qwen 用 `/v1` 基址 |
 | `asrModel` | 空 | 例：`qwen3-asr-flash` |
 | `workspaceDir` | 空 | Router 只读检索的工作区；建议单独目录 |
+| `principalName` | 空 | 单用户 agent 的显示名 |
+| `feishuUserId` | 空 | owner 的飞书 `ou_...`；私聊投递优先用它 |
+| `feishuChatId` | 空 | owner 私聊 chat id；没有 `ou_` 时的回退 |
 
 Qwen 示例：
 
@@ -397,6 +403,19 @@ asrModel: qwen3-asr-flash
 ```
 
 密钥从 `KAIROS_VLM_API_KEY` / `KAIROS_ASR_API_KEY` 读取，不写入仓库。
+
+本地服务配置（`scripts/kairos.config.json`）：
+
+| 键 | 说明 |
+|---|---|
+| `serverPort` / `bridgePort` | Kairos Host（默认 3083）与飞书 bridge（默认 8788） |
+| `feishuAllowedChats` | 明确允许进入 Inbox 的飞书会话 `oc_...`；不是全群监听 |
+| `voiceGatewayEnabled` / `voiceGatewayPort` | duet 语音网关（默认 3080）；由 supervisor 一起启停 |
+| `esp32BridgeEnabled` | 是否由 Kairos 管理 ESP32 bridge |
+| `esp32DeviceUrl` / `esp32BridgePort` | 设备 HTTP 地址（如 `http://192.168.137.101:8080`）与本地 bridge 端口（8790） |
+| `esp32BridgePython` | bridge 使用的 Python 解释器（需有 `aioesphomeapi`） |
+
+设备 IP 可能随热点重连变化；这是唯一需要随环境修改的运行时地址。
 
 ## 归档与回滚
 
@@ -449,7 +468,7 @@ POST /kairos/api/esp32/event
 |---|---|
 | `kairos_memory_apply` | **唯一记忆写入口**：upsert Event + 完整 services，生成 Unit/Fact；services 可为空 |
 | `kairos_event_upsert/list` | 写/查 Event（会确保 Event 有 Unit） |
-| `kairos_fact_list` | 查 Fact |
+| `kairos_fact_list/cancel` | 查/取消 Fact（受控维护） |
 | `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告和 audience |
 | `kairos_fact_link_event` | 迁移/修复：把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
 | `kairos_unit_rebuild/cancel` | 受控维护：重建/取消已有 Event 的 Unit |
@@ -475,8 +494,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：34 个 Host 源文件、约 5,896 行；`client.js` 349 行；21 个测试文件、
-约 2,847 行、131 个测试；构建产物约 208.5 kB。版本历史和逐版本证据在
+当前规模：34 个 Host 源文件、约 5,909 行；`client.js` 349 行；21 个测试文件、
+约 2,890 行、133 个测试；构建产物约 209.4 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 
