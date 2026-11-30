@@ -78,6 +78,48 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 > 这张图可单独作为汇报封面。SVG 无损版：[architecture-cover.svg](docs/architecture-cover.svg)；
 > 16:9 PNG 版：[architecture-cover.png](docs/architecture-cover.png)。
 
+### 文字架构图
+
+```text
+入口
+  飞书 文字/文件            duet 全双工语音            ESP32 Sense/设备
+        │                         │                         │
+        ▼                         ▼                         ▼
+  kairos-inbox             duet adapter             device API / bridge
+        └─────────────────────────┼─────────────────────────┘
+                                  ▼
+                      Router · master session
+             理解 / 规划 / 工具编排 / 到期决策；不直接写 state
+                                  │
+        ┌─────────────────────────┼─────────────────────────┐
+        │                         │                         │
+        ▼                         ▼                         ▼
+ kairos_memory_apply     kairos_device_sense      kairos_work_request
+        │                         │                         │
+        ▼                         ▼                         ▼
+ MemoryGateway           ObservationStore          Ticket / Worker
+ 唯一记忆写入口           证据，不生成 Fact                  │
+        │                  只被 observationIds 引用          ▼
+        ▼                                                ReportStore
+ Event 1 ─ 1 Unit ─ 1..N Fact                             reportId + versions[]
+        │                         │                         │
+        └─────────────┬───────────┘                         │
+                      ▼                                     │
+              watchMemory（读 Fact.dueAt）                   │
+                ├─ direct ───────────────────────────────────┤
+                ├─ sense/plan ──▶ Router ──▶ 工具 ───────────┤
+                │                                           ▼
+                └──────────────────────────────▶ Delivery（audience → channel）
+                                                    ├─ 飞书 owner / 原会话 / 批准群
+                                                    ├─ duet 语音前台
+                                                    ├─ ESP32 TTS
+                                                    └─ 文件 / 报告 / Outbox
+```
+
+读图要点：**入口只负责把信息交给 Router；Router 只通过 `kairos_memory_apply`
+写记忆；`watchMemory` 只负责到期调度；`Delivery` 只负责按 `audience` 选出口。**
+`ObservationStore` 和 `ReportStore` 都是辅助状态，不是记忆根。
+
 ### 一眼看懂
 
 | 层 | 组件 | 职责 |
