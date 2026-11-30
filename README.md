@@ -319,16 +319,16 @@ Fact 时声明后者，代码在发送时解析：
 这是一个横跨 Event、Unit、Fact、Observation、Report 和 Worker 的完整用例。
 
 ```text
-14:00 用户：15:00 开会，要汇报 DeepSeek Harness 工程实现
+14:00 用户：16:00 开会，要汇报 DeepSeek Harness 工程实现
   ↓
 Memory：Event(15:00 会议)
   └── Unit
        ├── reminder（纯提醒，硬 due → interruptionPolicy=sense）
        └── report（主交付物，delivery=ticket）
 
-14:00–16:00 用户手工写入 busy 区间
+14:00–15:00 用户手工写入 busy 区间
   ↓
-16:10（busyEnd + 10m）watchMemory 发现 reminder 到期
+15:10（busyEnd + 10m）watchMemory 发现 reminder 到期
   ↓
 Router：kairos_workspace_search 查 E:\kairos-test-workspace
   ├── 已有报告 → kairos_report_record + kairos_fact_deliver(text/voice, reportId)
