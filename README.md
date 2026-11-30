@@ -259,6 +259,7 @@ Host 插件配置（`cordis.patch.yml` 或 DSH 设置）：
 | `vlmModel` | 空 | 例：`qwen3-vl-plus` |
 | `asrUrl` | 空 | ASR 端点；Qwen 用 `/v1` 基址 |
 | `asrModel` | 空 | 例：`qwen3-asr-flash` |
+| `workspaceDir` | 空 | Router 只读检索的工作区；建议单独目录 |
 
 Qwen 示例：
 
@@ -270,6 +271,23 @@ asrModel: qwen3-asr-flash
 ```
 
 密钥从 `KAIROS_VLM_API_KEY` / `KAIROS_ASR_API_KEY` 读取，不写入仓库。
+
+## 归档与回滚
+
+运行数据可整体归档到 `E:\Kairos\archive\kairos-<时间>-<标签>`，快照包含
+`data/`、宿主 `stateDir/`、`config/` 和 Kairos 相关 DSH sessions，并带
+SHA256 manifest。归档会短暂停止 Kairos，完成后自动重启；归档目录不要放进 Git。
+
+```powershell
+E:\dsh-kairos\scripts\kairos.cmd archive before-clean-test
+E:\dsh-kairos\scripts\kairos.cmd verify-archive E:\Kairos\archive\kairos-20261130-131600-verified-20261130
+E:\dsh-kairos\scripts\kairos.cmd restore E:\Kairos\archive\kairos-20261130-131600-verified-20261130
+```
+
+`restore` 会先把当前 `data/`、宿主 `stateDir/`、`config/` 移到
+`pre-restore-<时间>` 隔离目录，再用快照恢复；失败时尝试移回隔离目录并重启服务。
+sessions 目前只归档、不自动恢复，避免覆盖正在使用的 DSH session。完整的
+归档范围、风险和回滚步骤见 [docs/MEMORY-ARCHIVE.md](docs/MEMORY-ARCHIVE.md)。
 
 ## 设备 API
 
