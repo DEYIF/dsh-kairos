@@ -325,10 +325,17 @@ function Start-ServerProcess {
 function Start-BridgeProcess {
   Rotate-Log $bridgeOut
   Rotate-Log $bridgeErr
+  $allowedChats = @()
+  if ($cfg.PSObject.Properties.Name -contains 'feishuAllowedChats') {
+    $allowedChats = @($cfg.feishuAllowedChats | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  }
+  if ($allowedChats.Count -eq 0) {
+    $allowedChats = @([string]$cfg.feishuChatId)
+  }
   $arguments = @(
     (Join-Path ([string]$cfg.repoDir) 'scripts\feishu-bridge.mjs'),
     '--inbox', (Join-Path $dataDir 'kairos-inbox'),
-    '--chats', [string]$cfg.feishuChatId,
+    '--chats', ($allowedChats -join ','),
     '--send-port', [string]$cfg.bridgePort,
     '--files-root', (Join-Path $dataDir 'work')
   )

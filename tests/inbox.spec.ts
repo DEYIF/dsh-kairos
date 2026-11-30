@@ -85,6 +85,14 @@ describe('chat inbox', () => {
     expect(prompt).toContain('dueAt 用')
   })
 
+  it('marks the owner open_id so only the owner can create busy ranges', () => {
+    const prompt = memoryPrompt([message()], undefined, {
+      principal: { name: 'deyif', feishuUserId: 'ou_owner' },
+    })
+    expect(prompt).toContain('owner_feishu_user_id: ou_owner')
+    expect(prompt).toContain('不能直接写成 owner 的 busy')
+  })
+
   it('hands one batch to the master Session and marks it seen', async () => {
     const root = temp()
     mkdirSync(join(root, 'feishu'))

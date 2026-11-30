@@ -8,6 +8,11 @@
   "nodeExe": "C:\\Program Files\\nodejs\\node.exe",
   "powershellExe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
   "feishuChatId": "oc_a7016b6071a8e14c3312cfe0537c0f60",
+  "feishuAllowedChats": [
+    "oc_a7016b6071a8e14c3312cfe0537c0f60",
+    "oc_b4f5845fa14515702c510f87217e11ff",
+    "oc_3a974b055dc2f901a44afd577be8053c"
+  ],
   "serverPort": 3083,
   "bridgePort": 8788,
   "voiceGatewayEnabled": true,

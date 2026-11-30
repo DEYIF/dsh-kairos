@@ -5,6 +5,7 @@ import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { InboxConfig } from './inbox-kind.ts'
 import { INBOX_HEALTH, INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
 import type { FactChannel, FactStore } from './facts.ts'
+import type { Principal } from './audience.ts'
 import { EventStore, relatedEvents, type EventMemory } from './events.ts'
 import { renderObservation, type ObservationStore } from './observations.ts'
 import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
@@ -31,6 +32,7 @@ export interface InboxWatchOptions {
   observations?: ObservationStore
   facts?: FactStore
   availability?: { render(now?: Date): string }
+  principal?: Principal
   intervalMs?: number
 }
 
@@ -201,6 +203,7 @@ export const DEFAULT_INBOX_TEMPLATE = [
   '- 用户明确说“语音/消息/都提醒”时，在服务或事实上填 targets；没明确时填 importance（会议、考试等硬 due 用 high/critical，买水等柔和事项用 normal/low），由代码决定渠道。',
   '- 交付位置用 audience 表达：普通回复/提醒用 origin_thread；交付件、报告、领导派的活默认 owner_private（私聊用户），不要默认发回群；只有用户明确同意发群才用 owner_approved_group。channel 仍保留原会话作为来源，代码会在发送时按 audience 解析目标。',
   '- 会议、考试等硬 due 的纯提醒默认填 interruptionPolicy=sense；其它纯提醒默认 direct。默认只建一个主交付物，汇报提纲默认并进报告，只有用户明确要单独提纲时才建第二个交付物。',
+  '- 如果发送者就是 owner，且明确说出自己某段时间不能处理事情（例如接娃、开会、看病），调用 kairos_availability_set 写入全局 busy 区间；只有 owner 本人说的“我”算 owner 的 busy，其他家庭成员的类似行程只作为家庭上下文，不要写成 owner busy。时间或时区不确定时先问。',
   '- speech 只写一句语音摘要，不能把整段 text 复制进去；没有语音渠道或不适合朗读时可省略，代码会用 subject 兜底。',
   '- 若提供了“最近的结构化观察”，它只是证据；只有与当前消息相关、且 summary/transcript 中明确出现的内容才能写进事实/事件，并把 observation id 填进 observationIds。不要复制未观察到的内容。',
   '- 没有值得记录的内容就回复“记录 0 条”。处理完只回复一行：记录 N 条，跳过 M 条。',
@@ -212,6 +215,7 @@ export interface InboxPromptContext {
   template?: string
   now?: Date
   availability?: string
+  principal?: Principal
 }
 
 function renderMessage(message: InboxMessage, index: number): string {
@@ -250,9 +254,11 @@ export function memoryPrompt(
   const custom = extra?.trim()
   const recent = (context.recent ?? []).map((message, index) => renderMessage(message, index))
   const events = (context.events ?? []).map(renderEvent)
+  const ownerId = context.principal?.feishuUserId
   return fillPrompt(template, {
     extra: [
       custom === undefined ? '' : `## 补充整理指令（只收窄关注点，不改变硬边界）\n${custom}`,
+      ownerId === undefined ? '' : `## Owner 身份\nowner_feishu_user_id: ${ownerId}\n只有发送者 open_id 等于这个值的消息里的“我”才代表 owner。其他家庭成员的行程是家庭上下文，不能直接写成 owner 的 busy。`,
       context.availability === undefined ? '' : `## 用户可用性（全局状态）\n${context.availability}`,
     ].filter(Boolean).join('\n\n'),
     events: events.length === 0 ? '无相关事件。' : events.join('\n'),
@@ -275,7 +281,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-export async function watchInbox({ ctx, host, events: providedEvents, observations, facts, availability, signal, intervalMs }: InboxWatchOptions): Promise<void> {
+export async function watchInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {
@@ -332,7 +338,7 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
                 ...unlinked.map(fact => `- id=${fact.id} status=${fact.status}${fact.dueAt === undefined ? '' : ` dueAt=${fact.dueAt}`} subject=${fact.subject}`),
                 '关联规则：只有本批消息明确指向其中一件工作时，才调用 kairos_fact_link_event 把它关联到本轮 Event；不确定时先向用户确认，不自动合并，也不要为同一件工作重复建 Ticket。',
               ].join('\n')
-            const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}${unlinkedSection}`
+            const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, ...(principal === undefined ? {} : { principal }), ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}${unlinkedSection}`
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
             for (const message of batch) ctx.state.set(seenKey(message), true)
             ctx.report(INBOX_HEALTH, {

@@ -169,7 +169,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchInbox({ ctx: inbox, host, events, observations, facts, availability, signal: controller.signal })
+    void watchInbox({ ctx: inbox, host, events, observations, facts, availability, principal, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
