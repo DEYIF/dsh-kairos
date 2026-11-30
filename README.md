@@ -317,6 +317,8 @@ Router：kairos_workspace_search 查 E:\kairos-test-workspace
 
 ## 快速开始
 
+现场演示可参考 [`docs/DEMO-SCRIPT.md`](docs/DEMO-SCRIPT.md)：包含检查清单、15 分钟节奏和两条主用例。
+
 1. 安装并构建 Host 插件：
 
    ```powershell

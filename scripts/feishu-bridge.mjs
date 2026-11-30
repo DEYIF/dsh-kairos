@@ -257,7 +257,7 @@ function startSendServer() {
         return
       }
       const result = await sendReply({ chatId, userId, text, id, files })
-      console.log(`[feishu-bridge] 发送到 ${chatId}：${result.messageId ?? '(no message_id)'}${files.length === 0 ? '' : `，附件 ${files.length} 个`}`)
+      console.log(`[feishu-bridge] 发送到 ${userId || chatId}：${result.messageId ?? '(no message_id)'}${files.length === 0 ? '' : `，附件 ${files.length} 个`}`)
       sendJson(response, 200, { ok: true, ...result })
     } catch (error) {
       console.error(`[feishu-bridge] 发送失败：${String(error)}`)
@@ -269,7 +269,7 @@ function startSendServer() {
     process.exitCode = 1
   })
   sendServer.listen(sendPort, '127.0.0.1', () => {
-    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（仅回群，允许会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}；附件根 ${filesRoot}）`)
+    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（支持群聊和 ou_ 私聊；允许群会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}；附件根 ${filesRoot}）`)
   })
 }
 
