@@ -17,6 +17,7 @@ export interface AgendaWatchOptions {
   events?: EventStore
   signal: AbortSignal
   intervalMs?: number
+  availability?: { render(now?: Date): string }
 }
 
 const REVIEWED_PREFIX = 'kairos-agenda:reviewed:'
@@ -79,6 +80,7 @@ export function agendaPrompt(
   now: Date,
   template?: string,
   related: readonly EventMemory[] = [],
+  availability?: string,
 ): string {
   const lines = facts.map((fact, index) => {
     const when = fact.dueAt === undefined ? '没有到期时间' : `到期 ${fact.dueAt}`
@@ -95,12 +97,13 @@ export function agendaPrompt(
     `  ${event.title}${event.time === undefined ? '' : ` @ ${event.time}`}`,
     `  ${truncate(event.context, 600)}`,
   ].join('\n'))
-  return fillPrompt(chosen, {
+  const prompt = fillPrompt(chosen, {
     now: now.toISOString(),
     facts: lines.join('\n'),
     events: events.length === 0 ? '无相关事件。' : events.join('\n'),
     count: String(facts.length),
   })
+  return availability === undefined || availability === '' ? prompt : `${prompt}\n\n## 用户可用性\n${availability}`
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -116,7 +119,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * accepts it, so a failed prompt is retried on the next tick. Updating a fact changes its `updatedAt` and therefore its
  * review key, which makes it eligible again.
  */
-export async function watchAgenda({ ctx, host, facts, events: eventStore, signal, intervalMs }: AgendaWatchOptions): Promise<void> {
+export async function watchAgenda({ ctx, host, facts, events: eventStore, signal, intervalMs, availability }: AgendaWatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     let wait = intervalMs ?? DEFAULT_INTERVAL_MS
@@ -144,7 +147,7 @@ export async function watchAgenda({ ctx, host, facts, events: eventStore, signal
             const related = candidates
               .flatMap(fact => fact.eventId === undefined || eventStore === undefined ? [] : [eventStore.get(fact.eventId)])
               .filter((event): event is EventMemory => event !== undefined)
-            await host.sessions.prompt(host.masterId, requestId, agendaPrompt(candidates, now, template, related), 'queue')
+            await host.sessions.prompt(host.masterId, requestId, agendaPrompt(candidates, now, template, related, availability?.render(now)), 'queue')
             for (const fact of candidates) ctx.state.set(reviewedKey(fact), true)
             ctx.report(AGENDA_HEALTH, {
               state: 'ready',

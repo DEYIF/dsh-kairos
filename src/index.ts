@@ -2,6 +2,8 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext } from './data.ts'
 import { FactStore } from './facts.ts'
+import { AvailabilityStore } from './availability.ts'
+import { ReportStore } from './reports.ts'
 import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
@@ -32,6 +34,7 @@ export const Config = z.object({
   dataDir: z.string().trim().default('').describe('Kairos 数据目录；留空使用系统用户数据目录'),
   configDir: z.string().trim().default('').describe('Kairos 配置目录；留空使用系统用户配置目录'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
+  workspaceDir: z.string().trim().default('').describe('只读工作区根目录；留空则不启用工作区检索'),
   vlmUrl: z.string().trim().default('').describe('视觉模型地址（OpenAI-compatible chat completions，或 /v1 基址）'),
   vlmModel: z.string().trim().default('').describe('视觉模型名；留空则不启用图像理解'),
   asrUrl: z.string().trim().default('').describe('音频转写地址（OpenAI-compatible transcriptions，或 Qwen chat-completions 的 /v1 基址）'),
@@ -85,6 +88,9 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const facts = new FactStore(state)
   const events = new EventStore(state)
   const units = new UnitStore(state)
+  const availability = new AvailabilityStore(state)
+  const reports = new ReportStore(state)
+  const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
   const sessions = new PerceptionSessionStore(state)
   const perception = createPerception({
@@ -140,25 +146,25 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchMemory({ ctx: source, facts, units, host, voiceMaxChars: options.voiceMaxChars, signal: controller.signal })
+    void watchMemory({ ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir, voiceMaxChars: options.voiceMaxChars, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchUnits({ ctx: source, host, units, events, signal: controller.signal })
+    void watchUnits({ ctx: source, host, units, events, availability, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: proactive unit watch')
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchInbox({ ctx: inbox, host, events, observations, signal: controller.signal })
+    void watchInbox({ ctx: inbox, host, events, observations, availability, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchAgenda({ ctx: agenda, host, facts, events, signal: controller.signal })
+    void watchAgenda({ ctx: agenda, host, facts, events, availability, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: memory agenda watch')
 
@@ -178,7 +184,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     })
   }
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, { availability, reports, workspaceDir, dataDir }), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts), 'dsh-kairos: read-only panel API')
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     sense: async () => {

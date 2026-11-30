@@ -12,6 +12,9 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 
 ## News
 
+- **2026-11-30 · 会议调研报告主动服务**：全局忙碌区间、只读工作区检索、报告版本与
+  `plan` 投递关口接通；16:10（busy 结束 + 10 分钟）由 Router 决定提醒、建 Worker
+  或跳过，报告作为飞书附件回到原会话。
 - **2026-11-30 · duet 全双工语音前台**：duet 的转写先写成 Observation，再唤醒 Router；
   Router 用 `kairos_duet_say` 从同一语音前台回复，不把语音回复混进文字 Channel。
 - **2026-11-28 · Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
@@ -28,7 +31,9 @@ Channel。当前版本的重点不是“做一个聊天窗口”，而是回答�
 |---|---|
 | 事件记忆 | Event + facts/cues/links，更新递增 revision |
 | 主动服务单元 | 一个事件可派生多个服务；事件变化后 Unit stale，Router 全量重建 |
-| 提醒投递 | `direct` 立即发送；`sense` 先感知再决定语音/文字/两者 |
+| 提醒投递 | `direct` 立即发送；`sense`/`plan` 到期先交给 Router 决策，敏感/动态场景不直接播报 |
+| 忙碌与延后 | 全局忙碌区间；到期投递自动顺延到忙碌结束 + 10 分钟 |
+| 工作区与报告 | 只读工作区检索、报告版本链、飞书附件投递 |
 | 多 Channel | 飞书、ESP32 语音、duet 语音、文件 Outbox；按 importance/targets 选择 |
 | 语音前台 | duet 浏览器/桌面：语音转写 → Observation；Router 用 `kairos_duet_say` 回复 |
 | Ticket/Worker | 上游 Policy/Eval/Ticket/Worker，完成后回投文字和附件 |
@@ -300,7 +305,7 @@ POST /kairos/api/esp32/event
 |---|---|
 | `kairos_event_upsert/list` | 写/查事件 |
 | `kairos_fact_record/update/list` | 写/改/查事实 |
-| `kairos_fact_deliver` | `sense` 决策后选择 text/voice/both |
+| `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告 |
 | `kairos_unit_rebuild/cancel` | 重建/取消主动服务单元 |
 | `kairos_device_sense` | 触发 5 秒多模态 Sense |
 | `kairos_device_observe` | 单帧快照 + VLM 描述 |
@@ -308,6 +313,10 @@ POST /kairos/api/esp32/event
 | `kairos_device_say` | 直接让 ESP32 说一句 |
 | `kairos_duet_say` | 让 duet 语音前台朗读一句回复 |
 | `kairos_observation_list/get` | 查 Observation 证据 |
+| `kairos_availability_set/list/next/cancel` | 全局忙碌区间与下一个可用时间 |
+| `kairos_workspace_search/read` | 只读工作区检索 |
+| `kairos_report_record/list` | 报告版本登记与查询 |
+| `kairos_work_request` | 把到期服务转成报告 Worker |
 
 ## 开发与测试
 
@@ -318,8 +327,8 @@ pnpm build
 pnpm check
 ```
 
-当前规模：29 个 Host 源文件、约 4,816 行；`client.js` 349 行；18 个测试文件、
-约 2,390 行、109 个测试；构建产物约 166.8 kB。版本历史和逐版本证据在
+当前规模：32 个 Host 源文件、约 5,372 行；`client.js` 349 行；19 个测试文件、
+约 2,614 行、118 个测试；构建产物约 187.2 kB。版本历史和逐版本证据在
 [STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
 [docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
 

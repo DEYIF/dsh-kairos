@@ -63,6 +63,7 @@ export interface UnitWatchOptions {
   signal: AbortSignal
   intervalMs?: number
   retryMs?: number
+  availability?: { render(now?: Date): string }
 }
 
 /**
@@ -77,6 +78,7 @@ export async function watchUnits({
   signal,
   intervalMs = 5_000,
   retryMs = UNIT_PROMPT_RETRY_MS,
+  availability,
 }: UnitWatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
@@ -92,7 +94,8 @@ export async function watchUnits({
           const now = Date.now()
           if (last !== undefined && now - last < retryMs) continue
           const event = events.get(current.eventId)
-          const text = promptFor(current, event, template)
+          const base = promptFor(current, event, template)
+          const text = availability === undefined ? base : `${base}\n\n## 用户可用性\n${availability.render()}`
           const requestId = `kairos-unit:${current.id}:${current.eventRevision}:${now}`
           await host.sessions.prompt(host.masterId, requestId, text, 'queue')
           ctx.state.set(key, now)

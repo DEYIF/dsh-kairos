@@ -7,8 +7,8 @@ export type FactStatus = 'stored' | 'waiting' | 'due' | 'done' | 'cancelled'
 export type FactDelivery = 'ticket' | 'notify'
 /** Router judgment used by the delivery policy; it is intentionally not tied to any one Channel. */
 export type FactImportance = 'low' | 'normal' | 'high' | 'critical'
-/** `sense` pauses a due reminder so the Router can inspect the environment and choose a channel. */
-export type FactInterruptionPolicy = 'direct' | 'sense'
+/** `sense` chooses a reminder channel; `plan` decides whether to remind, create work, or skip. */
+export type FactInterruptionPolicy = 'direct' | 'sense' | 'plan'
 
 /** The conversation a fact came from, so a reminder or result can go back where it was spoken. */
 export interface FactChannel {
@@ -33,6 +33,10 @@ export interface Fact {
   channels?: FactChannel[]
   /** Structured observations that support this fact; they remain evidence, not facts themselves. */
   observationIds?: string[]
+  /** Local files that should be delivered with a notify reminder. */
+  attachments?: string[]
+  /** Stable report identity when this fact refers to a report version. */
+  reportId?: string
   /** The event this action fact belongs to; lets an event update/resolution reach its reminders and tasks. */
   eventId?: string
   /** The proactive unit this action belongs to. Facts without a unit keep the pre-unit behavior. */
@@ -65,6 +69,8 @@ export interface FactInput {
   channel?: FactChannel
   channels?: FactChannel[]
   observationIds?: string[]
+  attachments?: string[]
+  reportId?: string
   eventId?: string
   unitId?: string
   serviceKey?: string
@@ -148,6 +154,8 @@ export class FactStore {
       ...(channel === undefined ? {} : { channel }),
       ...(channels.length === 0 ? {} : { channels }),
       ...(input.observationIds === undefined ? {} : { observationIds: [...new Set(input.observationIds)] }),
+      ...(input.attachments === undefined ? {} : { attachments: [...new Set(input.attachments)] }),
+      ...(input.reportId === undefined ? {} : { reportId: input.reportId }),
       ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
       ...(input.unitId === undefined ? {} : { unitId: input.unitId }),
       ...(input.serviceKey === undefined ? {} : { serviceKey: input.serviceKey }),
@@ -180,6 +188,8 @@ export class FactStore {
     eventId?: string
     evidence?: string
     observationIds?: string[]
+    attachments?: string[]
+    reportId?: string
     channel?: FactChannel
     channels?: FactChannel[]
     unitId?: string
@@ -220,6 +230,8 @@ export class FactStore {
       ...(patch.eventId === undefined ? {} : { eventId: patch.eventId }),
       ...(patch.evidence === undefined ? {} : { evidence: patch.evidence }),
       ...(patch.observationIds === undefined ? {} : { observationIds: [...new Set(patch.observationIds)] }),
+      ...(patch.attachments === undefined ? {} : { attachments: [...new Set(patch.attachments)] }),
+      ...(patch.reportId === undefined ? {} : { reportId: patch.reportId }),
       ...(replacingChannels
         ? {
           ...(primary === undefined ? { channel: undefined } : { channel: primary }),

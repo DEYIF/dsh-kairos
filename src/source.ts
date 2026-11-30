@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
 import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
@@ -10,6 +10,8 @@ import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
 import { guardDelivery } from './safety.ts'
 import type { UnitStore } from './units.ts'
 import { unitAllowsDelivery } from './units.ts'
+import type { AvailabilityStore } from './availability.ts'
+import type { ReportStore } from './reports.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
@@ -22,6 +24,14 @@ export interface WatchOptions {
   voiceMaxChars?: number
   /** Needed only by facts whose interruption policy is `sense`; the Router must choose the channel. */
   host?: Pick<RuntimeLike, 'masterId' | 'sessions'>
+  /** User-wide busy periods. While busy, no user-visible reminder is delivered. */
+  availability?: AvailabilityStore
+  /** Report versions are registered when a report Ticket completes. */
+  reports?: ReportStore
+  /** Read-only workspace shown to the Router when it plans proactive work. */
+  workspaceDir?: string
+  /** Kairos data root. Ticket attachments are copied under data/work so the Feishu bridge can serve them. */
+  dataDir?: string
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -149,11 +159,16 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
     if (ctx.state.get<boolean>(reminderStateKey(current.id, index))) continue
     pending += 1
     try {
+      const attachments = (current.attachments ?? [])
+        .filter(path => { try { return statSync(path).isFile() } catch { return false } })
+        .slice(0, MAX_ATTACHMENTS)
+        .map(path => ({ path, name: basename(path) }))
       ctx.notify({
         id: index === 0 ? `kairos-reminder:${current.id}` : `kairos-reminder:${current.id}:${index}`,
         channel,
         text: textForChannel(current, channel, voiceMaxChars),
         kind: 'notice',
+        ...(attachments.length === 0 ? {} : { attachments }),
       })
       ctx.state.set(reminderStateKey(current.id, index), true)
       sent += 1
@@ -234,7 +249,18 @@ function collectAttachments(directory: string | undefined): OutboundAttachment[]
  * ended on its own: the Channel belongs to this Source, so it can report the completion where the fact was spoken, without
  * asking the Engine for new authority. The Outbox still applies retries and idempotency, and `fileChannel` writes one file.
  */
-export function deliverCompleted(ctx: SourceContextLike, fact: Fact): void {
+function stageAttachments(attachments: OutboundAttachment[], ticketId: string, dataDir?: string): OutboundAttachment[] {
+  if (dataDir === undefined) return attachments
+  const targetDir = join(dataDir, 'work', 'kairos-results', ticketId)
+  mkdirSync(targetDir, { recursive: true })
+  return attachments.map((attachment, index) => {
+    const target = join(targetDir, `${String(index + 1).padStart(2, '0')}-${basename(attachment.path)}`)
+    copyFileSync(attachment.path, target)
+    return { ...attachment, path: target }
+  })
+}
+
+export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string): void {
   const thread = ctx.threads.get(factThreadKey(fact)) as { subscriptions?: string[] } | undefined
   const ticketIds = thread?.subscriptions ?? []
   if (ticketIds.length === 0) return
@@ -245,7 +271,17 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact): void {
     const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
     const summary = ticket?.assignments?.at(-1)?.report?.summary
     if (ticket?.ended?.outcome !== 'completed' || !summary) continue
-    const attachments = collectAttachments(ticket?.execution?.directory)
+    const attachments = stageAttachments(collectAttachments(ticket?.execution?.directory), ticket.id, dataDir)
+    if (reports !== undefined && fact.reportId !== undefined && attachments[0] !== undefined) {
+      reports.record({
+        id: fact.reportId,
+        title: fact.subject,
+        path: attachments[0].path,
+        summary,
+        ...(trigger.channel.thread === undefined ? {} : { thread: trigger.channel.thread }),
+        workerId: ticket.id,
+      })
+    }
     ctx.notify({
       id: `kairos-result:${ticket.id}`,
       channel: trigger.channel,
@@ -260,19 +296,40 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact): void {
 }
 
 const DELIVERY_DECISION_PREFIX = 'kairos-memory:delivery-decision:'
+const DELIVERY_PLAN_PREFIX = 'kairos-memory:delivery-plan:'
 const DELIVERY_DECISION_RETRY_MS = 5 * 60_000
 
 /**
  * A due reminder with interruptionPolicy=sense is not sent yet. The Router gets one chance to inspect the environment
  * and call kairos_fact_deliver; the marker prevents a 2-second poll loop from prompting repeatedly while that turn runs.
  */
-export function deliveryDecisionPrompt(fact: Fact): string {
+export function planDecisionPrompt(fact: Fact, availability?: string, workspaceDir?: string, reports?: ReportStore): string {
+  return [
+    '一条主动服务已经到期。现在不是直接提醒，而是做一次“提醒 / 生成交付物 / 跳过”的计划决策。',
+    `事实 id=${fact.id}`,
+    `标题：${fact.subject}`,
+    `完整内容：${fact.text}`,
+    ...(availability === undefined ? [] : ['', '## 用户可用性', availability]),
+    ...(workspaceDir === undefined || workspaceDir === '' ? [] : [`只读工作区：${workspaceDir}`, '先用 kairos_workspace_search 查是否已有现成材料。']),
+    ...(reports === undefined ? [] : ['', '## 已有报告', reports.list().slice(0, 8).map(report => `- ${report.id}：${report.title} v${report.currentVersion}`).join('\n') || '无']),
+    '',
+    '决策规则：',
+    '1. 工作区已有合适材料：先用 kairos_report_record 登记文件（id 可用本事实 id），再用 kairos_fact_deliver，mode="text"，并把 reportId 随消息发给用户；不要重复生成。',
+    '2. 没有合适材料且值得做：用 kairos_work_request，factId 用本事实；subject/text 写清楚交付物和验收标准；reportId 可用本事实 id；这是唯一建 Worker 任务的入口。',
+    '3. 不值得做或用户已不需要：用 kairos_fact_cancel 取消本事实。',
+    '4. 用户明确说“到时候提醒我”且不需要交付物：用 kairos_fact_deliver 选择 text/voice。',
+    '不要伪造工作区内容；不要为了走流程而建单。',
+  ].join('\n')
+}
+
+export function deliveryDecisionPrompt(fact: Fact, availability?: string): string {
   return [
     '一条提醒已经到期，需要先判断当前环境，再决定用文字还是语音投递。',
     `事实 id=${fact.id}`,
     `标题：${fact.subject}`,
     `完整内容：${fact.text}`,
     `语音候选：${speechText(fact)}`,
+    ...(availability === undefined || availability === '' ? [] : ['', '## 用户可用性', availability]),
     '',
     '请调用 kairos_device_sense 做一次有边界的多模态观察，然后调用 kairos_fact_deliver 完成投递决策。',
     '快速策略：画面是会议室/多人或有人说话时，mode="text"；摄像头被遮挡、黑图、unknown 或明显独处且安静时，mode="voice"。',
@@ -285,16 +342,43 @@ function decisionKey(fact: Fact): string {
   return `${DELIVERY_DECISION_PREFIX}${fact.id}:${fact.dueAt ?? fact.updatedAt}`
 }
 
+function planKey(fact: Fact): string {
+  return `${DELIVERY_PLAN_PREFIX}${fact.id}:${fact.dueAt ?? fact.updatedAt}`
+}
+
+async function promptPlanDecision(
+  ctx: SourceContextLike,
+  host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
+  fact: Fact,
+  availability?: string,
+  workspaceDir?: string,
+  reports?: ReportStore,
+): Promise<boolean> {
+  const key = planKey(fact)
+  const promptedAt = ctx.state.get<number>(key)
+  if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
+  try {
+    await host.sessions.prompt(host.masterId, `kairos-plan:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, planDecisionPrompt(fact, availability, workspaceDir, reports), 'queue')
+    ctx.state.set(key, Date.now())
+    describe(ctx, fact, '等待 Router 选择提醒、建单或跳过')
+    return true
+  } catch (error) {
+    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `主动服务“${fact.subject}”的计划决策未能唤起 Router：${String(error)}` })
+    return false
+  }
+}
+
 async function promptDeliveryDecision(
   ctx: SourceContextLike,
   host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
   fact: Fact,
+  availability?: string,
 ): Promise<boolean> {
   const key = decisionKey(fact)
   const promptedAt = ctx.state.get<number>(key)
   if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
   try {
-    await host.sessions.prompt(host.masterId, `kairos-delivery:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, deliveryDecisionPrompt(fact), 'queue')
+    await host.sessions.prompt(host.masterId, `kairos-delivery:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, deliveryDecisionPrompt(fact, availability), 'queue')
     ctx.state.set(key, Date.now())
     describe(ctx, fact, '等待 Router 感知并选择投递渠道')
     return true
@@ -312,10 +396,15 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
+      if (availability !== undefined && availability.busy().length > 0) {
+        ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `用户忙碌，提醒延后至 ${availability.nextAvailableAt()}` })
+        await delay(intervalMs, signal)
+        continue
+      }
       if (!ctx.configured()) {
         ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '等待部署配置（dataDir）' })
       } else if (ctx.config<Record<string, never>>(MEMORY_KIND) === undefined) {
@@ -330,7 +419,9 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
           if (factDelivery(fact) === 'notify') {
             if (fact.interruptionPolicy === 'sense' && host !== undefined) {
-              await promptDeliveryDecision(ctx, host, fact)
+              await promptDeliveryDecision(ctx, host, fact, availability?.render())
+            } else if (fact.interruptionPolicy === 'plan' && host !== undefined) {
+              await promptPlanDecision(ctx, host, fact, availability?.render(), workspaceDir, reports)
             } else {
               notifyFact(ctx, facts, fact, voiceMaxChars)
             }
@@ -340,7 +431,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (signal.aborted) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
-          deliverCompleted(ctx, fact)
+          deliverCompleted(ctx, fact, reports, dataDir)
         }
         const waiting = facts.list().filter(fact => fact.status === 'waiting').length
         ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `${all.length} 条事实，${waiting} 条在等条件` })

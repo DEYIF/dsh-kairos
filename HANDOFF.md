@@ -1,5 +1,17 @@
 # Kairos Personal — 交接说明
 
+> 版本 v22 · 2026-11-30 · 会议调研报告主动服务
+
+> v22 变更：**busy 结束 + 10 分钟的 plan 投递、只读工作区检索、报告版本与飞书附件**。
+> `AvailabilityStore` 提供全局忙碌；`interruptionPolicy=plan` 到期只唤醒 Router，不直接
+> 播报。Router 可查工作区，已有材料用 `kairos_report_record` + `kairos_fact_deliver`，
+> 缺材料用 `kairos_work_request` 建 Worker。报告按 `reportId` 追加版本；Ticket 完成后
+> 附件复制到 dataDir/work/kairos-results 再投递，避免 bridge 文件根拒绝旧路径。
+> 实机已验证：plan fact → work request → 35,759 B 报告 → 飞书附件；旧 ticket 的附件
+> 路径已手工修正并成功发送，自动 staging 代码已随最终构建重启，待下一条 ticket 验证。
+> 当前 **32 个 Host 源文件 5,372 行 + client.js 349 行 + 19 个测试文件 2,614 行、
+> 118 tests**，build `lib/index.js` 187.19 kB。
+>
 > 版本 v21 · 2026-11-30 · 最小 IDF 多模态 Sense demo
 > v21 变更：**最小 ESP-IDF 固件 + 摄像头主信号的提醒决策**。`firmware/lckfb-szpi-idf-minimal`
 > 只保留 GC0308 / ES8311 / ES7210，所有设备共用一路新 I2C；`/snapshot`、`/record`、

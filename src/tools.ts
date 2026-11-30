@@ -1,3 +1,5 @@
+import { copyFileSync, mkdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { z } from 'zod'
 import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { factChannels, primaryChannel } from './facts.ts'
@@ -15,6 +17,16 @@ import type { ChannelTarget } from './delivery.ts'
 import { cancelUnit, rebuildUnit } from './unit-service.ts'
 import type { UnitServiceInput } from './unit-service.ts'
 import type { UnitStore } from './units.ts'
+import type { AvailabilityStore } from './availability.ts'
+import { searchWorkspace, readWorkspaceText } from './workspace.ts'
+import type { ReportStore } from './reports.ts'
+
+export interface ToolExtras {
+  availability?: AvailabilityStore
+  reports?: ReportStore
+  workspaceDir?: string
+  dataDir?: string
+}
 
 interface FactTool {
   name: string
@@ -31,7 +43,7 @@ const channelSchema = z.object({
 
 const targetSchema = z.enum(['feishu', 'esp32'])
 const importanceSchema = z.enum(['low', 'normal', 'high', 'critical'])
-const interruptionPolicySchema = z.enum(['direct', 'sense'])
+const interruptionPolicySchema = z.enum(['direct', 'sense', 'plan'])
 const observationIdsSchema = z.array(z.string().min(1)).max(3)
 
 const recordSchema = z.object({
@@ -95,13 +107,14 @@ const updateSchema = z.object({
   channels: z.array(channelSchema).max(5).optional().describe('替换该事实的全部投递目的地；纯提醒会逐个发送'),
   targets: z.array(targetSchema).max(2).optional().describe('按 Router 意图重算投递渠道：feishu / esp32'),
   importance: importanceSchema.optional().describe('重新判断重要性；影响纯提醒是否默认加语音'),
-  interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=到期先感知再选择投递渠道'),
+  interruptionPolicy: interruptionPolicySchema.optional().describe('direct=到期直接发送；sense=先感知再选渠道；plan=先查工作区/报告决定提醒、建单或跳过'),
   evidence: z.string().max(4000).optional().describe('修改依据：新消息、用户原话或事件 id'),
 }).describe('至少提供 id 和一个要改的字段')
 
 const factDeliverSchema = z.object({
   factId: z.string().min(1).describe('已到期、interruptionPolicy=sense 的 Fact ID'),
   mode: z.enum(['text', 'voice', 'both']).describe('text=只发文字渠道；voice=只发 ESP32 语音；both=两者都发'),
+  reportId: z.string().optional().describe('要随文字消息发送的报告 ID；voice 模式不会发送文件'),
   observationIds: observationIdsSchema.optional().describe('做出判断所依据的 Observation ID；没有可靠观察时省略'),
   reason: z.string().max(1200).optional().describe('为什么选择这个渠道；例如“摄像头遮挡、音频安静，按 demo 回退语音”'),
 }).strict()
@@ -200,6 +213,7 @@ export function tools(
   observations?: ObservationStore,
   perception?: PerceptionProvider,
   sense?: SenseRunner,
+  extras: ToolExtras = {},
 ): FactTool[] {
   const facts: FactTool[] = [
     {
@@ -218,8 +232,12 @@ export function tools(
           allowVoice: guard.delivery === 'notify',
         })
         const { targets: _targets, ...rest } = input
+        const adjustedDueAt = input.dueAt !== undefined && extras.availability !== undefined && (input.interruptionPolicy === 'sense' || input.interruptionPolicy === 'plan')
+          ? extras.availability.nextAvailableAt(input.dueAt)
+          : input.dueAt
         const fact = store.record({
           ...rest,
+          ...(adjustedDueAt === undefined ? {} : { dueAt: adjustedDueAt }),
           delivery: guard.delivery,
           ...(plan.channels.length === 0 ? {} : { channels: plan.channels, channel: plan.channels[0] }),
           channelSource: plan.source,
@@ -271,11 +289,29 @@ export function tools(
         if (channels.length === 0) {
           return { ok: false, error: '这条事实没有可用的文字渠道；请先补 channel，或选择 voice' }
         }
+        const report = input.reportId === undefined ? undefined : extras.reports?.get(input.reportId)
+        if (input.reportId !== undefined && report === undefined) return { ok: false, error: `没有找到报告 ${input.reportId}` }
+        const version = report === undefined ? undefined : extras.reports?.latestPath(report)
+        if (report !== undefined && version === undefined) return { ok: false, error: '报告没有可用版本' }
+        let attachmentPath: string | undefined
+        if (report !== undefined && version !== undefined && input.mode !== 'voice') {
+          attachmentPath = version.path
+          if (extras.dataDir !== undefined) {
+            const targetDir = join(extras.dataDir, 'work', 'reports')
+            mkdirSync(targetDir, { recursive: true })
+            const target = join(targetDir, `${report.id}-${basename(version.path)}`)
+            copyFileSync(version.path, target)
+            attachmentPath = target
+          }
+        }
         const updated = store.update(fact.id, {
           channels,
           channel: channels[0],
           interruptionPolicy: 'direct',
           ...(input.observationIds === undefined ? {} : { observationIds: input.observationIds }),
+          ...(report === undefined || attachmentPath === undefined
+            ? {}
+            : { reportId: report.id, attachments: [attachmentPath] }),
           ...(input.reason === undefined ? {} : { evidence: `${fact.evidence ?? ''}\n[投递决策] ${input.reason}`.trim() }),
         })
         return {
@@ -326,7 +362,133 @@ export function tools(
       },
     },
   ]
-  if (events === undefined) return facts
+  const extraTools: FactTool[] = []
+  if (extras.availability !== undefined) {
+    const availability = extras.availability
+    extraTools.push(
+      {
+        name: 'kairos_availability_set',
+        description: '登记用户全局忙碌区间（不挂 Event/Unit）。用户说“14:00-16:00 开会/勿扰”时调用。',
+        schema: z.object({
+          title: z.string().trim().min(1).max(120),
+          startAt: z.string().min(1),
+          endAt: z.string().min(1),
+        }),
+        async execute(raw) {
+          const input = raw as { title: string; startAt: string; endAt: string }
+          return { ok: true, availability: availability.record(input) }
+        },
+      },
+      {
+        name: 'kairos_availability_list',
+        description: '列出当前和未来的全局忙碌区间。',
+        schema: z.object({}),
+        async execute() { return { ok: true, availability: availability.list() } },
+      },
+      {
+        name: 'kairos_availability_next',
+        description: '确定性计算某个时刻之后的下一个可用时间；忙碌中会自动加 10 分钟缓冲。',
+        schema: z.object({
+          from: z.string().optional(),
+          bufferMinutes: z.number().int().min(0).max(120).default(10),
+        }),
+        async execute(raw) {
+          const input = raw as { from?: string; bufferMinutes: number }
+          return { ok: true, nextAvailableAt: availability.nextAvailableAt(input.from, input.bufferMinutes * 60_000) }
+        },
+      },
+      {
+        name: 'kairos_availability_cancel',
+        description: '取消一条全局忙碌区间。',
+        schema: z.object({ id: z.string().min(1) }),
+        async execute(raw) {
+          const input = raw as { id: string }
+          const item = availability.cancel(input.id)
+          return item === undefined ? { ok: false, error: '没有找到该忙碌区间' } : { ok: true, availability: item }
+        },
+      },
+    )
+  }
+  if (extras.workspaceDir !== undefined && extras.workspaceDir.trim() !== '') {
+    const root = extras.workspaceDir
+    extraTools.push(
+      {
+        name: 'kairos_workspace_search',
+        description: '在只读工作区中按关键词搜索文本文件，返回相对路径和片段；不会读取工作区外文件。',
+        schema: z.object({ query: z.string().trim().max(200), limit: z.number().int().min(1).max(50).default(10) }),
+        async execute(raw) {
+          const input = raw as { query: string; limit: number }
+          try { return { ok: true, hits: searchWorkspace(root, input.query, input.limit) } } catch (error) { return { ok: false, error: String(error) } }
+        },
+      },
+      {
+        name: 'kairos_workspace_read',
+        description: '读取工作区内一个文本文件；只允许普通文本文件，不能越过工作区根目录。',
+        schema: z.object({ path: z.string().min(1) }),
+        async execute(raw) {
+          const input = raw as { path: string }
+          try { return { ok: true, ...readWorkspaceText(root, input.path) } } catch (error) { return { ok: false, error: String(error) } }
+        },
+      },
+    )
+  }
+  if (extras.reports !== undefined) {
+    const reports = extras.reports
+    extraTools.push(
+      {
+        name: 'kairos_report_record',
+        description: '登记一份报告的版本（同一 reportId 追加版本）。报告正文是文件，不是消息文本。',
+        schema: z.object({
+          id: z.string().optional(),
+          title: z.string().min(1).max(200),
+          path: z.string().min(1),
+          summary: z.string().min(1).max(4000),
+          eventId: z.string().optional(),
+          thread: z.string().optional(),
+        }),
+        async execute(raw) {
+          const input = raw as { id?: string; title: string; path: string; summary: string; eventId?: string; thread?: string }
+          return { ok: true, report: reports.record(input) }
+        },
+      },
+      {
+        name: 'kairos_report_list',
+        description: '列出报告及版本。用户说“刚才那份报告再短一点”时先查这个，拿到 reportId 和最新版本。',
+        schema: z.object({}),
+        async execute() { return { ok: true, reports: reports.list() } },
+      },
+      {
+        name: 'kairos_work_request',
+        description: '把一个已到期的提醒转成 Worker 任务（Ticket），用于生成/修改报告。必须先有 due fact；可选 reportId 表示这是新版本。',
+        schema: z.object({
+          factId: z.string().min(1),
+          subject: z.string().min(1).max(200),
+          text: z.string().min(1).max(4000),
+          reportId: z.string().optional(),
+        }),
+        async execute(raw) {
+          const input = raw as { factId: string; subject: string; text: string; reportId?: string }
+          const previous = store.get(input.factId)
+          if (previous === undefined) return { ok: false, error: '没有找到到期事实' }
+          store.update(previous.id, { status: 'done' })
+          const inherited = factChannels(previous)
+          const fact = store.record({
+            kind: 'need',
+            subject: input.subject,
+            text: input.text,
+            delivery: 'ticket',
+            dueAt: new Date().toISOString(),
+            ...(inherited.length === 0 ? {} : { channels: inherited, channel: inherited[0] }),
+            ...(previous.eventId === undefined ? {} : { eventId: previous.eventId }),
+            reportId: input.reportId ?? previous.reportId ?? previous.id,
+            ...(previous.observationIds === undefined ? {} : { observationIds: previous.observationIds }),
+          })
+          return { ok: true, fact, message: '已创建报告任务；Worker 完成后结果会回到当前会话。' }
+        },
+      },
+    )
+  }
+  if (events === undefined) return [...facts, ...extraTools]
   return [
     ...facts,
     {
@@ -586,6 +748,7 @@ export function tools(
         },
       },
     ]),
+    ...extraTools,
   ]
 }
 
@@ -613,13 +776,14 @@ export function registerFactTools(
   observations?: ObservationStore,
   perception?: PerceptionProvider,
   sense?: SenseRunner,
+  extras: ToolExtras = {},
 ): () => void {
   const disposers: (() => void)[] = []
   const seen = new Set<string>()
   const install = (agent: AgentLike | undefined): void => {
     if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
     seen.add(agent.id)
-    for (const spec of tools(store, events, units, observations, perception, sense)) {
+    for (const spec of tools(store, events, units, observations, perception, sense, extras)) {
       const exposed = applyToolPrompts(configDir, {
         name: spec.name,
         description: spec.description,

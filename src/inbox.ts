@@ -29,6 +29,7 @@ export interface InboxWatchOptions {
   signal: AbortSignal
   events?: EventStore
   observations?: ObservationStore
+  availability?: { render(now?: Date): string }
   intervalMs?: number
 }
 
@@ -206,6 +207,7 @@ export interface InboxPromptContext {
   events?: readonly EventMemory[]
   template?: string
   now?: Date
+  availability?: string
 }
 
 function renderMessage(message: InboxMessage, index: number): string {
@@ -245,7 +247,10 @@ export function memoryPrompt(
   const recent = (context.recent ?? []).map((message, index) => renderMessage(message, index))
   const events = (context.events ?? []).map(renderEvent)
   return fillPrompt(template, {
-    extra: custom === undefined ? '' : `## 补充整理指令（只收窄关注点，不改变硬边界）\n${custom}`,
+    extra: [
+      custom === undefined ? '' : `## 补充整理指令（只收窄关注点，不改变硬边界）\n${custom}`,
+      context.availability === undefined ? '' : `## 用户可用性（全局状态）\n${context.availability}`,
+    ].filter(Boolean).join('\n\n'),
     events: events.length === 0 ? '无相关事件。' : events.join('\n'),
     recent: recent.length === 0 ? '无。' : recent.join('\n'),
     messages: messages.map(renderMessage).join('\n'),
@@ -266,7 +271,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-export async function watchInbox({ ctx, host, events: providedEvents, observations, signal, intervalMs }: InboxWatchOptions): Promise<void> {
+export async function watchInbox({ ctx, host, events: providedEvents, observations, availability, signal, intervalMs }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {
@@ -312,7 +317,7 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
                 ...observationContext.map(renderObservation),
                 '引用规则：只有与当前消息相关、且 summary/transcript 中明确出现的内容才能引用；写 Event/Fact 时把 observation id 填进 observationIds，不要复制未观察到的内容。',
               ].join('\n')
-            const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template })}${observationSection}`
+            const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}`
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
             for (const message of batch) ctx.state.set(seenKey(message), true)
             ctx.report(INBOX_HEALTH, {
