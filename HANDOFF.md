@@ -8,7 +8,7 @@
 > `kairos_fact_link_event`，把已有未关联 Fact 收编到 Event/Unit，避免同一件事并行生成
 > 两个 Worker；交付物默认只建一个主报告，汇报提纲并入报告。当前 **32 个 Host 源文件
 > 5,497 行 + client.js 349 行 + 19 个测试文件 2,724 行、122 tests**，build
-> `lib/index.js` 193.73 kB；v23 代码 `<hash>`。
+> `lib/index.js` 193.73 kB；v23 代码 `15ea5eb`。
 >
 > 版本 v22 · 2026-11-30 · 会议调研报告主动服务
 
