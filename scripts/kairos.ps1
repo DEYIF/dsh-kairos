@@ -30,10 +30,24 @@ $serverOut = Join-Path $logDir 'server.out.log'
 $serverErr = Join-Path $logDir 'server.err.log'
 $bridgeOut = Join-Path $logDir 'bridge.out.log'
 $bridgeErr = Join-Path $logDir 'bridge.err.log'
+$voiceGatewayOut = Join-Path $logDir 'voice-gateway.out.log'
+$voiceGatewayErr = Join-Path $logDir 'voice-gateway.err.log'
+$voiceGatewayPidPath = Join-Path $runDir 'voice-gateway.pid'
 $supervisorLog = Join-Path $logDir 'supervisor.log'
+
+$voiceGatewayEnabled = $false
+if ($cfg.PSObject.Properties.Name -contains 'voiceGatewayEnabled') {
+  $voiceGatewayEnabled = [bool]$cfg.voiceGatewayEnabled
+}
+$voiceGatewayDir = [string]$cfg.voiceGatewayDir
+$voiceGatewayPort = 3080
+if ($cfg.PSObject.Properties.Name -contains 'voiceGatewayPort') {
+  $voiceGatewayPort = [int]$cfg.voiceGatewayPort
+}
 
 $serverPattern = '--profile\s+kairos'
 $bridgePattern = 'feishu-bridge\.mjs'
+$voiceGatewayPattern = 'src[\\/]index\.mjs'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
@@ -150,6 +164,83 @@ function Test-ServerReady {
 
 function Test-BridgeReady {
   return Test-Http ("http://127.0.0.1:{0}/health" -f [int]$cfg.bridgePort)
+}
+
+function Test-VoiceGatewayReady {
+  return (Test-TcpPort $voiceGatewayPort)
+}
+
+function Get-VoiceGatewayPid {
+  if (-not (Test-Path -LiteralPath $voiceGatewayPidPath)) { return 0 }
+  try {
+    return [int](Get-Content -LiteralPath $voiceGatewayPidPath -Raw).Trim()
+  } catch {
+    return 0
+  }
+}
+
+function Start-VoiceGatewayProcess {
+  if (-not $voiceGatewayEnabled) { return $null }
+  if ([string]::IsNullOrWhiteSpace($voiceGatewayDir)) {
+    Append-Log 'voice gateway skipped: voiceGatewayDir is empty'
+    return $null
+  }
+  $entry = Join-Path $voiceGatewayDir 'src\index.mjs'
+  if (-not (Test-Path -LiteralPath $entry)) {
+    Append-Log "voice gateway skipped: missing $entry"
+    return $null
+  }
+  if (Test-VoiceGatewayReady) {
+    Append-Log "voice gateway already listening on port $voiceGatewayPort"
+    return $null
+  }
+  $key = $env:QWEN_API_KEY
+  if (-not $key) {
+    $key = [Environment]::GetEnvironmentVariable('KAIROS_ASR_API_KEY', 'User')
+  }
+  if (-not $key) {
+    Append-Log 'voice gateway skipped: no QWEN_API_KEY or KAIROS_ASR_API_KEY'
+    return $null
+  }
+  Rotate-Log $voiceGatewayOut
+  Rotate-Log $voiceGatewayErr
+  $previousKey = $env:QWEN_API_KEY
+  try {
+    $env:QWEN_API_KEY = $key
+    $process = Start-Process -FilePath ([string]$cfg.nodeExe) `
+      -ArgumentList @('src\index.mjs') `
+      -WorkingDirectory $voiceGatewayDir `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput $voiceGatewayOut `
+      -RedirectStandardError $voiceGatewayErr `
+      -PassThru
+  } finally {
+    if ($null -eq $previousKey) {
+      Remove-Item Env:\QWEN_API_KEY -ErrorAction SilentlyContinue
+    } else {
+      $env:QWEN_API_KEY = $previousKey
+    }
+  }
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($voiceGatewayPidPath, [string]$process.Id, $encoding)
+  Append-Log "voice gateway started pid=$($process.Id) port=$voiceGatewayPort"
+  return $process
+}
+
+function Stop-VoiceGatewayProcess {
+  $processId = Get-VoiceGatewayPid
+  if ($processId -gt 0) {
+    Stop-Tree $processId $voiceGatewayPattern
+  }
+  Remove-Item -LiteralPath $voiceGatewayPidPath -Force -ErrorAction SilentlyContinue
+}
+
+function Wait-VoiceGatewayReady([int]$seconds = 15) {
+  for ($i = 0; $i -lt $seconds; $i++) {
+    if (Test-VoiceGatewayReady) { return $true }
+    Start-Sleep -Seconds 1
+  }
+  return $false
 }
 
 function Wait-Ready([scriptblock]$check, [int]$seconds, $process) {
@@ -314,6 +405,10 @@ function Start-Kairos {
   $state = Read-State
   if ($state -and (Test-ExpectedProcess ([int]$state.serverPid) $serverPattern)) {
     Write-Host "Kairos server is already running (pid $($state.serverPid))."
+    if ($voiceGatewayEnabled -and -not (Test-VoiceGatewayReady)) {
+      $gateway = Start-VoiceGatewayProcess
+      if ($gateway -and (Wait-VoiceGatewayReady 10)) { Write-Host "Voice gateway is running." }
+    }
     return
   }
   if ($state -and (Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern)) {
@@ -340,6 +435,11 @@ function Start-Kairos {
       Write-Host "Kairos is running."
       if ($url) { Write-Host "URL: $url" }
       Write-Host "Bridge: http://127.0.0.1:$($cfg.bridgePort)/health ($(if (Test-BridgeReady) { 'ready' } else { 'starting' }))"
+      if ($voiceGatewayEnabled) {
+        $voiceReady = Test-VoiceGatewayReady
+        if (-not $voiceReady) { $voiceReady = Wait-VoiceGatewayReady 10 }
+        Write-Host "Voice gateway: http://127.0.0.1:$voiceGatewayPort ($(if ($voiceReady) { 'ready' } else { 'unavailable' }))"
+      }
       return
     }
     if ($current -and $current.status -eq 'error') {
@@ -377,6 +477,7 @@ function Stop-Kairos {
     Stop-Tree ([int]$state.bridgePid) $bridgePattern
     Stop-Tree ([int]$state.serverPid) $serverPattern
   }
+  Stop-VoiceGatewayProcess
   Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
   Write-State -Status 'stopped' -ServerPid 0 -BridgePid 0 -LastError $null -SupervisorPid 0
   Write-Host "Kairos stopped."
@@ -387,9 +488,14 @@ function Show-Status {
   $state = Read-State
   $serverAlive = $false
   $bridgeAlive = $false
+  $voicePid = Get-VoiceGatewayPid
+  $voiceAlive = $false
   if ($state) {
     $serverAlive = Test-ExpectedProcess ([int]$state.serverPid) $serverPattern
     $bridgeAlive = Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern
+  }
+  if ($voicePid -gt 0) {
+    $voiceAlive = Test-ExpectedProcess $voicePid $voiceGatewayPattern
   }
   Write-Host "Kairos status"
   Write-Host "  profile:       kairos (independent)"
@@ -417,6 +523,7 @@ function Show-Status {
   }
   Write-Host "  serverReady:   $(Test-ServerReady)"
   Write-Host "  bridgeReady:   $(Test-BridgeReady)"
+  Write-Host "  voiceGateway:  $(if (Test-VoiceGatewayReady) { 'ready' } else { 'unavailable' }) (port $voiceGatewayPort, pid $voicePid, alive $voiceAlive)"
   $url = Get-ServerUrl
   if ($url) { Write-Host "  url:           $url" }
   Write-Host "  logs:          $logDir"
@@ -433,6 +540,10 @@ function Show-Logs {
   Get-LogTail $bridgeOut 20 | ForEach-Object { Write-Host "  $_" }
   Write-Host "bridge stderr: $bridgeErr"
   Get-LogTail $bridgeErr 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "voice gateway stdout: $voiceGatewayOut"
+  Get-LogTail $voiceGatewayOut 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "voice gateway stderr: $voiceGatewayErr"
+  Get-LogTail $voiceGatewayErr 20 | ForEach-Object { Write-Host "  $_" }
 }
 
 function Invoke-Supervisor {
@@ -444,6 +555,7 @@ function Invoke-Supervisor {
   Write-State -Status 'starting' -SupervisorPid $PID
   $server = $null
   $bridge = $null
+  $voiceGateway = $null
   $finalStatus = 'stopped'
   $lastError = $null
   try {
@@ -469,8 +581,13 @@ function Invoke-Supervisor {
       $tail = (Get-LogTail $bridgeErr 12) -join [Environment]::NewLine
       throw "Bridge did not become ready. $tail"
     }
+    $voiceGateway = Start-VoiceGatewayProcess
+    if ($voiceGateway -and -not (Wait-VoiceGatewayReady 15)) {
+      Append-Log "voice gateway did not become ready within 15s"
+    }
+    $voiceLabel = if ($voiceGateway) { [string]$voiceGateway.Id } else { 'external/none' }
     Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridge.Id -SupervisorPid $PID
-    Append-Log "ready server=$($server.Id) bridge=$($bridge.Id)"
+    Append-Log "ready server=$($server.Id) bridge=$($bridge.Id) voice=$voiceLabel"
     while ($true) {
       if (Test-Path -LiteralPath $stopPath) {
         Append-Log "stop requested"
@@ -492,6 +609,13 @@ function Invoke-Supervisor {
           throw "Bridge restart did not become ready."
         }
       }
+      if ($voiceGateway -and $voiceGateway.HasExited) {
+        Append-Log "voice gateway exited code=$($voiceGateway.ExitCode); restarting"
+        $voiceGateway = Start-VoiceGatewayProcess
+        if ($voiceGateway -and -not (Wait-VoiceGatewayReady 15)) {
+          Append-Log "voice gateway restart did not become ready"
+        }
+      }
       Start-Sleep -Seconds 2
     }
   } catch {
@@ -499,6 +623,7 @@ function Invoke-Supervisor {
     $finalStatus = 'error'
     Append-Log "error: $lastError"
   } finally {
+    Stop-VoiceGatewayProcess
     if ($bridge) { Stop-Tree $bridge.Id $bridgePattern }
     if ($server) { Stop-Tree $server.Id $serverPattern }
     Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue

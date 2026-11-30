@@ -10,5 +10,8 @@
   "feishuChatId": "oc_a7016b6071a8e14c3312cfe0537c0f60",
   "serverPort": 3083,
   "bridgePort": 8788,
+  "voiceGatewayEnabled": true,
+  "voiceGatewayDir": "C:\\Users\\deyif\\.dsh\\work\\voice-front\\gateway",
+  "voiceGatewayPort": 3080,
   "taskName": "Kairos-Supervisor"
 }

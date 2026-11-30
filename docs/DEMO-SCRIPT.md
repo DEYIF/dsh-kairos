@@ -31,7 +31,7 @@ Invoke-WebRequest http://127.0.0.1:8790/health -UseBasicParsing
 Get-NetTCPConnection -State Listen -LocalPort 3080
 ```
 
-打开 `http://127.0.0.1:3083/duet`（3083 带 token），确认页面不再显示“语音服务不可用”。如果未监听，在**单独终端**启动并保持：
+打开 `http://127.0.0.1:3083/duet`（3083 带 token），确认页面不再显示“语音服务不可用”。voice-gateway 默认由 `kairos.cmd start` 一并启动，`kairos.cmd status` 的 `voiceGateway` 应为 `ready`。如果被关闭或异常退出，在**单独终端**启动并保持：
 
 ```powershell
 cd C:\Users\deyif\.dsh\work\voice-front\gateway
