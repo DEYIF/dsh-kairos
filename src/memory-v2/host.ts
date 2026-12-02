@@ -144,7 +144,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     if (action.channel === ESP32_NOTICE_CHANNEL && esp32) return esp32(action)
     return local(action)
   }, Date.now, calendarReady && (() => calendarReady.promise))
-  const unregisterSource = host.sources.register(channel)
+  // Shadow decisions must leave receipts already handed to DSH pending for active mode.
+  const unregisterSource = options.mode === 'active' ? host.sources.register(channel) : undefined
   const source = host.context(channel)
   const unregisterWork = workSource && host.sources.register(createWorkReplyKind())
   const work = tracker && workSource && { tracker, source: workSource, delivery: reportDelivery }
@@ -270,7 +271,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterMemberQuery()
       unregisterRecall?.()
       unregisterWork?.()
-      unregisterSource()
+      unregisterSource?.()
       controller.abort()
     },
   }

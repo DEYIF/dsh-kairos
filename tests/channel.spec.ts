@@ -1,8 +1,11 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, it, vi } from 'vitest'
 import type { Fact } from '../src/facts.ts'
 import { FactStore } from '../src/facts.ts'
 import { factChannel } from '../src/source.ts'
-import { INBOX_KIND, INBOX_SEND_URL, inboxKind } from '../src/inbox-kind.ts'
+import { createInboxKind, INBOX_KIND, INBOX_SEND_URL, inboxKind } from '../src/inbox-kind.ts'
 import { memoryPrompt } from '../src/inbox.ts'
 import { channelFromEvidence } from '../src/tools.ts'
 
@@ -104,5 +107,48 @@ describe('fact channels', () => {
       files: ['E:/state/work/t1/report.md'],
     })
     vi.unstubAllGlobals()
+  })
+
+  it('sends guarded legacy private replies to the configured loopback bridge without following redirects', async () => {
+    const requests: Array<{ path?: string; method?: string; body: unknown }> = []
+    const server = createServer(async (req, res) => {
+      const body = Buffer.concat(await Array.fromAsync(req)).toString()
+      requests.push({ path: req.url, method: req.method, body: body && JSON.parse(body) })
+      if (requests.length === 1) res.writeHead(200).end()
+      else res.writeHead(302, { location: '/unexpected' }).end()
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const sendUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/send'
+      const guarded = createInboxKind(message => message.id !== 'blocked', { sendUrl })
+      const message = {
+        id: 'kairos-result:isolated',
+        kind: 'reply' as const,
+        text: '回滚演练',
+        channel: { source: INBOX_KIND, thread: 'oc_fixture', address: { userId: 'ou_fixture', bridgeUrl: INBOX_SEND_URL } },
+        attachments: [{ path: 'E:/isolated/report.md', name: 'report.md' }],
+      }
+      const host = { commands: {} } as never
+      await expect(guarded.channel!.send(host, { ...message, id: 'blocked' })).resolves.toBe('gone')
+      expect(requests).toEqual([])
+      await expect(guarded.channel!.send(host, message)).resolves.toBe('sent')
+      expect(requests).toEqual([{
+        path: '/send', method: 'POST', body: {
+          id: message.id, userId: 'ou_fixture', text: message.text, files: ['E:/isolated/report.md'],
+        },
+      }])
+      await expect(guarded.channel!.send(host, message)).rejects.toThrow()
+      expect(requests.map(request => request.path)).toEqual(['/send', '/send'])
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    }
+  })
+
+  it.each([
+    '', 'http://127.0.0.1/send', 'http://127.0.0.1:65536/send', 'http://localhost:9812/send',
+    'http://127.0.0.1:9812/send?target=real', 'http://127.0.0.1:9812/send#x',
+    'http://token@127.0.0.1:9812/send', 'https://127.0.0.1:9812/send', 'http://127.0.0.1:9812/not-send',
+  ])('rejects invalid legacy bridge override %s', sendUrl => {
+    expect(() => createInboxKind(undefined, { sendUrl })).toThrow('KAIROS_LEGACY_INBOX_BRIDGE_URL')
   })
 })

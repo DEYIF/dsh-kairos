@@ -26,6 +26,7 @@ HTTPS or loopback HTTP. Set KAIROS_DEV_ASR_API_KEY or KAIROS_DEV_VLM_API_KEY if
 the corresponding endpoint requires authentication. Semantic projection uses
 the separate Memory V2 model configuration.
 Use -RoomAudioGateway with -DeviceGateway to expose the authorized room-audio capture endpoint.
+Use -MemoryV2Mode to select legacy, shadow, or active for a stopped profile.
 #>
 
 #Requires -Version 7.4
@@ -41,6 +42,12 @@ param(
   [string] $RuntimeName,
   [ValidateRange(1, 65535)]
   [int] $MemoryFixturePort,
+  [ValidateSet('legacy', 'shadow', 'active')]
+  [string] $MemoryV2Mode = 'active',
+  [ValidateRange(1024, 65535)]
+  [int] $LegacyInboxFixturePort,
+  [ValidatePattern('^ou_fixture_[a-z0-9_]+$')]
+  [string] $FixtureFeishuUserId,
   [switch] $DeviceFixture,
   [switch] $TerminalFixture,
   [switch] $DeviceGateway,
@@ -61,6 +68,14 @@ $ErrorActionPreference = 'Stop'
 $reservedPorts = @(3080, 3083, 3084, 8788, 8790, 8791)
 if ($Action -eq 'Start' -and $Port -in $reservedPorts) {
   throw 'Select a development port outside the production Kairos ports.'
+}
+if ($Action -eq 'Start' -and $LegacyInboxFixturePort -and
+    ($LegacyInboxFixturePort -in $reservedPorts -or $LegacyInboxFixturePort -eq $Port -or
+      ($DeviceGateway -and $LegacyInboxFixturePort -in @($GatewayHttpPort, $GatewayWssPort)))) {
+  throw 'Select a separate non-production port for the legacy inbox fixture.'
+}
+if ($Action -eq 'Start' -and $FixtureFeishuUserId -and -not $LegacyInboxFixturePort) {
+  throw 'Supply the local inbox fixture port with a fixture Feishu identity.'
 }
 $repoDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $devDir = Join-Path $repoDir '.tmp-dsh'
@@ -229,6 +244,7 @@ function Initialize-DevProfile {
   } elseif ($DeviceGateway) {
     "    memoryV2Esp32BridgeUrl: '$deviceBridgeUrl'"
   } else { '' }
+  $fixturePrincipalPatch = if ($FixtureFeishuUserId) { "    feishuUserId: '$FixtureFeishuUserId'" }
   $deviceEnabled = ($DeviceFixture -or $DeviceGateway).ToString().ToLowerInvariant()
   @"
 - id: webserver
@@ -248,7 +264,8 @@ function Initialize-DevProfile {
     configDir: $configPath
     workspaceDir: $workPath
     deviceEnabled: $deviceEnabled
-    memoryV2Mode: active
+    memoryV2Mode: $MemoryV2Mode
+$fixturePrincipalPatch
 $modelPatch
 $perceptionPatch
 $terminalPatch
@@ -331,6 +348,10 @@ if ($Action -eq 'Start' -and $DeviceGateway -and $running -and -not $runningGate
 if ($Action -eq 'Status' -or $running) {
   if ($running) {
     $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
+    if ($Action -eq 'Start' -and $PSBoundParameters.ContainsKey('MemoryV2Mode') -and
+        ($runtime.memoryV2Mode ?? 'active') -ne $MemoryV2Mode) {
+      throw 'Stop this development profile before changing its Memory V2 mode.'
+    }
     Write-Output "Kairos Dev PID $($running.Id), port $($runtime.port), data $dataDir"
   } else {
     Write-Output 'Kairos Dev is stopped.'
@@ -417,6 +438,7 @@ try {
       KAIROS_STATUS_PORT = if ($StatusPort) { [string]$StatusPort } else { $null }
       KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $physicalDeviceToken }
       KAIROS_ESP32_BRIDGE_URL = $deviceBridgeUrl
+      KAIROS_LEGACY_INBOX_BRIDGE_URL = if ($LegacyInboxFixturePort) { "http://127.0.0.1:$LegacyInboxFixturePort/send" } else { $null }
       KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
       KAIROS_MEMORY_V2_CALENDAR_FEEDS_FILE = $env:KAIROS_DEV_CALENDAR_FEEDS_FILE
       KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
@@ -432,7 +454,7 @@ try {
     }
   }
   $process = Start-Process @processParams
-  @{ pid = $process.Id; startedAt = $process.StartTime.ToUniversalTime().Ticks; port = $Port } |
+  @{ pid = $process.Id; startedAt = $process.StartTime.ToUniversalTime().Ticks; port = $Port; memoryV2Mode = $MemoryV2Mode } |
     ConvertTo-Json | Set-Content -LiteralPath $runtimeFile -Encoding utf8
   $readyDeadline = [DateTime]::UtcNow.AddSeconds(20)
   do {

@@ -13,6 +13,14 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 `KAIROS_DSH_SOURCE_DIR` 用于在任意 worktree 找到现有的上游源码测试依赖。相邻检出的上游仓库可继续使用默认路径。`kairos-dev.ps1` 的 `DshInstallDir`、`SuperagentDir` 和 `Port` 参数可覆盖本机默认路径。
 
+停止命名开发实例后，可用同一个 `-RuntimeName` 和 `-Port` 启动并指定 `-MemoryV2Mode legacy`、`shadow` 或 `active`。三种模式复用该实例的旧数据、V2 SQLite 和 DSH Outbox。启用 `-LegacyInboxFixturePort` 可把该实例的旧私聊投递指向独立回环测试端点。
+
+~~~powershell
+node scripts/memory-v2-rollback-smoke.mjs --native-shadow
+~~~
+
+回放用临时开发实例和模拟私聊端点，校验切换模式后的历史记忆、待发回执和发件去重。在旧模式中，普通旧提醒照常送达，已由 V2 接管且撤权的提醒拒绝投递。原生 V2 的待发消息在 `legacy` 和 `shadow` 中等待，返回 `active` 后再次校验授权并投递。
+
 Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，默认由 `127.0.0.1:3185` 管理 `3183` 上的开发实例。状态页可以在 DSH 停止时启动。使用命名实例时，运行 `pwsh -File scripts/kairos-dev-status.ps1 -Port 3194 -StatusPort 3196 -RuntimeName demo -Open`。状态页只控制指定开发实例。用相同的端口和名称加 `-Action Stop` 可单独关闭状态页。
 
 现有 DSH 安装的启动检查要求 GitHub 仓库身份。脚本为开发 profile 在 `.tmp-dsh/superagent-bundle` 生成可离线运行的上游构建副本。该副本使用原 Engine 和 Outbox，使用离线部署身份，禁用 GitHub、飞书和设备桥。开发实例的投递目标是 `.tmp-dsh/data/memory-v2/deliveries` 中按动作 ID 幂等写入的文件。

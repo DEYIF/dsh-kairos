@@ -103,8 +103,11 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   // Register first: a SourceContext captures its health entries when it is built. Building the contexts before these
   // effects run would bind them to an empty map, leaving every panel health entry at "starting" forever.
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
-  ctx.effect(() => host.sources.register(createInboxKind(message =>
-    allowsStoredLegacyDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)))), 'dsh-kairos: message inbox Source')
+  const configuredInboxKind = createInboxKind(message =>
+    allowsStoredLegacyDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)), {
+    sendUrl: process.env.KAIROS_LEGACY_INBOX_BRIDGE_URL,
+  })
+  ctx.effect(() => host.sources.register(configuredInboxKind), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
   if (options.deviceEnabled) ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
 

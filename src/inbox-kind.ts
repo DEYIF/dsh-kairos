@@ -15,6 +15,31 @@ const inboxSchema = z.object({
 
 export type InboxConfig = z.infer<typeof inboxSchema> & Record<string, unknown>
 
+async function sendInboxMessage(message: OutboundMessage, override?: string): Promise<'gone' | 'sent'> {
+  const chatId = message.channel.address.chatId
+  const userId = message.channel.address.userId
+  if (chatId !== undefined && chatId !== '' && !chatId.startsWith('oc_')) return 'gone'
+  if (userId !== undefined && userId !== '' && !userId.startsWith('ou_')) return 'gone'
+  if (!chatId && !userId) return 'gone'
+  const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
+  const response = await fetch(override ?? INBOX_SEND_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      id: message.id,
+      ...(chatId && { chatId }),
+      ...(userId && { userId }),
+      text: message.text,
+      ...(files.length && { files }),
+    }),
+    ...(override && { redirect: 'error' }),
+    signal: AbortSignal.timeout(60_000),
+  })
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
+  return 'sent'
+}
+
 /**
  * A filesystem inbox for messages that a bridge (Feishu, WeChat, or a test) writes as one JSON file per message.
  * It is deliberately not a Trigger source: the plugin batches messages and asks the Router to extract long-lived facts,
@@ -71,29 +96,7 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       return (typeof address.chatId === 'string' && address.chatId.startsWith('oc_'))
         || (typeof address.userId === 'string' && address.userId.startsWith('ou_'))
     },
-    async send(_host, message) {
-      const chatId = message.channel.address.chatId
-      const userId = message.channel.address.userId
-      if (chatId !== undefined && chatId !== '' && !chatId.startsWith('oc_')) return 'gone'
-      if (userId !== undefined && userId !== '' && !userId.startsWith('ou_')) return 'gone'
-      if ((chatId === undefined || chatId === '') && (userId === undefined || userId === '')) return 'gone'
-      const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
-      const response = await fetch(INBOX_SEND_URL, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          id: message.id,
-          ...(chatId === undefined || chatId === '' ? {} : { chatId }),
-          ...(userId === undefined || userId === '' ? {} : { userId }),
-          text: message.text,
-          ...(files.length === 0 ? {} : { files }),
-        }),
-        signal: AbortSignal.timeout(60_000),
-      })
-      if (response.status === 400 || response.status === 404) return 'gone'
-      if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
-      return 'sent'
-    },
+    send(_host, message) { return sendInboxMessage(message) },
     link(address) {
       return {
         url: `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(address.chatId ?? '')}`,
@@ -103,13 +106,20 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
   },
 }
 
-export function createInboxKind(allowDelivery?: (message: OutboundMessage) => boolean): SourceKindLike<InboxConfig> {
-  if (!allowDelivery) return inboxKind
+export function createInboxKind(allowDelivery?: (message: OutboundMessage) => boolean,
+  { sendUrl }: { sendUrl?: string } = {}): SourceKindLike<InboxConfig> {
+  if (sendUrl !== undefined) {
+    const format = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/send$/u.exec(sendUrl)
+    if (!format || Number(format[1]) > 65_535) {
+      throw new Error('KAIROS_LEGACY_INBOX_BRIDGE_URL requires an explicit IPv4 loopback HTTP /send URL')
+    }
+  }
+  if (!allowDelivery && sendUrl === undefined) return inboxKind
   const channel = inboxKind.channel!
   return { ...inboxKind, channel: { ...channel,
-    async send(host, message) {
-      if (!allowDelivery(message)) return 'gone'
-      return channel.send(host, message)
+    async send(_host, message) {
+      if (allowDelivery && !allowDelivery(message)) return 'gone'
+      return sendInboxMessage(message, sendUrl)
     },
   } }
 }
