@@ -28,6 +28,8 @@ import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, trans
 import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
 import type { MemberQueryAccess } from './member-query-api.ts'
 import { feishuRecallBindingSchema, recallConversation, type FeishuMemoryRecall } from './feishu-recall.ts'
+import { parseSpokenMemoryRecall } from './recall-text.ts'
+import type { RoomRecallInput } from './room-recall.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -413,7 +415,7 @@ const roomAudioHeaders = nativeRoomUtteranceSchema.pick({ externalId: true, capt
   && input.externalId !== input.previousExternalId))
 
 export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
-  perception: Pick<PerceptionProvider, 'transcribeAudio'>): () => void {
+  perception: Pick<PerceptionProvider, 'transcribeAudio'>, roomRecall?: (input: RoomRecallInput) => boolean): () => void {
   const pending = new Set<string>()
   const pendingConversations = new Set<string>()
   const conversations = new RoomConversation()
@@ -485,6 +487,13 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           const admission = admit(current)
           if (admission === 'denied') return 'denied'
           if (admission === 'duplicate') return { queued: false }
+          const recall = transcript && parseSpokenMemoryRecall(transcript)
+          if (recall) {
+            const credentialId = roomRecall && access.roomRecallCredential(token)
+            const queued = Boolean(credentialId && roomRecall?.({ endpointId: current.endpointId, speakerKey: current.speakerKey,
+              externalId, capturedFrom: startsAt, credentialId, query: recall.query }))
+            return { queued, turn: undefined, evidenceId: undefined }
+          }
           const aliases = current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases }))
           const attribution = classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)
           const revision = conversationId && native.credentialBinding('room-dialogue', current.endpointId)?.revision

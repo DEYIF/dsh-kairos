@@ -414,6 +414,21 @@ V2 核对 DSH 保存的唯一发起 Trigger、原 Thread 与 Ticket 关联，记
 
 Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求有效期为消息发出后五分钟。符合查询句式的消息由私有查询路径接管，共享 Router 只处理其余消息。DSH Outbox 记录稳定的请求引用，发送时核对绑定和读取授权，在飞书桥收到确认回执后记为已发送。使用 `node scripts/memory-v2-feishu-recall-smoke.mjs` 复验隔离 DSH 和模拟飞书发送端。
 
+### 从 ESP32 房间语音查询自己的记忆
+
+使用同一隔离 profile 的 ESP32 网关、房间采音和本地说话人识别连接器。为获准查询的说话人签发房间音频凭据时，在现有 `audio.addressees` 旁加入 `audio.recall: true`。连接器只在匹配到已登记说话人后使用其凭据上传。设备配对提供采音和播放通路，说话人身份来自本地匹配和当前房间来源绑定。输入需先称呼 Kairos 再说查询句式，例如「凯罗斯，帮我查一下关于台灯的记忆」。
+
+扬声器播报须为该成员配置同一房间设备的 `esp32` 终端。该成员还需为自己签发独立的 `deliver` 授权，`granteeRef` 为 `kairos`，用途与房间来源一致，限制为 `{"channels":["esp32"],"routeIds":["终端 ID"],"sourceKeys":["房间来源键"],"roomRecall":true}`。播报只使用查询者获准读取且证据主体全部为本人的记忆，最多播报两条。请求从原采音时间起最多有效 90 秒，后台投递前重新检查读取授权、播报授权、说话人凭据与终端版本。
+
+房间查询由独立路径处理，共享 Router 不接收其转写或回复。DSH 发件队列保存请求引用，网关只在仍配对同一设备且设备自主模式开启时走本机 Windows 语音合成。设备返回 `played` 后才记为送达。普通 ESP32 对话保留既有入口。
+
+~~~powershell
+node scripts/memory-v2-esp32-recall-smoke.mjs
+node scripts/memory-v2-esp32-recall-smoke.mjs --whisper
+~~~
+
+回放使用实际 DSH 发件队列、TLS 网关、本地 CAM++ 和模拟板。默认使用固定 ASR 结果。带 `--whisper` 的回放使用已验证的合成普通话样本和本地 Whisper。实体设备、现场说话人和房间内的可听播放仍按实地验收。
+
 ### 终端投递
 
 - 飞书使用开发 profile 的 `memoryV2FeishuBridgeUrl` 和 `KAIROS_MEMORY_V2_FEISHU_TOKEN`。桥可读取该 profile 的工作目录以发送附件。飞书回执包含文字及全部附件的消息 ID 时，Kairos 标记送达。

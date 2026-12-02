@@ -27,6 +27,7 @@ const roomAudio = z.strictObject({
   addressees: z.array(z.strictObject({
     key, aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
   })).min(1).max(12),
+  recall: z.literal(true).optional(),
 })
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
@@ -219,6 +220,21 @@ export class SourceAccess {
       const route = this.authorize(token, expectedSource)
       if (route) return callback(route)
     })
+  }
+
+  roomRecallCredential(token: string): string | undefined {
+    if (!tokenPattern.test(token)) return
+    const row = this.store.db.prepare("SELECT id,endpoint_id,speaker_key FROM v2_source_credential WHERE token_digest=? AND source='room-dialogue' AND revoked_at IS NULL")
+      .get(digest(token))
+    if (row && typeof row.speaker_key === 'string'
+      && this.isRoomRecallCredential(String(row.id), String(row.endpoint_id), row.speaker_key)) return String(row.id)
+  }
+
+  isRoomRecallCredential(id: string, endpointId: string, speakerKey: string): boolean {
+    const row = this.store.db.prepare(`${credentialSelection} WHERE credential.id=? AND source='room-dialogue' AND endpoint_id=? AND speaker_key=? AND revoked_at IS NULL`)
+      .get(id, endpointId, speakerKey) as StoredCredential | undefined
+    const route = row && this.currentRoute(row)
+    return route?.source === 'room-dialogue' && route.audio?.recall === true
   }
 
   authorizeActivity(token: string): ConnectorActivityPlan | undefined {

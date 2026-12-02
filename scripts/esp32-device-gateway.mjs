@@ -744,7 +744,7 @@ export async function createDeviceGateway({
     }
 
     try {
-      if (qwenTts) {
+      if (qwenTts && body.localRoomRecall !== true) {
         let stream
         try {
           stream = qwenRealtimeTts(body.text, qwenTts, {
@@ -817,12 +817,34 @@ export async function createDeviceGateway({
         return
       }
       if (req.method === 'POST' && req.url === '/say') {
-        const result = await say(await requestBody(req))
+        const body = await requestBody(req)
+        if (typeof body.id === 'string' && body.id.startsWith('kairos-room-recall:')) {
+          throw new GatewayError('Use the room memory playback endpoint', 400, 'invalid', false)
+        }
+        const result = await say({ ...body, localRoomRecall: false })
         const ok = result.status === 'played' || result.status === 'interrupted'
         json(res, ok ? 200 : 502, {
           ...(ok ? result : { ...result, status: result.status === 'offline' ? 'offline' : 'failed' }),
           ok, ...(!ok ? { error: result.error ?? 'ESP32 playback was not confirmed', retryable: false } : {}),
         })
+        return
+      }
+      if (roomAudio === true && req.method === 'POST' && req.url === '/say/room-memory') {
+        if (!lengthSafeEqual(req.headers['x-kairos-token'] ?? '', token)) {
+          req.resume()
+          throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
+        }
+        const { id, device, text, expiresAt } = await requestBody(req)
+        if (typeof id !== 'string' || !/^kairos-room-recall:[a-f0-9]{64}$/u.test(id)
+          || typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt))) {
+          throw new GatewayError('Invalid room memory playback request', 400, 'invalid', false)
+        }
+        if (!name(device) || device !== board?.deviceId || !board?.autonomous) {
+          throw new GatewayError('Room memory requires the exact active room board', 409, 'disabled', false)
+        }
+        const result = await say({ id, device, text, expiresAt, localRoomRecall: true })
+        const played = result.status === 'played'
+        json(res, played ? 200 : 502, { ...result, ok: played, ...(!played && { retryable: false }) })
         return
       }
       if (roomAudio === true && req.method === 'POST' && req.url === '/sense/room-audio') {

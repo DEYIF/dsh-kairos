@@ -17,6 +17,15 @@ export function parseMemoryRecall(text: string): { query: string } | undefined {
   return { query }
 }
 
+/** Room audio must contain an explicit address to Kairos before the full recall request. */
+export function parseSpokenMemoryRecall(text: string): { query: string } | undefined {
+  if (text.length > 256 || requestControls.test(text)) return
+  const prefix = /^(?:kairos(?=[ ,:。!?])|[凯凱][罗羅洛]斯)[ ,:、。!?]*/iu
+  const line = text.normalize('NFKC').trim()
+  const address = prefix.exec(line)
+  if (address) return parseMemoryRecall(line.slice(address[0].length))
+}
+
 export function renderMemoryRecall(hits: MemoryQueryHit[]): string {
   const lines: string[] = []
   for (const hit of hits) {

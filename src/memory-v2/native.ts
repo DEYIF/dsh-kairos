@@ -486,6 +486,14 @@ export class NativeIngress {
     return row && nativeEvidenceId(JSON.parse(row.payload) as NativeBinding, externalId, 'asr')
   }
 
+  roomRecallSpeaker(endpointId: string, speakerKey: string) {
+    const row = this.binding('room-dialogue', endpointId)
+    if (!row) return
+    const { scopeId, purpose, sourceKey, peopleBySender } = JSON.parse(row.payload) as NativeBinding
+    const principalId = own(peopleBySender, speakerKey)
+    if (principalId) return { scopeId, purpose, sourceKey, principalId, bindingRevision: row.revision }
+  }
+
   roomAudioAdmission(input: { endpointId: string; externalId: string; speakerKey: string; addresseeKeys: readonly string[];
     capturedFrom: number }, now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
     const binding = this.authorizedRoomAudio(input, input.capturedFrom, now)

@@ -33,6 +33,7 @@ export type Esp32SenseStatus = 'ok' | 'partial' | 'no_content' | 'failed' | 'dis
 interface BridgeOptions {
   bridgeUrl?: string
   token?: string
+  localRoomRecall?: boolean
 }
 
 export interface Esp32Health {
@@ -159,8 +160,17 @@ export async function playOnEsp32(
   options: BridgeOptions = {},
 ): Promise<{ status: Esp32PlaybackStatus; detail?: string; retryable?: boolean }> {
   if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.now()) return { status: 'expired' }
-  const response = await fetch(bridgeEndpoint('/say', options.bridgeUrl), {
+  let endpoint = bridgeEndpoint('/say', options.bridgeUrl)
+  if (options.localRoomRecall) {
+    const local = new URL(endpoint)
+    if (local.protocol !== 'http:' || local.hostname !== '127.0.0.1' || local.pathname !== '/say'
+      || local.username || local.password || local.search || local.hash || !options.token) return { status: 'disabled' }
+    local.pathname = '/say/room-memory'
+    endpoint = local.href
+  }
+  const response = await fetch(endpoint, {
     method: 'POST',
+    ...(options.localRoomRecall && { redirect: 'error' }),
     headers: bridgeHeaders(options.token),
     body: JSON.stringify(input),
     signal: AbortSignal.timeout(90_000),

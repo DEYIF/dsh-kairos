@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { MemoryQueryHit } from '../src/memory-v2/query.ts'
-import { parseMemoryRecall, renderMemoryRecall } from '../src/memory-v2/recall-text.ts'
+import { parseMemoryRecall, parseSpokenMemoryRecall, renderMemoryRecall } from '../src/memory-v2/recall-text.ts'
 
 describe('parseMemoryRecall', () => {
   it.each([
@@ -32,6 +32,20 @@ describe('parseMemoryRecall', () => {
     ' '.repeat(257) + '查记忆',
   ])('leaves noncommands and malformed input to the caller (%j)', input => {
     expect(parseMemoryRecall(input)).toBeUndefined()
+  })
+})
+
+describe('parseSpokenMemoryRecall', () => {
+  it.each([
+    ['凯罗斯，查记忆：台灯', '台灯'],
+    ['凱羅斯查記憶：台燈。', '台燈'],
+    ['凯洛斯查记忆。', ''],
+  ])('accepts a Chinese wake marker with or without ASR punctuation in %s', (transcript, query) => {
+    expect(parseSpokenMemoryRecall(transcript)).toEqual({ query })
+  })
+
+  it.each(['查记忆：台灯。', '妈妈，查记忆：台灯。', '他刚说凯罗斯，查记忆。'])('ignores utterances not directed to the agent (%s)', transcript => {
+    expect(parseSpokenMemoryRecall(transcript)).toBeUndefined()
   })
 })
 

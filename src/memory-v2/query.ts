@@ -12,6 +12,7 @@ export interface MemoryQueryInput {
   query?: string
   at?: number
   limit?: number
+  selfOnly?: boolean
 }
 
 export type MemoryQueryHit = Pick<Claim, 'id' | 'revision' | 'perspectivePersonId' | 'predicate' | 'origin'
@@ -34,7 +35,7 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
   const limit = Math.min(input.limit ?? 8, 40)
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(at) || at < 0 || at > now
     || !Number.isSafeInteger(limit) || limit < 1 || !store.getPerson(scopeId, principalId)
-    || !store.getPerson(scopeId, subjectPersonId)) return []
+    || !store.getPerson(scopeId, subjectPersonId) || (input.selfOnly && subjectPersonId !== principalId)) return []
 
   const grantsBySubject = new Map<string, Grant[]>()
   for (const grant of store.listGrants(scopeId, now)) {
@@ -54,7 +55,7 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
     const value = previewValue(claim.value)
     if (value === undefined || !label.test(claim.predicate) || secretLabel.test(claim.predicate)) continue
     if (evidenceCache.size >= 512) evidenceCache.clear()
-    const evidence = authorizedEvidence(store, claim, subjectPersonId, grantsBySubject, evidenceCache)
+    const evidence = authorizedEvidence(store, claim, subjectPersonId, grantsBySubject, evidenceCache, input.selfOnly === true)
     if (!evidence) continue
     const score = searchScore(search, terms, claim.predicate, String(value))
     if (score === 0) continue
@@ -72,7 +73,7 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
 }
 
 function authorizedEvidence(store: MemoryStore, claim: Claim, subject: string, grants: Map<string, Grant[]>,
-  cache: Map<string, Evidence | undefined>): MemoryQueryHit['evidence'] | undefined {
+  cache: Map<string, Evidence | undefined>, selfOnly: boolean): MemoryQueryHit['evidence'] | undefined {
   const mandatory = claim.perspectivePersonId && claim.perspectivePersonId !== subject
     ? [subject, claim.perspectivePersonId] : [subject]
   const checked = new Set<string>()
@@ -86,6 +87,7 @@ function authorizedEvidence(store: MemoryStore, claim: Claim, subject: string, g
     const evidence = cache.get(id)
     if (!evidence?.participants?.length || evidence.participants.some(person => !person.personId)) return
     const people = new Set([...mandatory, ...evidence.participants.map(person => person.personId!)])
+    if (selfOnly && people.size !== 1) return
     if ([...people].some(person => !grants.get(person)?.some(grant => permits(grant, evidence, claim.predicate)))) return
     for (const parent of evidence.parentIds ?? []) pending.push(parent)
   }

@@ -25,6 +25,8 @@ import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
 import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
+import { RoomMemoryRecall } from './room-recall.ts'
+import { playOnEsp32 } from '../esp32-kind.ts'
 import { FeishuMemoryRecall, type FeishuRecallDelivery } from './feishu-recall.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
 
@@ -118,6 +120,20 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const recallChannel = feishuRecall ? feishuRecall.channel() : undefined
   const unregisterRecall = recallChannel && host.sources.register(recallChannel)
   const recallSource = recallChannel && host.context(recallChannel)
+  const roomRecall = options.mode === 'active' && sourceAccess && native && options.roomAudio?.transcribeAudio
+    && esp32Options?.token ? new RoomMemoryRecall(store, routes,
+      (endpoint, speaker) => native.roomRecallSpeaker(endpoint, speaker),
+      async ({ id, text, deviceId, expiresAt }) => {
+        const result = await playOnEsp32({ id, text, device: deviceId, expiresAt: new Date(expiresAt).toISOString() },
+          { bridgeUrl: esp32Options.url, token: esp32Options.token, localRoomRecall: true })
+        if (result.status === 'played') return 'sent'
+        if (result.status === 'disabled' || result.status === 'expired' || result.status === 'stale') return 'gone'
+        return 'unknown'
+      },
+      (credential, endpoint, speaker) => sourceAccess.isRoomRecallCredential(credential, endpoint, speaker)) : undefined
+  const roomRecallChannel = roomRecall?.channel()
+  const unregisterRoomRecall = roomRecallChannel && host.sources.register(roomRecallChannel)
+  const roomRecallSource = roomRecallChannel && host.context(roomRecallChannel)
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
       ...options, native, work, legacyNotices, legacyWork, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
@@ -127,7 +143,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
   const unregisterStructured = sourceAccess && native && registerStructuredConnector(web, native, sourceAccess)
   const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
-    ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio) : undefined
+    ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio, roomRecall && roomRecallSource
+      ? input => roomRecall.enqueue(input, roomRecallSource) : undefined) : undefined
   const unregisterActivity = sourceAccess && native && registerMemoryActivity(web, native, sourceAccess,
     id => host.outbox?.withdraw(id))
   const unregisterPanel = options.connection && registerMemberPanel(web, options.connection, runtime,
@@ -149,6 +166,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
         }
         handoff?.reconcile()
         if (feishuRecall) feishuRecall.prune()
+        roomRecall?.prune()
         runtime.evaluateDue(Date.now())
         for (let count = 0; count < 20 && running; count++) {
           const didWork = await runtime.dispatchNext(action => submitNotice(source, action), Date.now())
@@ -187,6 +205,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterIngress?.()
       unregisterStructured?.()
       unregisterRoomAudio?.()
+      unregisterRoomRecall?.()
       unregisterActivity?.()
       unregisterPanel?.()
       unregisterMemberQuery()

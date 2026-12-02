@@ -49,9 +49,9 @@ async function connect(port: number, handler: (socket: WebSocket) => (message: B
 }
 
 function client(port: number) {
-  return async (path: string, body?: Record<string, unknown>) => {
+  return async (path: string, body?: Record<string, unknown>, headers?: Record<string, string>) => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, body === undefined ? undefined : {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
     })
     return { status: response.status, data: await response.json() }
   }
@@ -194,7 +194,7 @@ async function qwenFixture(run: (fixture: {
   submit: Promise<WebSocket>
   connections: () => number
   fallbacks: () => number
-}) => Promise<void>) {
+}) => Promise<void>, roomAudio = false) {
   const upstream = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(upstream, 'listening')
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-qwen-'))
@@ -224,7 +224,7 @@ async function qwenFixture(run: (fixture: {
   }))
   const address = upstream.address() as { port: number }
   const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, roomAudio, log: () => {},
     qwenTts: {
       url: `ws://127.0.0.1:${address.port}/api-ws/v1/realtime?model=qwen3-tts-flash-realtime`,
       apiKey: 'test-provider-key',
@@ -322,6 +322,50 @@ test('Qwen failure before the first playable frame falls back to Windows and rec
     expect(connections()).toBe(1)
     expect(fallbacks()).toBe(1)
   }))
+
+test('room memory playback is unavailable unless room audio is enabled', () =>
+  qwenFixture(async ({ request, connections, fallbacks }) => {
+    const body = { id: 'kairos-room-recall:' + 'a'.repeat(64), device: 'lckfb-szpi', text: '作业记录',
+      expiresAt: new Date(Date.now() + 30_000).toISOString() }
+    expect((await request('/say/room-memory', body, { 'x-kairos-token': token })).status).toBe(404)
+    expect(connections()).toBe(0)
+    expect(fallbacks()).toBe(0)
+  }))
+
+test('room memory playback uses only local synthesis for the exact authorized autonomous board', () =>
+  qwenFixture(async ({ request, devicePort, connections, fallbacks }) => {
+    const frames: Buffer[] = []
+    const device = await connect(devicePort, socket => (bytes, isBinary) => {
+      if (isBinary) {
+        frames.push(bytes.subarray(5))
+        return
+      }
+      const event = JSON.parse(bytes.toString())
+      if (event.type === 'play.end') socket.send(JSON.stringify({
+        type: 'play.done', id: event.id, status: 'played', samples: event.samples,
+      }))
+    })
+    const path = '/say/room-memory'
+    const body = { id: 'kairos-room-recall:' + 'b'.repeat(64), device: 'lckfb-szpi', text: '作业记录',
+      expiresAt: new Date(Date.now() + 30_000).toISOString() }
+    const auth = { 'x-kairos-token': token }
+    expect((await request(path, body)).status).toBe(401)
+    expect((await request(path, body, { 'x-kairos-token': 'invalid' })).status).toBe(401)
+    expect((await request(path, body, auth)).status).toBe(409)
+    device.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    expect((await request(path, { ...body, device: 'local' }, auth)).status).toBe(409)
+    expect((await request(path, { ...body, device: 'other-board' }, auth)).status).toBe(409)
+    expect((await request('/say', body, auth)).status).toBe(400)
+    expect(fallbacks()).toBe(0)
+    expect(frames).toEqual([])
+    expect(await request(path, body, auth)).toMatchObject({
+      status: 200, data: { ok: true, status: 'played', samples: 320 },
+    })
+    expect(frames).toEqual([Buffer.alloc(640, 0x42)])
+    expect(fallbacks()).toBe(1)
+    expect(connections()).toBe(0)
+  }, true))
 
 test('Qwen output arriving faster than playback drains across the PCM high-water mark', () =>
   qwenFixture(async ({ request, devicePort, submit, connections }) => {
