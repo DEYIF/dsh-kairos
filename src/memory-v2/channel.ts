@@ -15,6 +15,7 @@ export interface NoticeController {
   markDelivered(id: string): void
   markUnavailable?(id: string): void
   markUnknown?(id: string): void
+  beginDelivery?(id: string): boolean
 }
 
 /** A transport must treat a repeated approved action ID as the same delivery. */
@@ -46,8 +47,15 @@ export function createNoticeChannel(controller: NoticeController, transport: Not
           || message.channel.thread !== routeId || message.ticketId !== undefined || message.attachments?.length) return 'gone'
 
         const action = controller.validateDelivery(message.id, routeId, message.text, now())
-        if (!action) return 'gone'
-        const result = await transport(action)
+        if (!action || controller.beginDelivery?.(action.id) === false) return 'gone'
+        let result: Awaited<ReturnType<NoticeTransport>>
+        try {
+          result = await transport(action)
+        } catch (error) {
+          if (!controller.markUnknown) throw error
+          controller.markUnknown(action.id)
+          return 'gone'
+        }
         if (result === 'sent') {
           controller.markDelivered(action.id)
           return 'sent'

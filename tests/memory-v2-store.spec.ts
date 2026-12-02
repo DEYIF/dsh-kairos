@@ -117,6 +117,93 @@ describe('MemoryStore', () => {
     expect(store.listClaims('other')).toEqual([])
   })
 
+  it('withdraws an entire source lineage, preserves audit references and rejects replay after reopening', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-withdrawal-'))
+    directories.add(directory)
+    const path = join(directory, 'memory.sqlite')
+    const first = open(path)
+    createScope(first)
+    createScope(first, 'other')
+    first.putPerson({ scopeId: 'home', id: 'child' })
+    first.appendEvidence(audio)
+    first.appendEvidence({ ...audio, scopeId: 'other' })
+    const independent = { ...audio, id: 'independent', externalId: 'independent-1' }
+    const asr = { ...audio, id: 'asr-1', externalId: 'transcript-1', parentIds: [audio.id] }
+    const vlm = { ...audio, id: 'vlm-1', externalId: 'summary-1', parentIds: [asr.id, independent.id] }
+    for (const item of [independent, asr, vlm]) first.appendEvidence(item)
+
+    const claim: Claim = {
+      id: 'claim-1', scopeId: 'home', revision: 1, predicate: 'old-independent', value: true,
+      origin: 'inferred', state: 'asserted', recordedAt: 40,
+      evidence: [{ evidenceId: independent.id, stance: 'supports' }],
+    }
+    first.putClaim(claim)
+    first.putClaim({
+      ...claim, revision: 2, subjectPersonId: 'child', predicate: 'private-inferred-predicate',
+      value: { description: 'private-derived-value' }, recordedAt: 41,
+      evidence: [{ evidenceId: vlm.id, stance: 'supports' }],
+    })
+    const grant: Grant = {
+      scopeId: 'home', id: 'g1', grantedByPersonId: 'child', subjectPersonId: 'child',
+      granteeRef: 'kairos', purpose: 'study', operation: 'remember', confirmationEvidenceId: asr.id, validFrom: 31,
+    }
+    first.putGrant(grant)
+
+    const affected = [asr.id, audio.id, vlm.id].sort()
+    expect(first.withdrawEvidence('home', audio.id, 50)).toEqual(affected)
+    close(first)
+
+    const second = open(path)
+    expect(second.withdrawEvidence('home', audio.id, 40)).toEqual(affected)
+    expect(second.withdrawEvidence('home', 'unknown', 60)).toEqual([])
+    for (const id of affected) {
+      expect(second.isEvidenceWithdrawn('home', id)).toBe(true)
+      expect(second.getEvidence('home', id)).toMatchObject({ id, sourceKey: audio.sourceKey })
+      expect(second.getEvidence('home', id)?.payload).toBeUndefined()
+    }
+    expect(second.isEvidenceWithdrawn('other', audio.id)).toBe(false)
+    expect(second.getEvidence('other', audio.id)?.payload).toEqual(audio.payload)
+    expect(second.getEvidence('home', independent.id)?.payload).toEqual(independent.payload)
+    const retry = second.appendEvidence({ ...audio, id: 'retry' })
+    expect(retry.status).toBe('duplicate')
+    expect(retry.evidence.id).toBe(audio.id)
+    expect(retry.evidence.payload).toBeUndefined()
+    expect(() => second.appendEvidence({ ...asr, id: 'new-id', externalId: 'new-id' })).toThrow(/withdrawn evidence/)
+
+    expect(second.listClaimReferencesForEvidence('home', affected)).toEqual([{ id: claim.id, revision: 2 }])
+    expect(second.listClaims('home')).toEqual([])
+    expect(second.getClaim('home', claim.id)).toBeUndefined()
+    expect(second.getClaim('home', claim.id, 2)).toBeUndefined()
+    expect(second.getClaim('home', claim.id, 1)).toEqual(claim)
+    expect(second.db.prepare('SELECT predicate, value_json, subject_person_id FROM memory_claim WHERE revision = 2').get())
+      .toEqual({ predicate: '[withdrawn]', value_json: 'null', subject_person_id: null })
+    expect(() => second.putClaim({
+      ...claim, revision: 3, recordedAt: 70,
+      evidence: [{ evidenceId: vlm.id, stance: 'supports' }],
+    })).toThrow(/withdrawn evidence/)
+    expect(second.putClaim({ ...claim, revision: 3, recordedAt: 70 }).revision).toBe(3)
+
+    expect(second.getGrant('home', grant.id)).toMatchObject({ revokedAt: 50 })
+    expect(second.listGrants('home', 49)).toEqual([])
+    expect(() => second.putGrant({ ...grant, id: 'new-grant' })).toThrow(/withdrawn evidence/)
+  })
+
+  it('rolls back withdrawal and redaction with a failed enclosing transaction', () => {
+    const store = open()
+    createScope(store)
+    store.appendEvidence(audio)
+    const asr = { ...audio, id: 'asr', externalId: 'transcript', parentIds: [audio.id] }
+    store.appendEvidence(asr)
+    expect(() => store.transaction(() => {
+      store.withdrawEvidence('home', audio.id, 50)
+      throw new Error('Downstream cleanup failed')
+    })).toThrow('Downstream cleanup failed')
+    expect(store.isEvidenceWithdrawn('home', audio.id)).toBe(false)
+    expect(store.isEvidenceWithdrawn('home', asr.id)).toBe(false)
+    expect(store.getEvidence('home', audio.id)?.payload).toEqual(audio.payload)
+    expect(store.getEvidence('home', asr.id)?.payload).toEqual(audio.payload)
+  })
+
   it('applies grant start, end and revocation without reactivating a revoked ID on retry', () => {
     const store = open()
     createScope(store)

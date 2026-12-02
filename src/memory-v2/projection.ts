@@ -277,6 +277,8 @@ function authorize(
   evidence: Evidence,
   now: number,
 ): Basis | undefined {
+  if (runtime.store.isEvidenceWithdrawn(evidence.scopeId, evidence.id)
+    || evidence.parentIds?.some(id => runtime.store.isEvidenceWithdrawn(evidence.scopeId, id))) return
   if (policy.active?.() === false || evidence.scopeId !== policy.scopeId || !policy.sourceKeys.includes(evidence.sourceKey)
     || new Set(input.subjectPersonIds).size !== input.subjectPersonIds.length
     || !input.subjectPersonIds.length || input.subjectPersonIds.length > 40) return

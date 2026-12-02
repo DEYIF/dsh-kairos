@@ -10,19 +10,21 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { householdCandidates, householdSmoke } from './memory-v2-household-smoke.mjs'
 import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke.mjs'
+import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-assert(args.every(arg => ['--voice', '--real-model', '--household', '--ingress', '--terminals'].includes(arg)),
-  'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], --household, --ingress, or --terminals')
+assert(args.every(arg => ['--voice', '--real-model', '--household', '--ingress', '--terminals', '--correction'].includes(arg)),
+  'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], --household, --ingress, --terminals, or --correction')
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
 const withHousehold = args.includes('--household') || withIngress
 const withTerminals = args.includes('--terminals')
-assert(!(withHousehold || withTerminals) || args.length === 1,
-  'Run --household, --ingress and --terminals as separate local-fixture scenarios.')
+const withCorrection = args.includes('--correction')
+assert(!(withHousehold || withTerminals || withCorrection) || args.length === 1,
+  'Run --household, --ingress, --terminals and --correction as separate local-fixture scenarios.')
 if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
   throw new Error('Real-model smoke needs KAIROS_DEV_MODEL_URL and KAIROS_DEV_MODEL_NAME from the dedicated test configuration.')
 }
@@ -262,6 +264,7 @@ async function smoke() {
 
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined })
+  if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })
 
   const scopeId = `native-office-${runId}`

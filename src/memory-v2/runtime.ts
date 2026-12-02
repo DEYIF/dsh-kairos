@@ -46,9 +46,11 @@ export interface NoticeAction {
   expiresAt?: number
   report?: ReportActionRef
   terminal?: TerminalRef
+  basisEvidenceId?: string
+  decisionSequence?: number
 }
 
-export type ActionStatus = 'queued' | 'dispatching' | 'submitted' | 'sent' | 'unknown' | 'canceled'
+export type ActionStatus = 'queued' | 'dispatching' | 'submitted' | 'sending' | 'sent' | 'unknown' | 'canceled'
 export type DispatchNotice = (action: NoticeAction) => 'submitted' | 'sent' | Promise<'submitted' | 'sent'>
 
 const SCHEMA = `
@@ -145,7 +147,7 @@ export class MemoryRuntime {
     }
     return this.store.transaction(() => {
       const { evidence } = this.store.appendEvidence(input)
-      if (evidence.id !== input.id) return []
+      if (evidence.id !== input.id || this.store.isEvidenceWithdrawn(input.scopeId, evidence.id)) return []
       const observation: StoredSemanticEvidence = {
         id: evidence.id,
         scope_id: evidence.scopeId,
@@ -220,15 +222,16 @@ export class MemoryRuntime {
       const last = this.store.db.prepare(`SELECT sequence, payload FROM v2_notice_decision
         WHERE scope_id=? AND intent_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1`)
         .get(scopeId, id, occurrence) as (PayloadRow & { sequence: number }) | undefined
+      const sequence = last?.payload === decision ? last.sequence : (last?.sequence ?? 0) + 1
       if (last?.payload !== decision) {
         this.store.db.prepare('INSERT INTO v2_notice_decision VALUES(?, ?, ?, ?, ?, ?)')
-          .run(scopeId, id, occurrence, (last?.sequence ?? 0) + 1, now, decision)
+          .run(scopeId, id, occurrence, sequence, now, decision)
       }
       if (result.kind === 'deliver' && this.mode === 'active') {
         const matches = new Set(result.evidence_ids)
         const agesOutAt = evidence.filter(item => matches.has(item.id))
           .map(item => item.event_at + (intent.rule.max_evidence_age_ms ?? DEFAULT_MAX_EVIDENCE_AGE_MS))
-        this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, ...agesOutAt))
+        this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, ...agesOutAt), sequence)
       } else if (this.mode === 'active') {
         this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
           WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND status IN ('queued', 'submitted')`).run(scopeId, id, occurrence)
@@ -237,12 +240,13 @@ export class MemoryRuntime {
     })
   }
 
-  private enqueue(intent: NoticeIntent, occurrence: string, expiry: number) {
+  private enqueue(intent: NoticeIntent, occurrence: string, expiry: number, decisionSequence: number) {
     const { scope_id: scopeId, id: intentId } = intent.rule
     const { channel, recipientId, revision, text } = intent
     const key = [scopeId, intentId, occurrence, recipientId, channel]
     const id = `kairos-v2:` + createHash('sha256').update(JSON.stringify(key)).digest('hex')
     const action: NoticeAction = { id, scopeId, intentId, revision, recipientId, channel, text,
+      basisEvidenceId: intent.basisEvidenceId, decisionSequence,
       ...(intent.report ? { report: intent.report } : {}),
       ...(intent.terminal ? { terminal: intent.terminal } : {}),
       ...(Number.isFinite(expiry) ? { expiresAt: expiry } : {}) }
@@ -254,6 +258,7 @@ export class MemoryRuntime {
   }
 
   private allowed(intent: NoticeIntent, now: number): boolean {
+    if (this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
     if (intent.channel !== 'local-file'
       && !this.routes?.resolve(intent.rule.scope_id, intent.recipientId, intent.channel, intent.terminal)) return false
     if (intent.report) return this.reportAllowed?.(intent, now) === true
@@ -268,6 +273,7 @@ export class MemoryRuntime {
   }
 
   private canRemember(intent: NoticeIntent, evidenceId: string, access: EvidenceAccess | undefined, now: number): boolean {
+    if (this.store.isEvidenceWithdrawn(intent.rule.scope_id, evidenceId)) return false
     if (!access) return true
     const scopeId = intent.rule.scope_id
     const source = this.store.getEvidence(scopeId, evidenceId)?.sourceKey
@@ -313,6 +319,7 @@ export class MemoryRuntime {
   /** Start-up reconciliation leaves interrupted external dispatch unresolved. */
   recover(): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='unknown' WHERE status='dispatching'`).run()
+    this.store.db.prepare(`UPDATE v2_notice_action SET status='unknown',terminal_uncertain=1 WHERE status='sending'`).run()
   }
 
   listActions(scopeId: string): Array<{ action: NoticeAction; status: ActionStatus }> {
@@ -338,17 +345,30 @@ export class MemoryRuntime {
 
   markDelivered(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='sent'
-      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'sending', 'unknown')`).run(id)
   }
 
   markUnavailable(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
-      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'sending', 'unknown')`).run(id)
   }
 
   markUnknown(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='unknown', terminal_uncertain=1
-      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'sending', 'unknown')`).run(id)
+  }
+
+  beginDelivery(id: string): boolean {
+    const result = this.store.db.prepare(`UPDATE v2_notice_action AS action SET status='sending',
+      payload=json_set(payload,'$.decisionSequence',(
+        SELECT sequence FROM v2_notice_decision AS decision
+        WHERE decision.scope_id=action.scope_id AND decision.intent_id=action.intent_id
+          AND decision.occurrence_id=action.occurrence_id
+          AND json_extract(decision.payload,'$.revision')=json_extract(action.payload,'$.revision')
+        ORDER BY sequence DESC LIMIT 1
+      ))
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown') AND terminal_uncertain=0`).run(id)
+    return result.changes === 1 || this.store.db.prepare("SELECT 1 FROM v2_notice_action WHERE id=? AND status='sent'").get(id) !== undefined
   }
 
   private isEligible(action: NoticeAction, now: number): boolean {

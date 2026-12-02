@@ -89,6 +89,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
       ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork, captureSchedules,
+      withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
   const controller = new AbortController()

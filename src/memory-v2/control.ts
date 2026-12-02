@@ -17,6 +17,8 @@ import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './ter
 import { sourceCredentialIdSchema, sourceCredentialIssueSchema, type SourceAccess } from './source-access.ts'
 import type { AutomaticWorkReports } from './auto-work.ts'
 import { captureScheduleSchema, type CaptureSchedules } from './capture-schedule.ts'
+import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
+import { explainAction } from './explain.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -45,6 +47,8 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('scope'), input: scope }),
   z.object({ command: z.literal('person'), input: z.object({ scopeId: id, id, displayName: id.optional() }) }),
   z.object({ command: z.literal('evidence'), input: evidence }),
+  z.strictObject({ command: z.literal('evidence-withdraw'), scopeId: id, evidenceId: id }),
+  z.strictObject({ command: z.literal('evidence-correct'), scopeId: id, evidenceId: id, replacement: evidence }),
   z.object({ command: z.literal('grant'), input: z.object({
     scopeId: id, id, grantedByPersonId: id, subjectPersonId: id, granteeRef: id, purpose: id,
     operation: z.enum(['capture', 'remember', 'read', 'deliver']), confirmationEvidenceId: id,
@@ -93,6 +97,7 @@ const commands = z.discriminatedUnion('command', [
     endpointId: id, externalId: id, text: z.string().min(1).max(4000), capturedFrom: z.iso.datetime({ offset: true }),
   }) }),
   z.object({ command: z.literal('actions'), scopeId: id }),
+  z.strictObject({ command: z.literal('action-explain'), scopeId: id, id }),
   z.object({ command: z.literal('claims'), scopeId: id }),
   z.object({ command: z.literal('work-request'), input: structuredWork }),
   z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
@@ -141,6 +146,7 @@ export interface MemoryControlOptions {
   sourceAccess?: SourceAccess
   automaticWork?: AutomaticWorkReports
   captureSchedules?: CaptureSchedules
+  withdrawOutbox?: (id: string) => void
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -148,6 +154,16 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     case 'scope': return runtime.store.putScope(input.input)
     case 'person': return runtime.store.putPerson(input.input)
     case 'evidence': return runtime.store.appendEvidence(input.input)
+    case 'evidence-withdraw':
+    case 'evidence-correct': {
+      const result = input.command === 'evidence-withdraw'
+        ? withdrawMemoryEvidence(runtime, input.scopeId, input.evidenceId)
+        : correctMemoryEvidence(runtime, input.scopeId, input.evidenceId, input.replacement)
+      for (const id of result.actionIds) {
+        try { options.withdrawOutbox?.(id) } catch { console.error('Kairos could not reconcile a withdrawn DSH notice') }
+      }
+      return result
+    }
     case 'grant': return runtime.store.putGrant(input.input)
     case 'revoke': {
       const now = Date.now()
@@ -193,6 +209,7 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return { queued }
     }
     case 'actions': return runtime.listActions(input.scopeId)
+    case 'action-explain': return explainAction(runtime, input.scopeId, input.id)
     case 'claims': return runtime.store.listClaims(input.scopeId)
     case 'work-request': {
       const work = options.work

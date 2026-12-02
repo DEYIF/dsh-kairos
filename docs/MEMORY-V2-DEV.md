@@ -79,6 +79,16 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 
 `node scripts/memory-v2-native-smoke.mjs --terminals` 在临时开发实例中启动飞书与 ESP32 桥接替身，同时读取 Kairos 和 DSH 的投递状态。测试覆盖正常确认、回执不全以及不重复发送。
 
+### 查看和更正提醒依据
+
+`action-explain` 接受 `scopeId` 与动作 `id`，返回投递状态、批准时的决策以及最相关的证据引用。新动作记录批准决策的序号。解释只提供证据元数据，撤回条目只显示 ID 和因果关系。
+
+`evidence-withdraw` 接受 `scopeId` 和 `evidenceId`，清理 V2 记忆中的该证据、派生记录和缓存，取消依赖它的待发动作并尝试撤下已经排进 DSH 的通知。已经进入终端发送的动作保留真实结果或不确定状态。已送达记录可继续作为投递审计。
+
+成员归属有误时用 `evidence-correct`，同时提交带新证据 ID 的 `replacement`。旧来源保留撤回标识，重放同一原始事件不会恢复内容。更正记录可以用 `claim` 或有授权的 `project` 继续形成新版记忆。SQLite 之外的媒体、备份和终端收件记录由各自存储处理。
+
+`node scripts/memory-v2-native-smoke.mjs --correction` 验证实际 DSH 待发队列的撤回、来源重放、更正版本、作用域隔离及无正文的解释。
+
 ## 当前验收
 
 - 对照旧版 `pnpm check`，再看 `tests/memory-v2-*.spec.ts` 中按证据、时间和角色构造的用例。

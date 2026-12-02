@@ -65,6 +65,14 @@ const schema = `
     )
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS memory_evidence_withdrawal (
+    scope_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL,
+    withdrawn_at INTEGER NOT NULL,
+    PRIMARY KEY (scope_id, evidence_id),
+    FOREIGN KEY (scope_id, evidence_id) REFERENCES memory_evidence(scope_id, id)
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS memory_evidence_parent (
     scope_id TEXT NOT NULL,
     evidence_id TEXT NOT NULL,
@@ -150,6 +158,14 @@ const claimProjection = `
   scope_id AS scopeId, id, revision, subject_person_id AS subjectPersonId, perspective_person_id AS perspectivePersonId,
   predicate, value_json AS valueJson, origin, state, recorded_at AS recordedAt, valid_from AS validFrom, valid_to AS validTo
 `
+const claimEvidenceAvailable = `
+  NOT EXISTS (
+    SELECT 1 FROM memory_claim_evidence AS link
+    JOIN memory_evidence_withdrawal AS withdrawn
+      ON withdrawn.scope_id = link.scope_id AND withdrawn.evidence_id = link.evidence_id
+    WHERE link.scope_id = claim.scope_id AND link.claim_id = claim.id AND link.claim_revision = claim.revision
+  )
+`
 const grantProjection = `
   scope_id AS scopeId, id, granted_by_person_id AS grantedByPersonId, subject_person_id AS subjectPersonId,
   grantee_ref AS granteeRef, purpose, operation, confirmation_evidence_id AS confirmationEvidenceId,
@@ -163,7 +179,7 @@ export class MemoryStore {
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath)
     try {
-      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;')
+      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;')
       this.transaction(() => this.db.exec(schema))
     } catch (error) {
       this.db.close()
@@ -232,6 +248,66 @@ export class MemoryStore {
     return row && this.evidenceFromRow(row)
   }
 
+  isEvidenceWithdrawn(scopeId: string, id: string): boolean {
+    return this.db.prepare('SELECT 1 FROM memory_evidence_withdrawal WHERE scope_id = ? AND evidence_id = ?')
+      .get(scopeId, id) !== undefined
+  }
+
+  /** Returns the whole withdrawn lineage, including on retries, for downstream cleanup. */
+  withdrawEvidence(scopeId: string, id: string, now: number): string[] {
+    const at = timestamp(now)
+    return this.transaction(() => {
+      const affected = this.db.prepare(`
+        WITH RECURSIVE affected(id) AS (
+          SELECT id FROM memory_evidence WHERE scope_id = ? AND id = ?
+          UNION
+          SELECT link.evidence_id FROM memory_evidence_parent AS link
+          JOIN affected ON affected.id = link.parent_id WHERE link.scope_id = ?
+        )
+        SELECT id FROM affected ORDER BY id
+      `).all(scopeId, id, scopeId).map(row => row.id as string)
+      if (!affected.length) return affected
+
+      const ids = JSON.stringify(affected)
+      this.db.prepare(`
+        INSERT INTO memory_evidence_withdrawal(scope_id, evidence_id, withdrawn_at)
+        SELECT ?, value, ? FROM json_each(?) WHERE true
+        ON CONFLICT(scope_id, evidence_id) DO NOTHING
+      `).run(scopeId, at, ids)
+      this.db.prepare(`
+        UPDATE memory_evidence SET payload_json = NULL
+        WHERE scope_id = ? AND id IN (SELECT value FROM json_each(?))
+      `).run(scopeId, ids)
+      this.db.prepare(`
+        UPDATE memory_claim AS claim
+        SET predicate = '[withdrawn]', value_json = 'null', state = 'retracted',
+            subject_person_id = NULL, perspective_person_id = NULL
+        WHERE scope_id = ? AND EXISTS (
+          SELECT 1 FROM memory_claim_evidence AS link
+          WHERE link.scope_id = claim.scope_id AND link.claim_id = claim.id AND link.claim_revision = claim.revision
+            AND link.evidence_id IN (SELECT value FROM json_each(?))
+        )
+      `).run(scopeId, ids)
+      this.db.prepare(`
+        UPDATE memory_grant AS grant_record SET revoked_at = (
+          SELECT min(COALESCE(grant_record.revoked_at, withdrawn_at), withdrawn_at)
+          FROM memory_evidence_withdrawal AS withdrawn
+          WHERE withdrawn.scope_id = grant_record.scope_id AND withdrawn.evidence_id = grant_record.confirmation_evidence_id
+        )
+        WHERE scope_id = ? AND confirmation_evidence_id IN (SELECT value FROM json_each(?))
+      `).run(scopeId, ids)
+      return affected
+    })
+  }
+
+  listClaimReferencesForEvidence(scopeId: string, evidenceIds: readonly string[]): Array<{ id: string; revision: number }> {
+    return this.db.prepare(`
+      SELECT DISTINCT claim_id AS id, claim_revision AS revision FROM memory_claim_evidence
+      WHERE scope_id = ? AND evidence_id IN (SELECT value FROM json_each(?))
+      ORDER BY id, revision
+    `).all(scopeId, JSON.stringify(evidenceIds)) as Array<{ id: string; revision: number }>
+  }
+
   appendEvidence(input: Evidence): EvidenceAppendResult {
     return this.transaction(() => {
       const existing = this.getEvidence(input.scopeId, input.id)
@@ -244,6 +320,10 @@ export class MemoryStore {
         WHERE scope_id = ? AND source_key = ? AND external_id = ? AND part = ?
       `).get(input.scopeId, input.sourceKey, input.externalId, part)
       if (match) return { status: 'duplicate', evidence: this.evidenceFromRow(match) }
+      const parents = new Set(input.parentIds)
+      if ([...parents].some(id => this.isEvidenceWithdrawn(input.scopeId, id))) {
+        throw new Error('Cannot derive from withdrawn evidence')
+      }
 
       this.db.prepare(`
         INSERT INTO memory_evidence(
@@ -254,7 +334,7 @@ export class MemoryStore {
         timestamp(input.occurredFrom), timestamp(input.occurredTo), input.timeQuality ?? null, optionalJson(input.payload),
       )
       const parent = this.db.prepare('INSERT INTO memory_evidence_parent VALUES (?, ?, ?)')
-      for (const parentId of new Set(input.parentIds)) parent.run(input.scopeId, input.id, parentId)
+      for (const parentId of parents) parent.run(input.scopeId, input.id, parentId)
       const participant = this.db.prepare('INSERT INTO memory_evidence_participant VALUES (?, ?, ?, ?, ?)')
       for (const { ref, relation, personId } of input.participants ?? []) {
         participant.run(input.scopeId, input.id, ref, relation, personId ?? null)
@@ -265,10 +345,11 @@ export class MemoryStore {
 
   getClaim(scopeId: string, id: string, revision?: number): Claim | undefined {
     const row = this.db.prepare(`
-      SELECT ${claimProjection} FROM memory_claim
-      WHERE scope_id = ? AND id = ? AND (? IS NULL OR revision = ?)
-      ORDER BY revision DESC LIMIT 1
-    `).get(scopeId, id, revision ?? null, revision ?? null)
+      SELECT ${claimProjection} FROM memory_claim AS claim
+      WHERE scope_id = ? AND id = ?
+        AND revision = COALESCE(?, (SELECT MAX(revision) FROM memory_claim WHERE scope_id = claim.scope_id AND id = claim.id))
+        AND ${claimEvidenceAvailable}
+    `).get(scopeId, id, revision ?? null)
     return row && this.claimFromRow(row)
   }
 
@@ -277,6 +358,9 @@ export class MemoryStore {
     const valueJson = jsonText(input.value)
     if (input.evidence.length === 0) throw new Error('A claim requires evidence')
     return this.transaction(() => {
+      if (input.evidence.some(({ evidenceId }) => this.isEvidenceWithdrawn(input.scopeId, evidenceId))) {
+        throw new Error('Cannot cite withdrawn evidence')
+      }
       const existing = this.getClaim(input.scopeId, input.id, input.revision)
       if (existing) {
         const normalized = { ...input, value: JSON.parse(valueJson), evidence: [...input.evidence].sort(compareClaimEvidence) }
@@ -285,7 +369,10 @@ export class MemoryStore {
         }
         return existing
       }
-      const latest = this.getClaim(input.scopeId, input.id)
+      const latest = this.db.prepare(`
+        SELECT revision, recorded_at AS recordedAt FROM memory_claim
+        WHERE scope_id = ? AND id = ? ORDER BY revision DESC LIMIT 1
+      `).get(input.scopeId, input.id) as { revision: number; recordedAt: number } | undefined
       if (input.revision !== (latest?.revision ?? 0) + 1 || (latest && input.recordedAt < latest.recordedAt)) {
         throw new Error('Claim revision and recorded time are out of order')
       }
@@ -314,6 +401,7 @@ export class MemoryStore {
         AND (? IS NULL OR ((valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR ? < valid_to)))
         AND revision = (SELECT MAX(revision) FROM memory_claim
                         WHERE scope_id = claim.scope_id AND id = claim.id)
+        AND ${claimEvidenceAvailable}
       ORDER BY recorded_at DESC, id
     `).all(scopeId, subject, subject, at, at, at).map(row => this.claimFromRow(row))
   }
@@ -327,6 +415,9 @@ export class MemoryStore {
     const restrictionsJson = optionalJson(input.restrictions)
     const revokedAt = timestamp(input.revokedAt)
     return this.transaction(() => {
+      if (this.isEvidenceWithdrawn(input.scopeId, input.confirmationEvidenceId)) {
+        throw new Error('Cannot authorize from withdrawn evidence')
+      }
       const result = this.db.prepare(`
         INSERT INTO memory_grant (
           scope_id, id, granted_by_person_id, subject_person_id, grantee_ref, purpose, operation,
@@ -351,9 +442,13 @@ export class MemoryStore {
   listGrants(scopeId: string, at = Date.now()): Grant[] {
     const when = timestamp(at)
     return this.db.prepare(`
-      SELECT ${grantProjection} FROM memory_grant
+      SELECT ${grantProjection} FROM memory_grant AS grant_record
       WHERE scope_id = ? AND valid_from <= ?
         AND (valid_to IS NULL OR ? < valid_to) AND (revoked_at IS NULL OR ? < revoked_at)
+        AND NOT EXISTS (
+          SELECT 1 FROM memory_evidence_withdrawal AS withdrawn
+          WHERE withdrawn.scope_id = grant_record.scope_id AND withdrawn.evidence_id = grant_record.confirmation_evidence_id
+        )
       ORDER BY valid_from DESC, id
     `).all(scopeId, when, when, when).map(row => this.grantFromRow(row))
   }
