@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { SourceContextLike, SourceKindLike } from '../contracts.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
+import { applyMemberNoticeCommand, parseMemberNoticeCommand, renderMemberNotices, type MemberNoticeCommand } from './member-notices.ts'
 import { queryMemory } from './query.ts'
-import { renderMemoryRecall } from './recall-text.ts'
+import { parseMemoryRecall, renderMemoryRecall } from './recall-text.ts'
+import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryStore } from './store.ts'
 import { FEISHU_NOTICE_CHANNEL, type FeishuDeliveryMessage, type FeishuResult } from './terminal-feishu.ts'
 import type { TerminalRoutes } from './terminal-routes.ts'
@@ -18,12 +20,24 @@ export const feishuRecallBindingSchema = z.strictObject({
   conversation: recallConversation,
   sender: z.string().max(200).regex(/^ou_[A-Za-z0-9_-]+$/u),
   scopeId: id, principalId: id, purpose: id,
+  manageReminders: z.boolean().optional(),
 })
+
+export type FeishuMemberRequest = { kind: 'recall'; query: string } | { kind: 'notice'; command: MemberNoticeCommand }
+
+export function parseFeishuMemberRequest(text: string): FeishuMemberRequest | undefined {
+  const command = parseMemberNoticeCommand(text)
+  if (command) return { kind: 'notice', command }
+  const recall = parseMemoryRecall(text)
+  if (recall) return { kind: 'recall', query: recall.query }
+}
 
 type BindingInput = z.infer<typeof feishuRecallBindingSchema>
 type Binding = BindingInput & { terminalId: string; terminalRevision: number; enrolledAt: number; revision: number }
+type RequestOperation = 'recall' | 'notice-list' | 'notice-result'
 type RecallRequest = {
   conversation: string; binding_revision: number; query: string | null
+  operation: RequestOperation
   expires_at: number; status: 'pending' | 'sent' | 'gone' | 'unknown'
 }
 export type FeishuRecallDelivery = FeishuDeliveryMessage & { userId: string }
@@ -39,7 +53,8 @@ const schema = `
     id TEXT PRIMARY KEY NOT NULL,
     conversation TEXT NOT NULL REFERENCES v2_feishu_recall_binding(conversation),
     binding_revision INTEGER NOT NULL, query TEXT, expires_at INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','sent','gone','unknown'))
+    status TEXT NOT NULL CHECK(status IN ('pending','sent','gone','unknown')),
+    operation TEXT NOT NULL DEFAULT 'recall' CHECK(operation IN ('recall','notice-list','notice-result'))
   ) STRICT;
   CREATE INDEX IF NOT EXISTS v2_feishu_recall_expiry ON v2_feishu_recall_request(expires_at);
 `
@@ -50,7 +65,15 @@ export class FeishuMemoryRecall {
 
   constructor(private readonly store: MemoryStore, private readonly routes: TerminalRoutes,
     private readonly deliver: (message: FeishuRecallDelivery) => Promise<FeishuResult>,
-  ) { store.db.exec(schema) }
+    private readonly runtime: MemoryRuntime,
+    private readonly withdrawOutbox?: (id: string) => void,
+  ) {
+    store.db.exec(schema)
+    if (!store.db.prepare("SELECT 1 FROM pragma_table_info('v2_feishu_recall_request') WHERE name='operation'").get()) {
+      store.db.exec(`ALTER TABLE v2_feishu_recall_request ADD COLUMN operation TEXT NOT NULL DEFAULT 'recall'
+        CHECK(operation IN ('recall','notice-list','notice-result'))`)
+    }
+  }
 
   bind(input: BindingInput, now = Date.now()): { conversation: string; revision: number } {
     const binding = feishuRecallBindingSchema.parse(input)
@@ -60,7 +83,9 @@ export class FeishuMemoryRecall {
       const current = this.binding(binding.conversation)
       if (current?.terminalId === terminal.id && current.terminalRevision === terminal.revision
         && current.sender === binding.sender && current.scopeId === binding.scopeId && current.principalId === binding.principalId
-        && current.purpose === binding.purpose) return { conversation: binding.conversation, revision: current.revision }
+        && current.purpose === binding.purpose && Boolean(current.manageReminders) === Boolean(binding.manageReminders)) {
+        return { conversation: binding.conversation, revision: current.revision }
+      }
       const next = JSON.stringify({ ...binding, terminalId: terminal.id, terminalRevision: terminal.revision, enrolledAt: now })
       const row = this.store.db.prepare(`INSERT INTO v2_feishu_recall_binding VALUES (?,?,1,1)
         ON CONFLICT(conversation) DO UPDATE SET payload=excluded.payload,revision=revision+1,active=1 RETURNING revision`)
@@ -74,20 +99,43 @@ export class FeishuMemoryRecall {
       .run(conversation).changes === 1
   }
 
-  enqueue(message: AdmittedInboxMessage, query: string, source: Pick<SourceContextLike, 'notify'>, now = Date.now()): void {
+  enqueue(message: AdmittedInboxMessage, request: FeishuMemberRequest, source: Pick<SourceContextLike, 'notify'>,
+    now = Date.now()): void {
     if (message.source !== 'feishu' || message.addressed !== 'direct') return
     const capturedAt = Date.parse(message.capturedAt ?? '')
     if (!Number.isFinite(capturedAt) || capturedAt > now + 5_000 || capturedAt + freshnessMs <= now) return
     const id = kind + ':' + createHash('sha256').update(JSON.stringify([message.source, message.id])).digest('hex')
     const pending = this.store.transaction(() => {
       const binding = this.currentBinding(message.conversation)
-      if (!binding || binding.sender !== message.sender || capturedAt < binding.enrolledAt) return false
-      this.store.db.prepare(`INSERT INTO v2_feishu_recall_request VALUES (?,?,?,?,?,'pending') ON CONFLICT(id) DO NOTHING`)
-        .run(id, message.conversation, binding.revision, query, capturedAt + freshnessMs)
-      const row = this.request(id)
-      return row?.status === 'pending' && row.conversation === message.conversation && row.binding_revision === binding.revision
+      if (!binding || binding.sender !== message.sender || capturedAt < binding.enrolledAt
+        || (request.kind === 'notice' && !binding.manageReminders)) return
+      const previous = this.request(id)
+      if (previous) {
+        if (previous.status === 'pending' && previous.conversation === message.conversation
+          && previous.binding_revision === binding.revision) return { withdrawnActionIds: [] }
+        return
+      }
+      let operation: RequestOperation = 'recall'
+      let content: string | null = null
+      let withdrawnActionIds: readonly string[] = []
+      if (request.kind === 'recall') content = request.query
+      else if (request.command.kind === 'list') operation = 'notice-list'
+      else {
+        operation = 'notice-result'
+        const result = applyMemberNoticeCommand(this.runtime, binding, request.command, now, capturedAt)
+        content = result.text
+        withdrawnActionIds = result.withdrawnActionIds
+      }
+      this.store.db.prepare(`INSERT INTO v2_feishu_recall_request
+        (id,conversation,binding_revision,query,expires_at,status,operation) VALUES (?,?,?,?,?,'pending',?)`)
+        .run(id, message.conversation, binding.revision, content, capturedAt + freshnessMs, operation)
+      return { withdrawnActionIds }
     })
-    if (pending) source.notify({ id, kind: 'reply', text: stub,
+    if (!pending) return
+    for (const actionId of pending.withdrawnActionIds) {
+      try { this.withdrawOutbox?.(actionId) } catch { console.error('Kairos could not withdraw a muted reminder') }
+    }
+    source.notify({ id, kind: 'reply', text: stub,
       channel: { source: kind, thread: id, address: { routeId: id } } })
   }
 
@@ -122,13 +170,18 @@ export class FeishuMemoryRecall {
       if (row?.status === 'sent') return 'sent'
       if (row?.status !== 'pending') return 'gone'
       const binding = this.currentBinding(row.conversation)
-      if (!binding || binding.revision !== row.binding_revision || row.expires_at <= now || row.query === null) {
+      if (!binding || binding.revision !== row.binding_revision || row.expires_at <= now
+        || (row.operation !== 'recall' && !binding.manageReminders)
+        || (row.operation !== 'notice-list' && row.query === null)) {
         this.finish(id, 'gone')
         return 'gone'
       }
+      const text = row.operation === 'notice-list' ? renderMemberNotices(this.runtime, binding, now)
+        : row.operation === 'notice-result' ? row.query!
+          : renderMemoryRecall(queryMemory(this.store, binding, { query: row.query!, limit: 5 }, now))
       return {
         id, scopeId: binding.scopeId, recipientId: binding.principalId, userId: binding.sender, channel: FEISHU_NOTICE_CHANNEL,
-        text: renderMemoryRecall(queryMemory(this.store, binding, { query: row.query, limit: 5 }, now)),
+        text,
       }
     })
     if (typeof prepared === 'string') return prepared
@@ -156,7 +209,7 @@ export class FeishuMemoryRecall {
   }
 
   private request(id: string): RecallRequest | undefined {
-    return this.store.db.prepare('SELECT conversation,binding_revision,query,expires_at,status FROM v2_feishu_recall_request WHERE id=?')
+    return this.store.db.prepare('SELECT conversation,binding_revision,query,expires_at,status,operation FROM v2_feishu_recall_request WHERE id=?')
       .get(id) as RecallRequest | undefined
   }
 }

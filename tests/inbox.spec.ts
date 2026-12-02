@@ -180,7 +180,7 @@ describe('chat inbox', () => {
     const host = { masterId: 'master', sessions: { prompt } } as never
     const controller = new AbortController()
     const watching = watchInbox({ ctx: ctx as never, host, signal: controller.signal, intervalMs: 5,
-      isPrivateRecall: message => message.text.startsWith('/recall '), onAdmittedMessage: accept,
+      isPrivateMemberRequest: message => message.text.startsWith('/recall '), onAdmittedMessage: accept,
     })
     try {
       await vi.waitFor(() => {

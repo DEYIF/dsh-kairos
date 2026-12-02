@@ -14,7 +14,7 @@ import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
 import { watchInbox } from './inbox.ts'
-import { parseMemoryRecall } from './memory-v2/recall-text.ts'
+import { parseFeishuMemberRequest } from './memory-v2/feishu-recall.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
 import { createDuetVoice, DUET_KIND, registerDuetTools } from './duet.ts'
@@ -263,12 +263,13 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       ctx: inbox, host, events, observations, facts, availability, principal,
       timeZone: options.timeZone, signal: controller.signal,
       ...(memoryV2Mode !== 'legacy' ? {
-        isPrivateRecall: message => message.source === 'feishu' && memoryHost?.feishuRecallEnabled === true
-          && parseMemoryRecall(message.text) !== undefined,
+        isPrivateMemberRequest: message => message.source === 'feishu' && memoryHost?.feishuMemberEnabled === true
+          && parseFeishuMemberRequest(message.text) !== undefined,
         onAdmittedMessage: message => {
-          const recall = memoryHost?.feishuRecallEnabled ? parseMemoryRecall(message.text) : undefined
-          if (recall) {
-            memoryHost?.recallFeishu(message, recall.query)
+          const request = message.source === 'feishu' && memoryHost?.feishuMemberEnabled
+            ? parseFeishuMemberRequest(message.text) : undefined
+          if (request) {
+            memoryHost?.handleFeishuMember(message, request)
             return
           }
           memoryHost?.ingest({

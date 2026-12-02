@@ -28,7 +28,7 @@ import { registerMemberPanel, type MemberPanelConnection } from './member-panel.
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
 import { RoomMemoryRecall } from './room-recall.ts'
 import { playOnEsp32 } from '../esp32-kind.ts'
-import { FeishuMemoryRecall, type FeishuRecallDelivery } from './feishu-recall.ts'
+import { FeishuMemoryRecall, type FeishuMemberRequest, type FeishuRecallDelivery } from './feishu-recall.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
@@ -48,8 +48,8 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
-  feishuRecallEnabled: boolean
-  recallFeishu(message: AdmittedInboxMessage, query: string): void
+  feishuMemberEnabled: boolean
+  handleFeishuMember(message: AdmittedInboxMessage, request: FeishuMemberRequest): void
   handoffReminder(attempt: LegacyReminderAttempt): boolean
   reconcileLegacyDeletions(): void
   dispose(): void
@@ -121,7 +121,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     createFeishuNoticeTransport<FeishuRecallDelivery>({
       workDir: join(options.dataDir, 'work'), endpoint: options.feishu.url, token: options.feishu.token,
       resolveUserId: action => action.userId,
-    }))
+    }), runtime, withdrawOutbox)
   const recallChannel = feishuRecall ? feishuRecall.channel() : undefined
   const unregisterRecall = recallChannel && host.sources.register(recallChannel)
   const recallSource = recallChannel && host.context(recallChannel)
@@ -200,9 +200,9 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     ingest(signal) {
       if (running) native?.enqueue(signal)
     },
-    feishuRecallEnabled: Boolean(feishuRecall),
-    recallFeishu(message, query) {
-      if (running && feishuRecall && recallSource) feishuRecall.enqueue(message, query, recallSource)
+    feishuMemberEnabled: Boolean(feishuRecall),
+    handleFeishuMember(message, request) {
+      if (running && feishuRecall && recallSource) feishuRecall.enqueue(message, request, recallSource)
     },
     handoffReminder(attempt) {
       return running && (handoff?.handle(attempt) ?? false)

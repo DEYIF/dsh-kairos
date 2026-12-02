@@ -86,6 +86,13 @@ const SCHEMA = `
     PRIMARY KEY (scope_id, id)
   );
   CREATE INDEX IF NOT EXISTS v2_notice_due ON v2_notice_intent(state, due_at);
+  CREATE TABLE IF NOT EXISTS v2_notice_recipient_mute (
+    scope_id TEXT NOT NULL, purpose TEXT NOT NULL, recipient_id TEXT NOT NULL,
+    intent_id TEXT NOT NULL, muted_at INTEGER NOT NULL,
+    muted INTEGER NOT NULL DEFAULT 1 CHECK(muted IN (0,1)),
+    PRIMARY KEY (scope_id, purpose, recipient_id, intent_id),
+    FOREIGN KEY (scope_id,intent_id) REFERENCES v2_notice_intent(scope_id,id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_semantic_observation (
     scope_id TEXT NOT NULL, episode_id TEXT NOT NULL, evidence_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (scope_id, episode_id, evidence_id)
@@ -133,6 +140,10 @@ export class MemoryRuntime {
     if (!columns.some(column => column.name === 'terminal_uncertain')) {
       store.db.exec('ALTER TABLE v2_notice_action ADD COLUMN terminal_uncertain INTEGER NOT NULL DEFAULT 0')
     }
+    const muteColumns = store.db.prepare('PRAGMA table_info(v2_notice_recipient_mute)').all()
+    if (!muteColumns.some(column => column.name === 'muted')) {
+      store.db.exec('ALTER TABLE v2_notice_recipient_mute ADD COLUMN muted INTEGER NOT NULL DEFAULT 1 CHECK(muted IN (0,1))')
+    }
   }
 
   setStructuredSourceCurrent(check: (source: StructuredSourceIdentity) => boolean): void {
@@ -176,6 +187,50 @@ export class MemoryRuntime {
     const row = this.store.db.prepare('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?')
       .get(scopeId, id) as PayloadRow | undefined
     return row && payload<NoticeIntent>(row)
+  }
+
+  listRecipientNotices(scopeId: string, recipientId: string, purpose: string): Array<{ intent: NoticeIntent; muted: boolean }> {
+    const rows = this.store.db.prepare(`
+      SELECT notice.payload, EXISTS (
+        SELECT 1 FROM v2_notice_recipient_mute AS mute
+        WHERE mute.scope_id=notice.scope_id AND mute.intent_id=notice.id AND mute.recipient_id=? AND mute.purpose=?
+          AND mute.muted=1
+      ) AS muted
+      FROM v2_notice_intent AS notice WHERE notice.scope_id=? AND notice.state IN ('active','paused')
+        AND json_extract(notice.payload,'$.recipientId')=? AND json_extract(notice.payload,'$.purpose')=?
+        AND json_type(notice.payload,'$.report') IS NULL
+      ORDER BY notice.rowid DESC
+    `).all(recipientId, purpose, scopeId, recipientId, purpose) as Array<PayloadRow & { muted: number }>
+    return rows.map(row => ({ intent: payload<NoticeIntent>(row), muted: row.muted === 1 }))
+  }
+
+  setRecipientNoticeMuted(scopeId: string, id: string, recipientId: string, purpose: string, muted: boolean, now: number,
+    requestedAt = now): { muted: boolean; stale: boolean; withdrawnActionIds: string[] } | undefined {
+    if (!Number.isSafeInteger(now) || !Number.isSafeInteger(requestedAt) || requestedAt < 0 || requestedAt > now + 5_000) return
+    return this.store.transaction(() => {
+      const current = this.getIntent(scopeId, id)
+      if (!current || current.recipientId !== recipientId || current.purpose !== purpose || current.report
+        || current.state === 'canceled' || (current.rule.valid_until !== undefined && current.rule.valid_until <= now)) return
+      const db = this.store.db
+      const prior = db.prepare(`SELECT muted, muted_at FROM v2_notice_recipient_mute
+        WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=?`)
+        .get(scopeId, purpose, recipientId, id) as { muted: number; muted_at: number } | undefined
+      // A pause wins if the source cannot order two opposite requests at the same millisecond.
+      if (prior && (requestedAt < prior.muted_at || (requestedAt === prior.muted_at && prior.muted === 1 && !muted))) {
+        return { muted: prior.muted === 1, stale: true, withdrawnActionIds: [] }
+      }
+      if (prior?.muted_at === requestedAt && prior.muted === Number(muted)) return { muted, stale: false, withdrawnActionIds: [] }
+      db.prepare(`INSERT INTO v2_notice_recipient_mute (scope_id,purpose,recipient_id,intent_id,muted_at,muted)
+        VALUES (?,?,?,?,?,?) ON CONFLICT(scope_id,purpose,recipient_id,intent_id)
+        DO UPDATE SET muted_at=excluded.muted_at,muted=excluded.muted`)
+        .run(scopeId, purpose, recipientId, id, requestedAt, Number(muted))
+      const withdrawnActionIds = muted && prior?.muted !== 1 ? db.prepare(`UPDATE v2_notice_action SET status='canceled'
+        WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
+        AND status IN ('queued','dispatching','submitted','unknown') AND json_extract(payload,'$.recipientId')=?
+        AND json_extract(payload,'$.revision')=? RETURNING id`)
+        .all(scopeId, id, recipientId, current.revision).map(row => String(row.id)) : []
+      return { muted, stale: false, withdrawnActionIds }
+    })
   }
 
   setIntentState(scopeId: string, id: string, expectedRevision: number, state: NoticeIntent['state']) {
@@ -433,6 +488,8 @@ export class MemoryRuntime {
 
   private allowed(intent: NoticeIntent, now: number): boolean {
     if (this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
+    if (this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
+      .get(intent.rule.scope_id, intent.purpose, intent.recipientId, intent.rule.id)) return false
     if (intent.channel !== 'local-file'
       && !this.routes?.resolve(intent.rule.scope_id, intent.recipientId, intent.channel, intent.terminal)) return false
     if (intent.report) return this.reportAllowed?.(intent, now) === true

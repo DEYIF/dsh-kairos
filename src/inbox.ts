@@ -49,8 +49,8 @@ export interface InboxWatchOptions {
   principal?: Principal
   timeZone?: string
   intervalMs?: number
-  /** Identifies messages reserved for private lookup before building any shared Router context. */
-  isPrivateRecall?: (message: InboxMessage) => boolean
+  /** Identifies private member requests before building any shared Router context. */
+  isPrivateMemberRequest?: (message: InboxMessage) => boolean
   /** Accepts a connector record for durable processing without waiting for the legacy Router. */
   onAdmittedMessage?: (message: AdmittedInboxMessage) => void | Promise<void>
 }
@@ -370,7 +370,7 @@ async function watchAdmittedInbox(
  * not create a second extraction.
  */
 async function watchLegacyInbox({
-  ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateRecall,
+  ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateMemberRequest,
 }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
@@ -389,7 +389,7 @@ async function watchLegacyInbox({
           const legacyMessages = scan.messages.filter(message => {
             const key = PRIVATE_RECALL_PREFIX + inboxMessageKey(message)
             if (ctx.state.get<boolean>(key)) return false
-            if (!isPrivateRecall?.(message)) return true
+            if (!isPrivateMemberRequest?.(message)) return true
             ctx.state.set(key, true)
             return false
           })

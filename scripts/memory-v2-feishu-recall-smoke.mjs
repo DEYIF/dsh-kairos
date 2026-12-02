@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -9,6 +9,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { zstdDecompressSync } from 'node:zlib'
 import { writeInboxMessage } from './inbox-file.mjs'
+
+const args = process.argv.slice(2)
+assert(args.length === 0 || (args.length === 1 && args[0] === '--manage-reminders'),
+  'Usage: node scripts/memory-v2-feishu-recall-smoke.mjs [--manage-reminders]')
+const manageReminders = args.includes('--manage-reminders')
 
 const runId = randomUUID().slice(0, 8)
 const runtime = 'feishu-recall-' + runId
@@ -187,6 +192,157 @@ try {
   const second = await checkReceipt(1, neutralText)
   assert.notEqual(first, second)
 
+  async function memberReminderSmoke() {
+    const member = { conversation, sender, scopeId, principalId, purpose, manageReminders: true }
+    const sibling = { ...member, conversation: 'oc_sibling_' + runId, sender: 'ou_sibling_' + runId,
+      principalId: 'sibling-member' }
+    const recallOnly = { ...member, conversation: 'oc_readonly_' + runId, manageReminders: false }
+    const own = { id: 'fixture-own-clock', title: '本人的合成提醒', basisId: 'own-reminder-basis', recipientId: principalId }
+    const hidden = { id: 'fixture-hidden-clock', title: '没有读取授权的合成标题', basisId: 'hidden-reminder-basis', recipientId: principalId }
+    const other = { id: 'fixture-sibling-clock', title: '另一成员的合成提醒', basisId: 'sibling-reminder-basis', recipientId: sibling.principalId }
+    const codeFor = (target, recipient = principalId) => createHash('sha256')
+      .update(JSON.stringify([scopeId, recipient, purpose, target.id])).digest('hex').slice(0, 10)
+    const ownCode = codeFor(own)
+    const hiddenCode = codeFor(hidden)
+    const otherCode = codeFor(other, sibling.principalId)
+    const pauseText = '暂停提醒 ' + ownCode
+    const resumeText = '恢复提醒 ' + ownCode
+    const collectedReplies = []
+
+    const readReceipt = outbox.prepare('SELECT value FROM outbox WHERE id=?')
+    const receiptFor = id => {
+      const row = readReceipt.get(id)
+      return row && JSON.parse(row.value)
+    }
+    const memberRequestId = message => 'kairos-recall:' + createHash('sha256')
+      .update(JSON.stringify(['feishu', message.id])).digest('hex')
+    async function expectReply(message, expectedSender, match) {
+      const id = memberRequestId(message)
+      const row = await waitFor(() => receiptFor(id)?.status === 'sent' && receiptFor(id), 'private Feishu reminder reply')
+      assert.equal(row.channel.source, 'kairos-recall')
+      assert.deepEqual(row.channel.address, { routeId: row.id })
+      assert.equal(row.text, stub)
+      const sent = requests.filter(item => item.id === id)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].userId, expectedSender)
+      match(sent[0].text)
+      collectedReplies.push(sent[0].text)
+      return sent[0].text
+    }
+
+    const t = Date.now()
+    await command('person', { input: { scopeId, id: sibling.principalId } })
+    await command('terminal-bind', { input: { scopeId, recipientId: sibling.principalId, channel: 'feishu-private',
+      destination: sibling.sender } })
+    for (const binding of [member, sibling, recallOnly]) await command('member-query-feishu-bind', { input: binding })
+    for (const fixture of [own, hidden, other]) {
+      await command('evidence', { input: { scopeId, id: fixture.basisId, externalId: fixture.basisId,
+        sourceKey: fixture === hidden ? 'unapproved-reminder-basis' : sourceKey, kind: 'message', receivedAt: t,
+        payload: { text: rawNote }, participants: [{ ref: fixture.recipientId, personId: fixture.recipientId, relation: 'speaker' }] } })
+    }
+    await command('grant', { input: { scopeId, id: 'read-own-reminder-basis', grantedByPersonId: principalId, subjectPersonId: principalId,
+      granteeRef: 'person:' + principalId, purpose, operation: 'read', confirmationEvidenceId: own.basisId, validFrom: t,
+      restrictions: { sourceKeys: [sourceKey], kinds: ['message'] } } })
+    await command('grant', { input: { scopeId, id: 'deliver-own-reminder', grantedByPersonId: principalId, subjectPersonId: principalId,
+      granteeRef: 'kairos', purpose, operation: 'deliver', confirmationEvidenceId: own.basisId, validFrom: t,
+      restrictions: { channels: ['local-file'] } } })
+    async function putReminder(fixture, dueAt) {
+      await command('intent', { input: { rule: { scope_id: scopeId, id: fixture.id, source: 'explicit_request',
+        due_at: dueAt, valid_until: dueAt + 120_000 }, recipientId: fixture.recipientId, basisEvidenceId: fixture.basisId,
+        channel: 'local-file', revision: 1, state: 'active', text: fixture.title, purpose } })
+    }
+    await putReminder(hidden, t + 120_000)
+    await putReminder(other, t + 120_000)
+
+    const loginLog = await readFile(join(dir, 'run', 'server.out.log'), 'utf8')
+    const launchUrl = loginLog.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=\S+/gu)?.findLast(value => new URL(value).origin === base)
+    assert(launchUrl, 'Expected a login link for the temporary DSH profile')
+    const bootstrap = await fetch(launchUrl, { redirect: 'manual', signal: AbortSignal.timeout(8_000) })
+    assert.equal(bootstrap.status, 303)
+    assert.equal(new URL(bootstrap.headers.get('location') ?? '', base).href, base + '/')
+    const cookie = bootstrap.headers.getSetCookie().find(value => /;\s*HttpOnly(?:;|$)/iu.test(value))?.split(';', 1)[0]
+    await bootstrap.text()
+    assert(cookie)
+    const ownerPanel = input => post('/kairos/api/memory-v2/panel',
+      { cookie, origin: base, 'x-kairos-panel-request': '1' }, input).then(result => result.result)
+    const memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+    const mute = memory.prepare('SELECT muted FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=?')
+    const muteState = (fixture = own) => mute.get(scopeId, purpose, fixture.recipientId, fixture.id)?.muted
+    try {
+      await pause(true)
+      await putReminder(own, Date.now())
+      const pending = await waitFor(async () => (await command('actions', { scopeId })).find(item =>
+        item.action.intentId === own.id && item.status === 'submitted' && receiptFor(item.action.id)?.status === 'pending'),
+      'own reminder in the DSH Outbox')
+      const list = incoming('member-list', { text: '我的提醒' })
+      await spool(list)
+      const unauthorized = [
+        incoming('member-group-pause', { text: pauseText, chat_type: 'group' }),
+        incoming('member-wrong-sender-pause', { text: pauseText, sender: sibling.sender }),
+        incoming('member-no-opt-in-pause', { text: pauseText, conversation: recallOnly.conversation }),
+      ]
+      for (const message of unauthorized) await spool(message)
+      const siblingPause = incoming('member-sibling-pause', { text: pauseText, conversation: sibling.conversation, sender: sibling.sender })
+      await spool(siblingPause)
+      await waitAdmitted([list, siblingPause, ...unauthorized])
+      assert.equal(muteState(), undefined)
+      assert.equal(muteState(other), undefined)
+      assert.equal(receiptFor(pending.action.id)?.status, 'pending')
+      for (const message of unauthorized) assert.equal(receiptFor(memberRequestId(message)), undefined)
+
+      const muted = incoming('member-own-pause', { text: pauseText })
+      const mutedFile = await spool(muted)
+      await waitAdmitted([muted])
+      assert.equal(muteState(), 1)
+      assert.equal(receiptFor(pending.action.id), undefined)
+      assert.equal((await command('actions', { scopeId })).find(item => item.action.id === pending.action.id)?.status, 'canceled')
+      await pause(false)
+      await expectReply(list, sender, text => {
+        assert(text.split('\n').some(line => line.includes(ownCode) && line.includes(own.title) && line.includes('已暂停接收')))
+        assert(text.split('\n').some(line => line.includes(hiddenCode)))
+        for (const secret of [hidden.title, other.title, otherCode, rawNote]) assert(!text.includes(secret))
+      })
+      await expectReply(siblingPause, sibling.sender, text => assert.equal(text, '未找到可管理的提醒。'))
+      await expectReply(muted, sender, text => assert.equal(text, '已暂停提醒 ' + ownCode + '。'))
+
+      const paused = await ownerPanel({ command: 'intent-state', scopeId, id: own.id, revision: 1, state: 'paused' })
+      assert.equal(paused.state, 'paused')
+      const resumed = incoming('member-own-resume', { text: resumeText })
+      await spool(resumed)
+      await expectReply(resumed, sender, text => assert.equal(text, '已恢复接收提醒 ' + ownCode + '。规则仍处于暂停状态。'))
+      assert.equal(muteState(), 0)
+      await writeFile(mutedFile + '.replay', JSON.stringify({ ...muted, source: 'feishu' }), { flag: 'wx' })
+      await rename(mutedFile + '.replay', mutedFile)
+      const staleAt = Date.parse(resumed.capturedAt) - 1
+      assert(staleAt > Date.parse(muted.capturedAt), 'Late-arriving command must be newer than the original pause and older than the resume')
+      const latePause = incoming('member-late-pause', { text: pauseText, capturedAt: new Date(staleAt).toISOString() })
+      await spool(latePause)
+      await expectReply(latePause, sender, text => assert.equal(text, '提醒设置未变更。当前接收偏好为接收。'))
+      assert.equal(muteState(), 0)
+      const listAfter = incoming('member-list-after-replay', { text: '我的提醒' })
+      await spool(listAfter)
+      await expectReply(listAfter, sender, text => assert(text.split('\n').some(line => line.includes(ownCode) && line.includes('规则已暂停'))))
+      assert.equal(muteState(), 0)
+      assert.equal(requests.filter(item => item.id === memberRequestId(muted)).length, 1)
+      const ownAfter = (await ownerPanel({ command: 'overview', scopeId })).intents.find(intent => intent.id === own.id)
+      assert.equal(ownAfter.state, 'paused')
+      assert.equal(ownAfter.revision, 2)
+      assert.equal(receiptFor(pending.action.id), undefined)
+      assert.equal((await command('actions', { scopeId })).length, 1)
+      assert.equal(receipts().length, 8)
+      assert.equal(requests.length, 8)
+      return { withdrawn: pending.action.id, memberReplayIgnored: true, lateOlderPauseIgnored: true, ownerStillPaused: true,
+        labels: collectedReplies, hiddenTitles: [own.title, hidden.title, other.title], commandText: [pauseText, resumeText] }
+    } finally {
+      memory.close()
+      await pause(false)
+    }
+  }
+
+  assert.equal(receipts().length, 2)
+  assert.equal(requests.length, 2)
+  const reminders = manageReminders ? await memberReminderSmoke() : undefined
+
   const normal = incoming('normal', { text: normalText })
   await spool(normal)
   await waitFor(async () => {
@@ -197,15 +353,16 @@ try {
     const text = await readSession()
     return text.includes(normalText) ? text : undefined
   }, 'ordinary Router relay as a positive control')
-  for (const fragment of ['查记忆', expectedText, rawNote, '蓝色台灯']) assert(!session.includes(fragment))
+  const reminderSecrets = reminders ? ['我的提醒', ...reminders.labels, ...reminders.hiddenTitles, ...reminders.commandText] : []
+  for (const fragment of ['查记忆', expectedText, rawNote, '蓝色台灯', ...reminderSecrets]) assert(!session.includes(fragment))
   for (const row of receipts()) {
     const text = JSON.stringify(row)
-    for (const fragment of ['查记忆', expectedText, neutralText, rawNote]) assert(!text.includes(fragment))
+    for (const fragment of ['查记忆', expectedText, neutralText, rawNote, ...reminderSecrets]) assert(!text.includes(fragment))
   }
-  assert.equal(receipts().length, 2)
-  assert.equal(requests.length, 2)
   console.log(JSON.stringify({ runtime, first, second, privateRecipient: true, oneReplyPerMessage: true,
-    groupOtherUnboundStaleQuiet: true, rechecksReadAtSend: true, routerPayloadsExcluded: true, outboxRepliesOmitted: true }))
+    groupOtherUnboundStaleQuiet: true, rechecksReadAtSend: true, routerPayloadsExcluded: true, outboxRepliesOmitted: true,
+    ...(reminders && { memberReminders: { withdrawn: reminders.withdrawn, memberReplayIgnored: reminders.memberReplayIgnored,
+      lateOlderPauseIgnored: reminders.lateOlderPauseIgnored, ownerStillPaused: reminders.ownerStillPaused } }) }))
 } finally {
   outbox?.close()
   try {
