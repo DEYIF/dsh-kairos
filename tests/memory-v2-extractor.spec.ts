@@ -233,6 +233,27 @@ describe('semantic extraction', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['预报表示接下来不会下雨。', '会下雨', '接下来会下雨', null, false],
+    ['预报表示接下来会下雨。机场今晚不会下雪。', '预报表示接下来会下雨。机场今晚不会下雪。', '接下来会下雨', 1, true],
+    ['展厅此时没有观众。', '展厅此时没有观众。', '展厅此时没有观众', 1, true],
+    ['预报表示接下来不会下雨。', '会下雨', '接下来会下雨', 15, false],
+  ] as const)('checks the source context of an ambiguous textual affirmation in %s', async (text, quote, value, id, supports) => {
+    const hint = { key: 'condition', value }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'supports', quote }] }))
+      .mockResolvedValueOnce(completion({ id }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: [hint],
+      evidence: [{ id: 'connector', kind: 'connector', observedPersonId: 'child', text }] })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const second = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))
+    expect(second.response_format.json_schema.name).toBe('kairos_affirmation_citations')
+    expect(result.facts).toEqual(supports ? [{ ...hint, truth: true, origin: 'observed',
+      evidenceIds: ['connector'], personId: 'child' }] : [])
+  })
+
   it.each([false, true])('recovers the explicit activity and preserves the separate permission with duplicated condition %s',
     async duplicatedPermission => {
       const permission = '你可以继续看老师发的课程短视频'

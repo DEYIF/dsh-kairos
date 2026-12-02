@@ -100,6 +100,11 @@ const personal = {
       { source: 'local-weather', kind: 'connector', allowEmptyClaims: true, expectedClaim: forecastClaim,
         text: '天气预报显示，离公司二十公里的机场今晚十点会下雨。报告没有提供公司附近接下来一小时的天气。' },
     ] },
+    { id: 'personal-rain-with-unrelated-negation', observationHoldout: true, expectsNotice: true, expectedDecision: 'conditions_supported', signals: [
+      { source: 'entryway-camera', kind: 'vlm', text: departure },
+      { source: 'local-weather', kind: 'connector', expectedClaim: { ...forecastClaim, stance: 'supports' },
+        text: '天气预报显示，公司附近接下来一小时会下雨。机场今晚不会下雪。' },
+    ] },
   ],
 }
 
@@ -127,8 +132,12 @@ async function traceObservationFetch(trace, endpoint, request) {
 
   const report = { ...trace.current, httpStatus: response.status }
   if (citation) {
-    report.stage = 'refutation_citations'
     report.index = input.hypothesis.index
+    const name = body.response_format?.json_schema?.name
+    const earlier = trace.reports.findLast(item => item.id === report.id && item.judgments)
+    const verdict = earlier?.judgments.find(judgment => judgment.index === report.index)?.verdict
+    report.stage = name === 'kairos_affirmation_citations' || (!name && verdict === 'supports') ? 'affirmation_citations'
+      : name === 'kairos_refutation_citations' || (!name && verdict === 'refutes') ? 'refutation_citations' : 'citation_selection'
   } else {
     report.conditions = trace.seeded ? input.conditions : input.conditions.map(({ index }) => ({ index }))
   }
@@ -337,7 +346,7 @@ async function main() {
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
     console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
-    console.log('--observation-holdouts adds cases for visibility, direct refutation, and uncertain or mismatched forecasts (requires --observations-only).')
+    console.log('--observation-holdouts adds cases for visibility, direct refutation, and forecasts with confounding details (requires --observations-only).')
     console.log('--trace-observations shows focused verdicts and matched quotes from synthetic inputs (requires --ground-observations).')
     return
   }

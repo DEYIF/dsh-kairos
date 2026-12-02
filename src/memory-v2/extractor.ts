@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
+import { affirmationNeedsCitation, groundingWindows } from './grounding-citations.ts'
 import { compileStandingIntent, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt } from './standing-extractor.ts'
 
 const reference = z.string().min(1).max(400)
@@ -64,8 +65,8 @@ const observationJudgments = z.strictObject({
   })).max(24),
 })
 const { $schema: _groundingDialect, ...groundingSchema } = z.toJSONSchema(observationJudgments)
-const refutationCitation = z.strictObject({ id: z.number().int().min(1).max(15).nullable() })
-const { $schema: _citationDialect, ...refutationCitationSchema } = z.toJSONSchema(refutationCitation)
+const citationWindow = z.strictObject({ id: z.number().int().min(1).max(15).nullable() })
+const { $schema: _citationDialect, ...citationWindowSchema } = z.toJSONSchema(citationWindow)
 
 const systemPrompt = [
   'Extract reusable semantic candidates from authorized evidence for a personal, household or workspace assistant.',
@@ -97,6 +98,13 @@ const groundingPrompt = [
 const refutationCitationPrompt = [
   'This checks whether a quoted observation explicitly contradicts a single hypothesis. Choose the numeric window ID containing the direct opposite assertion for the same subject, property, place and time.',
   'If no window expressly proves the opposite, return null. A missing report, lack of visibility, different actor, place, time, or property do not contradict a hypothesis. Select the shortest sufficient window.',
+  'Return exactly one JSON object containing id.',
+].join('\n')
+
+const affirmationCitationPrompt = [
+  'Choose the numeric ID of a source window that explicitly confirms the hypothesis as written for the same subject, property, place and time.',
+  'Return null if none does. Missing data, unclear status, a different subject, location or time, and the opposite of the hypothesis are insufficient.',
+  'A negative state can itself be the hypothesis. An unrelated denial does not cancel a directly confirmed hypothesis. Select the shortest sufficient window.',
   'Return exactly one JSON object containing id.',
 ].join('\n')
 
@@ -158,6 +166,18 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     return envelope.data.choices[0].message.content
   }
 
+  async function selectCitation(prompt: string, task: string, subject: string, hypothesis: IndexedHint,
+    windows: ReturnType<typeof groundingWindows>): Promise<boolean> {
+    if (!windows.length) return false
+    try {
+      const raw = await complete(prompt, { subject, hypothesis, windows }, task, citationWindowSchema)
+      const selected = citationWindow.safeParse(parseModelJson(raw))
+      return selected.success && windows.some(window => window.id === selected.data.id)
+    } catch {
+      return false
+    }
+  }
+
   return async input => {
     const parsedInput = extractionInput.parse(input)
     const { evidence, people, timeZone, interactionMode, predicateKeys, predicateHints } = parsedInput
@@ -192,26 +212,33 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
       const parsed = observationJudgments.safeParse(parseModelJson(focused))
       if (!parsed.success) throw new Error('Semantic extraction result violates the observation judgment schema')
       const { judgments } = parsed.data
-      const facts = groundedFacts(judgments, observation.id, subjectId, observation.text, predicateHints,
+      const grounded = groundedFacts(judgments, observation.id, subjectId, observation.text, predicateHints,
         observation.kind === 'vlm' ? subjectLabel : undefined)
-      if (observation.kind === 'connector') {
-        const hypothesis = uncitedRefutation(judgments, observation.text, predicateHints)
-        if (hypothesis) {
-          const windows = refutationWindows(observation.text)
-          if (windows.length) {
-            try {
-              const raw = await complete(refutationCitationPrompt, { subject: subjectLabel, hypothesis, windows },
-                'kairos_refutation_citations', refutationCitationSchema)
-              const citation = refutationCitation.safeParse(parseModelJson(raw))
-              if (citation.success && windows.some(window => window.id === citation.data.id)) {
-                facts.push({ evidenceIds: [observation.id], personId: subjectId, key: hypothesis.key, value: hypothesis.value,
-                  truth: false, origin: 'observed', refutationOnly: true })
-              }
-            } catch {
-              // Keep the original accepted facts if optional citation selection fails.
-            }
-          }
+      if (observation.kind !== 'connector') return { intents: [], facts: grounded.map(({ fact }) => fact),
+        observationGrounding: 'judged' }
+
+      const facts: GroundedFact[] = []
+      const pendingAffirmations = []
+      for (const entry of grounded) {
+        if (entry.fact.truth && affirmationNeedsCitation(entry.span, observation.text)) pendingAffirmations.push(entry)
+        else facts.push(entry.fact)
+      }
+      const refutation = uncitedRefutation(judgments, observation.text, predicateHints)
+      const windows = pendingAffirmations.length === 1 || refutation ? groundingWindows(observation.text) : []
+      if (pendingAffirmations.length === 1) {
+        const { index, span, fact } = pendingAffirmations[0]!
+        const hypothesis = { index, ...predicateHints[index]! }
+        const supportingWindows = windows.filter(window => {
+          const excerpt = normalizeExcerpt(window.text)
+          return excerpt.includes(span) || span.includes(excerpt)
+        })
+        if (await selectCitation(affirmationCitationPrompt, 'kairos_affirmation_citations', subjectLabel, hypothesis, supportingWindows)) {
+          facts.push(fact)
         }
+      }
+      if (refutation && await selectCitation(refutationCitationPrompt, 'kairos_refutation_citations', subjectLabel, refutation, windows)) {
+        facts.push({ evidenceIds: [observation.id], personId: subjectId, key: refutation.key, value: refutation.value,
+          truth: false, origin: 'observed', refutationOnly: true })
       }
       return { intents: [], facts, observationGrounding: 'judged' }
     }
@@ -240,8 +267,9 @@ function parseModelJson(content: string): unknown {
 
 type ObservationJudgment = z.output<typeof observationJudgments>['judgments'][number]
 type PredicateHint = z.output<typeof predicate>
+type IndexedHint = PredicateHint & { index: number }
 
-function uncitedRefutation(judgments: ObservationJudgment[], text: string, hints: PredicateHint[]) {
+function uncitedRefutation(judgments: ObservationJudgment[], text: string, hints: PredicateHint[]): IndexedHint | undefined {
   const excerpt = normalizeExcerpt(text)
   const candidates = judgments.filter(({ index, verdict, quote }) => hints[index] && verdict === 'refutes'
     && quote && !excerpt.includes(normalizeExcerpt(quote)) && judgments.filter(candidate => candidate.index === index).length === 1)
@@ -250,22 +278,12 @@ function uncitedRefutation(judgments: ObservationJudgment[], text: string, hints
   return { index, ...hints[index]! }
 }
 
-/** Keep source offsets so an adjacent pair preserves punctuation and whitespace verbatim. */
-function refutationWindows(text: string): Array<{ id: number; text: string }> {
-  const sentences = [...text.matchAll(/[^\r\n]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=[\r\n]|$))/gu)]
-    .slice(0, 8).map(match => ({ start: match.index, end: match.index + match[0].length }))
-  const adjacent = sentences.slice(1).map((right, index) => ({ start: sentences[index]!.start, end: right.end }))
-  const excerpts = new Set([...sentences, ...adjacent].map(({ start, end }) => text.slice(start, end).trim())
-    .filter(excerpt => excerpt.length > 0 && excerpt.length <= 450))
-  return [...excerpts].map((excerpt, index) => ({ id: index + 1, text: excerpt }))
-}
-
 function normalizeExcerpt(text: string): string {
   return text.normalize('NFC').replace(/\s+/gu, ' ')
 }
 
 function groundedFacts(judgments: ObservationJudgment[], evidenceId: string, personId: string, text: string,
-  hints: z.output<typeof predicate>[], visualSubject?: string): SemanticExtractionResult['facts'] {
+  hints: PredicateHint[], visualSubject?: string): Array<{ index: number; span: string; fact: GroundedFact }> {
   const counts = new Map<number, number>()
   for (const { index } of judgments) counts.set(index, (counts.get(index) ?? 0) + 1)
   const excerpt = normalizeExcerpt(text)
@@ -285,8 +303,8 @@ function groundedFacts(judgments: ObservationJudgment[], evidenceId: string, per
       || ((quotes.get(span.replace(/[。.!！?？]+$/u, '')) ?? 0) > 1 && condition.key === 'condition'
         && !condition.exclusive && typeof condition.value === 'string' && !sharesConditionWords(span, condition.value))
     )) return []
-    return [{ evidenceIds: [evidenceId], personId, key: condition.key, value: condition.value,
-      truth: verdict === 'supports', origin: 'observed' as const }]
+    return [{ index, span, fact: { evidenceIds: [evidenceId], personId, key: condition.key, value: condition.value,
+      truth: verdict === 'supports', origin: 'observed' as const } }]
   })
 }
 
