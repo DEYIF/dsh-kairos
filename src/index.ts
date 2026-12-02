@@ -31,7 +31,7 @@ import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
-import { allowsStoredLegacyNoticeDelivery, startMemoryHost } from './memory-v2/host.ts'
+import { allowsStoredLegacyDelivery, startMemoryHost } from './memory-v2/host.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
@@ -104,7 +104,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   // effects run would bind them to an empty map, leaving every panel health entry at "starting" forever.
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
   ctx.effect(() => host.sources.register(createInboxKind(message =>
-    allowsStoredLegacyNoticeDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)))), 'dsh-kairos: message inbox Source')
+    allowsStoredLegacyDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)))), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
   if (options.deviceEnabled) ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
 
@@ -252,6 +252,9 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir,
       voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal,
       handoffReminder: attempt => memoryHost?.handoffReminder(attempt) ?? false,
+      handoffWorkResult: message => memoryHost?.prepareLegacyWorkResult(message)
+        ?? allowsStoredLegacyDelivery(dataDir, message, getLegacyFact),
+      handoffWorkChannel: ticketId => memoryHost?.legacyWorkChannel(ticketId),
     })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')

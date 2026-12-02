@@ -123,6 +123,7 @@ const commands = z.discriminatedUnion('command', [
     scopeId: id, requesterId: id, grantId: id, purpose: id, ticketId: id,
   }) }),
   z.strictObject({ command: z.literal('legacy-work-status'), scopeId: id, ticketId: id }),
+  z.strictObject({ command: z.literal('legacy-work-approve-delivery'), scopeId: id, ticketId: id, grantId: id }),
   z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id,
     channel: z.enum(['local-file', 'feishu-private']).optional() }),
   z.strictObject({ command: z.literal('work-subscribe'), scopeId: id, id, grantId: id,
@@ -270,6 +271,10 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return work.index.adopt(fact, input.input)
     }
     case 'legacy-work-status': return options.legacyWork?.index.get(input.scopeId, input.ticketId)
+    case 'legacy-work-approve-delivery': {
+      if (runtime.mode !== 'active' || !options.legacyWork) throw new Error('Scoped legacy report delivery is unavailable')
+      return options.legacyWork.index.approveDelivery(input.scopeId, input.ticketId, input.grantId)
+    }
     case 'work-deliver': {
       if (runtime.mode !== 'active' || !options.work?.delivery) throw new Error('Work report delivery is unavailable')
       const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId, Date.now(), input.channel)

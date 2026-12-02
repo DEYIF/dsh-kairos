@@ -431,7 +431,11 @@ DSH 从旧版飞书收件箱通道实际发送已接管的提醒前，会只读�
 
 V2 核对 DSH 保存的唯一发起 Trigger、原 Thread 与 Ticket 关联，记录原标识并使用原 Worker。已完成的工单也可使用 DSH 保留的接受决定建立关联。后续用 `{"command":"legacy-work-status","scopeId":"owner","ticketId":"original-ticket-id"}` 查进度、可核实的报告版本和原 `kairos-result:<ticketId>` 回执。缺失回执保持 `unknown`。撤回读取授权后，V2 隐藏记录。重复登记同一工单继续复用原映射，其他成员或作用域无法重新绑定。
 
-已登记工单的执行与交付继续由原 DSH 链路负责。跨版本回放使用同一份当前 DSH 库和旧状态，覆盖 Worker 运行中登记、重启、完成报告、私聊附件交付与回到旧版后对账。现有 DSH 原生 `orchestrator_reply` 仍按原 Trigger 的目标出站。历史工单的发送权切换需要覆盖该出口和发件队列内已开始的发送。
+默认接入只读取工单进度。需要用同一张旧工单发布受控私聊完成件时，在 `active` 模式中从 `kairos-inbox` 发起的已登记工单获得读取授权后，可在 Worker 报告就绪前调用 `legacy-work-approve-delivery`。输入 `scopeId`、`ticketId` 和独立的 `grantId`。发起人对自己签发的 `deliver` 授权应使用与读取相同的用途，限制为 `{"actions":["report_result"],"ticketIds":["原 Ticket ID"],"channels":["feishu-private"],"routeIds":["已登记私聊终端 ID"]}`。授权、终端和确认依据在成果入队前和实际发送前都要有效。
+
+获准工单由原 Worker 完成，Kairos 使用原报告 ID、`kairos-result:<ticketId>` 和已登记的飞书私聊。附件使用该 Worker 归档到工单专用目录的版本，入队时保存摘要，发送时再核对。DSH 原生回执没有回复用途。对选择受控私聊的工单，`kairos-inbox` 上的其他回复路径由发送入口拦截，保留它们的 DSH 丢弃回执。适用范围限定为上述通道，已经进入外部发送的回执沿用原结果。
+
+跨版本回放使用同一份 DSH 库和旧状态。Worker 运行中登记，完成件与原会话的原生回复同时入队，再用同一份库切回 `legacy` 模式恢复队列。尚在队列中的完成件仍复核原授权、终端和附件。回放检查原会话原生回执被拦截、获准附件只发往私聊一次、撤权或篡改附件后静默。外部发送端使用本地飞书替身。
 
 ### 事件删除与证据撤回
 

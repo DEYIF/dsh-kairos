@@ -12,10 +12,10 @@ import { MemoryStore } from './store.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
 import { LegacyNoticeHandoff } from './legacy-notices.ts'
-import { LegacyWorkIndex } from './legacy-work.ts'
+import { allowsStoredLegacyWorkDelivery, LegacyWorkIndex } from './legacy-work.ts'
 import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
-import type { LegacyReminderAttempt } from '../source.ts'
+import { legacyTicketResultId, type LegacyReminderAttempt } from '../source.ts'
 import type { ReportStore } from '../reports.ts'
 import { TerminalRoutes, type ExternalChannel } from './terminal-routes.ts'
 import { createFeishuNoticeTransport, FEISHU_NOTICE_CHANNEL } from './terminal-feishu.ts'
@@ -62,11 +62,27 @@ export function allowsStoredLegacyNoticeDelivery(dataDir: string, message: Outbo
   }
 }
 
+export function allowsStoredLegacyDelivery(dataDir: string, message: OutboundMessage, getFact: FactStore['get'],
+  previouslyClaimed = false): boolean {
+  if (message.id.startsWith('kairos-reminder:')) {
+    return allowsStoredLegacyNoticeDelivery(dataDir, message, getFact, previouslyClaimed)
+  }
+  if (!message.id.startsWith(legacyTicketResultId('')) && (message.kind !== 'reply' || !message.ticketId)) return true
+  const path = join(dataDir, 'memory-v2', 'kairos.sqlite')
+  if (!existsSync(path)) return true
+  const store = new MemoryStore(path, { readOnly: true })
+  try {
+    return allowsStoredLegacyWorkDelivery(store, message, dataDir)
+  } finally { store.close() }
+}
+
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
   feishuMemberEnabled: boolean
   handleFeishuMember(message: AdmittedInboxMessage, request: FeishuMemberRequest): void
   handoffReminder(attempt: LegacyReminderAttempt): boolean
+  prepareLegacyWorkResult(message: OutboundMessage): boolean | undefined
+  legacyWorkChannel(ticketId: string): ReturnType<LegacyWorkIndex['deliveryChannel']>
   reconcileLegacyDeletions(): void
   dispose(): void
 } {
@@ -129,7 +145,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
   const legacyWork = workSource && options.facts && {
     index: new LegacyWorkIndex(store, workSource, id => host.outbox?.status?.(id), options.reports,
-      (thread, triggerId, ticketId) => findAcceptedWorkTicket(host, { thread, triggerId }, ticketId) === ticketId),
+      (thread, triggerId, ticketId) => findAcceptedWorkTicket(host, { thread, triggerId }, ticketId) === ticketId, options.dataDir),
     facts: options.facts,
   }
   const memberQueryAccess = new MemberQueryAccess(store)
@@ -223,6 +239,12 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     },
     handoffReminder(attempt) {
       return running && (handoff?.handle(attempt) ?? false)
+    },
+    prepareLegacyWorkResult(message) {
+      if (running && options.mode === 'active' && legacyWork) return legacyWork.index.prepareDelivery(message)
+    },
+    legacyWorkChannel(ticketId) {
+      if (running && options.mode === 'active' && legacyWork) return legacyWork.index.deliveryChannel(ticketId)
     },
     reconcileLegacyDeletions() {
       if (!running) return

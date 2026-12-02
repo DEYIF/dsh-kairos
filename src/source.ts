@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { outboxDir } from './channel.ts'
-import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
+import type { OutboundAttachment, OutboundMessage, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
 import { DUET_KIND } from './duet.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factChannels, factDelivery, primaryChannel } from './facts.ts'
@@ -38,6 +38,8 @@ export interface WatchOptions {
   /** Owner binding used to resolve private delivery at send time. */
   principal?: Principal
   handoffReminder?: (attempt: LegacyReminderAttempt) => boolean
+  handoffWorkResult?: (message: OutboundMessage) => boolean
+  handoffWorkChannel?: (ticketId: string) => FactChannel | undefined
 }
 
 export function factThreadKey(fact: Pick<Fact, 'id'>): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -377,27 +379,30 @@ function stageAttachments(attachments: OutboundAttachment[], ticketId: string, d
 }
 
 function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, ticketIds: readonly string[], origin: FactChannel | undefined,
-  reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+  reports?: ReportStore, dataDir?: string, principal?: Principal, handoff?: WatchOptions['handoffWorkResult'],
+  handoffChannel?: WatchOptions['handoffWorkChannel']): void {
   if (ticketIds.length === 0 || origin === undefined) return
-  let destination: FactChannel
-  try {
-    // A completed ticket is a deliverable. Even if the ticket inherited the origin group as its
-    // fallback channel, never publish the result back to that group unless the user explicitly
-    // approved a group audience. The private DM path is the safe default and fails closed when
-    // no owner binding exists.
-    const resultAudience = principal !== undefined && isDeliverable(fact) && fact.audience !== 'owner_approved_group'
-      ? { ...fact, audience: 'owner_private' as const }
-      : fact
-    destination = resolveDeliveryChannels(resultAudience, principal, [origin])[0] as FactChannel
-  } catch (error) {
-    ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${fact.subject}”未投递：${String(error)}` })
-    return
-  }
+  let defaultDestination: FactChannel | null | undefined
   for (const id of ticketIds) {
     if (ctx.state.get<boolean>(`${DELIVERED_PREFIX}${id}`)) continue
     const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
     const summary = ticket?.assignments?.at(-1)?.report?.summary
     if (ticket?.ended?.outcome !== 'completed' || !summary) continue
+    const scopedChannel = handoffChannel?.(id)
+    if (!scopedChannel && defaultDestination === undefined) {
+      try {
+        // Keep the existing private default for work without a scoped delivery binding.
+        const resultAudience = principal !== undefined && isDeliverable(fact) && fact.audience !== 'owner_approved_group'
+          ? { ...fact, audience: 'owner_private' as const }
+          : fact
+        defaultDestination = resolveDeliveryChannels(resultAudience, principal, [origin])[0] ?? null
+      } catch (error) {
+        defaultDestination = null
+        ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${fact.subject}”未投递：${String(error)}` })
+      }
+    }
+    const destination = scopedChannel ?? defaultDestination
+    if (!destination) continue
     const attachments = stageAttachments(collectAttachments(ticket?.execution?.directory), ticket.id, dataDir)
     if (reports !== undefined && fact.reportId !== undefined && attachments[0] !== undefined
       && !reports.get(fact.reportId)?.versions.some(version => version.workerId === ticket.id)) {
@@ -410,25 +415,28 @@ function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, tick
         workerId: ticket.id,
       })
     }
-    ctx.notify({
+    const message: OutboundMessage = {
       id: legacyTicketResultId(ticket.id),
       channel: destination,
       text: summary,
       kind: 'reply',
       ticketId: ticket.id,
       ...(attachments.length === 0 ? {} : { attachments }),
-    })
+    }
+    if (handoff && !handoff(message)) continue
+    ctx.notify(message)
     ctx.state.set(`${DELIVERED_PREFIX}${id}`, true)
     describe(ctx, fact, '已完成，结果已交付')
   }
 }
 
-export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string, principal?: Principal,
+  handoff?: WatchOptions['handoffWorkResult'], handoffChannel?: WatchOptions['handoffWorkChannel']): void {
   const threadKey = factThreadKey(fact)
   const thread = ctx.threads.get(threadKey) as CompletionThread | undefined
   const ticketIds = thread?.subscriptions ?? []
   if (ticketIds.length === 0) return
-  deliverTicketResults(ctx, fact, ticketIds, completionChannel(ctx, threadKey), reports, dataDir, principal)
+  deliverTicketResults(ctx, fact, ticketIds, completionChannel(ctx, threadKey), reports, dataDir, principal, handoff, handoffChannel)
 }
 
 function completionChannel(ctx: SourceContextLike, threadKey: string): FactChannel | undefined {
@@ -468,7 +476,8 @@ export function retainPendingCompletion(ctx: SourceContextLike, fact: Fact): voi
   ctx.state.set(`${PENDING_COMPLETION_PREFIX}${fact.id}`, pending)
 }
 
-function deliverDeletedEventResults(ctx: SourceContextLike, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+function deliverDeletedEventResults(ctx: SourceContextLike, reports?: ReportStore, dataDir?: string, principal?: Principal,
+  handoff?: WatchOptions['handoffWorkResult'], handoffChannel?: WatchOptions['handoffWorkChannel']): void {
   for (const key of ctx.state.keys(PENDING_COMPLETION_PREFIX)) {
     const pending = ctx.state.get<PendingCompletion>(key)
     if (pending === undefined) continue
@@ -481,7 +490,7 @@ function deliverDeletedEventResults(ctx: SourceContextLike, reports?: ReportStor
       if (pending.ticketIds.join() !== ticketIds.join() || channel !== pending.channel) {
         ctx.state.set(key, { ...pending, ticketIds, ...(channel === undefined ? {} : { channel }) })
       }
-      deliverTicketResults(ctx, pending, ticketIds, channel, reports, dataDir, principal)
+      deliverTicketResults(ctx, pending, ticketIds, channel, reports, dataDir, principal, handoff, handoffChannel)
       if (thread !== undefined && !canAddTickets(thread) && outstandingTickets(ctx, ticketIds).length === 0) {
         ctx.state.set(key, undefined)
       }
@@ -615,7 +624,8 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir, principal, handoffReminder }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS,
+  host, availability, reports, workspaceDir, dataDir, principal, handoffReminder, handoffWorkResult, handoffWorkChannel }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -665,9 +675,9 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (signal.aborted || busy) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
-          deliverCompleted(ctx, fact, reports, dataDir, principal)
+          deliverCompleted(ctx, fact, reports, dataDir, principal, handoffWorkResult, handoffWorkChannel)
         }
-        if (!signal.aborted && !busy) deliverDeletedEventResults(ctx, reports, dataDir, principal)
+        if (!signal.aborted && !busy) deliverDeletedEventResults(ctx, reports, dataDir, principal, handoffWorkResult, handoffWorkChannel)
         const waiting = facts.list().filter(fact => fact.status === 'waiting').length
         ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `${all.length} 条事实，${waiting} 条在等条件` })
       }

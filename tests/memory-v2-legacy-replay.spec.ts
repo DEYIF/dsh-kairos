@@ -20,15 +20,17 @@ import type { DeviceApiHost } from '../src/device-api.ts'
 import { esp32Kind, ESP32_KIND } from '../src/esp32-kind.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
-import { inboxKind, INBOX_KIND } from '../src/inbox-kind.ts'
+import { createInboxKind, inboxKind, INBOX_KIND, INBOX_SEND_URL } from '../src/inbox-kind.ts'
 import { memoryKind, MEMORY_KIND } from '../src/kind.ts'
 import { migrateMemoryInvariants } from '../src/memory.ts'
 import { findAcceptedWorkTicket } from '../src/memory-v2/auto-work.ts'
 import { registerMemoryControl } from '../src/memory-v2/control.ts'
+import { allowsStoredLegacyDelivery } from '../src/memory-v2/host.ts'
 import { importLegacyMemory, legacyMemoryId } from '../src/memory-v2/legacy.ts'
 import { LegacyWorkIndex, type LegacyWorkApproval } from '../src/memory-v2/legacy-work.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
+import { TerminalRoutes } from '../src/memory-v2/terminal-routes.ts'
 import type { Scope } from '../src/memory-v2/types.ts'
 import { WORK_GRANT_ACTION } from '../src/memory-v2/work.ts'
 import { ObservationStore } from '../src/observations.ts'
@@ -76,7 +78,7 @@ function oldFixture(path: string) {
   return { hard, flexible, sense, plan, canceled, work, observation, event }
 }
 
-function openReplay(dataDir: string, shadow: boolean) {
+function openReplay(dataDir: string, shadow: boolean, { managedDelivery = false, paused = false } = {}) {
   const state = new JsonState(join(dataDir, 'state.json'))
   const legacy = legacyStores(state)
   const dsh = new Store(join(dataDir, 'orchestrator.sqlite'))
@@ -88,12 +90,15 @@ function openReplay(dataDir: string, shadow: boolean) {
   const sources = new SourceRegistry(() => dsh.settings(), board)
   const deliver = vi.fn(async () => 'sent' as const)
   sources.register(memoryKind as never)
-  sources.register({ ...inboxKind, channel: { ...inboxKind.channel!, send: deliver } } as never)
+  const inbox = managedDelivery ? createInboxKind(message =>
+    allowsStoredLegacyDelivery(dataDir, message, id => legacy.facts.get(id)))
+    : { ...inboxKind, channel: { ...inboxKind.channel!, send: deliver } }
+  sources.register(inbox as never)
   sources.register({ ...esp32Kind, channel: { ...esp32Kind.channel!, send: deliver } } as never)
   const deployment = { stateDir: dataDir } as SourceContextDeps['deployment']
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
   const effects = new Effects(dsh, board)
-  const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: () => false })
+  const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: () => paused })
   const outputDir = join(dataDir, 'worker')
   mkdirSync(outputDir, { recursive: true })
   const launch = vi.fn()
@@ -106,15 +111,25 @@ function openReplay(dataDir: string, shadow: boolean) {
   }, memoryKind)
   const ctx = scopedContext(base, dataDir, state)
   const prompt = vi.fn(async (..._input: Parameters<RuntimeLike['sessions']['prompt']>) => {})
-  const v2 = shadow ? new MemoryStore(join(dataDir, 'shadow.sqlite')) : undefined
-  const runtime = v2 && new MemoryRuntime(v2, 'shadow')
+  const memoryDir = managedDelivery ? join(dataDir, 'memory-v2') : dataDir
+  if (shadow && managedDelivery) mkdirSync(memoryDir, { recursive: true })
+  const v2 = shadow ? new MemoryStore(join(memoryDir, managedDelivery ? 'kairos.sqlite' : 'shadow.sqlite')) : undefined
+  const runtime = v2 && new MemoryRuntime(v2, managedDelivery ? 'active' : 'shadow')
+  const workIndex = managedDelivery && v2 ? new LegacyWorkIndex(v2, ctx, id => dsh.replyStatus(id), legacy.reports,
+    (thread, triggerId, ticketId) => findAcceptedWorkTicket({ store: dsh }, { thread, triggerId }, ticketId) === ticketId,
+    dataDir) : undefined
   const abort = new AbortController()
   const workspaceDir = join(dataDir, 'workspace')
-  const watching = watchMemory({ ...legacy, ctx, principal, dataDir, workspaceDir, signal: abort.signal, intervalMs: 5,
+  const legacyOwner = managedDelivery ? { feishuUserId: 'ou_replay_legacy_owner' } : principal
+  const watching = watchMemory({ ...legacy, ctx, principal: legacyOwner, dataDir, workspaceDir, signal: abort.signal, intervalMs: 5,
     host: { masterId: 'fixture-master', sessions: { prompt } },
+    ...(workIndex && {
+      handoffWorkResult: message => workIndex.prepareDelivery(message),
+      handoffWorkChannel: ticketId => workIndex.deliveryChannel(ticketId),
+    }),
   })
   effects.start()
-  return { legacy, dsh, ctx, engine, launch, outputDir, workspaceDir, prompt, deliver, outbox, v2, runtime,
+  return { legacy, dsh, ctx, engine, launch, outputDir, workspaceDir, prompt, deliver, outbox, v2, runtime, workIndex,
     async close() { abort.abort(); await watching; await effects.drain(); v2?.close(); dsh.close() },
   }
 }
@@ -413,6 +428,115 @@ it('reads a running legacy DSH ticket across cutover and keeps its single privat
     expect(rolledBack.launch).not.toHaveBeenCalled()
     expect(rolledBack.deliver).not.toHaveBeenCalled()
   } finally {
+    vi.useRealTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  { label: 'still authorized', change: null },
+  { label: 'revoked before restart', change: 'revoke' },
+  { label: 'staged attachment changed before restart', change: 'tamper' },
+])('replays one adopted legacy work result through the original receipts when $label', async ({ change }) => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(start)
+  const dir = mkdtempSync(join(tmpdir(), 'kairos-legacy-work-delivery-'))
+  const bridge = vi.fn<typeof fetch>(async () => Response.json({ ok: true }))
+  vi.stubGlobal('fetch', bridge)
+  try {
+    const legacy = legacyStores(new JsonState(join(dir, 'state.json')))
+    const work = legacy.facts.record({ kind: 'schedule', delivery: 'ticket', timing: 'hard', channel: originalRoom,
+      subject: '确认私聊交付的评审', text: '整理评审事项', dueAt: iso(start - 60_000), reportId: 'adopted-report',
+    }, new Date(start - 600_000))
+    migrateMemoryInvariants(legacy.events, legacy.units, legacy.facts, new Date(start - 600_000))
+    const thread = factThreadKey(work)
+
+    const original = openReplay(dir, false, { managedDelivery: true, paused: true })
+    let ticketId: string
+    let assignmentId: string
+    try {
+      await vi.waitFor(() => expect(original.legacy.facts.get(work.id)?.status).toBe('done'))
+      const triggerId = (original.ctx.triggers.latest(thread) as { id: string }).id
+      const accepted = original.engine.decide(triggerId, { kind: 'accept', title: work.subject, scope: 'meeting notes',
+        reason: 'approved before migration', rules: ['report'],
+      })
+      ticketId = accepted.ticketId!
+      assignmentId = original.dsh.tickets.get(ticketId)!.assignments[0]!.id
+      original.engine.assignmentStarted(ticketId, assignmentId)
+      expect(original.launch).toHaveBeenCalledTimes(1)
+    } finally { await original.close() }
+
+    const resultId = 'kairos-result:' + ticketId
+    const deliverGrantId = 'legacy-ticket-deliver'
+    const text = '旧工单私聊完成件。'
+    const attachmentName = 'approved.md'
+    const attachmentText = '# 原 Worker 生成的评审纪要'
+    const approval = { scopeId: scope.id, requesterId: 'owner', purpose: 'work-delivery-fixture',
+      grantId: 'legacy-ticket-read', ticketId }
+    let nativeReplyId: string
+    let attachmentPath: string
+
+    vi.setSystemTime(free)
+    const cutover = openReplay(dir, true, { managedDelivery: true, paused: true })
+    try {
+      const store = cutover.v2!
+      store.putScope(scope)
+      grantLegacyWorkRead(store, approval)
+      const terminal = new TerminalRoutes(store, ['feishu-private']).bind({
+        scopeId: scope.id, recipientId: approval.requesterId, channel: 'feishu-private', destination: principal.feishuUserId,
+      })
+      store.putGrant({ scopeId: scope.id, id: deliverGrantId, purpose: approval.purpose, operation: 'deliver', granteeRef: 'kairos',
+        grantedByPersonId: approval.requesterId, subjectPersonId: approval.requesterId, confirmationEvidenceId: 'ticket-consent',
+        validFrom: start, restrictions: { actions: ['report_result'], ticketIds: [ticketId],
+          channels: ['feishu-private'], routeIds: [terminal.id] },
+      })
+      const post = legacyWorkControl(cutover, cutover.workIndex!)
+      expect((await post({ command: 'legacy-adopt-work', factId: work.id, input: approval })).status).toBe(200)
+      expect(await post({ command: 'legacy-work-approve-delivery', scopeId: scope.id, ticketId, grantId: deliverGrantId }))
+        .toEqual({ status: 200, body: { result: { ticketId, resultId, routeId: terminal.id, routeRevision: terminal.revision } } })
+
+      expect(cutover.dsh.tickets.get(ticketId)?.assignments).toMatchObject([{ id: assignmentId, state: 'running' }])
+      writeFileSync(join(cutover.outputDir, attachmentName), attachmentText)
+      cutover.engine.report(ticketId, { state: 'ready', summary: text })
+      const nativeReply = cutover.engine.reply({ purpose: 'result', ticketId, text: '原生结果将沿原群聊路由。' })
+      nativeReplyId = nativeReply.id
+      expect(nativeReplyId).not.toBe(resultId)
+      expect(cutover.dsh.receipts.get(nativeReplyId)).toMatchObject({ id: nativeReplyId, ticketId, status: 'pending', channel: originalRoom })
+      await vi.waitFor(() => expect(cutover.dsh.replyStatus(resultId)).toBe('pending'))
+      const canonical = cutover.dsh.receipts.get(resultId)
+      expect(canonical).toMatchObject({
+        id: resultId, ticketId, text, status: 'pending',
+        channel: { source: INBOX_KIND, thread: 'feishu:user:' + principal.feishuUserId, address: { userId: principal.feishuUserId } },
+        attachments: [{ name: attachmentName }],
+      })
+      attachmentPath = canonical!.attachments![0]!.path
+      expect(readFileSync(attachmentPath, 'utf8')).toBe(attachmentText)
+      expect(cutover.launch).not.toHaveBeenCalled()
+      expect(bridge).not.toHaveBeenCalled()
+      if (change === 'revoke') store.revokeGrant(scope.id, deliverGrantId, free)
+      if (change === 'tamper') writeFileSync(attachmentPath, '# 已被替换的附件')
+    } finally { await cutover.close() }
+
+    const restarted = openReplay(dir, false, { managedDelivery: true })
+    try {
+      await restarted.outbox.sent()
+      expect(restarted.dsh.receipts.get(nativeReplyId)).toMatchObject({
+        id: nativeReplyId, ticketId, channel: originalRoom, status: 'dropped', dropped: { reason: 'channelGone' },
+      })
+      expect(restarted.dsh.receipts.get(resultId)).toMatchObject({
+        id: resultId, ticketId, status: change ? 'dropped' : 'sent',
+      })
+      expect(restarted.dsh.tickets.get(ticketId)?.assignments).toMatchObject([{ id: assignmentId, state: 'ended' }])
+      expect(restarted.dsh.db.prepare('SELECT COUNT(*) AS count FROM trigger').get()?.count).toBe(1)
+      expect(restarted.dsh.db.prepare('SELECT COUNT(*) AS count FROM ticket').get()?.count).toBe(1)
+      expect(restarted.dsh.db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count).toBe(2)
+      expect(restarted.launch).not.toHaveBeenCalled()
+      expect(bridge.mock.calls.map(([url, options]) => [url, JSON.parse(String(options?.body))])).toEqual(
+        change ? [] : [[INBOX_SEND_URL, { id: resultId, userId: principal.feishuUserId, text, files: [attachmentPath] }]],
+      )
+    } finally { await restarted.close() }
+  } finally {
+    vi.unstubAllGlobals()
     vi.useRealTimers()
     rmSync(dir, { recursive: true, force: true })
   }
