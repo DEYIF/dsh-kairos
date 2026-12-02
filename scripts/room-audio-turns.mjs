@@ -90,6 +90,7 @@ export function createRoomTurnSegmenter() {
   let pending
   let breakBefore = true
   let lastSignal
+  let continued = false
 
   function reset() {
     priorBlock = undefined
@@ -97,6 +98,7 @@ export function createRoomTurnSegmenter() {
     pending = undefined
     breakBefore = true
     lastSignal = undefined
+    continued = false
   }
 
   function acceptFrame(frame, energy) {
@@ -146,12 +148,14 @@ export function createRoomTurnSegmenter() {
       capturedFrom: new Date(signalStart).toISOString(), capturedTo: new Date(signalEnd.upperAt).toISOString(),
       ...(!breakBefore && lastSignal && { precedingSilenceMs: signalStart - lastSignal.lowerAt - frameMs }),
     }
-    lastSignal = signalEnd
+    lastSignal = { lowerAt: signalEnd.lowerAt, upperAt: signalEnd.upperAt }
     breakBefore = false
     return turn
   }
 
   return {
+    /** Whether the last accepted push continued an exact sample clock from the previous block. */
+    get continued() { return continued },
     reset,
     push(input) {
       const block = input && readBlock(input)
@@ -162,6 +166,7 @@ export function createRoomTurnSegmenter() {
       const contiguous = block.continuityId !== undefined && block.slack === 0
         && priorBlock?.continuityId === block.continuityId && priorBlock.endsAt === block.startsAt
       if (!contiguous) reset()
+      continued = contiguous
       const turns = []
       for (let offset = 0; offset < block.pcm.length; offset += frameBytes) {
         const milliseconds = offset / frameBytes * frameMs

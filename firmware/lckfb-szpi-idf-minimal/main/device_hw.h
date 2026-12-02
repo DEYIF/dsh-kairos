@@ -17,6 +17,8 @@ bool device_hw_display_ready(void);
 
 /* Enable the AFE feeder only while a capture session needs microphone data. */
 void device_hw_audio_capture(bool enabled);
+/* Detect input failures that occurred before the AFE consumer could observe them. */
+unsigned device_hw_microphone_failures(void);
 /* Call from one capture task. Returns processed 16 kHz mono PCM and its VAD state. */
 esp_err_t device_hw_audio_read(int16_t *pcm, size_t capacity_samples,
                                size_t *samples_read, bool *speech);

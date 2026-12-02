@@ -144,3 +144,25 @@ it('links accepted turns only within an authorized capture and breaks after unkn
     ['after-unknown', 'after-unknown', undefined], ['after-noise', 'after-noise', undefined],
   ])
 })
+
+it('refuses clocked audio without a matching device sample span', async () => {
+  const push = vi.fn(() => [])
+  const reset = vi.fn()
+  const submit = vi.fn()
+  const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+    if (init?.method === 'GET') return Response.json({ endpointId: 'board' })
+    expect(JSON.parse(String(init?.body))).toEqual({ deviceId: 'board', seconds: 2, roomPcmClock: true })
+    return new Response(new Uint8Array(clip.wav), { headers: {
+      'content-type': 'audio/wav', 'x-kairos-device-id': 'board', 'x-kairos-source-event-id': clip.externalId,
+      'x-kairos-captured-from': clip.capturedFrom, 'x-kairos-captured-to': clip.capturedTo,
+      'x-kairos-pcm-epoch': '3', 'x-kairos-pcm-first-sample': '200', 'x-kairos-pcm-next-sample': '32199',
+    } })
+  })
+  const capture = createRoomSpeakerCapture({ baseUrl, gatewayUrl: 'http://127.0.0.1:19101', gatewayToken: 'gateway-proof',
+    captureToken: token, deviceId: 'board', seconds: 2, continuousAudio: true,
+    source: { submit }, segmenter: { push, reset }, fetchImpl })
+  await expect(capture.sample()).rejects.toThrow('Room audio capture failed')
+  expect(push).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+  expect(reset).toHaveBeenCalledOnce()
+})

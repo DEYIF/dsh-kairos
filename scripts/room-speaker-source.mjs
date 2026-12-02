@@ -47,10 +47,11 @@ const speakerConfig = z.strictObject({
     deviceId: key,
     tokenEnv: envName,
     captureSpeakerId: key,
-    seconds: z.number().int().min(2).max(8).default(4),
+    seconds: z.number().int().min(2).max(24).default(4),
     intervalMs: z.number().int().min(2000).max(120_000).default(7000),
     segmentTurns: z.boolean().default(false),
-  }).optional(),
+    continuousAudio: z.boolean().default(false),
+  }).refine(config => config.continuousAudio ? config.segmentTurns : config.seconds <= 8).optional(),
 }).refine(config => new Set(config.people.map(person => person.speakerId)).size === config.people.length
   && new Set(config.people.map(person => person.tokenEnv.toUpperCase())).size === config.people.length)
 
@@ -144,7 +145,7 @@ async function runCapture(config, source, tokenFor, until) {
   if (!gateway || !(endsAt > Date.now())) throw new Error('Device sampling needs gateway configuration and a future --until timestamp')
   const capture = createRoomSpeakerCapture({ baseUrl: config.baseUrl, gatewayUrl: gateway.url, deviceId: gateway.deviceId,
     gatewayToken: process.env[gateway.tokenEnv], captureToken: tokenFor(gateway.captureSpeakerId), seconds: gateway.seconds, source,
-    segmenter: gateway.segmentTurns ? createRoomTurnSegmenter() : undefined })
+    continuousAudio: gateway.continuousAudio, segmenter: gateway.segmentTurns ? createRoomTurnSegmenter() : undefined })
   const controller = new AbortController()
   const cancel = () => controller.abort()
   process.once('SIGINT', cancel)

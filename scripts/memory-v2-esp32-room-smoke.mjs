@@ -18,8 +18,9 @@ import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && args[0] === '--turns'),
-  'Usage: node scripts/memory-v2-esp32-room-smoke.mjs [--turns]')
+assert(args.length === 0 || (args.length === 1 && ['--turns', '--continuous'].includes(args[0])),
+  'Usage: node scripts/memory-v2-esp32-room-smoke.mjs [--turns | --continuous]')
+const withContinuous = args[0] === '--continuous'
 const withTurns = args.length === 1
 const runtime = 'esp32-room-' + randomUUID().slice(0, 8)
 const devDir = join(repo, '.tmp-dsh', runtime)
@@ -39,7 +40,7 @@ const caregiver = 'guardian'
 const child = 'child'
 const speakerKey = 'fixture-guardian'
 const addresseeKey = 'fixture-child'
-const seconds = withTurns ? 8 : 4
+const seconds = withContinuous ? 12 : withTurns ? 8 : 4
 const bytesPerSecond = 32_000
 const acknowledgement = '我知道了。'
 
@@ -66,8 +67,8 @@ function pcmFromWave(wav) {
 }
 
 /** Match the gateway's canonical WAV container and retain each clip's original PCM samples. */
-function captureWaveFromPcm(pcm) {
-  const canonical = Buffer.alloc(44 + seconds * bytesPerSecond)
+function captureWaveFromPcm(pcm, duration = seconds) {
+  const canonical = Buffer.alloc(44 + duration * bytesPerSecond)
   assert(pcm.length <= canonical.length - 44 && pcm.length > bytesPerSecond * 2)
   canonical.write('RIFF', 0)
   canonical.writeUInt32LE(canonical.length - 8, 4)
@@ -103,9 +104,12 @@ async function createTwoTurnFixture() {
     modelPath: join(cache, 'campplus-pinned.onnx'),
   })
   const [guardianPcm, childPcm] = heldOut.map(pcmFromWave)
-  // Send one eight-second capture with real padding before, between, and after the two held-out clips.
   const silence = ms => Buffer.alloc(ms * bytesPerSecond / 1000)
-  const wav = captureWaveFromPcm(Buffer.concat([silence(350), guardianPcm, silence(800), childPcm]))
+  const waveBlock = pcm => captureWaveFromPcm(Buffer.concat([silence(350), pcm]), 4).subarray(44)
+  // Align the speakers to different four-second blocks when using the microphone sample clock.
+  const pcm = withContinuous ? Buffer.concat([waveBlock(guardianPcm), waveBlock(childPcm)])
+    : Buffer.concat([silence(350), guardianPcm, silence(800), childPcm])
+  const wav = captureWaveFromPcm(pcm)
   const transcripts = [[guardianPcm, householdDialogue], [childPcm, acknowledgement]].map(([pcm, text]) => {
     const middle = Math.floor(pcm.length / 4) * 2
     return { sample: pcm.subarray(middle, middle + 3200), text }
@@ -144,12 +148,17 @@ const segmenter = withTurns ? (await import('./room-audio-turns.mjs')).createRoo
 let providerError
 let boardError
 let boardRequests = 0
+let completedBoardRequests = 0
+let nextSampleOffset = 240_000n
 let sidecarRequests = 0
 let tokenLookups = 0
 let nextWave
+let injectClockGap = false
 let spoken
 let childReply
 const forwardedTurns = []
+const clockResponses = []
+let clockCaptureStart
 const model = createServer(async (request, response) => {
   try {
     if (await speaker.fixture.handle(request, response)) return
@@ -222,14 +231,26 @@ try {
       boardRequests++
       assert.equal(message.frames, 0)
       assert.equal(message.seconds, seconds)
+      assert.equal(message.roomPcmClock === true, withContinuous)
       assert(nextWave, 'Unexpected board capture.')
       const pcm = nextWave.subarray(44)
       nextWave = undefined
-      const header = Buffer.alloc(5)
-      header[0] = 2
+      const gap = injectClockGap
+      injectClockGap = false
+      const header = Buffer.alloc(withContinuous ? 17 : 5)
+      header[0] = withContinuous ? 7 : 2
       header.writeUInt32BE(message.id, 1)
+      const startOffset = nextSampleOffset
+      if (withContinuous) {
+        header.writeUInt32BE(3, 5)
+        nextSampleOffset += BigInt(pcm.length / 2)
+      }
       const started = performance.now()
       for (let cursor = 0; cursor < pcm.length; cursor += 640) {
+        if (withContinuous) {
+          const skippedSamples = gap && cursor >= 4 * bytesPerSecond ? 320n : 0n
+          header.writeBigUInt64BE(startOffset + BigInt(cursor / 2) + skippedSamples, 9)
+        }
         board.send(Buffer.concat([header, pcm.subarray(cursor, cursor + 640)]))
         if (withTurns) {
           const remaining = (cursor + 640) * 1000 / bytesPerSecond - (performance.now() - started)
@@ -237,13 +258,15 @@ try {
         }
       }
       board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
+      completedBoardRequests++
     } catch (error) {
       boardError = error
     }
   })
   await once(board, 'open')
   const reply = once(board, 'message')
-  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true }))
+  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true,
+    ...(withContinuous && { roomPcmClock: true }) }))
   assert.equal(JSON.parse((await reply)[0]).type, 'hello.ack')
   const spontaneousId = 9001
   board.send(JSON.stringify({ type: 'speech.start', id: spontaneousId }))
@@ -320,12 +343,21 @@ try {
   })
   let revokeAfterCapture = false
   const captureBound = createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken: capture.token,
-    deviceId, seconds, source, segmenter,
+    deviceId, seconds, source, segmenter, ...(withContinuous && { continuousAudio: true }),
     async fetchImpl(url, options) {
       const response = await fetch(url, options)
-      if (revokeAfterCapture && new URL(url).pathname === '/sense/room-audio' && response.ok) {
-        const { revoked } = await command('source-credential-revoke', { id: capture.id })
-        assert.equal(revoked, true)
+      if (new URL(url).pathname === '/sense/room-audio') {
+        if (withContinuous) {
+          assert.deepEqual(JSON.parse(options.body), { deviceId, seconds, roomPcmClock: true })
+          clockResponses.push(response.status)
+          if (clockResponses.length === 1 && response.ok) {
+            clockCaptureStart = Date.parse(response.headers.get('x-kairos-captured-from'))
+          }
+        }
+        if (revokeAfterCapture && response.ok) {
+          const { revoked } = await command('source-credential-revoke', { id: capture.id })
+          assert.equal(revoked, true)
+        }
       }
       return response
     },
@@ -359,6 +391,14 @@ try {
     assert.equal(second.conversationId, first.conversationId)
     assert(first.capturedFrom >= now && first.capturedFrom < first.capturedTo && first.capturedTo <= second.capturedFrom
       && second.capturedFrom < second.capturedTo && second.capturedTo <= Date.now())
+    if (withContinuous) {
+      assert.equal(clockResponses.length, 1)
+      assert.equal(clockResponses[0], 200)
+      const blockBoundary = clockCaptureStart + 4_000
+      assert(first.capturedFrom >= clockCaptureStart && first.capturedTo <= blockBoundary
+        && second.capturedFrom >= blockBoundary && second.capturedTo <= blockBoundary + 4_000,
+      'The speakers must come from different four-second blocks.')
+    }
   } else assert.deepEqual(sample, { status: 'queued', speakerId: speakerKey })
   const memory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   const dsh = new DatabaseSync(join(devDir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
@@ -401,10 +441,19 @@ try {
     await waitFor(() => dsh.prepare("SELECT 1 FROM outbox WHERE id=? AND json_extract(value,'$.status')='sent'")
       .get(delivery.action.id), 'DSH delivery receipt')
 
+    if (withContinuous) {
+      nextWave = speaker.fixture.wav
+      injectClockGap = true
+      await assert.rejects(captureBound.sample(), /Room audio capture failed/)
+      await waitFor(() => completedBoardRequests === 2, 'clock-gap capture completion')
+      assert(clockResponses[1] >= 400)
+      assert.equal(sidecarRequests, expectedUploads, 'An incomplete sample clock must not forward a partial conversation.')
+      assert.equal(speaker.fixture.requests, expectedUploads)
+    }
     nextWave = speaker.fixture.wav
     revokeAfterCapture = true
     await assert.rejects(captureBound.sample(), /Room audio capture is not authorized/)
-    assert.equal(boardRequests, withTurns ? 2 : 3)
+    assert.equal(boardRequests, withTurns && !withContinuous ? 2 : 3)
     assert.equal(speaker.fixture.requests, expectedUploads)
     assert.equal(sidecarRequests, expectedUploads)
     assert.equal(tokenLookups, expectedUploads)
@@ -418,6 +467,7 @@ try {
     console.log(JSON.stringify({ scopeId, captures: boardRequests, verifiedSpeaker: speakerKey,
       ...(withTurns ? { turnsFromFirstCapture: sample.turns.length, verifiedReplySpeaker: addresseeKey,
         firstEvidenceId: spoken.id, replyEvidenceId: childReply.id, priorEvidenceLinked: true } : { unknown: 'local only' }),
+      ...(withContinuous && { seconds, clockResponses, gapCapture: 'rejected before ASR' }),
       revokedAfterCapture: 'blocked before ASR', asrCalls: speaker.fixture.requests, outbox: 'sent', actionId: delivery.action.id }, null, 2))
   } finally {
     dsh.close()

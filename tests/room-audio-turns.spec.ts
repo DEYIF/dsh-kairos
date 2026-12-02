@@ -56,10 +56,13 @@ describe('room audio turn segmentation', () => {
     const first = capture(wave([300, silence], [680, speech]), 'first', 0, 0, 'clock')
     const continuation = wave([720, speech], [500, silence])
     const segmenter = createRoomTurnSegmenter()
+    expect(segmenter.continued).toBe(false)
     expect(segmenter.push(first)).toEqual([])
+    expect(segmenter.continued).toBe(false)
     expect(segmenter.push(capture(continuation, 'second', 980, 0, 'clock'))).toMatchObject([
       { capturedFrom: at(300), capturedTo: at(1_700), breakBefore: true, wav: wave([200, silence], [1_400, speech], [200, silence]) },
     ])
+    expect(segmenter.continued).toBe(true)
 
     for (const next of [
       capture(continuation, 'second', 981, 0, 'clock'),
@@ -71,11 +74,30 @@ describe('room audio turn segmentation', () => {
       const local = createRoomTurnSegmenter()
       expect(local.push(first)).toEqual([])
       expect(local.push(next)).toEqual([])
+      expect(local.continued).toBe(false)
     }
     const local = createRoomTurnSegmenter()
     expect(local.push(first)).toEqual([])
     local.reset()
     expect(local.push(capture(continuation, 'second', 980, 0, 'clock'))).toEqual([])
+    expect(local.continued).toBe(false)
+  })
+
+  it('reports continuity for quiet blocks and clears it on invalid input and explicit reset', () => {
+    const segmenter = createRoomTurnSegmenter()
+    const quiet = wave([600, silence])
+    expect(segmenter.push(capture(quiet, 'initial', 0, 0, 'room-clock'))).toEqual([])
+    expect(segmenter.continued).toBe(false)
+    expect(segmenter.push(capture(quiet, 'contiguous', 600, 0, 'room-clock'))).toEqual([])
+    expect(segmenter.continued).toBe(true)
+    expect(segmenter.push(capture(quiet, 'invalid', 1_200, -1, 'room-clock'))).toEqual([])
+    expect(segmenter.continued).toBe(false)
+    expect(segmenter.push(capture(quiet, 'after-invalid', 1_200, 0, 'room-clock'))).toEqual([])
+    expect(segmenter.continued).toBe(false)
+    expect(segmenter.push(capture(quiet, 'next-valid', 1_800, 0, 'room-clock'))).toEqual([])
+    expect(segmenter.continued).toBe(true)
+    segmenter.reset()
+    expect(segmenter.continued).toBe(false)
   })
 
   it('marks a gap in usable turns for clipped or short voiced islands', () => {

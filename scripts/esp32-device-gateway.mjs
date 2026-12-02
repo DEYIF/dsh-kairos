@@ -25,9 +25,11 @@ const PLAYBACK_LEAD_MS = (PLAYBACK_LEAD_FRAMES - 1) * AUDIO_FRAME_MS
 const STREAM_START_BYTES = PLAYBACK_LEAD_FRAMES * AUDIO_FRAME_BYTES
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_SENSE_SECONDS = 8
+const MAX_CLOCKED_ROOM_SECONDS = 24
+const ROOM_PCM_HEADER_BYTES = 17
 const SPEECH_WINDOW_MS = 2500
 const LOG_PREFIX = '[esp32-device-gateway]'
-const media = { play: 1, sensePcm: 2, senseJpeg: 3, speechPcm: 4, playOpus: 5, speechOpus: 6 }
+const media = { play: 1, sensePcm: 2, senseJpeg: 3, speechPcm: 4, playOpus: 5, speechOpus: 6, roomPcm: 7 }
 
 class GatewayError extends Error {
   constructor(message, status = 502, result = 'failed', retryable = true) {
@@ -352,7 +354,7 @@ export async function createDeviceGateway({
         socket, deviceId: message.deviceId, bootId: message.bootId, autonomous: message.autonomous,
         opus: message.opus === true, epoch: randomUUID(), pending: new Map(),
         ingress: Promise.resolve(),
-        capabilities: Object.fromEntries(['camera', 'audio', 'display'].filter(
+        capabilities: Object.fromEntries(['camera', 'audio', 'display', 'roomPcmClock'].filter(
           key => typeof message[key] === 'boolean').map(key => [key, message[key]])),
       }
       board = socket.session = session
@@ -464,8 +466,26 @@ export async function createDeviceGateway({
     }
     const pending = session.pending.get(id)
     if (pending?.kind !== 'sense') return
-    if (payload[0] === media.sensePcm) {
-      if (!collectPcm(pending.audio, bytes, pending.seconds * PCM_BYTES_PER_SECOND + AUDIO_FRAME_BYTES)) pending.invalidAudio = true
+    if (payload[0] === media.roomPcm) {
+      if (!pending.roomPcmClock || pending.invalidAudio || payload.length <= ROOM_PCM_HEADER_BYTES) {
+        pending.invalidAudio = true
+        return
+      }
+      const pcm = payload.subarray(ROOM_PCM_HEADER_BYTES)
+      const epoch = payload.readUInt32BE(5)
+      const firstSample = payload.readBigUInt64BE(9)
+      const nextSample = firstSample + BigInt(Math.floor(pcm.length / 2))
+      const clock = pending.audio.clock
+      if (!epoch || nextSample > 0xffffffffffffffffn || (clock && (clock.epoch !== epoch || clock.nextSample !== firstSample))
+        || !collectPcm(pending.audio, pcm, pending.seconds * PCM_BYTES_PER_SECOND)) {
+        pending.invalidAudio = true
+        return
+      }
+      pending.audio.clock = { epoch, firstSample: clock?.firstSample ?? firstSample, nextSample }
+    } else if (payload[0] === media.sensePcm) {
+      if (pending.roomPcmClock || !collectPcm(pending.audio, bytes, pending.seconds * PCM_BYTES_PER_SECOND + AUDIO_FRAME_BYTES)) {
+        pending.invalidAudio = true
+      }
     } else if (payload[0] === media.senseJpeg) {
       if (pending.frames.length < pending.frameLimit) {
         if (validJpeg(bytes)) pending.frames.push({ bytes, capturedAt: new Date().toISOString() })
@@ -526,7 +546,7 @@ export async function createDeviceGateway({
     ws.handleUpgrade(req, socket, head, device => ws.emit('connection', device))
   })
 
-  async function captureSense(session, frameLimit, seconds, requireAutonomous = false, { signal, exactFrames = false } = {}) {
+  async function captureSense(session, frameLimit, seconds, requireAutonomous = false, { signal, exactFrames = false, roomPcmClock = false } = {}) {
     if (signal?.aborted) throw new GatewayError('ESP32 capture was canceled', 409, 'interrupted', false)
     if ([...session.pending.values()].some(pending => pending.kind === 'sense')) {
       throw new GatewayError('ESP32 capture is busy', 503)
@@ -535,7 +555,7 @@ export async function createDeviceGateway({
     const startedAt = new Date().toISOString()
     const sessionId = `sense-${compactTime()}-${randomUUID().slice(0, 8)}`
     const entry = createPending(session, id, 'sense', Math.max(6000, (seconds + 6) * 1000), {
-      frameLimit, seconds, requireAutonomous, exactFrames, frames: [], audio: { chunks: [], bytes: 0 },
+      frameLimit, seconds, requireAutonomous, exactFrames, roomPcmClock, frames: [], audio: { chunks: [], bytes: 0 },
     })
     const cancel = () => {
       if (session.pending.get(id) !== entry) return
@@ -545,7 +565,7 @@ export async function createDeviceGateway({
     signal?.addEventListener('abort', cancel, { once: true })
     try {
       try {
-        await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
+        await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds, ...(roomPcmClock && { roomPcmClock }) })
       } catch {
         entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
       }
@@ -582,18 +602,23 @@ export async function createDeviceGateway({
   }
 
   async function captureRoomAudio(body, signal) {
-    const { deviceId, seconds } = body ?? {}
-    if (!body || Object.keys(body).length !== 2 || !name(deviceId)
-      || !Number.isInteger(seconds) || seconds < 2 || seconds > MAX_SENSE_SECONDS) {
-      throw new GatewayError('Expected an exact ESP32 device ID and 2–8 seconds', 400, 'invalid', false)
+    const { deviceId, seconds, roomPcmClock } = body ?? {}
+    const clocked = roomPcmClock === true
+    const maxSeconds = clocked ? MAX_CLOCKED_ROOM_SECONDS : MAX_SENSE_SECONDS
+    if (!body || Object.keys(body).length !== (clocked ? 3 : 2) || !name(deviceId)
+      || (roomPcmClock !== undefined && !clocked) || !Number.isInteger(seconds) || seconds < 2 || seconds > maxSeconds) {
+      throw new GatewayError(`Expected an exact ESP32 device ID and 2–${maxSeconds} seconds`, 400, 'invalid', false)
     }
     const session = getActive(deviceId)
     if (session.deviceId !== deviceId) {
       throw new GatewayError('Room audio requires the exact ESP32 device ID', 400, 'invalid', false)
     }
     if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+    if (clocked && session.capabilities.roomPcmClock !== true) {
+      throw new GatewayError('ESP32 does not support clocked room audio', 409, 'unsupported', false)
+    }
 
-    const { entry, result, sessionId, startedAt } = await captureSense(session, 0, seconds, true, { signal })
+    const { entry, result, sessionId, startedAt } = await captureSense(session, 0, seconds, true, { signal, roomPcmClock: clocked })
     const endedAt = new Date().toISOString()
     if (closing || board !== session || session.socket.readyState !== WebSocket.OPEN || result.status === 'offline') {
       throw new GatewayError('ESP32 disconnected during room audio capture', 503, 'offline')
@@ -601,9 +626,17 @@ export async function createDeviceGateway({
     if (!session.autonomous || result.status === 'disabled') {
       throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
     }
-    if (result.status !== 'ok' || entry.invalidAudio || entry.audio.bytes !== seconds * PCM_BYTES_PER_SECOND
+    const clock = entry.audio.clock
+    if (result.status !== 'ok' || entry.invalidAudio || (clocked && !clock) || entry.audio.bytes !== seconds * PCM_BYTES_PER_SECOND
       || endedAt < startedAt) {
       throw new GatewayError('ESP32 returned incomplete room audio')
+    }
+    if (clocked) {
+      const reportedStart = Date.parse(endedAt) - seconds * 1_000
+      const slack = reportedStart - Date.parse(startedAt)
+      if (slack < -150 || slack > 2_500) throw new GatewayError('ESP32 room audio elapsed time was inconsistent')
+      const wav = wavFromPcm(Buffer.concat(entry.audio.chunks, entry.audio.bytes))
+      return { wav, sessionId, startedAt: new Date(reportedStart).toISOString(), endedAt, clock }
     }
     const wav = wavFromPcm(Buffer.concat(entry.audio.chunks, entry.audio.bytes))
     return { wav, sessionId, startedAt, endedAt }
@@ -870,6 +903,11 @@ export async function createDeviceGateway({
             'x-kairos-captured-from': capture.startedAt,
             'x-kairos-captured-to': capture.endedAt,
             'x-kairos-device-id': body.deviceId,
+            ...(capture.clock && {
+              'x-kairos-pcm-epoch': capture.clock.epoch.toString(),
+              'x-kairos-pcm-first-sample': capture.clock.firstSample.toString(),
+              'x-kairos-pcm-next-sample': capture.clock.nextSample.toString(),
+            }),
           })
           res.end(capture.wav)
         } finally {

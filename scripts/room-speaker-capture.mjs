@@ -2,6 +2,8 @@ import { z } from 'zod'
 
 const wavHeaderBytes = 44
 const pcmBytesPerSecond = 32_000
+const maxClockedSeconds = 24
+const clockBlockSeconds = 4
 const maxApprovalBytes = 1024
 const sourceToken = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const deviceName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
@@ -66,12 +68,42 @@ function isGatewayWave(bytes, pcmBytes) {
     && bytes.readUInt32LE(40) === pcmBytes
 }
 
+function hasExactPcmClock(headers, metadata, seconds) {
+  const epoch = headers.get('x-kairos-pcm-epoch')
+  const start = headers.get('x-kairos-pcm-first-sample')
+  const end = headers.get('x-kairos-pcm-next-sample')
+  if (!epoch || !/^[1-9]\d{0,9}$/u.test(epoch) || Number(epoch) > 0xffffffff
+    || !start || !/^\d{1,20}$/u.test(start) || !end || !/^\d{1,20}$/u.test(end)
+    || Date.parse(metadata.capturedTo) - Date.parse(metadata.capturedFrom) !== seconds * 1_000) return false
+  return BigInt(end) <= 0xffffffffffffffffn && BigInt(end) - BigInt(start) === BigInt(seconds * pcmBytesPerSecond / 2)
+}
+
+function* clockedBlocks(clip) {
+  const captureStart = Date.parse(clip.capturedFrom)
+  let start = wavHeaderBytes
+  while (start < clip.wav.length) {
+    const end = Math.min(clip.wav.length, start + clockBlockSeconds * pcmBytesPerSecond)
+    const offset = start - wavHeaderBytes
+    const blockWav = Buffer.concat([clip.wav.subarray(0, wavHeaderBytes), clip.wav.subarray(start, end)])
+    blockWav.writeUInt32LE(blockWav.length - 8, 4)
+    blockWav.writeUInt32LE(end - start, 40)
+    yield {
+      wav: blockWav, externalId: clip.externalId + ':' + offset / 2, continuityId: clip.externalId,
+      capturedFrom: new Date(captureStart + offset / (pcmBytesPerSecond / 1_000)).toISOString(),
+      capturedTo: new Date(captureStart + (end - wavHeaderBytes) / (pcmBytesPerSecond / 1_000)).toISOString(),
+    }
+    start = end
+  }
+}
+
 /** Samples one authorized room clip and gives it directly to the local speaker source. */
 export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken, deviceId,
-  seconds, source, segmenter, fetchImpl = fetch }) {
+  seconds, source, segmenter, continuousAudio = false, fetchImpl = fetch }) {
   const approvalUrl = endpoint(baseUrl, '/kairos/api/memory-v2/room-audio')
   const captureUrl = endpoint(gatewayUrl, '/sense/room-audio')
-  if (typeof deviceId !== 'string' || !deviceName.test(deviceId) || !Number.isInteger(seconds) || seconds < 2 || seconds > 8
+  if (typeof deviceId !== 'string' || !deviceName.test(deviceId) || !Number.isInteger(seconds) || seconds < 2
+    || seconds > (continuousAudio ? maxClockedSeconds : 8) || typeof continuousAudio !== 'boolean'
+    || (continuousAudio && typeof segmenter?.reset !== 'function')
     || typeof captureToken !== 'string' || !sourceToken.test(captureToken)
     || typeof gatewayToken !== 'string' || !/^[!-~]{1,512}$/u.test(gatewayToken)
     || typeof source?.submit !== 'function' || (segmenter && typeof segmenter.push !== 'function')) {
@@ -100,13 +132,15 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
 
   async function capture(signal) {
     try {
-      const response = await fetchImpl(captureUrl, { method: 'POST', redirect: 'error', signal: deadline(signal, 20_000),
+      const response = await fetchImpl(captureUrl, { method: 'POST', redirect: 'error',
+        signal: deadline(signal, continuousAudio ? (seconds + 10) * 1_000 : 20_000),
         headers: { accept: 'audio/wav', 'content-type': 'application/json', authorization: `Bearer ${gatewayToken}` },
-        body: JSON.stringify({ deviceId, seconds }),
+        body: JSON.stringify({ deviceId, seconds, ...(continuousAudio && { roomPcmClock: true }) }),
       })
       const metadata = captureMetadata(response.headers, deviceId)
       const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
-      if (response.status !== 200 || contentType !== 'audio/wav' || !metadata) {
+      if (response.status !== 200 || contentType !== 'audio/wav' || !metadata
+        || (continuousAudio && !hasExactPcmClock(response.headers, metadata, seconds))) {
         await discard(response)
         throw new Error('Invalid room audio capture response')
       }
@@ -122,23 +156,27 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
   async function submitTurns(clip, signal) {
     let predecessor
     const turns = []
-    for (const { breakBefore, precedingSilenceMs, ...turn } of segmenter.push(clip)) {
-      if (signal?.aborted) throw new Error('Room audio capture was canceled')
-      await authorize(signal)
-      if (signal?.aborted) throw new Error('Room audio capture was canceled')
-      const gapMs = predecessor && Date.parse(turn.capturedFrom) - predecessor.capturedTo
-      const linked = predecessor && !breakBefore && gapMs >= 0 && (precedingSilenceMs ?? gapMs) <= maxTurnGapMs
-      const conversationId = linked ? predecessor.conversationId : turn.externalId
-      let result
-      try {
-        result = await source.submit({ ...turn, conversationId,
-          ...(linked && { previousExternalId: predecessor.externalId }) }, { signal, verifySubclips: true })
-      } catch {
-        throw new Error('Room audio submission failed')
+    for (const block of (continuousAudio ? clockedBlocks(clip) : [clip])) {
+      const blocksTurns = segmenter.push(block)
+      if (continuousAudio && !segmenter.continued) predecessor = undefined
+      for (const { breakBefore, precedingSilenceMs, ...turn } of blocksTurns) {
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        await authorize(signal)
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        const gapMs = predecessor && Date.parse(turn.capturedFrom) - predecessor.capturedTo
+        const linked = predecessor && !breakBefore && gapMs >= 0 && (precedingSilenceMs ?? gapMs) <= maxTurnGapMs
+        const conversationId = linked ? predecessor.conversationId : turn.externalId
+        let result
+        try {
+          result = await source.submit({ ...turn, conversationId,
+            ...(linked && { previousExternalId: predecessor.externalId }) }, { signal, verifySubclips: true })
+        } catch {
+          throw new Error('Room audio submission failed')
+        }
+        turns.push({ externalId: turn.externalId, ...result })
+        predecessor = result.status === 'queued'
+          ? { conversationId, externalId: turn.externalId, capturedTo: Date.parse(turn.capturedTo) } : undefined
       }
-      turns.push({ externalId: turn.externalId, ...result })
-      predecessor = result.status === 'queued'
-        ? { conversationId, externalId: turn.externalId, capturedTo: Date.parse(turn.capturedTo) } : undefined
     }
     return { status: 'segmented', turns }
   }
@@ -158,6 +196,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         if (segmenter) return await submitTurns(clip, signal)
         try { return await source.submit(clip, { signal }) } catch { throw new Error('Room audio submission failed') }
       } finally {
+        segmenter?.reset?.()
         pending = false
       }
     },

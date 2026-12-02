@@ -30,12 +30,14 @@
 #define RATE 16000
 #define CHUNK 320
 #define HEADER 5
+#define ROOM_PCM_HEADER 17
 #define PREROLL (RATE / 4)
 #define PLAYBACK_NEAR_END_RMS 150
 #define IDLE_NEAR_END_RMS 105
 #define SPEECH_CONTINUATION_RMS 60
 #define PLAYBACK_VOICE_MS 96
 #define MAX_SENSE_SECONDS 8
+#define MAX_ROOM_AUDIO_SECONDS 24
 #define MAX_SENSE_FRAMES 6
 
 static const char *TAG = "kairos-session";
@@ -53,11 +55,13 @@ static atomic_uint sense_id;
 static atomic_uint sense_samples;
 static atomic_uint sense_audio_error;
 static atomic_bool sense_audio_armed;
+static atomic_bool sense_audio_clocked;
+static atomic_uint microphone_discontinuities;
 static atomic_uint connection;
 static QueueHandle_t playback_queue;
 static QueueHandle_t sense_queue;
 
-enum media_type { PLAY_PCM = 1, SENSE_PCM, SENSE_JPEG, SPEECH_PCM, PLAY_OPUS, SPEECH_OPUS };
+enum media_type { PLAY_PCM = 1, SENSE_PCM, SENSE_JPEG, SPEECH_PCM, PLAY_OPUS, SPEECH_OPUS, ROOM_PCM };
 
 struct playback_item {
     uint32_t id;
@@ -73,6 +77,7 @@ struct playback_item {
 struct sense_job {
     uint32_t id;
     unsigned frames, seconds, connection;
+    bool clocked_audio;
 };
 
 static uint32_t read_id(const uint8_t *data)
@@ -81,13 +86,18 @@ static uint32_t read_id(const uint8_t *data)
            ((uint32_t)data[3] << 8) | data[4];
 }
 
+static void write_u32(uint8_t *data, uint32_t value)
+{
+    data[0] = value >> 24;
+    data[1] = value >> 16;
+    data[2] = value >> 8;
+    data[3] = value;
+}
+
 static void write_header(uint8_t *data, enum media_type type, uint32_t id)
 {
     data[0] = type;
-    data[1] = id >> 24;
-    data[2] = id >> 16;
-    data[3] = id >> 8;
-    data[4] = id;
+    write_u32(data + 1, id);
 }
 
 static bool send_text(const char *json)
@@ -124,6 +134,17 @@ static bool send_pcm(enum media_type type, uint32_t id, const int16_t *pcm, size
     write_header(packet, type, id);
     memcpy(packet + HEADER, pcm, count * sizeof(int16_t));
     return send_bytes(packet, HEADER + count * sizeof(int16_t));
+}
+
+static bool send_room_pcm(uint32_t id, uint32_t epoch, uint64_t first_sample, const int16_t *pcm, size_t count)
+{
+    uint8_t packet[ROOM_PCM_HEADER + DEVICE_HW_AUDIO_MAX_SAMPLES * sizeof(int16_t)];
+    write_header(packet, ROOM_PCM, id);
+    write_u32(packet + HEADER, epoch);
+    write_u32(packet + HEADER + 4, first_sample >> 32);
+    write_u32(packet + HEADER + 8, (uint32_t)first_sample);
+    memcpy(packet + ROOM_PCM_HEADER, pcm, count * sizeof(int16_t));
+    return send_bytes(packet, ROOM_PCM_HEADER + count * sizeof(int16_t));
 }
 
 struct speech_encoder {
@@ -214,11 +235,23 @@ static void on_command(const uint8_t *bytes, size_t length)
         if (strcmp(type, "sense") == 0) {
             const cJSON *frames = cJSON_GetObjectItemCaseSensitive(root, "frames");
             const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(root, "seconds");
+            const cJSON *clock = cJSON_GetObjectItemCaseSensitive(root, "roomPcmClock");
+            const bool clocked_audio = cJSON_IsTrue(clock);
+            if (clock && (!clocked_audio || !cJSON_IsNumber(frames) || frames->valuedouble != 0
+                          || !cJSON_IsNumber(seconds) || seconds->valuedouble < 2
+                          || seconds->valuedouble > MAX_ROOM_AUDIO_SECONDS
+                          || seconds->valuedouble != seconds->valueint || !atomic_load(&autonomous))) {
+                send_status("sense.done", id, "failed", "invalid room audio request");
+                cJSON_Delete(root);
+                return;
+            }
             struct sense_job job = {
                 .id = id,
                 .frames = cJSON_IsNumber(frames) && frames->valueint >= 0 && frames->valueint <= MAX_SENSE_FRAMES ? frames->valueint : 5,
-                .seconds = cJSON_IsNumber(seconds) && seconds->valueint >= 0 && seconds->valueint <= MAX_SENSE_SECONDS ? seconds->valueint : 5,
+                .seconds = clocked_audio ? seconds->valueint : cJSON_IsNumber(seconds) && seconds->valueint >= 0
+                    && seconds->valueint <= MAX_SENSE_SECONDS ? seconds->valueint : 5,
                 .connection = atomic_load(&connection),
+                .clocked_audio = clocked_audio,
             };
             uint32_t idle = 0;
             if (!atomic_compare_exchange_strong(&sense_id, &idle, id)) {
@@ -283,7 +316,7 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
         char greeting[255];
         snprintf(greeting, sizeof(greeting),
                  "{\"type\":\"hello\",\"version\":2,\"deviceId\":\"lckfb-szpi\",\"bootId\":\"%s\","
-                 "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s}", boot_id,
+                 "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s,\"roomPcmClock\":true}", boot_id,
                  atomic_load(&autonomous) ? "true" : "false", device_hw_camera_ready() ? "true" : "false",
                  device_hw_audio_ready() ? "true" : "false", device_hw_display_ready() ? "true" : "false",
                  opus_ready ? "true" : "false");
@@ -291,6 +324,7 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
     } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED) {
         atomic_store(&online, false);
         atomic_fetch_add(&connection, 1);
+        atomic_fetch_add(&microphone_discontinuities, 1);
         atomic_store(&playing, 0);
         device_hw_audio_stop();
         atomic_store(&sense_id, 0);
@@ -427,6 +461,7 @@ static void sense_task(void *arg)
         if (xQueueReceive(sense_queue, &job, portMAX_DELAY) != pdTRUE || !live_sense(job)) continue;
         atomic_store(&sense_audio_error, 0);
         atomic_store(&sense_samples, device_hw_audio_ready() ? job.seconds * RATE : 0);
+        atomic_store(&sense_audio_clocked, job.clocked_audio);
         atomic_store(&sense_audio_armed, job.seconds && device_hw_audio_ready());
         TickType_t start = xTaskGetTickCount();
         unsigned good = 0;
@@ -440,7 +475,9 @@ static void sense_task(void *arg)
             }
         }
         TickType_t maximum = start + pdMS_TO_TICKS((job.seconds + 2) * 1000);
-        while (live_sense(job) && atomic_load(&sense_samples) && (int32_t)(maximum - xTaskGetTickCount()) > 0) {
+        while (live_sense(job) && atomic_load(&sense_samples)
+               && (!job.clocked_audio || !atomic_load(&sense_audio_error))
+               && (int32_t)(maximum - xTaskGetTickCount()) > 0) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         if (live_sense(job)) {
@@ -470,6 +507,13 @@ static void capture_task(void *arg)
     device_voice_gate_t voice_gate = {0};
     uint32_t rejected_playback = 0;
     bool previous_active = false;
+    bool microphone_continuous = false;
+    unsigned previous_discontinuities = 0;
+    unsigned previous_failures = 0;
+    uint32_t microphone_epoch = 0;
+    uint32_t room_sense_id = 0;
+    uint32_t room_sense_epoch = 0;
+    uint64_t next_sample = 0;
     while (true) {
         uint32_t current_sense = atomic_load(&sense_id);
         bool sensing = current_sense != 0 && atomic_load(&sense_audio_armed) && atomic_load(&sense_samples) > 0;
@@ -478,6 +522,7 @@ static void capture_task(void *arg)
         bool capture = atomic_load(&online) && device_hw_audio_ready() && (sensing || active);
         device_hw_audio_capture(capture);
         if (!capture) {
+            microphone_continuous = false;
             previous_samples = 0;
             previous_active = false;
             voice_gate = (device_voice_gate_t){0};
@@ -487,18 +532,45 @@ static void capture_task(void *arg)
         }
         size_t samples = 0;
         bool voiced = false;
+        unsigned discontinuities = atomic_load(&microphone_discontinuities);
+        unsigned failures = device_hw_microphone_failures();
         esp_err_t result = device_hw_audio_read(pcm, DEVICE_HW_AUDIO_MAX_SAMPLES, &samples, &voiced);
+        bool clock_stable = discontinuities == atomic_load(&microphone_discontinuities)
+                            && failures == device_hw_microphone_failures();
         if (result != ESP_OK || !samples) {
-            if (result != ESP_ERR_TIMEOUT && sensing && atomic_load(&sense_id) == current_sense) {
+            microphone_continuous = false;
+            if (sensing && atomic_load(&sense_id) == current_sense
+                && (result != ESP_ERR_TIMEOUT || atomic_load(&sense_audio_clocked))) {
                 atomic_store(&sense_audio_error, 1);
             }
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        if (!microphone_continuous || discontinuities != previous_discontinuities || failures != previous_failures
+            || next_sample > UINT64_MAX - samples) {
+            if (++microphone_epoch == 0) microphone_epoch = 1;
+            next_sample = 0;
+        }
+        microphone_continuous = clock_stable;
+        previous_discontinuities = discontinuities;
+        previous_failures = failures;
+        uint64_t first_sample = next_sample;
+        next_sample += samples;
         if (sensing && atomic_load(&sense_id) == current_sense) {
             unsigned remaining = atomic_load(&sense_samples);
             unsigned count = remaining < samples ? remaining : samples;
-            if (count && !send_pcm(SENSE_PCM, current_sense, pcm, count)) atomic_store(&sense_audio_error, 1);
+            if (count && atomic_load(&sense_audio_clocked)) {
+                if (room_sense_id != current_sense) {
+                    room_sense_id = current_sense;
+                    room_sense_epoch = microphone_epoch;
+                }
+                if (!clock_stable || !atomic_load(&autonomous) || microphone_epoch != room_sense_epoch
+                    || !send_room_pcm(current_sense, microphone_epoch, first_sample, pcm, count)) {
+                    atomic_store(&sense_audio_error, 1);
+                }
+            } else if (count && !send_pcm(SENSE_PCM, current_sense, pcm, count)) {
+                atomic_store(&sense_audio_error, 1);
+            }
             if (count && current_sense == atomic_load(&sense_id)) {
                 atomic_compare_exchange_strong(&sense_samples, &remaining, remaining - count);
             }
@@ -596,6 +668,7 @@ static void ui_task(void *arg)
                 bool enabled = !atomic_load(&autonomous);
                 atomic_store(&autonomous, enabled);
                 if (!enabled) {
+                    atomic_fetch_add(&microphone_discontinuities, 1);
                     uint32_t speech = atomic_exchange(&speaking, 0);
                     if (speech) send_status("speech.end", speech, "failed", "disabled locally");
                         uint32_t play = atomic_load(&playing);

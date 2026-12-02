@@ -92,6 +92,7 @@ static TaskHandle_t audio_feeder;
 /* Odd generations are active. Only the feeder publishes generations to readers. */
 static atomic_uint capture_generation;
 static atomic_uint fed_generation;
+static atomic_uint microphone_failures;
 static bool audio_ok;
 static bool camera_ok;
 static bool display_ok;
@@ -331,6 +332,7 @@ static void feed_audio(void *argument)
         }
         esp_err_t err = esp_codec_dev_read(microphone, capture_buffer, capture_samples * sizeof(*capture_buffer));
         if (err != ESP_OK) {
+            atomic_fetch_add(&microphone_failures, 1);
             ESP_LOGW(TAG, "ES7210 read failed: %s", esp_err_to_name(err));
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -339,6 +341,8 @@ static void feed_audio(void *argument)
             if (dual_mic) reorder_dual_mic_samples(capture_buffer, capture_samples);
             if (afe->feed(afe_data, capture_buffer) >= 0) {
                 atomic_store(&fed_generation, generation);
+            } else {
+                atomic_fetch_add(&microphone_failures, 1);
             }
         }
     }
@@ -407,6 +411,11 @@ void device_hw_audio_capture(bool enabled)
             xTaskNotifyGive(audio_feeder);
         }
     }
+}
+
+unsigned device_hw_microphone_failures(void)
+{
+    return atomic_load(&microphone_failures);
 }
 
 esp_err_t device_hw_audio_read(int16_t *pcm, size_t capacity_samples,
