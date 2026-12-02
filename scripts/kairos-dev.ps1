@@ -58,6 +58,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$reservedPorts = @(3080, 3083, 3084, 8788, 8790, 8791)
+if ($Action -eq 'Start' -and $Port -in $reservedPorts) {
+  throw 'Select a development port outside the production Kairos ports.'
+}
 $repoDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $devDir = Join-Path $repoDir '.tmp-dsh'
 if ($RuntimeName) { $devDir = Join-Path $devDir $RuntimeName }
@@ -254,7 +258,6 @@ $terminalPatch
 $running = Get-OwnedProcess $runtimeFile
 $runningGateway = Get-OwnedProcess $gatewayRuntimeFile
 if ($StatusPort) {
-  $reservedPorts = @(3080, 3083, 3084, 8788, 8790, 8791)
   if ($Port -eq $StatusPort -or $Port -in $reservedPorts -or $StatusPort -in $reservedPorts) {
     throw 'Select distinct development profile and status ports outside the production Kairos ports.'
   }
@@ -354,7 +357,7 @@ if ($DeviceGateway) {
   }
   $gatewayPorts = @($Port, $GatewayHttpPort, $GatewayWssPort)
   if (($gatewayPorts | Select-Object -Unique).Count -ne 3 -or
-      ($gatewayPorts | Where-Object { $_ -in @(3080, 3083, 8788, 8790, 8791) })) {
+      ($gatewayPorts | Where-Object { $_ -in $reservedPorts })) {
     throw 'Select three distinct development ports outside the production Kairos ports.'
   }
   if (Get-NetTCPConnection -LocalPort $GatewayHttpPort,$GatewayWssPort -State Listen -ErrorAction SilentlyContinue) {
