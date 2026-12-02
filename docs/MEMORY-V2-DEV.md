@@ -157,7 +157,9 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 }
 ~~~
 
-`truth:false` 表示来源明确反驳这个键值对。缺测时连接器跳过该事实。Kairos 依据凭据和活动窗口解析来源与成员，校验当时及当前的记忆授权，再将带时间和来源的结构化证据交给同一个决策层。同一活动里，同一来源对同一键值对的更新取最新观测时间，同一时刻相互冲突的断言继续保留为冲突。有效期和既有证据时效取更早的截止点。历史记录继续保留关联来源。响应的 `status` 为 `recorded`、`duplicate` 或 `ignored`。普通文本事件继续通过 `/ingress` 提交。
+`truth:false` 表示来源明确反驳这个键值对。当来源确认某个已登记字段现在无法观测时，可以上报 `unknownKeys`。纯未知报告使用 `facts: []`，其他字段可以同时提交有值的事实。该报告让同一成员、活动、绑定版本和端点中同一字段的较早及同时间读数退出触发判断。在上报前的历史时点仍可查询先前读数。未知报告不产生新的真假断言。需要开启或结束活动的专用字段沿用活动控制协议。
+
+Kairos 依据凭据和活动窗口解析来源与成员，校验当时及当前的记忆授权，再将带时间和来源的结构化证据交给同一个决策层。同一活动里，同一来源对同一键值对的更新取最新观测时间，同一时刻相互冲突的断言继续保留为冲突。有效期和既有证据时效取更早的截止点。历史记录继续保留关联来源。响应的 `status` 为 `recorded`、`duplicate` 或 `ignored`。普通文本事件继续通过 `/ingress` 提交。
 
 管理员可在 `native-bind` 的 `connector` 配置中指定 `devicePersonId` 和原话目录 `predicateCatalog`，并给该成员批准相同用途的来源。以下是预报来源的目录片段。
 
@@ -287,7 +289,7 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 
 ### Android 前台应用试用
 
-开发机可通过 `scripts/android-foreground-source.mjs` 将已授权 USB 调试的 Android 测试设备接入隔离 Kairos。脚本按配置的设备序列号调用 ADB，读取 ActivityTaskManager 的 resumed activity，将包名在本机映射成已登记的类别。发送给 Kairos 的字段为类别事实、采集时间和有效期。系统输出含多个用户或应用、明确锁屏或息屏、或当前应用未登记时，这次采样保持未知。前台应用类别只支持应用是否在前台的判断。 [Android ADB](https://developer.android.com/tools/adb) · [AOSP 活动输出](https://android.googlesource.com/platform/frameworks/base/+/f8c50163a02f1a815cb3e56ea1c251a4c56aa16f/services/core/java/com/android/server/wm/Task.java#5755)
+开发机可通过 `scripts/android-foreground-source.mjs` 将已授权 USB 调试的 Android 测试设备接入隔离 Kairos。脚本按配置的设备序列号调用 ADB，核对已登记的 `androidUserId`，读取 ActivityTaskManager 的 resumed activity，再将包名在本机映射成已登记的类别。发送给 Kairos 的字段为类别事实或未知字段、采集时间和有效期。其他用户、多个候选应用、锁屏、息屏、未登记应用以及读取失败会产生未知报告。前台应用类别只支持应用是否在前台的判断。 [Android ADB](https://developer.android.com/tools/adb) · [AOSP 活动输出](https://android.googlesource.com/platform/frameworks/base/+/f8c50163a02f1a815cb3e56ea1c251a4c56aa16f/services/core/java/com/android/server/wm/Task.java#5755)
 
 为指定成员登记 `connector` 来源，给该来源记忆授权，并在对应凭据的 `evidence` 中登记字段及全部允许类别。需要和其他来源共同判断时，将手机端点加入相关活动。试用配置可以存放在 worktree 的 `.tmp-dsh` 下。
 
@@ -296,6 +298,7 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
   "baseUrl": "http://127.0.0.1:3183",
   "tokenEnv": "KAIROS_ANDROID_SOURCE_TOKEN",
   "serial": "TEST_DEVICE_SERIAL",
+  "androidUserId": 0,
   "adbPath": "adb",
   "pollIntervalMs": 3000,
   "evidenceTtlMs": 8000,
@@ -310,6 +313,8 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 按测试手机实际安装的应用替换示例包名。将签发的令牌设到配置指定的进程环境变量，再运行 `node scripts/android-foreground-source.mjs --config .tmp-dsh/android-foreground.json --once`。省略 `--once` 可持续采样。开发入口只接受本机环回地址。
 
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-android` 使用 ADB 输出夹具和真实隔离 DSH，验证已登记的不同类别可以支持或反驳同一条件，未登记应用保持静默。相机证据和登记类别齐备后只投递一次。本机尚未发现可用于 USB ADB 联测的 Android 测试设备。
+
+`node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar-android.json` 通过同一适配器摄入合成 ADB 输出，联通本地日程、实际语音和视觉模型、DSH 发件队列和模拟 ESP32。验收还要求未知报告到达时旧类别尚未过期，Kairos 撤回基于旧类别的待发提醒。
 
 ### 用真实模型串联语音、视觉和投递
 

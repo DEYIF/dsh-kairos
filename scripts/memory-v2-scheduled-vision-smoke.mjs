@@ -581,9 +581,14 @@ try {
       const before = androidReports
       const unknown = await sampleAndroid('org.fixture.unmapped')
       assert.equal(unknown.status, 'unknown')
-      assert.equal(unknown.event, undefined)
-      assert.equal(androidReports, before)
+      assert.equal(unknown.receiptStatus, 'recorded')
+      assert.deepEqual(unknown.event.unknownKeys, [phoneState.key])
+      assert.deepEqual(unknown.event.facts, [])
+      assert.equal(androidReports, before + 1)
       assert.equal(decision(second.id)?.reason, 'evidence_missing')
+      assert.deepEqual(await actions(), [])
+      assert.equal((await sourcePost('connector-evidence', enrolledPhone, unknown.event)).status, 'duplicate')
+      await delay(15)
     }
     let exceptionEvent
     if (implicit) {
@@ -619,7 +624,7 @@ try {
     assert.deepEqual(await actions(), [delivery])
 
     await confirmDelivery(action)
-    if (adapter) assert.equal(androidReports, 4)
+    if (adapter) assert.equal(androidReports, 5)
     const mode = implicit ? 'family-implicit' : android ? 'family-android' : 'family'
     console.log(JSON.stringify({ scopeId, mode, standingIntent: standing.rule.id, episodes: [first, second],
       phoneFalse: 'quiet', closedWindow: 'quiet', evidence: reasoning.evidence_ids, captures: captureCalls,

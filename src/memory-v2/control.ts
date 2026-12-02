@@ -368,13 +368,17 @@ const structuredConnectorEvent = z.strictObject({
   capturedFrom: z.iso.datetime({ offset: true }),
   capturedTo: z.iso.datetime({ offset: true }).optional(),
   validUntil: z.iso.datetime({ offset: true }).optional(),
-  facts: typedConnectorFacts,
+  facts: z.union([typedConnectorFacts, z.tuple([])]),
+  unknownKeys: z.array(z.string().trim().min(1).max(120)).min(1).max(24).optional(),
 }).refine(input => {
   const from = Date.parse(input.capturedFrom)
   const to = input.capturedTo === undefined ? from : Date.parse(input.capturedTo)
+  const unknown = new Set(input.unknownKeys)
   return Number.isSafeInteger(from) && from >= 0 && Number.isSafeInteger(to) && to <= Date.now()
     && (input.capturedTo === undefined || to > from)
     && (input.validUntil === undefined || Date.parse(input.validUntil) > to)
+    && (input.facts.length > 0 || unknown.size > 0) && unknown.size === (input.unknownKeys?.length ?? 0)
+    && input.facts.every(fact => !unknown.has(fact.key))
 })
 
 export function registerStructuredConnector(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
@@ -395,11 +399,13 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
         const status = access.withCredential(token, 'connector', route => {
           const allowed = route.evidence
           if (!allowed) return
-          if (!event.facts.every(fact => allowed.some(field => field.key === fact.key && field.values.includes(fact.value)))) {
+          if (!event.facts.every(fact => allowed.some(field => field.key === fact.key && field.values.includes(fact.value)))
+            || event.unknownKeys?.some(key => !allowed.some(field => field.key === key))) {
             return 'unsupported'
           }
           const activity = access.authorizeObservedActivity(token)
           if (activity?.plan.providerActivityWindow) return 'local-provider'
+          if (activity && event.unknownKeys?.includes(activity.predicate.key)) return 'unsupported'
           return native.recordStructuredConnector({ ...event, endpointId: route.endpointId }, Date.now(), activity,
             ids => { closedActions = ids })
         })
@@ -407,7 +413,7 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
         if (status === 'local-provider') return send(response, { error: 'Use the enrolled local provider for this activity' }, 403)
         if (status === 'unsupported') return send(response, { error: 'Structured connector value is not enrolled' }, 400)
         for (const id of closedActions) {
-          try { withdrawOutbox?.(id) } catch { console.error('Kairos could not reconcile an ended activity notice') }
+          try { withdrawOutbox?.(id) } catch { console.error('Kairos could not reconcile a notice after a connector update') }
         }
         return send(response, { status }, 202)
       } catch { return send(response, { error: 'Structured connector storage unavailable' }, 503) }

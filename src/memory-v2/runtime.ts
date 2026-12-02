@@ -52,7 +52,8 @@ type ObservationBindingIdentity = StructuredSourceIdentity & { source: Observati
 
 type StructuredState = { validUntil?: number; activityContext?: { key: string; value: SemanticValue } } & (
   | NonNullable<SemanticEvidence['connector']>
-  | { endpointId?: never; bindingRevision?: never }
+    & { unknownKeys?: readonly string[] }
+  | { endpointId?: never; bindingRevision?: never; unknownKeys?: never }
 )
 
 type StoredSemanticEvidence = SemanticEvidence & {
@@ -246,6 +247,7 @@ export class MemoryRuntime {
   recordObservation(
     input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
     authorization?: { access: EvidenceAccess; purpose: string; structuredState?: StructuredState; observationBinding?: ObservationBinding },
+    canceledActions?: string[],
   ): SemanticDecision[] {
     if (input.scopeId !== episode.scope_id) throw new Error('Evidence and episode scopes differ')
     if (episode.actor?.person_id && !this.store.getPerson(input.scopeId, episode.actor.person_id)) {
@@ -273,6 +275,7 @@ export class MemoryRuntime {
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
         ...(structured?.endpointId !== undefined && {
           connector: { endpointId: structured.endpointId, bindingRevision: structured.bindingRevision },
+          ...(structured.unknownKeys?.length && { unknown_keys: structured.unknownKeys }),
         }),
       }
       const stored = this.store.db.prepare(`
@@ -286,14 +289,14 @@ export class MemoryRuntime {
       `).run(episode.scope_id, episode.id, episode.event_at, JSON.stringify(episode))
       const current = this.store.db.prepare('SELECT payload FROM v2_episode_context WHERE scope_id=? AND episode_id=?')
         .get(episode.scope_id, episode.id) as PayloadRow
-      return this.evaluateEpisode(payload<SemanticEpisode>(current), now)
+      return this.evaluateEpisode(payload<SemanticEpisode>(current), now, canceledActions)
     })
   }
 
-  evaluateEpisode(episode: SemanticEpisode, now: number): SemanticDecision[] {
+  evaluateEpisode(episode: SemanticEpisode, now: number, canceledActions?: string[]): SemanticDecision[] {
     if (this.episodeClosed(episode.scope_id, episode.id)) return []
     const evidence = this.episodeEvidence(episode.scope_id, episode.id)
-    return this.episodeIntents(episode).map(intent => this.evaluate(intent, episode.id, now, evidence, episode))
+    return this.episodeIntents(episode).map(intent => this.evaluate(intent, episode.id, now, evidence, episode, canceledActions))
   }
 
   observationPredicateHints(
@@ -358,7 +361,8 @@ export class MemoryRuntime {
     return rows.map(row => payload<StoredSemanticEvidence>(row))
   }
 
-  private evaluate(intent: NoticeIntent, occurrence: string, now: number, observed: StoredSemanticEvidence[], episode?: SemanticEpisode): SemanticDecision {
+  private evaluate(intent: NoticeIntent, occurrence: string, now: number, observed: StoredSemanticEvidence[],
+    episode?: SemanticEpisode, canceledActions?: string[]): SemanticDecision {
     const { scope_id: scopeId, id } = intent.rule
     return this.store.transaction(() => {
       if (episode && this.episodeClosed(scopeId, occurrence)) {
@@ -383,8 +387,15 @@ export class MemoryRuntime {
         const proofExpiresAt = result.proof_expires_at ?? Math.min(...agesOutAt)
         this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, episode?.ends_at ?? Infinity, proofExpiresAt), sequence)
       } else if (this.mode === 'active') {
-        this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
-          WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND status IN ('queued', 'submitted')`).run(scopeId, id, occurrence)
+        if (canceledActions) {
+          const canceled = this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+            WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND terminal_uncertain=0
+            AND status IN ('queued', 'dispatching', 'submitted', 'unknown') RETURNING id`).all(scopeId, id, occurrence)
+          canceledActions.push(...canceled.map(row => String(row.id)))
+        } else {
+          this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+            WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND status IN ('queued', 'submitted')`).run(scopeId, id, occurrence)
+        }
       }
       return result
     })

@@ -57,6 +57,30 @@ function grant(store: MemoryStore, id: string, subjectPersonId: string, override
   })
 }
 
+const phone = 'phone-source'
+const foreground = 'digital.phone.foreground_category'
+const foregroundFact = { key: foreground, value: 'entertainment', truth: true }
+
+function recordPhoneState(runtime: MemoryRuntime, id: string, eventAt: number, options: {
+  scopeId?: string; episodeId?: string; sourceKey?: string; endpointId?: string; bindingRevision?: number
+  purpose?: string; personId?: string; receivedAt?: number; unknownKeys?: string[]
+} = {}) {
+  const {
+    scopeId: scope = scopeId, episodeId = 'study', sourceKey = phone, endpointId = 'phone-device',
+    bindingRevision = 1, purpose: observationPurpose = purpose, personId = 'child',
+    receivedAt = eventAt + 1, unknownKeys,
+  } = options
+  runtime.recordObservation(evidence(id, {
+    scopeId: scope, sourceKey, kind: 'connector', receivedAt, occurredFrom: eventAt, occurredTo: eventAt + 1,
+    payload: undefined, participants: [{ ref: personId, personId, relation: 'data_subject' }],
+  }), {
+    id: episodeId, scope_id: scope, event_at: eventAt, actor: { person_id: personId, certainty: 'confirmed' },
+  }, unknownKeys ? [] : [foregroundFact], receivedAt, {
+    access: { kind: 'connector', subjectIds: [personId] }, purpose: observationPurpose,
+    structuredState: { endpointId, bindingRevision, unknownKeys, validUntil: 100 },
+  })
+}
+
 describe('queryMemory', () => {
   it('uses the trusted scope, purpose and role and rechecks permissions for all people represented', () => {
     const store = setup()
@@ -143,6 +167,58 @@ describe('queryMemory', () => {
     expect(queryMemory(store, context, { at: 40 }, now)).toMatchObject([{ id: 'writing-observation', value: 'writing' }])
     expect(queryMemory(store, context, { at: 41 }, now)).toEqual([])
     expect(queryMemory(store, context, { at: 40 }, 79)).toEqual([])
+  })
+
+  it('recalls a connector observation before its unknown field report and recovers on a newer observation', () => {
+    const store = setup()
+    const runtime = new MemoryRuntime(store, 'active')
+    grant(store, 'phone-read', 'child', { restrictions: { sourceKeys: [phone] } })
+    recordPhoneState(runtime, 'before', 40)
+    const before = claim('before', 'before', { predicate: foreground, value: foregroundFact.value, origin: 'observed',
+      recordedAt: 41, validFrom: 40, validTo: 100 })
+    store.putClaim(before, { purpose })
+    recordPhoneState(runtime, 'unknown', 60, { receivedAt: 80, unknownKeys: [foreground] })
+    const idsAt = (at: number, asOf = now) => queryMemory(store, context, { at }, asOf).map(item => item.id)
+    expect(idsAt(59)).toEqual(['before'])
+    expect(idsAt(60, 79)).toEqual(['before'])
+    expect(idsAt(60, 80)).toEqual([])
+
+    recordPhoneState(runtime, 'fresh', 81)
+    store.putClaim({ ...before, id: 'fresh', recordedAt: 82, validFrom: 81,
+      evidence: [{ evidenceId: 'fresh', stance: 'supports' }] }, { purpose })
+    expect(idsAt(81)).toEqual(['fresh'])
+    recordPhoneState(runtime, 'same-time-unknown', 81, { receivedAt: 83, unknownKeys: [foreground] })
+    expect(idsAt(81)).toEqual([])
+    store.withdrawEvidence(scopeId, 'same-time-unknown', 83)
+    expect(idsAt(81)).toEqual(['fresh'])
+  })
+
+  it('requires the marker and directly cited fact to have the same field and exact bound observation identity', () => {
+    const store = setup()
+    seedScope(store, 'neighbor')
+    const runtime = new MemoryRuntime(store, 'active')
+    grant(store, 'phone-read', 'child', { restrictions: { sourceKeys: [phone] } })
+    recordPhoneState(runtime, 'current', 40)
+    const original = claim('current', 'current', { predicate: foreground, value: foregroundFact.value, origin: 'observed',
+      recordedAt: 41, validFrom: 40, validTo: 100 })
+    store.putClaim(original, { purpose })
+    const marker = { unknownKeys: [foreground] }
+    recordPhoneState(runtime, 'older', 39, marker)
+    recordPhoneState(runtime, 'other-episode', 50, { ...marker, episodeId: 'other' })
+    recordPhoneState(runtime, 'other-scope', 50, { ...marker, scopeId: 'neighbor' })
+    recordPhoneState(runtime, 'other-purpose', 50, { ...marker, purpose: 'work' })
+    recordPhoneState(runtime, 'other-source', 50, { ...marker, sourceKey: 'other-source' })
+    recordPhoneState(runtime, 'other-endpoint', 50, { ...marker, endpointId: 'other-device' })
+    recordPhoneState(runtime, 'other-revision', 50, { ...marker, bindingRevision: 2 })
+    recordPhoneState(runtime, 'other-person', 50, { ...marker, personId: 'sibling' })
+    recordPhoneState(runtime, 'other-field', 50, { unknownKeys: ['digital.phone.other'] })
+    expect(queryMemory(store, context, { at: 60 }, now).map(item => item.id)).toEqual(['current'])
+
+    store.appendEvidence(evidence('unbound', { sourceKey: phone, kind: 'connector' }))
+    store.putClaim({ ...original, id: 'unbound', evidence: [{ evidenceId: 'unbound', stance: 'supports' }] }, { purpose })
+    store.putClaim({ ...original, id: 'different-literal', value: 'study' }, { purpose })
+    recordPhoneState(runtime, 'matching-marker', 55, marker)
+    expect(queryMemory(store, context, { at: 60 }, now).map(item => item.id)).toEqual(['different-literal', 'unbound'])
   })
 
   it('requires source, kind and predicate access for every evidenced ancestor and rejects unmapped evidence participants', () => {

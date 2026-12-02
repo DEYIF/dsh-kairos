@@ -12,8 +12,9 @@ const [fixturePath] = process.argv.slice(2)
 assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
-  frameCount = 1 } = fixture
+  frameCount = 1, androidForeground = false } = fixture
 assert(frameCount === 1 || (calendarActivity && frameCount === 3), 'Only the calendar replay has a three-frame variant')
+assert(typeof androidForeground === 'boolean' && (!androidForeground || (calendarActivity && frameCount === 1)))
 const burst = frameCount > 1
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
@@ -54,8 +55,11 @@ const presence = { key: calendarActivity ? 'calendar.window_active' : 'desk.sess
 const writing = { key: 'visible.action', value: 'writing' }
 const homework = calendarActivity ? presence : { key: 'activity.purpose', value: 'homework' }
 const freeWriting = { key: 'activity.purpose', value: 'free_writing' }
-const entertainment = { key: 'phone.entertainment', value: true }
-const exception = { key: 'phone.research', value: true }
+const androidField = 'digital.phone.foreground_category'
+const entertainment = androidForeground
+  ? { key: androidField, value: 'entertainment' } : { key: 'phone.entertainment', value: true }
+const exception = androidForeground
+  ? { key: androidField, value: 'research' } : { key: 'phone.research', value: true }
 const scopeId = runtime
 const timeZone = 'Asia/Hong_Kong'
 const purpose = 'assist'
@@ -259,8 +263,10 @@ try {
   assert.equal(intent.rule.source, 'ambient_claim')
   assert.equal(intent.rule.actor.person_id, actor)
   assert.equal(intent.recipientId, actor)
-  assert(intent.rule.when.some(item => item.connector?.key === entertainment.key), JSON.stringify(intent.rule))
-  assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key), JSON.stringify(intent.rule))
+  assert(intent.rule.when.some(item => item.connector?.key === entertainment.key
+    && item.connector.value === entertainment.value), JSON.stringify(intent.rule))
+  assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key
+    && item.connector.value === exception.value), JSON.stringify(intent.rule))
   const visualConditions = intent.rule.when.filter(item => !item.connector)
   assert.equal(visualConditions.length, 1, JSON.stringify(intent.rule))
   if (homeworkComposition) {
@@ -283,7 +289,8 @@ try {
       filePath: icsPath, uid: calendarUid, endpointId: desk.endpointId, scopeId, actorId: actor, purpose, token: deskAuth.token,
     }]))
   }
-  const phonePermissions = [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
+  const phonePermissions = androidForeground ? [{ key: androidField, values: [entertainment.value, exception.value] }]
+    : [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
   const issuePhone = endpoint => command('source-credential-issue', { input: { ...endpoint, evidence: phonePermissions } })
   const phoneAuth = await issuePhone(phone)
   const otherPhoneAuth = await issuePhone(siblingPhone)
@@ -292,9 +299,39 @@ try {
   const getDecision = id => payload(
     'SELECT payload FROM v2_notice_decision WHERE scope_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1', scopeId, id)?.result
   const actions = () => command('actions', { scopeId })
-  const phoneEvent = (id, playing, researching) => event(id,
-    [{ ...entertainment, truth: playing }, { ...exception, truth: researching }])
-  assert.equal((await submit(phoneAuth.token, phoneEvent('phone-before-activity', true, false))).status, 'ignored')
+  const android = androidForeground ? await import('./android-foreground-source.mjs') : undefined
+  const androidPackages = { entertainment: 'org.fixture.player', research: 'org.fixture.lookup', unknown: 'org.fixture.unmapped' }
+  const androidConfig = {
+    baseUrl: base, tokenEnv: 'KAIROS_ANDROID_FIXTURE_TOKEN', serial: 'fixture-android', adbPath: 'adb.exe',
+    pollIntervalMs: 1_000, evidenceTtlMs: 12_000, fieldKey: androidField,
+    packageCategories: { [androidPackages.entertainment]: 'entertainment', [androidPackages.research]: 'research' },
+  }
+  async function publishPhone(token, id, category = 'entertainment') {
+    if (android) {
+      const packageName = androidPackages[category]
+      assert(packageName)
+      const result = await android.sampleAndPublish(androidConfig, { token, queryForeground: async () => [
+        'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)',
+        '  mResumedActivity: ActivityRecord{7d9900 u0 ' + packageName + '/.MainActivity t41}',
+      ].join('\n') })
+      assert(result.event, 'Every fixture sample, including unknown, must be sent through the Android adapter')
+      assert(!JSON.stringify(result.event).includes('org.fixture.'))
+      if (category === 'unknown') {
+        assert.equal(result.status, 'unknown')
+        assert.deepEqual(result.event.unknownKeys, [androidField])
+        assert.deepEqual(result.event.facts, [])
+      } else {
+        assert.deepEqual(result.event.facts, [
+          { ...entertainment, truth: category === 'entertainment' },
+          { ...exception, truth: category === 'research' },
+        ])
+      }
+      return { status: result.receiptStatus ?? result.status, event: result.event }
+    }
+    const evidence = event(id, [{ ...entertainment, truth: true }, { ...exception, truth: category === 'research' }])
+    return { ...await submit(token, evidence), event: evidence }
+  }
+  assert.equal((await publishPhone(phoneAuth.token, 'phone-before-activity')).status, 'ignored')
   const visualForEpisode = memory.prepare(
     'SELECT o.payload, e.payload_json, e.occurred_from AS capturedFrom, e.occurred_to AS capturedTo '
     + 'FROM v2_semantic_observation o JOIN memory_evidence e '
@@ -380,7 +417,7 @@ try {
         .get(scopeId, episodeId)
       return row?.closed_at
     }, 'calendar activity ' + operation + ' for ' + name)
-    assert.equal((await submit(phoneAuth.token, phoneEvent(name + '-after-' + operation, true, false))).status, 'ignored')
+    assert.equal((await publishPhone(phoneAuth.token, name + '-after-' + operation)).status, 'ignored')
     calendarClosures.push(operation)
   }
   const countVisualEvidence = () => memory.prepare("SELECT count(*) AS total FROM memory_evidence WHERE scope_id=? AND source_key=? AND kind='vlm'")
@@ -408,7 +445,7 @@ try {
       console.log(JSON.stringify({ scopeId, control: control.name, visual: caption, facts }))
       const assertedWriting = facts.some(fact => fact.key === writing.key && fact.value === writing.value && fact.truth === true)
       assert.equal(assertedWriting, control.expectsWriting, control.name)
-      assert.equal((await submit(phoneAuth.token, phoneEvent(control.name + '-phone', true, false))).status, 'recorded')
+      assert.equal((await publishPhone(phoneAuth.token, control.name + '-phone')).status, 'recorded')
       const result = getDecision(activity.episodeId)
       assert(result && ['condition_refuted', 'evidence_missing'].includes(result.reason), JSON.stringify(result))
       if (control.expectsWriting) assert.equal(result.reason, 'condition_refuted')
@@ -429,14 +466,15 @@ try {
     assert.equal(cameraActivity()?.episodeId, activity.episodeId, 'An older calendar cancellation must not close the active revision')
     await writeCalendar(scheduledWindow, 'CONFIRMED', currentSequence)
   }
-  assert.equal((await submit(otherPhoneAuth.token, phoneEvent('other-member', true, false))).status, 'ignored')
+  assert.equal((await publishPhone(otherPhoneAuth.token, 'other-member')).status, 'ignored')
   assert.deepEqual(await actions(), [])
-  assert.equal((await submit(phoneAuth.token, phoneEvent('research-permitted', true, true))).status, 'recorded')
-  assert.equal(getDecision(activity.episodeId)?.reason, 'exception_applies')
+  assert.equal((await publishPhone(phoneAuth.token, 'research-permitted', 'research')).status, 'recorded')
+  const researchDecision = getDecision(activity.episodeId)?.reason
+  assert.equal(researchDecision, androidForeground ? 'condition_refuted' : 'exception_applies')
   assert.deepEqual(await actions(), [])
   await delay(15)
-  const recreation = phoneEvent('entertainment', true, false)
-  assert.equal((await submit(phoneAuth.token, recreation)).status, 'recorded')
+  const recreation = await publishPhone(phoneAuth.token, 'entertainment')
+  assert.equal(recreation.status, 'recorded')
   const decision = getDecision(activity.episodeId)
   assert.equal(decision?.reason, 'conditions_supported')
   const sourceForEvidence = memory.prepare('SELECT source_key FROM memory_evidence WHERE scope_id=? AND id=?')
@@ -475,19 +513,58 @@ try {
   ]
   if (homeworkComposition) expectedEvidence.push(['connector', ['approval'], origins.get(sourceKeys.desk)])
   assert.deepEqual(explanation.evidence.map(item => [item.kind, item.relations, item.id]).sort(), expectedEvidence.sort())
-  assert.equal((await submit(phoneAuth.token, recreation)).status, 'duplicate')
+  assert.equal((await submit(phoneAuth.token, recreation.event)).status, 'duplicate')
   await endEpisode('study')
-  assert.equal((await submit(phoneAuth.token, phoneEvent('outside-activity', true, false))).status, 'ignored')
+  assert.equal((await publishPhone(phoneAuth.token, 'outside-activity')).status, 'ignored')
   assert.equal((await actions()).length, 1)
   assert.equal(playback.length, 1)
   if (burst) assert.equal(countVisualEvidence(), 2, 'One raw visual Evidence per complete camera burst')
   const storedFiles = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
   assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
   const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
+  let androidUnknown
   try {
-    const receipts = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
-      .all(delivery.action.id)
-    assert.deepEqual(receipts.map(row => row.status), ['sent'])
+    const receipt = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
+    assert.deepEqual(receipt.all(delivery.action.id).map(row => row.status), ['sent'])
+    if (androidForeground) {
+      async function pause(paused) {
+        const response = await fetch(base + '/orchestrator/api/executor/pause', {
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
+          body: JSON.stringify({ paused }), signal: AbortSignal.timeout(8_000),
+        })
+        assert.equal(response.status, 200)
+        assert.deepEqual(await response.json(), { paused })
+      }
+      const { activity: unknownEpisode } = await startEpisode('android-unknown', jpeg)
+      await pause(true)
+      try {
+        const initial = await publishPhone(phoneAuth.token, 'android-before-unknown')
+        assert.equal(initial.status, 'recorded')
+        const pending = await waitFor(async () => (await actions()).find(entry => entry.action.id !== delivery.action.id
+          && entry.status === 'submitted' && receipt.get(entry.action.id)?.status === 'pending'),
+        'Android entertainment while DSH delivery is paused')
+        assert.equal(getDecision(unknownEpisode.episodeId)?.reason, 'conditions_supported')
+
+        const unknown = await publishPhone(phoneAuth.token, 'android-unknown-sample', 'unknown')
+        assert.equal(unknown.status, 'recorded')
+        assert(Date.parse(unknown.event.capturedFrom) > Date.parse(initial.event.capturedFrom))
+        assert(Date.parse(unknown.event.capturedFrom) < Date.parse(initial.event.validUntil),
+          'Unknown must supersede an app reading before it would otherwise expire')
+        assert.equal(getDecision(unknownEpisode.episodeId)?.reason, 'evidence_missing')
+        await waitFor(async () => (await actions()).find(entry => entry.action.id === pending.action.id
+          && entry.status === 'canceled'), 'pending reminder canceled by unknown phone state')
+        assert.equal(receipt.get(pending.action.id), undefined, 'Withdraw the pending Outbox row before unpausing')
+        await pause(false)
+        await endEpisode('android-unknown')
+        assert.equal(receipt.get(pending.action.id), undefined, 'The withdrawn Outbox row must remain absent')
+        assert.equal(playback.length, 1)
+        androidUnknown = { appReport: unknown.status, decision: 'evidence_missing', actionId: pending.action.id, receipt: 'withdrawn' }
+      } finally { await pause(false) }
+      const phoneEvidence = memory.prepare("SELECT payload_json FROM memory_evidence WHERE scope_id=? AND source_key=?")
+        .all(scopeId, sourceKeys.phone)
+      assert(phoneEvidence.length > 0)
+      assert(phoneEvidence.every(evidence => !evidence.payload_json.includes('org.fixture.')))
+    }
   } finally { dsh.close() }
   console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
     basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
@@ -495,6 +572,8 @@ try {
     ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }),
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
+    ...(androidForeground && { androidForeground: { observation: 'synthetic dumpsys via the Android adapter',
+      fieldKey: androidField, researchDecision, unknown: androidUnknown } }),
     ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),
       incompleteBurst, evidenceForStudy: visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera).length,
       sourceIntervalMs: visual.capturedTo - visual.capturedFrom, scene: 'synthetic still replay' } }) }, null, 2))

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { sampleAndPublish } from '../scripts/android-foreground-source.mjs'
 import { androidPackageName, parseAndroidForegroundPackage, projectAndroidForegroundFacts } from '../scripts/android-foreground-state.mjs'
 
 const legacy = '  mResumedActivity: ActivityRecord{7d9900 u0 dev.fixture.video/.MainActivity t41}'
@@ -18,6 +19,8 @@ describe('Android foreground state', () => {
   it('abstains when two packages or Android user profiles are present', () => {
     expect(parseAndroidForegroundPackage([legacy, current.replace('dev.fixture.video/', 'dev.fixture.study/')].join('\n'))).toBeUndefined()
     expect(parseAndroidForegroundPackage([legacy, current.replace('u0', 'u10')].join('\n'))).toBeUndefined()
+    expect(parseAndroidForegroundPackage(current.replace('u0', 'u10'), 0)).toBeUndefined()
+    expect(parseAndroidForegroundPackage(current.replace('u0', 'u10'), 10)).toBe('dev.fixture.video')
   })
 
   it('abstains for absent, malformed or explicitly non-resumed records', () => {
@@ -61,4 +64,42 @@ describe('Android foreground state', () => {
     expect(projectAndroidForegroundFacts('dev.fixture.unknown', mapping)).toEqual([])
     expect(projectAndroidForegroundFacts(undefined, mapping)).toEqual([])
   })
+})
+
+const enrollment = {
+  baseUrl: 'http://127.0.0.1:3184', serial: 'lab-device', tokenEnv: 'KAIROS_ANDROID_TEST_TOKEN',
+  fieldKey: 'digital.phone.foreground_category', packageCategories: {
+    'dev.fixture.video': 'entertainment', 'dev.fixture.study': 'research',
+  },
+}
+const token = 'kairos-src-' + 'a'.repeat(43)
+const now = () => 1_800_000_000_000
+
+it('publishes a category sample without forwarding Android app or user identifiers', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'recorded' }, { status: 202 }))
+  const result = await sampleAndPublish(enrollment, { token, now, fetchImpl, queryForeground: async () => current })
+  expect(result).toMatchObject({ status: 'recorded', event: { facts: [
+    { key: enrollment.fieldKey, value: 'entertainment', truth: true },
+    { key: enrollment.fieldKey, value: 'research', truth: false },
+  ] } })
+  const payload = String(fetchImpl.mock.calls[0]?.[1]?.body)
+  expect(payload).not.toContain('dev.fixture')
+  expect(payload).not.toContain(enrollment.serial)
+  expect(payload).not.toContain('androidUserId')
+})
+
+it.each([
+  ['a different Android profile', async () => current.replace('u0', 'u10')],
+  ['an unregistered app', async () => current.replace('dev.fixture.video/', 'dev.fixture.other/')],
+  ['a locked phone', async () => current + '\nmKeyguardShowing=true'],
+  ['an unavailable ADB sample', async () => { throw new Error('Test USB disconnected') }],
+] as const)('explicitly expires the old evidence when reading %s', async (_label, queryForeground) => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'recorded' }, { status: 202 }))
+  const result = await sampleAndPublish(enrollment, { token, now, fetchImpl, queryForeground })
+  expect(result).toMatchObject({ status: 'unknown', receiptStatus: 'recorded',
+    event: { facts: [], unknownKeys: [enrollment.fieldKey] } })
+  const [url, request] = fetchImpl.mock.calls[0]!
+  expect(String(url)).toBe(enrollment.baseUrl + '/kairos/api/memory-v2/connector-evidence')
+  expect(JSON.parse(String(request?.body))).toMatchObject({ capturedFrom: new Date(now()).toISOString(),
+    validUntil: new Date(now() + 8_000).toISOString(), facts: [], unknownKeys: [enrollment.fieldKey] })
 })

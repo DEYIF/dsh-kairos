@@ -6,7 +6,7 @@ const resumedRecord = /^ActivityRecord\{[0-9a-f]+\s+u(\d+)\s+([^/\s]+)\/\.?[A-Za
 const inactiveScreen = /^\s*(?:mKeyguardShowing|mAodShowing|mSleeping)\s*=\s*true\s*$/u
 
 /** Return a package only when the dump identifies one resumed package and Android user. */
-export function parseAndroidForegroundPackage(dumpsysOutput) {
+export function parseAndroidForegroundPackage(dumpsysOutput, expectedUserId) {
   if (typeof dumpsysOutput !== 'string') return
   let foreground
   for (const line of dumpsysOutput.split(/\r?\n/u)) {
@@ -19,7 +19,7 @@ export function parseAndroidForegroundPackage(dumpsysOutput) {
     if (foreground && (foreground.packageName !== packageName || foreground.user !== user)) return
     foreground = { packageName, user }
   }
-  return foreground?.packageName
+  if (foreground && (expectedUserId === undefined || foreground.user === String(expectedUserId))) return foreground.packageName
 }
 
 /** Project only the enrolled values of a single-valued foreground category. */

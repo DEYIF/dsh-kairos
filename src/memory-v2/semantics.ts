@@ -41,6 +41,8 @@ export interface SemanticEvidence {
   valid_until?: number
   state_source?: string
   connector?: SemanticConnectorEndpoint
+  /** A structured source reports that these fields cannot currently be observed. */
+  unknown_keys?: readonly string[]
   observationBinding?: SemanticObservationBinding
   /** Acquisition roots, shared by all derivatives of the same original observation. */
   roots: readonly string[]
@@ -187,11 +189,21 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     ...item, facts: item.facts.filter(fact => scheduledContext(item, fact, episode)),
   })
   const latestStates = new Map<string, number>()
+  const latestUnknown = new Map<string, number>()
+  const fieldIdentity = (item: SemanticEvidence, key: string) =>
+    [item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, key]
   const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([
-    item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, fact.key, fact.value, fact.refutationOnly === true,
+    ...fieldIdentity(item, fact.key), fact.value, fact.refutationOnly === true,
   ])
   for (const item of episodeEvidence) {
     if (!item.state_source) continue
+    if (item.connector && item.episode_id === episode.id && item.person_id !== undefined
+      && item.person_id === episode.actor?.person_id) {
+      for (const field of item.unknown_keys ?? []) {
+        const key = JSON.stringify(fieldIdentity(item, field))
+        latestUnknown.set(key, Math.max(item.event_at, latestUnknown.get(key) ?? -Infinity))
+      }
+    }
     for (const fact of item.facts) {
       const key = stateKey(item, fact)
       latestStates.set(key, Math.max(item.event_at, latestStates.get(key) ?? -Infinity))
@@ -199,7 +211,9 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
   }
   const evidence = episodeEvidence.filter(item => item.valid_until === undefined || now < item.valid_until)
     .map(item => item.state_source ? {
-      ...item, facts: item.facts.filter(fact => latestStates.get(stateKey(item, fact)) === item.event_at),
+      ...item, facts: item.facts.filter(fact => latestStates.get(stateKey(item, fact)) === item.event_at
+        && (fact.scheduledContext === true
+          || item.event_at > (latestUnknown.get(JSON.stringify(fieldIdentity(item, fact.key))) ?? -Infinity))),
     } : item)
   const required = conditions.map(predicate => evaluatePredicate(predicate, evidence, true))
   const provenFalse = required.filter(result => result.state === 'refuted')

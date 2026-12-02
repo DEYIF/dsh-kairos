@@ -611,6 +611,72 @@ it('starts and ends an episode from ordered scoped structured observations', asy
   expect(ingress.captureTarget('home', camera.endpointId, now + 10)).toEqual(second)
 })
 
+it('withdraws a pending reminder when a current structured source reports its field as unknown', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-unknown-field-'))
+  const path = join(directory, 'memory.sqlite')
+  const field = { key: 'digital.foreground.category', value: 'known-category' }
+  const visual = { key: 'visible.action', value: 'writing' }
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    ...visual, origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] })
+  try {
+    const { db, runtime, ingress, now, plan, owner, camera } = connectorLifecycleSetup(extractor, path)
+    const timestamp = (at: number) => new Date(at).toISOString()
+    const report = (native: NativeIngress, externalId: string, at: number,
+      facts: Array<typeof field & { truth: boolean }>, unknownKeys: string[] = [], receivedAt = at,
+      withdraw?: (actionIds: readonly string[]) => void,
+    ) => native.recordStructuredConnector({
+      endpointId: owner.endpointId, externalId, capturedFrom: timestamp(at), facts, unknownKeys,
+    }, receivedAt, undefined, withdraw)
+    const opened = ingress.openConnectorActivity(plan, { activityId: 'active', startedAt: now }, now)
+    expect(opened.status).toBe('opened')
+    const connector = { ...field, sourceKey: 'phone-activity', endpointId: owner.endpointId,
+      bindingRevision: plan.endpoints.find(endpoint => endpoint.endpointId === owner.endpointId)!.bindingRevision,
+    }
+    runtime.putIntent({ rule: { scope_id: 'home', id: 'reminder', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [visual, { ...field, connector }],
+    }, basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: 'Stay focused', channel: 'local-file',
+    revision: 1, state: 'active' })
+    expect(ingress.enqueue({ ...camera, externalId: 'frame', kind: 'vlm', mode: 'ambient',
+      text: 'The enrolled person is writing.', capturedFrom: timestamp(now),
+    }, now)).toBe(true)
+    ingress.tick(now)
+    await ingress.idle()
+    expect(report(ingress, 'known', now + 1, [{ ...field, truth: true }])).toBe('recorded')
+    expect(report(ingress, 'wrong-field', now + 2, [], ['unrelated.field'])).toBe('recorded')
+    const [queued] = runtime.listActions('home')
+    expect(queued?.status).toBe('queued')
+    await runtime.dispatchNext(() => 'submitted', now + 2)
+    expect(runtime.validateDelivery(queued!.action.id, queued!.action.id, queued!.action.text, now + 2)).toBeDefined()
+    const claimsBefore = db.listClaims('home')
+    const withdraw = vi.fn()
+    expect(report(ingress, 'mixed', now + 3, [{ ...field, truth: false }], [field.key])).toBe('ignored')
+    expect(report(ingress, 'unknown', now + 3, [], [field.key], now + 3, withdraw)).toBe('recorded')
+    expect(withdraw).toHaveBeenCalledExactlyOnceWith([queued!.action.id])
+    expect(db.listClaims('home')).toEqual(claimsBefore)
+    expect(runtime.validateDelivery(queued!.action.id, queued!.action.id, queued!.action.text, now + 3)).toBeUndefined()
+    db.close()
+
+    const reopened = store = new MemoryStore(path)
+    const resumedRuntime = new MemoryRuntime(reopened, 'active')
+    const resumed = new NativeIngress(resumedRuntime, extractor)
+    expect(report(resumed, 'unknown', now + 3, [], [field.key], now + 4, withdraw)).toBe('duplicate')
+    expect(report(resumed, 'same-time-known', now + 3, [{ ...field, truth: true }], [], now + 4)).toBe('recorded')
+    expect(resumedRuntime.listActions('home')).toMatchObject([{ status: 'canceled', action: { id: queued!.action.id } }])
+    expect(resumedRuntime.evaluateEpisode({ id: opened.episodeId, scope_id: 'home', event_at: now + 3,
+      actor: { person_id: 'child', certainty: 'confirmed' },
+    }, now + 4)).toMatchObject([{ kind: 'observe', reason: 'evidence_missing' }])
+    expect(withdraw).toHaveBeenCalledOnce()
+  } finally {
+    store?.close()
+    store = undefined
+    for (const file of ['memory.sqlite', 'memory.sqlite-journal', 'memory.sqlite-wal', 'memory.sqlite-shm']) {
+      rmSync(join(directory, file), { force: true })
+    }
+    rmdirSync(directory)
+  }
+})
+
 it('waits for a newer off state to rearm an expired observed episode across restart', () => {
   const directory = mkdtempSync(join(tmpdir(), 'kairos-observed-activity-'))
   const path = join(directory, 'memory.sqlite')

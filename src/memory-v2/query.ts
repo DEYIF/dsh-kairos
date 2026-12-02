@@ -51,6 +51,7 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
   const terms = searchTerms(search)
   const evidenceCache = new Map<string, Evidence | undefined>()
   const ranked: Array<{ hit: MemoryQueryHit; score: number }> = []
+  let connectorStateWasInvalidated: ReturnType<typeof connectorStateInvalidationCheck> | undefined
   for (const claim of store.readContextClaims(scopeId, subjectPersonId, purpose, at, now)) {
     const value = previewValue(claim.value)
     if (value === undefined || !label.test(claim.predicate) || secretLabel.test(claim.predicate)) continue
@@ -59,6 +60,10 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
     if (!evidence) continue
     const score = searchScore(search, terms, claim.predicate, String(value))
     if (score === 0) continue
+    if (evidence.some(item => item.kind === 'connector')) {
+      connectorStateWasInvalidated ??= connectorStateInvalidationCheck(store, context, subjectPersonId, at, now)
+      if (connectorStateWasInvalidated(claim, evidence)) continue
+    }
     const { id, revision, perspectivePersonId, predicate, origin, state, recordedAt, validFrom, validTo } = claim
     const hit = { id, revision, subjectPersonId, perspectivePersonId, predicate, value, origin, state, recordedAt, validFrom, validTo, evidence }
     ranked.push({ hit, score })
@@ -70,6 +75,51 @@ export function queryMemory(store: MemoryStore, context: MemoryQueryContext, inp
     }
   }
   return ranked.map(({ hit }) => hit)
+}
+
+function connectorStateInvalidationCheck(store: MemoryStore, context: MemoryQueryContext, subject: string, at: number, now: number) {
+  const { db } = store
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_semantic_observation'").get()) {
+    return () => false
+  }
+  const marker = db.prepare(`
+    SELECT 1
+    FROM v2_semantic_observation AS cited
+    JOIN memory_evidence AS original ON original.scope_id=cited.scope_id AND original.id=cited.evidence_id
+    JOIN v2_semantic_observation AS later ON later.scope_id=cited.scope_id AND later.episode_id=cited.episode_id
+    JOIN memory_evidence AS observation ON observation.scope_id=later.scope_id AND observation.id=later.evidence_id
+    WHERE cited.scope_id=$scope AND cited.evidence_id=$id
+      AND json_extract(cited.payload,'$.purpose')=$purpose
+      AND json_extract(later.payload,'$.purpose')=$purpose
+      AND json_extract(cited.payload,'$.person_id')=$subject
+      AND json_extract(later.payload,'$.person_id')=$subject
+      AND original.source_key=json_extract(cited.payload,'$.state_source')
+      AND observation.source_key=original.source_key
+      AND json_extract(later.payload,'$.state_source')=original.source_key
+      AND json_extract(later.payload,'$.connector.endpointId')=json_extract(cited.payload,'$.connector.endpointId')
+      AND json_extract(later.payload,'$.connector.bindingRevision')=json_extract(cited.payload,'$.connector.bindingRevision')
+      AND json_extract(later.payload,'$.event_at') BETWEEN json_extract(cited.payload,'$.event_at') AND $at
+      AND observation.kind='connector' AND observation.received_at<=$now
+      AND NOT EXISTS (
+        SELECT 1 FROM memory_evidence_withdrawal WHERE scope_id=later.scope_id AND evidence_id=later.evidence_id
+      )
+      AND EXISTS (SELECT 1 FROM json_each(later.payload,'$.unknown_keys') WHERE value=$predicate)
+      AND EXISTS (
+        SELECT 1 FROM json_each(cited.payload,'$.facts') AS fact
+        WHERE json_extract(fact.value,'$.key')=$predicate
+          AND json_type(fact.value,'$.value')=json_type($value,'$')
+          AND json_extract(fact.value,'$.value')=json_extract($value,'$')
+          AND json_extract(fact.value,'$.truth')=$truth
+      )
+    LIMIT 1
+  `)
+  return (claim: Claim, evidence: MemoryQueryHit['evidence']): boolean => {
+    const value = JSON.stringify(claim.value)
+    return evidence.some(({ id, kind, stance }) => kind === 'connector' && marker.get({
+      scope: context.scopeId, purpose: context.purpose, subject, at, now, id,
+      predicate: claim.predicate, value, truth: stance === 'supports' ? 1 : 0,
+    }) !== undefined)
+  }
 }
 
 function authorizedEvidence(store: MemoryStore, claim: Claim, subject: string, grants: Map<string, Grant[]>,

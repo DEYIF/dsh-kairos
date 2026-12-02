@@ -13,6 +13,7 @@ const configSchema = z.strictObject({
   baseUrl: z.string().url(),
   tokenEnv: z.string().regex(/^[A-Z][A-Z_0-9]*$/u),
   serial: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u),
+  androidUserId: z.number().int().min(0).max(2_147_483_647).default(0),
   adbPath: z.string().trim().min(1).default('adb'),
   pollIntervalMs: z.number().int().min(1_000).max(60_000).default(3_000),
   evidenceTtlMs: z.number().int().min(1_000).max(90_000).default(8_000),
@@ -54,16 +55,17 @@ export async function sampleAndPublish(input, {
     throw new Error('An enrolled connector token is required')
   }
   let dump
-  try { dump = await queryForeground(config) } catch { return { status: 'unknown' } }
+  try { dump = await queryForeground(config) } catch { /* An unavailable sensor invalidates the prior category. */ }
   const capturedAt = now()
-  const foreground = parseAndroidForegroundPackage(dump)
+  const foreground = parseAndroidForegroundPackage(dump, config.androidUserId)
   const facts = projectAndroidForegroundFacts(foreground, config)
-  if (!facts.length) return { status: 'unknown' }
+  const unknown = facts.length === 0
   const event = {
     externalId: 'android-foreground:' + randomUUID(),
     capturedFrom: new Date(capturedAt).toISOString(),
     validUntil: new Date(capturedAt + config.evidenceTtlMs).toISOString(),
     facts,
+    ...(unknown && { unknownKeys: [config.fieldKey] }),
   }
   const response = await fetchImpl(target, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
@@ -73,7 +75,7 @@ export async function sampleAndPublish(input, {
   if (response.status !== 202) throw new Error(`Kairos connector rejected Android foreground state (HTTP ${response.status})`)
   const receipt = await response.json()
   if (!['recorded', 'duplicate', 'ignored'].includes(receipt?.status)) throw new Error('Kairos returned an invalid connector receipt')
-  return { status: receipt.status, event }
+  return unknown ? { status: 'unknown', receiptStatus: receipt.status, event } : { status: receipt.status, event }
 }
 
 async function main() {
@@ -94,8 +96,8 @@ async function main() {
   try {
     do {
       try {
-        const { status } = await sampleAndPublish(config, { token })
-        console.log(JSON.stringify({ status }))
+        const { status, receiptStatus } = await sampleAndPublish(config, { token })
+        console.log(JSON.stringify({ status, receiptStatus }))
       } catch (error) {
         if (values.once) throw error
         console.error('Android foreground connector could not publish its current sample')

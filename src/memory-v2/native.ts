@@ -589,10 +589,16 @@ export class NativeIngress {
 
   recordStructuredConnector(input: { endpointId: string; externalId: string; capturedFrom: string; capturedTo?: string;
     validUntil?: string; activityStartedAt?: string; activityEndsAt?: string; facts: readonly (SemanticFact & { truth: boolean })[],
+    unknownKeys?: readonly string[],
   }, now = Date.now(), observedActivity?: ObservedConnectorActivity,
   closedActions?: (ids: readonly string[]) => void): 'recorded' | 'duplicate' | 'ignored' {
     const actionIds: string[] = []
     const result = this.runtime.store.transaction(() => {
+      const unknownKeys = new Set(input.unknownKeys)
+      if (!input.facts.length && !unknownKeys.size || (input.unknownKeys?.length ?? 0) !== unknownKeys.size || unknownKeys.size > 24
+        || [...unknownKeys].some(field => !field || field !== field.trim() || field.length > 120)
+        || input.facts.some(fact => unknownKeys.has(fact.key))
+        || (observedActivity && unknownKeys.has(observedActivity.predicate.key))) return 'ignored'
       const row = this.binding('connector', input.endpointId)
       if (!row) return 'ignored'
       const capturedAt = millis(input.capturedFrom)
@@ -647,14 +653,16 @@ export class NativeIngress {
       if (episode.ends_at !== undefined) validUntil = Math.min(validUntil ?? Infinity, episode.ends_at)
       const evidence = { ...normalized.evidence, payload: {
         facts: input.facts.map(({ key, value, truth }) => ({ key, value, truth })),
+        ...(unknownKeys.size > 0 && { unknownKeys: [...unknownKeys] }),
         ...(validUntil !== undefined && { validUntil: episode.ends_at !== undefined ? new Date(validUntil).toISOString() : input.validUntil }),
       } }
       const access = { kind: 'connector', subjectIds: [...normalized.subjectPersonIds] }
       this.runtime.recordObservation(evidence, episode, input.facts, now, {
         access, purpose: binding.purpose, structuredState: {
           validUntil, endpointId: input.endpointId, bindingRevision: row.revision, activityContext,
+          unknownKeys: [...unknownKeys],
         },
-      })
+      }, unknownKeys.size > 0 ? actionIds : undefined)
       if (!store.getEvidence(binding.scopeId, id)) {
         if (changedActivity) throw new Error('Observed activity evidence was not committed')
         return 'ignored'

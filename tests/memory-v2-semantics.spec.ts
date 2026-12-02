@@ -190,6 +190,42 @@ describe('proactive memory semantics', () => {
     })
   })
 
+  it('treats cleared structured fields as unknown against older readings, including equal timestamps', () => {
+    const state = { key: 'digital.foreground.category', value: 'known-category' }
+    const connector = { endpointId: 'personal-device', bindingRevision: 7 }
+    const sourceKey = 'mobile-source'
+    const bound = { ...intent, when: [
+      { key: 'activity.kind', value: 'study' },
+      { ...state, connector: { ...connector, sourceKey, ...state } },
+    ], exceptions: [] }
+    const atSameTime = now - 2_000
+    const earlier = evidence('previous-category', [sourceKey], [{ ...state, truth: true }],
+      { connector, state_source: sourceKey, event_at: atSameTime })
+    const clear = evidence('unavailable-category', [sourceKey], [],
+      { connector, state_source: sourceKey, unknown_keys: [state.key], event_at: atSameTime, valid_until: now - 1 })
+    const foreign = [
+      { ...clear, id: 'other-device', connector: { ...connector, endpointId: 'other-device' } },
+      { ...clear, id: 'previous-revision', connector: { ...connector, bindingRevision: 6 } },
+      { ...clear, id: 'unattributed', person_id: undefined },
+      { ...clear, id: 'other-source', state_source: 'other-source' },
+      { ...clear, id: 'another-field', unknown_keys: ['unrelated.field'] },
+      { ...clear, id: 'sibling', person_id: 'child-b' },
+      { ...clear, id: 'earlier-unavailable', event_at: atSameTime - 1 },
+    ]
+    expect(decide({ intent: bound, evidence: [schoolApp, earlier, ...foreign] })).toMatchObject({ kind: 'deliver' })
+    expect(decide({ intent: bound, evidence: [schoolApp, clear, earlier] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_missing', evidence_ids: [schoolApp.id],
+    })
+    const newer = { ...earlier, id: 'fresh-category', event_at: atSameTime + 1 }
+    expect(decide({ intent: bound, evidence: [schoolApp, clear, earlier, newer] })).toMatchObject({ kind: 'deliver' })
+    const withException = { ...bound, when: [bound.when[0]!, { key: 'handheld.in_use', value: true }],
+      exceptions: [[bound.when[1]!]],
+    }
+    expect(decide({ intent: withException, evidence: [schoolApp, camera, earlier, clear] })).toMatchObject({
+      kind: 'observe', reason: 'exception_uncertain',
+    })
+  })
+
   it('uses only the enrolled camera revision to prove a required visual observation', () => {
     const observation = { source: 'esp32-sense', sourceKey: 'desk-camera', endpointId: 'desk', bindingRevision: 3 } as const
     const writing = { key: 'visible.action', value: 'writing', observation }
