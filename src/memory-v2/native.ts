@@ -596,7 +596,7 @@ export class NativeIngress {
         const claimId = 'claim:' + createHash('sha256').update(JSON.stringify([id, key, value, truth])).digest('hex')
         store.putClaim({ id: claimId, scopeId: binding.scopeId, revision: 1, subjectPersonId: personId,
           predicate: key, value, origin: 'observed', state: 'asserted', recordedAt: now, validFrom: capturedAt,
-          validTo: validUntil, evidence: [{ evidenceId: id, stance: truth ? 'supports' : 'contradicts' }] })
+          validTo: validUntil, evidence: [{ evidenceId: id, stance: truth ? 'supports' : 'contradicts' }] }, { purpose: binding.purpose })
       }
       return 'recorded'
     })

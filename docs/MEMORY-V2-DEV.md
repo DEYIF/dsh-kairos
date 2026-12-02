@@ -396,6 +396,16 @@ V2 核对 DSH 保存的唯一发起 Trigger、原 Thread 与 Ticket 关联，记
 
 在事件面板删除旧事件时，旧库在同一次提交中保存事件和相关服务的删除标记。V2 读取标记后撤回这个来源下各作用域中的导入副本和衍生证据，保留独立 Observation 及其他事件。旧快照再次导入也会跳过已删除的 ID。待发提醒按原投递 ID 撤回，重启会补做尚未完成的撤回。已发送的回执保留。若撤回时外部发送已开始且结果未返回，继续按原 ID 核对状态。已受理的 DSH 工单仍可交付结果。
 
+### 按成员与用途查询记忆
+
+用受控命令 `member-query-issue` 为已登记成员签发短期凭据。输入为 `{scopeId,principalId,purpose,validUntil}`，有效期最长 24 小时。返回 `id`、`token`、`validUntil`，数据库保存令牌摘要。凭据绑定查询者、作用域和用途，通过 `member-query-revoke` 传入凭据 `id` 即可撤销。
+
+成员适配器通过 `POST /kairos/api/memory-v2/query` 提交请求，使用 `x-kairos-query-token`。请求可含 `subjectPersonId`、`query`、`at` 和 `limit`。默认查询自己的记忆，返回至多八项。`at` 用于筛选当前最新修订在指定时点的事实有效期。调用时已经完成投影的主张可以按原采集时间检索，读取权限始终以调用时为准。候选按关键词和时间排序。结果包括主张、视角及支持或反驳的证据引用，原始转写与媒体继续留在证据存储。
+
+每个涉及的数据主体，包括派生证据中的相关成员，都要为自己签发当前用途的 `read` 授权，`granteeRef` 为 `person:<查询者 ID>`。授权限制必须列出可读取的 `sourceKeys`，可进一步限定 `kinds` 和 `predicates`。被撤回的证据及依赖它的派生主张退出结果。分区、用途和成员绑定由服务端凭据提供。普通聊天终端还需要将已验证的成员身份接入该查询通道。
+
+新投影与原生结构化观察在写入主张修订时同时保留用途。受控 `claim` 命令也可在创建修订时提供顶层 `purpose`。缺少这一来源记录的历史数据可在现有管理面板查看。使用 `node scripts/memory-v2-member-query-smoke.mjs` 验证隔离 DSH 的成员、作用域、用途、证据撤回及凭据撤销。
+
 ### 终端投递
 
 - 飞书使用开发 profile 的 `memoryV2FeishuBridgeUrl` 和 `KAIROS_MEMORY_V2_FEISHU_TOKEN`。桥可读取该 profile 的工作目录以发送附件。飞书回执包含文字及全部附件的消息 ID 时，Kairos 标记送达。

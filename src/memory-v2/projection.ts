@@ -208,7 +208,7 @@ export async function projectScopedEvidence(
           validFrom: basis.evidence.occurredFrom,
           validTo: isObservation(input.kind) ? basis.evidence.occurredTo : undefined,
           evidence: [{ evidenceId: basis.evidence.id, stance: fact.truth ? 'supports' : 'contradicts' }],
-        }))
+        }, { purpose: policy.purpose }))
       }
     }
 

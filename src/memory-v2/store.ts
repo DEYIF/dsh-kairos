@@ -127,6 +127,16 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS memory_claim_evidence_reverse ON memory_claim_evidence(scope_id, evidence_id);
 
+  CREATE TABLE IF NOT EXISTS memory_claim_read_context (
+    scope_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
+    claim_revision INTEGER NOT NULL,
+    purpose TEXT NOT NULL CHECK(length(trim(purpose)) > 0),
+    PRIMARY KEY (scope_id, claim_id, claim_revision),
+    FOREIGN KEY (scope_id, claim_id, claim_revision) REFERENCES memory_claim(scope_id, id, revision)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS memory_claim_read_purpose ON memory_claim_read_context(scope_id, purpose);
+
   CREATE TABLE IF NOT EXISTS v2_legacy_deletion (
     kind TEXT NOT NULL CHECK(kind IN ('event', 'fact')),
     original_id TEXT NOT NULL,
@@ -160,11 +170,11 @@ const schema = `
   CREATE INDEX IF NOT EXISTS memory_grant_valid ON memory_grant(scope_id, valid_from, valid_to, revoked_at);
 `
 
-const evidenceProjection = `
+const evidenceReferenceProjection = `
   scope_id AS scopeId, id, source_key AS sourceKey, external_id AS externalId, NULLIF(part, '') AS part, kind,
-  received_at AS receivedAt, occurred_from AS occurredFrom, occurred_to AS occurredTo, time_quality AS timeQuality,
-  payload_json AS payloadJson
+  received_at AS receivedAt, occurred_from AS occurredFrom, occurred_to AS occurredTo, time_quality AS timeQuality
 `
+const evidenceProjection = evidenceReferenceProjection + ', payload_json AS payloadJson'
 const claimProjection = `
   scope_id AS scopeId, id, revision, subject_person_id AS subjectPersonId, perspective_person_id AS perspectivePersonId,
   predicate, value_json AS valueJson, origin, state, recorded_at AS recordedAt, valid_from AS validFrom, valid_to AS validTo
@@ -254,8 +264,9 @@ export class MemoryStore {
     `).all(scopeId).map(row => withoutNulls<Person>(row))
   }
 
-  getEvidence(scopeId: string, id: string): Evidence | undefined {
-    const row = this.db.prepare(`SELECT ${evidenceProjection} FROM memory_evidence WHERE scope_id = ? AND id = ?`).get(scopeId, id)
+  getEvidence(scopeId: string, id: string, includePayload = true): Evidence | undefined {
+    const fields = includePayload ? evidenceProjection : evidenceReferenceProjection
+    const row = this.db.prepare(`SELECT ${fields} FROM memory_evidence WHERE scope_id = ? AND id = ?`).get(scopeId, id)
     return row && this.evidenceFromRow(row)
   }
 
@@ -364,7 +375,7 @@ export class MemoryStore {
     return row && this.claimFromRow(row)
   }
 
-  putClaim(input: Claim): Claim {
+  putClaim(input: Claim, readContext?: { purpose: string }): Claim {
     if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new RangeError('Invalid claim revision')
     const valueJson = jsonText(input.value)
     if (input.evidence.length === 0) throw new Error('A claim requires evidence')
@@ -377,6 +388,10 @@ export class MemoryStore {
         const normalized = { ...input, value: JSON.parse(valueJson), evidence: [...input.evidence].sort(compareClaimEvidence) }
         if (!isDeepStrictEqual(existing, Object.fromEntries(Object.entries(normalized).filter(([, value]) => value !== undefined)))) {
           throw new Error('A claim revision is immutable')
+        }
+        if (readContext && this.db.prepare('SELECT purpose FROM memory_claim_read_context WHERE scope_id=? AND claim_id=? AND claim_revision=?')
+          .get(input.scopeId, input.id, input.revision)?.purpose !== readContext.purpose) {
+          throw new Error('A claim revision read context is immutable')
         }
         return existing
       }
@@ -398,6 +413,8 @@ export class MemoryStore {
       )
       const evidence = this.db.prepare('INSERT INTO memory_claim_evidence VALUES (?, ?, ?, ?, ?)')
       for (const { evidenceId, stance } of input.evidence) evidence.run(input.scopeId, input.id, input.revision, evidenceId, stance)
+      if (readContext) this.db.prepare('INSERT INTO memory_claim_read_context VALUES (?,?,?,?)')
+        .run(input.scopeId, input.id, input.revision, readContext.purpose)
       return this.getClaim(input.scopeId, input.id, input.revision)!
     })
   }
@@ -415,6 +432,23 @@ export class MemoryStore {
         AND ${claimEvidenceAvailable}
       ORDER BY recorded_at DESC, id
     `).all(scopeId, subject, subject, at, at, at).map(row => this.claimFromRow(row))
+  }
+
+  /** Streams only latest revisions for the exact member and read purpose. */
+  *readContextClaims(scopeId: string, subjectPersonId: string, purpose: string, at: number, now: number): Iterable<Claim> {
+    const rows = this.db.prepare(`
+      SELECT ${claimProjection} FROM memory_claim AS claim
+      WHERE scope_id=? AND subject_person_id=? AND recorded_at<=?
+        AND EXISTS (SELECT 1 FROM memory_claim_read_context AS access
+                    WHERE access.scope_id=claim.scope_id AND access.claim_id=claim.id
+                      AND access.claim_revision=claim.revision AND access.purpose=?)
+        AND (valid_from IS NULL OR valid_from<=?) AND (valid_to IS NULL OR ?<valid_to)
+        AND origin IN ('observed','reported') AND state<>'retracted'
+        AND revision=(SELECT MAX(revision) FROM memory_claim WHERE scope_id=claim.scope_id AND id=claim.id)
+        AND ${claimEvidenceAvailable}
+      ORDER BY recorded_at DESC, id
+    `).iterate(scopeId, subjectPersonId, now, purpose, at, at)
+    for (const row of rows) yield this.claimFromRow(row)
   }
 
   getGrant(scopeId: string, id: string): Grant | undefined {

@@ -26,10 +26,14 @@ import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
 import { explainAction } from './explain.ts'
 import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, transcribeRoomAudio } from './room-audio.ts'
 import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
+import type { MemberQueryAccess } from './member-query-api.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
 const instant = z.number().int().nonnegative()
+export const memberQueryCredentialSchema = z.strictObject({
+  scopeId: id, principalId: id, purpose: id, validUntil: instant,
+})
 const scalar = z.union([z.string().max(2000), z.number(), z.boolean()])
 const predicate = z.object({ key: id, value: scalar, exclusive: z.boolean().optional() })
 const scope = z.object({ id, kind: z.enum(['personal', 'household', 'workspace']), timeZone: z.string().refine(isTimeZone) })
@@ -63,7 +67,9 @@ const commands = z.discriminatedUnion('command', [
     restrictions: z.json().optional(),
   }) }),
   z.object({ command: z.literal('revoke'), scopeId: id, id }),
-  z.object({ command: z.literal('claim'), input: z.object({
+  z.strictObject({ command: z.literal('member-query-issue'), input: memberQueryCredentialSchema }),
+  z.strictObject({ command: z.literal('member-query-revoke'), id: z.uuid() }),
+  z.object({ command: z.literal('claim'), purpose: id.optional(), input: z.object({
     scopeId: id, id, revision: z.number().int().positive(), subjectPersonId: id.optional(), perspectivePersonId: id.optional(),
     predicate: id, value: z.json(), origin: z.enum(['observed', 'reported', 'inferred', 'imported']),
     state: z.enum(['asserted', 'corroborated', 'disputed', 'retracted']), recordedAt: instant,
@@ -155,6 +161,7 @@ export interface MemoryControlOptions {
   legacyNotices?: { tracker: LegacyNoticeHandoff; facts: Pick<FactStore, 'get'> }
   legacyWork?: { index: LegacyWorkIndex; facts: Pick<FactStore, 'get'> }
   routes?: TerminalRoutes
+  memberQueryAccess?: MemberQueryAccess
   sourceAccess?: SourceAccess
   automaticWork?: AutomaticWorkReports
   captureSchedules?: CaptureSchedules
@@ -184,7 +191,12 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       options.legacyNotices?.tracker.reconcile(now)
       return grant
     }
-    case 'claim': return runtime.store.putClaim(input.input)
+    case 'member-query-issue': {
+      if (!options.memberQueryAccess) throw new Error('Member query credentials are unavailable')
+      return options.memberQueryAccess.issue(input.input)
+    }
+    case 'member-query-revoke': return { revoked: options.memberQueryAccess?.revoke(input.id) ?? false }
+    case 'claim': return runtime.store.putClaim(input.input, input.purpose ? { purpose: input.purpose } : undefined)
     case 'intent': runtime.putIntent(input.input); return { id: input.input.rule.id }
     case 'observe': return runtime.recordObservation(input.input, input.episode, input.facts, Date.now())
     case 'project': {

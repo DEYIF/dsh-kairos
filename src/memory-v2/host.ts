@@ -24,6 +24,7 @@ import { SourceAccess } from './source-access.ts'
 import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
 import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
+import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -103,9 +104,12 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       (thread, triggerId, ticketId) => findAcceptedWorkTicket(host, { thread, triggerId }, ticketId) === ticketId),
     facts: options.facts,
   }
+  const memberQueryAccess = new MemberQueryAccess(store)
+  const unregisterMemberQuery = registerMemberQuery(web, memberQueryAccess, store)
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
       ...options, native, work, legacyNotices, legacyWork, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
+      memberQueryAccess,
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
@@ -168,6 +172,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterRoomAudio?.()
       unregisterActivity?.()
       unregisterPanel?.()
+      unregisterMemberQuery()
       unregisterWork?.()
       unregisterSource()
       controller.abort()
