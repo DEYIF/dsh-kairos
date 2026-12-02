@@ -115,6 +115,19 @@ node --experimental-transform-types scripts/memory-v2-recorded-bundle.mjs --bund
 
 第二条命令只校验清单。第三条在临时内存数据库中运行 V2 语义提取和决策，若端点需要鉴权，由当前 PowerShell 进程提供 `KAIROS_REPLAY_API_KEY`。回放结果记录证据 ID、决策原因和计划发送的收件人，执行到动作排队为止。原始媒体的转写、视觉描述和身份归因需在回放前完成。无参数运行第三条命令中的脚本入口，可用内置合成样本验证回放链路。
 
+原始媒体可用 `scripts/memory-v2-media-bundle.mjs` 回放。沿用上面的清单，将 `dialogue` 条目的 `text` 替换成 `audioPath`，并填写 `capturedFrom` 和 `capturedTo`。说话人、受话人仍填人工核对后的 `speakerId`、`addresseeId`。将视觉观察的 `text` 替换成 `frames`，例如 `[{"path":"clips/desk.jpg","capturedAt":"2026-12-01T15:04:00+08:00"}]`。多帧按时间顺序填写，并设置能覆盖全部帧的采集区间。连接器观察仍填写 `text`。清单内的媒体路径相对于清单目录，音频用 WAV，图片用 JPEG 或 PNG，全部媒体合计上限为 64 MiB。
+
+~~~powershell
+$kairosReplayBundle = 'C:/path/to/media-replay.json'
+node scripts/memory-v2-media-bundle.mjs --bundle $kairosReplayBundle
+node --experimental-transform-types scripts/memory-v2-media-bundle.mjs --bundle $kairosReplayBundle `
+  --asr-url $env:KAIROS_DEV_ASR_URL --asr-model $env:KAIROS_DEV_ASR_NAME `
+  --vlm-url $env:KAIROS_DEV_VLM_URL --vlm-model $env:KAIROS_DEV_VLM_NAME `
+  --endpoint $env:KAIROS_DEV_MODEL_URL --model $env:KAIROS_DEV_MODEL_NAME
+~~~
+
+第一条 `node` 命令校验清单、路径、文件头和大小。第二条把音频和图像分别送到明确配置的 ASR 与 VLM，随后把得到的转写和描述送到语义提取端点。只有音频或只有图像的清单可省略另一组感知端点。需要鉴权时分别提供 `KAIROS_REPLAY_ASR_API_KEY`、`KAIROS_REPLAY_VLM_API_KEY`、`KAIROS_REPLAY_API_KEY`。输出只有证据、决策和动作元数据，原始媒体的暂存副本随回放结束清理，动作留在内存队列中。
+
 ## 当前验收
 
 - 对照旧版 `pnpm check`，再看 `tests/memory-v2-*.spec.ts` 中按证据、时间和角色构造的用例。
@@ -122,5 +135,6 @@ node --experimental-transform-types scripts/memory-v2-recorded-bundle.mjs --bund
 - DSH Outbox 集成用受控 Channel 校验动作 ID、内容、当前判断与授权。开发环境可以用 `actions` 查询本地投递状态。
 - `import-legacy` 可以将独立实例的 Event、Fact、Observation 写入指定的 V2 scope。历史动作状态用于追溯。
 - 飞书收件箱和 ESP32 转写通过独立 DSH 实例复验。家庭约定跨活动生效、相机与数字状态合用、成员识别例外和撤权均有回归用例。
+- 单段合成普通话 WAV 已通过本机 Whisper base 及 Kairos ASR HTTP 适配器进入媒体回放。说话人和受话人来自人工填写的清单，视觉和语义采用受控响应。此样本在书桌信号单独到达时保持观察，手机信号补齐后排队一次提醒。
 - 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的五条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道和私聊报告。取消项保持取消，重复导入无新增版本。
 - 真机和真实模型的多模态归因、在途工单迁移以及实体终端送达仍待现场验收。
