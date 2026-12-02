@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { OutboundMessage } from '../contracts.ts'
 import type { Fact, FactChannel } from '../facts.ts'
 import { factChannels, factDelivery } from '../facts.ts'
 import { INBOX_KIND } from '../inbox-kind.ts'
@@ -24,6 +25,7 @@ type Row = {
   fact_id: string
   approval_json: string
   content_key: string
+  outbound_digest?: string | null
   state: State
   decision_json: string | null
   evaluated_at: number | null
@@ -38,6 +40,7 @@ const schema = `
     fact_id TEXT NOT NULL,
     approval_json TEXT NOT NULL CHECK(json_valid(approval_json)),
     content_key TEXT NOT NULL,
+    outbound_digest TEXT,
     state TEXT NOT NULL CHECK(state IN ('enrolled','owned','attempting','submitted','sent','dropped','unknown')),
     owner TEXT CHECK(owner IN ('legacy','v2')),
     decision_json TEXT CHECK(json_valid(decision_json)),
@@ -51,8 +54,17 @@ export class LegacyNoticeHandoff {
     private readonly store: MemoryStore,
     private readonly status: (id: string) => LegacyOutboxStatus | undefined,
     private readonly withdraw?: (id: string) => void,
+    private readonly getFact?: (id: string) => Fact | undefined,
+    options: { initialize?: boolean } = {},
   ) {
-    store.db.exec(schema)
+    if (options.initialize === false) return
+    store.transaction(() => {
+      store.db.exec(schema)
+      const columns = store.db.prepare('PRAGMA table_info(v2_legacy_notice)').all()
+      if (!columns.some(column => column.name === 'outbound_digest')) {
+        store.db.exec('ALTER TABLE v2_legacy_notice ADD COLUMN outbound_digest TEXT')
+      }
+    })
   }
 
   /** Enrollment binds one approved legacy delivery version to one private route. */
@@ -83,6 +95,25 @@ export class LegacyNoticeHandoff {
     const row = this.store.db.prepare('SELECT * FROM v2_legacy_notice WHERE scope_id=? AND outbound_id=?').get(scopeId, outboundId) as Row | undefined
     return row && { state: row.state, owner: row.owner, evaluatedAt: row.evaluated_at,
       decision: row.decision_json === null ? undefined : JSON.parse(row.decision_json) as SemanticDecision }
+  }
+
+  /** A managed reminder keeps its legacy receipt and channel, with current approval checked by the channel. */
+  allowsDelivery(message: OutboundMessage, now = Date.now(), previouslyClaimed = false): boolean {
+    if (!message.id.startsWith('kairos-reminder:')) return true
+    return this.store.transaction(() => {
+      const row = this.row(message.id)
+      if (!row) return !previouslyClaimed
+      if (row.owner !== 'v2') return true
+      if (!['attempting', 'submitted', 'unknown'].includes(row.state) || isLegacyDeleted(this.store, 'fact', row.fact_id)
+        || message.kind !== 'notice' || message.ticketId !== undefined || message.attachments?.length) return false
+      const approval = JSON.parse(row.approval_json) as LegacyNoticeApproval
+      if (!sameChannel(message.channel, approval.channel) || !this.authorized(approval, now)) return false
+      const current = this.getFact?.(row.fact_id)
+      if (this.getFact && (!current || !matchesReceiptVersion(current, row))) return false
+      const expected = row.outbound_digest ?? (current && outboundDigest(row.outbound_id, approval.channel, reminderText(current)))
+      if (!expected || outboundDigest(message.id, message.channel, message.text) !== expected) return false
+      return true
+    })
   }
 
   /** Reads outstanding DSH receipts even after legacy marks its Fact done at submission. */
@@ -135,8 +166,10 @@ export class LegacyNoticeHandoff {
         intent: { id: outboundId, scope_id: approval.scopeId, source: 'explicit_request', due_at: dueAt ? Date.parse(dueAt) : undefined },
         evidence: [], now: attempt.now, authorization: allowed ? 'allowed' : 'denied',
       })
-      this.store.db.prepare('UPDATE v2_legacy_notice SET state=?,owner=?,decision_json=?,evaluated_at=? WHERE outbound_id=?')
-        .run(decision.kind === 'deliver' ? 'attempting' : 'owned', 'v2', JSON.stringify(decision), attempt.now, outboundId)
+      const digest = decision.kind === 'deliver' ? outboundDigest(outboundId, approval.channel, reminderText(attempt.fact)) : null
+      this.store.db.prepare(`UPDATE v2_legacy_notice SET state=?,owner=?,decision_json=?,evaluated_at=?,outbound_digest=?
+        WHERE outbound_id=?`)
+        .run(decision.kind === 'deliver' ? 'attempting' : 'owned', 'v2', JSON.stringify(decision), attempt.now, digest, outboundId)
       return decision.kind === 'deliver' ? 'send' : 'hold'
     })
     if (reserved === 'legacy') return false
@@ -163,7 +196,8 @@ export class LegacyNoticeHandoff {
     const grant = this.store.getGrant(approval.scopeId, approval.grantId)
     if (!grant || grant.operation !== 'deliver' || grant.granteeRef !== 'kairos' || grant.subjectPersonId !== approval.recipientId
       || grant.purpose !== approval.purpose || grant.validFrom > now || (grant.validTo !== undefined && grant.validTo <= now)
-      || (grant.revokedAt !== undefined && grant.revokedAt <= now)) return false
+      || (grant.revokedAt !== undefined && grant.revokedAt <= now)
+      || this.store.isEvidenceWithdrawn(approval.scopeId, grant.confirmationEvidenceId)) return false
     const restrictions = grant.restrictions
     return Boolean(restrictions && typeof restrictions === 'object' && !Array.isArray(restrictions)
       && Array.isArray(restrictions.channels) && restrictions.channels.includes(INBOX_KIND)
@@ -176,11 +210,20 @@ function receiptState(status: LegacyOutboxStatus): State {
 }
 
 function eligible(fact: Fact): boolean {
+  return directPrivateReminder(fact) && (fact.status === 'waiting' || fact.status === 'due')
+}
+
+function directPrivateReminder(fact: Fact): boolean {
   const origins = factChannels(fact)
   return factDelivery(fact) === 'notify' && (fact.interruptionPolicy ?? 'direct') === 'direct'
     && fact.audience === 'owner_private' && fact.reportId === undefined && !fact.attachments?.length
     && origins.length > 0 && origins.every(channel => channel.source === INBOX_KIND)
-    && sourceTimestamp(fact.dueAt) !== undefined && (fact.status === 'waiting' || fact.status === 'due')
+    && sourceTimestamp(fact.dueAt) !== undefined
+}
+
+function matchesReceiptVersion(fact: Fact, row: Row): boolean {
+  return fact.id === row.fact_id && fact.status !== 'cancelled' && directPrivateReminder(fact)
+    && reminderOutboundId(fact) === row.outbound_id && fingerprint(fact) === row.content_key
 }
 
 function hasAmbiguousHistory(fact: Fact): boolean {
@@ -202,4 +245,8 @@ function sameChannel(current: FactChannel | undefined, approved: FactChannel): b
 
 function fingerprint(fact: Fact): string {
   return createHash('sha256').update(JSON.stringify([fact.dueAt, fact.eventId, reminderText(fact)])).digest('hex')
+}
+
+function outboundDigest(id: string, channel: FactChannel, text: string): string {
+  return createHash('sha256').update(JSON.stringify([id, channel.source, channel.thread, channel.address.userId, text])).digest('hex')
 }

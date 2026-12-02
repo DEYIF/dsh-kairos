@@ -409,6 +409,8 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
 
+DSH 从旧版飞书收件箱通道实际发送已接管的提醒前，会只读核对当前 Fact、原投递版本、正文、收件人、投递授权和确认依据。使用同一数据目录切回 `legacy` 模式时，排队中的已接管提醒仍按这一授权发送。已标记为接管但缺少授权记录的回执保持静默，普通旧提醒继续走原通道。回归在同一份 DSH 与 Kairos SQLite 上重启，在后台对账前恢复队列投递。回放中的飞书为本地替身。
+
 ### 继续跟踪在途旧工单
 
 从受控 Memory V2 接口调用 `legacy-adopt-work`，将 DSH 已受理的旧工单纳入个人作用域。发起人须为自己提供当前可用的 `read` 授权，`granteeRef` 为 `kairos`，授权用途与登记请求一致，`restrictions` 为 `{"actions":["dsh_work"],"ticketIds":["原 Ticket ID"]}`。确认依据要保留该成员已核验的说话人关系。下例中的 ID 对应当前 profile 的旧 Fact、DSH Ticket 和 V2 授权。

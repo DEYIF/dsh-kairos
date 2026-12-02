@@ -1,7 +1,7 @@
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { RuntimeLike, SourceContextLike } from '../contracts.ts'
+import type { OutboundMessage, RuntimeLike, SourceContextLike } from '../contracts.ts'
 import type { DeviceApiHost } from '../device-api.ts'
 import type { PerceptionProvider } from '../perception.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from './channel.ts'
@@ -46,6 +46,22 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   calendarFeedsFile?: string
 }
 
+/** Gate recovered legacy-channel receipts even when the profile rolls back to legacy mode. */
+export function allowsStoredLegacyNoticeDelivery(dataDir: string, message: OutboundMessage,
+  getFact: FactStore['get'], previouslyClaimed = false): boolean {
+  if (!message.id.startsWith('kairos-reminder:')) return true
+  const path = join(dataDir, 'memory-v2', 'kairos.sqlite')
+  if (!existsSync(path)) return !previouslyClaimed
+  const store = new MemoryStore(path, { readOnly: true })
+  try {
+    if (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_legacy_notice'").get()) return !previouslyClaimed
+    return new LegacyNoticeHandoff(store, () => undefined, undefined, getFact, { initialize: false })
+      .allowsDelivery(message, Date.now(), previouslyClaimed)
+  } finally {
+    store.close()
+  }
+}
+
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
   feishuMemberEnabled: boolean
@@ -73,7 +89,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       work => findAcceptedWorkTicket(host, work))
   }
   const handoff = options.mode === 'active' && host.outbox?.status && options.facts
-    ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
+    ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id),
+      id => options.facts?.get(id)) : undefined
   const withdrawOutbox = host.outbox?.withdraw.bind(host.outbox)
   const reconcileLegacyDeletions = () => reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [], withdrawOutbox)
   reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [])

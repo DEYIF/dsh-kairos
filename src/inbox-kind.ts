@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { SourceKindLike } from './contracts.ts'
+import type { OutboundMessage, SourceKindLike } from './contracts.ts'
 
 export const INBOX_KIND = 'kairos-inbox'
 export const INBOX_HEALTH = 'kairos-inbox'
@@ -101,4 +101,15 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       }
     },
   },
+}
+
+export function createInboxKind(allowDelivery?: (message: OutboundMessage) => boolean): SourceKindLike<InboxConfig> {
+  if (!allowDelivery) return inboxKind
+  const channel = inboxKind.channel!
+  return { ...inboxKind, channel: { ...channel,
+    async send(host, message) {
+      if (!allowDelivery(message)) return 'gone'
+      return channel.send(host, message)
+    },
+  } }
 }

@@ -10,7 +10,7 @@ import { EventStore } from './events.ts'
 import { registerEventDeleteApi, type EventDeleteApiHost } from './event-delete-api.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
-import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
+import { createInboxKind, inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
 import { watchInbox } from './inbox.ts'
@@ -23,7 +23,7 @@ import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
 import { PerceptionSessionStore } from './perception-sessions.ts'
 import { runSense, type NativeObservationObserver } from './sense-service.ts'
-import { watchMemory, withdrawFactReminders } from './source.ts'
+import { hasV2ReminderClaim, watchMemory, withdrawFactReminders } from './source.ts'
 import { findSourceTime } from './source-time.ts'
 import { DEFAULT_TIME_ZONE, isTimeZone } from './time.ts'
 import { registerFactTools } from './tools.ts'
@@ -31,7 +31,7 @@ import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
-import { startMemoryHost } from './memory-v2/host.ts'
+import { allowsStoredLegacyNoticeDelivery, startMemoryHost } from './memory-v2/host.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
@@ -97,11 +97,14 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   prepareDataDir(dataDir)
   prepareConfigDir(configDir)
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
+  let getLegacyFact: FactStore['get'] = () => undefined
+  let hasLegacyClaim = (_outboundId: string) => false
 
   // Register first: a SourceContext captures its health entries when it is built. Building the contexts before these
   // effects run would bind them to an empty map, leaving every panel health entry at "starting" forever.
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
-  ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
+  ctx.effect(() => host.sources.register(createInboxKind(message =>
+    allowsStoredLegacyNoticeDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)))), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
   if (options.deviceEnabled) ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
 
@@ -114,12 +117,14 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const state = new JsonState(join(dataDir, 'state.json'))
   migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir, configDir)
   migrateLegacyState([memoryBase.state, inboxBase.state, agendaBase.state, ...(esp32Base ? [esp32Base.state] : [])], state)
+  hasLegacyClaim = outboundId => hasV2ReminderClaim(state, outboundId)
   const source = scopedContext(memoryBase, dataDir, state, configDir)
   const inbox = scopedContext(inboxBase, dataDir, state, configDir)
   const agenda = scopedContext(agendaBase, dataDir, state, configDir)
   const esp32 = esp32Base && scopedContext(esp32Base, dataDir, state, configDir)
 
   const facts = new FactStore(state)
+  getLegacyFact = id => facts.get(id)
   const events = new EventStore(state)
   const units = new UnitStore(state)
   migrateMemoryInvariants(events, units, facts)

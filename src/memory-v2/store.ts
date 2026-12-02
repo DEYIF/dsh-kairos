@@ -196,10 +196,16 @@ const grantProjection = `
 export class MemoryStore {
   readonly db: DatabaseSync
   private transactionDepth = 0
+  private readonly readOnly: boolean
 
-  constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath)
+  constructor(dbPath: string, { readOnly = false }: { readOnly?: boolean } = {}) {
+    this.readOnly = readOnly
+    this.db = new DatabaseSync(dbPath, { readOnly })
     try {
+      if (readOnly) {
+        this.db.exec('PRAGMA busy_timeout = 5000;')
+        return
+      }
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;')
       this.transaction(() => this.db.exec(schema))
     } catch (error) {
@@ -216,7 +222,7 @@ export class MemoryStore {
   transaction<T>(callback: () => T): T {
     const savepoint = `memory_store_${this.transactionDepth}`
     const nested = this.transactionDepth > 0
-    this.db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE')
+    this.db.exec(nested ? `SAVEPOINT ${savepoint}` : this.readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE')
     this.transactionDepth++
     try {
       const value = callback()

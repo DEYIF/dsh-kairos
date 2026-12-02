@@ -190,6 +190,10 @@ export function reminderOutboundId(fact: Fact, channelIndex = 0): string {
   return `kairos-reminder:${reminderKey(fact, channelIndex)}`
 }
 
+export function hasV2ReminderClaim(state: SourceContextLike['state'], outboundId: string): boolean {
+  return state.get<boolean>(REMINDER_OWNER_PREFIX + outboundId) === true
+}
+
 export interface LegacyReminderAttempt {
   fact: Fact
   channel?: FactChannel

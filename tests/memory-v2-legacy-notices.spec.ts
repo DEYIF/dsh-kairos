@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -10,21 +10,42 @@ import { HealthBoard } from '@upstream/infra/health.ts'
 import { SourceRegistry } from '@upstream/sources/registry.ts'
 import type { OutboundMessage, SourceContextLike } from '../src/contracts.ts'
 import { FactStore } from '../src/facts.ts'
-import { inboxKind, INBOX_KIND } from '../src/inbox-kind.ts'
+import { createInboxKind, inboxKind, INBOX_KIND, INBOX_SEND_URL } from '../src/inbox-kind.ts'
+import { allowsStoredLegacyNoticeDelivery } from '../src/memory-v2/host.ts'
 import { reconcileLegacyMemoryDeletions } from '../src/memory-v2/legacy.ts'
 import { LegacyNoticeHandoff } from '../src/memory-v2/legacy-notices.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
-import { notifyFact, reminderOutboundId, watchMemory } from '../src/source.ts'
+import { notifyFact, reminderOutboundId, reminderText, watchMemory } from '../src/source.ts'
 
 const now = Date.now()
 const principal = { feishuUserId: 'ou_approved' }
 const channel = { source: INBOX_KIND, thread: `feishu:user:${principal.feishuUserId}`, address: { userId: principal.feishuUserId } }
 const approval = { scopeId: 'office', recipientId: 'owner', purpose: 'office-reminders', grantId: 'grant', channel }
 
-function setup() {
+it('holds a previously claimed reminder when its local V2 approval record is missing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kairos-legacy-notice-missing-'))
+  const message = { id: 'kairos-reminder:missing', kind: 'notice', channel, text: 'Keep the original notice' } as const
+  const getFact = () => undefined
+  try {
+    expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact)).toBe(true)
+    expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact, true)).toBe(false)
+    const memoryDir = join(dir, 'memory-v2')
+    mkdirSync(memoryDir)
+    const store = new MemoryStore(join(memoryDir, 'kairos.sqlite'))
+    try {
+      new LegacyNoticeHandoff(store, () => undefined)
+      expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact)).toBe(true)
+      expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact, true)).toBe(false)
+    } finally { store.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+function setup(paused = () => false) {
   const dir = mkdtempSync(join(tmpdir(), 'kairos-legacy-notice-'))
-  const sqlite = join(dir, 'memory.sqlite')
+  const memoryDir = join(dir, 'memory-v2')
+  mkdirSync(memoryDir)
+  const sqlite = join(memoryDir, 'kairos.sqlite')
   let store = new MemoryStore(sqlite)
   store.putScope({ id: approval.scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' })
   store.putPerson({ id: approval.recipientId, scopeId: approval.scopeId })
@@ -34,29 +55,46 @@ function setup() {
     confirmationEvidenceId: 'confirmed', validFrom: now - 2_000,
     restrictions: { channels: [INBOX_KIND], feishuUserId: principal.feishuUserId },
   })
-  const dsh = new Store(join(dir, 'dsh.sqlite'))
-  const board = new HealthBoard()
-  const sources = new SourceRegistry(() => dsh.settings(), board)
+  const dshFile = join(dir, 'dsh.sqlite')
   const delivered = vi.fn(async () => 'sent' as const)
-  sources.register({ ...inboxKind, channel: { ...inboxKind.channel!, send: delivered } } as never)
-  const effects = new Effects(dsh, board, () => now)
-  const commands = new Commands(() => ({ stateDir: dir }) as never, {}, new AbortController().signal)
-  const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: () => false })
+  function openDelivery(kind: typeof inboxKind, isPaused: () => boolean) {
+    const dsh = new Store(dshFile)
+    const board = new HealthBoard()
+    const sources = new SourceRegistry(() => dsh.settings(), board)
+    sources.register(kind as never)
+    const effects = new Effects(dsh, board, () => now)
+    const commands = new Commands(() => ({ stateDir: dir }) as never, {}, new AbortController().signal)
+    const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: isPaused })
+    return { dsh, effects, outbox }
+  }
+  let delivery = openDelivery({ ...inboxKind, channel: { ...inboxKind.channel!, send: delivered } }, paused)
   const values = new Map<string, unknown>()
   const state = { get: <T>(key: string) => values.get(key) as T | undefined,
     set: (key: string, value: unknown) => { values.set(key, value) }, keys: (prefix: string) => [...values.keys()].filter(key => key.startsWith(prefix)) }
   const ctx = { state, deployment: { stateDir: dir }, ready: Promise.resolve(), configured: () => true,
-    config: () => ({}), notify: vi.fn((message: OutboundMessage) => outbox.send(message)),
+    config: () => ({}), notify: vi.fn((message: OutboundMessage) => delivery.outbox.send(message)),
     threads: { describe() {}, get() {} }, report() {},
   } as unknown as SourceContextLike
   const facts = new FactStore(state)
   const makeFact = (subject: string, due = now - 1_000) => facts.record({
     subject, text: '会前准备', kind: 'schedule', dueAt: new Date(due).toISOString(), audience: 'owner_private', delivery: 'notify', channel,
   }, new Date(due - 1_000))
-  const handoff = () => new LegacyNoticeHandoff(store, id => outbox.status(id))
-  return { dsh, effects, outbox, ctx, facts, makeFact, handoff, delivered, get store() { return store },
+  const handoff = () => new LegacyNoticeHandoff(store, id => delivery.outbox.status(id), undefined, id => facts.get(id))
+  return { ctx, facts, makeFact, handoff, delivered, get store() { return store },
+    get dsh() { return delivery.dsh }, get effects() { return delivery.effects }, get outbox() { return delivery.outbox },
     restart() { store.close(); store = new MemoryStore(sqlite); return handoff() },
-    async close() { await effects.drain(); dsh.close(); store.close(); rmSync(dir, { recursive: true, force: true }) },
+    async restartDelivery() {
+      const guardedInbox = createInboxKind(message => allowsStoredLegacyNoticeDelivery(dir, message, id => facts.get(id)))
+      await delivery.effects.drain()
+      delivery.dsh.close()
+      delivery = openDelivery(guardedInbox, () => false)
+    },
+    async close() {
+      await delivery.effects.drain()
+      delivery.dsh.close()
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    },
   }
 }
 
@@ -169,3 +207,64 @@ it('waits for the approved timestamp and suppresses the old revision if its reci
     expect(handoff.get(approval.scopeId, outboundId)?.decision).toMatchObject({ kind: 'silent', reason: 'authorization_denied' })
   } finally { await h.close() }
 })
+
+it.each(['revoked grant', 'withdrawn confirmation'])(
+  'rechecks a %s before draining a persisted legacy handoff receipt',
+  async change => {
+    const h = setup(() => true)
+    try {
+      const handoff = h.handoff()
+      const approved = h.makeFact('已接管的提醒')
+      const ordinary = h.makeFact('普通旧提醒')
+      const stillAuthorized = h.makeFact('授权仍有效的提醒')
+      const approvedId = handoff.enroll(approved, approval, now)
+      const ordinaryId = reminderOutboundId(ordinary)
+      const otherConfirmationId = 'confirmed-other'
+      h.store.appendEvidence({ id: otherConfirmationId, scopeId: approval.scopeId, sourceKey: 'manual',
+        externalId: otherConfirmationId, kind: 'confirmation', receivedAt: now })
+      const originalGrant = h.store.getGrant(approval.scopeId, approval.grantId)!
+      const otherGrant = h.store.putGrant({ ...originalGrant, id: 'grant-other', confirmationEvidenceId: otherConfirmationId })
+      const stillAuthorizedId = handoff.enroll(stillAuthorized, { ...approval, grantId: otherGrant.id }, now)
+      h.effects.start()
+      for (const fact of [approved, ordinary, stillAuthorized]) {
+        notifyFact(h.ctx, h.facts, fact, undefined, principal, attempt => handoff.handle(attempt), now)
+      }
+      await h.outbox.sent()
+      expect(h.dsh.receipts.get(approvedId)).toMatchObject({ status: 'pending', channel })
+      expect(h.dsh.receipts.get(ordinaryId)).toMatchObject({ status: 'pending', channel })
+      expect(h.dsh.receipts.get(stillAuthorizedId)).toMatchObject({ status: 'pending', channel })
+      expect(handoff.get(approval.scopeId, approvedId)).toMatchObject({ state: 'submitted', owner: 'v2' })
+
+      const nowAfterPause = Date.now()
+      if (change === 'revoked grant') h.store.revokeGrant(approval.scopeId, approval.grantId, nowAfterPause)
+      else h.store.withdrawEvidence(approval.scopeId, 'confirmed', nowAfterPause)
+      const reopened = h.restart()
+      // The DSH queue resumes its own work before the periodic Kairos handoff reconciliation.
+      await h.restartDelivery()
+      expect(h.outbox.status(approvedId)).toBe('pending')
+      expect(h.outbox.status(ordinaryId)).toBe('pending')
+      expect(h.outbox.status(stillAuthorizedId)).toBe('pending')
+      const fetchBridge = vi.fn<typeof fetch>(async () => Response.json({ ok: true }))
+      vi.stubGlobal('fetch', fetchBridge)
+      try {
+        h.effects.start()
+        await h.outbox.sent()
+        expect(h.dsh.receipts.get(approvedId)).toMatchObject({ status: 'dropped', dropped: { reason: 'channelGone' } })
+        expect(h.dsh.receipts.get(ordinaryId)).toMatchObject({ status: 'sent', channel })
+        expect(h.dsh.receipts.get(stillAuthorizedId)).toMatchObject({ status: 'sent', channel })
+        expect(fetchBridge).toHaveBeenCalledTimes(2)
+        const actualDeliveries = fetchBridge.mock.calls.map(([url, init]) => {
+          expect(url).toBe(INBOX_SEND_URL)
+          expect(init?.method).toBe('POST')
+          return JSON.parse(String(init?.body))
+        })
+        expect(actualDeliveries).toEqual([
+          { id: ordinaryId, userId: principal.feishuUserId, text: reminderText(ordinary) },
+          { id: stillAuthorizedId, userId: principal.feishuUserId, text: reminderText(stillAuthorized) },
+        ])
+        reopened.reconcile(nowAfterPause)
+        expect(reopened.get(approval.scopeId, approvedId)).toMatchObject({ state: 'dropped', owner: 'v2' })
+      } finally { vi.unstubAllGlobals() }
+    } finally { await h.close() }
+  },
+)
