@@ -37,6 +37,7 @@ const originalRoom = { source: INBOX_KIND, thread: 'oc_replay_origin', address: 
 const voice = { source: ESP32_KIND, thread: 'esp32:fixture', address: { device: 'fixture' } }
 const principal = { feishuUserId: 'ou_replay_owner' }
 const scope: Scope = { id: 'legacy-replay', kind: 'personal', timeZone: 'Asia/Hong_Kong' }
+const workspaceReport = { name: 'prepared-review.md', text: '# Prepared design review\nExisting owner report.' }
 
 function legacyStores(state: JsonState) {
   return {
@@ -59,12 +60,13 @@ function oldFixture(path: string) {
   const hard = facts.record({ ...reminder, subject: '固定时间双渠道提醒', timing: 'hard', channels: [originalRoom, voice] }, recorded)
   const flexible = facts.record({ ...reminder, subject: '忙完之后整理评审资料', timing: 'flexible' }, recorded)
   const sense = facts.record({ ...reminder, subject: '视环境决定的提醒', timing: 'hard', interruptionPolicy: 'sense' }, recorded)
+  const plan = facts.record({ ...reminder, subject: '复用工作区现有评审材料', timing: 'hard', interruptionPolicy: 'plan' }, recorded)
   const canceled = facts.record({ ...reminder, subject: '取消的提醒' }, recorded)
   facts.cancel(canceled.id)
   const work = facts.record({ ...reminder, subject: '设计评审纪要', delivery: 'ticket', timing: 'hard', reportId: 'review-report' }, recorded)
   availability.record({ title: '家庭安静时段', startAt: iso(start - 5 * 60_000), endAt: iso(start + 10 * 60_000) }, recorded)
   migrateMemoryInvariants(events, units, facts, recorded)
-  return { hard, flexible, sense, canceled, work, observation, event }
+  return { hard, flexible, sense, plan, canceled, work, observation, event }
 }
 
 function openReplay(dataDir: string, shadow: boolean) {
@@ -100,27 +102,31 @@ function openReplay(dataDir: string, shadow: boolean) {
   const v2 = shadow ? new MemoryStore(join(dataDir, 'shadow.sqlite')) : undefined
   const runtime = v2 && new MemoryRuntime(v2, 'shadow')
   const abort = new AbortController()
-  const watching = watchMemory({ ...legacy, ctx, principal, dataDir, signal: abort.signal, intervalMs: 5,
+  const workspaceDir = join(dataDir, 'workspace')
+  const watching = watchMemory({ ...legacy, ctx, principal, dataDir, workspaceDir, signal: abort.signal, intervalMs: 5,
     host: { masterId: 'fixture-master', sessions: { prompt } },
   })
   effects.start()
-  return { legacy, dsh, ctx, engine, launch, outputDir, prompt, deliver, outbox, v2, runtime,
+  return { legacy, dsh, ctx, engine, launch, outputDir, workspaceDir, prompt, deliver, outbox, v2, runtime,
     async close() { abort.abort(); await watching; await effects.drain(); v2?.close(); dsh.close() },
   }
 }
 
 async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typeof oldFixture>, shadow: boolean) {
   mkdirSync(dataDir)
+  mkdirSync(join(dataDir, 'workspace'))
+  writeFileSync(join(dataDir, 'workspace', workspaceReport.name), workspaceReport.text)
   copyFileSync(snapshot, join(dataDir, 'state.json'))
   const initial = openReplay(dataDir, shadow)
   let resultId: string
-  const { hard, flexible, sense, canceled, work, observation, event } = fixture
+  let plannedReportId: string
+  const { hard, flexible, sense, plan, canceled, work, observation, event } = fixture
   const hardIds = [reminderOutboundId(hard), reminderOutboundId(hard, 1)]
   const senseId = reminderOutboundId(sense)
   const flexibleId = reminderOutboundId(flexible)
   try {
     if (initial.v2 && initial.runtime) {
-      expect(importLegacyMemory(initial.v2, scope, initial.legacy)).toEqual({ observationsInserted: 1, eventRevisions: 1, factRevisions: 5 })
+      expect(importLegacyMemory(initial.v2, scope, initial.legacy)).toEqual({ observationsInserted: 1, eventRevisions: 1, factRevisions: 6 })
       expect(importLegacyMemory(initial.v2, scope, initial.legacy)).toEqual({ observationsInserted: 0, eventRevisions: 0, factRevisions: 0 })
       expect(initial.v2.getClaim(scope.id, legacyMemoryId('fact', canceled.id))).toMatchObject({ state: 'retracted' })
       expect(initial.v2.getClaim(scope.id, legacyMemoryId('event', event.id))?.evidence).toHaveLength(1)
@@ -140,16 +146,35 @@ async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typ
     }
 
     await vi.waitFor(() => {
-      expect(initial.prompt).toHaveBeenCalledTimes(1)
+      expect(initial.prompt).toHaveBeenCalledTimes(2)
       expect(initial.legacy.facts.get(hard.id)?.status).toBe('done')
       expect(initial.legacy.facts.get(flexible.id)?.availableAt).toBe(iso(free))
       expect(initial.legacy.facts.get(work.id)?.status).toBe('done')
     })
     expect(initial.dsh.receipts.get(senseId)).toBeUndefined()
-    expect(initial.prompt.mock.calls[0]?.[1]).toBe(`kairos-delivery:${sense.id}:${sense.dueAt}`)
-    const choose = tools(initial.legacy.facts, initial.legacy.events, initial.legacy.units).find(tool => tool.name === 'kairos_fact_deliver')!
+    expect(initial.prompt.mock.calls.map(([, id]) => id)).toEqual(expect.arrayContaining([
+      `kairos-delivery:${sense.id}:${sense.dueAt}`, `kairos-plan:${plan.id}:${plan.dueAt}`,
+    ]))
+    expect(initial.dsh.receipts.get(reminderOutboundId(plan))).toBeUndefined()
+    const availableTools = tools(initial.legacy.facts, initial.legacy.events, initial.legacy.units, undefined, undefined, undefined, {
+      reports: initial.legacy.reports, workspaceDir: initial.workspaceDir, dataDir, principal,
+    })
+    const choose = availableTools.find(tool => tool.name === 'kairos_fact_deliver')!
     expect(await choose.execute({ factId: sense.id, mode: 'text', reason: '安静时段使用文字' })).toMatchObject({ ok: true })
     await vi.waitFor(() => expect(initial.legacy.facts.get(sense.id)?.status).toBe('done'))
+
+    const search = availableTools.find(tool => tool.name === 'kairos_workspace_search')!
+    const lookup = (await search.execute({ query: 'Prepared design review', limit: 2 })) as { ok: boolean; hits: { path: string }[] }
+    expect(lookup).toMatchObject({ ok: true, hits: [{ relativePath: workspaceReport.name }] })
+    const record = availableTools.find(tool => tool.name === 'kairos_report_record')!
+    expect(await record.execute({ id: plan.id, title: plan.subject, path: lookup.hits[0]!.path,
+      summary: '复用已存在的评审材料。', eventId: event.id })).toMatchObject({ ok: true, report: { currentVersion: 1 } })
+    expect(await choose.execute({ factId: plan.id, mode: 'text', reportId: plan.id, deliveryVersion: plan.deliveryVersion }))
+      .toMatchObject({ ok: true, fact: { reportId: plan.id, interruptionPolicy: 'direct' } })
+    plannedReportId = reminderOutboundId(initial.legacy.facts.get(plan.id)!)
+    await vi.waitFor(() => expect(initial.dsh.receipts.get(plannedReportId)?.status).toBe('sent'))
+    expect(initial.ctx.triggers.latest(factThreadKey(plan))).toBeUndefined()
+    expect(initial.launch).not.toHaveBeenCalled()
 
     const stored = initial.ctx.triggers.latest(factThreadKey(work)) as { id: string }
     expect(stored.id).toMatch(new RegExp(`^${MEMORY_KIND}:${work.id}:`))
@@ -161,7 +186,7 @@ async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typ
     initial.engine.report(ticket.id, { state: 'ready', summary: '纪要已完成' })
     resultId = `kairos-result:${ticket.id}`
     await initial.outbox.sent()
-    expect(initial.deliver).toHaveBeenCalledTimes(3)
+    expect(initial.deliver).toHaveBeenCalledTimes(4)
     expect(hardIds.map(id => initial.dsh.receipts.get(id)?.channel.source)).toEqual([INBOX_KIND, ESP32_KIND])
     expect(initial.dsh.receipts.get(resultId)).toBeUndefined()
     expect(initial.dsh.receipts.get(flexibleId)).toBeUndefined()
@@ -183,14 +208,21 @@ async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typ
     expect(artifacts.map(item => [item.name, readFileSync(item.path, 'utf8')])).toEqual([['review.md', '# 已确认的评审事项']])
     expect(reopened.legacy.reports.get('review-report')?.currentVersion).toBe(1)
     expect(reopened.dsh.receipts.get(reminderOutboundId(canceled))).toBeUndefined()
-    expect(reopened.dsh.db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count).toBe(5)
+    expect(reopened.dsh.db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count).toBe(6)
+    const planned = reopened.dsh.receipts.get(plannedReportId)!
+    expect(planned.channel.address).toEqual({ userId: principal.feishuUserId })
+    const reused = (planned as typeof planned & { attachments?: { path: string; name: string }[] }).attachments ?? []
+    expect(reused.map(item => [item.path, readFileSync(item.path, 'utf8')])).toEqual([
+      [join(dataDir, 'work', 'reports', `${plan.id}-${workspaceReport.name}`), workspaceReport.text],
+    ])
+    expect(reopened.legacy.reports.get(plan.id)?.currentVersion).toBe(1)
     if (reopened.v2 && reopened.runtime) {
-      expect(importLegacyMemory(reopened.v2, scope, reopened.legacy).factRevisions).toBe(4)
+      expect(importLegacyMemory(reopened.v2, scope, reopened.legacy).factRevisions).toBe(5)
       expect(importLegacyMemory(reopened.v2, scope, reopened.legacy).factRevisions).toBe(0)
       expect(reopened.runtime.evaluateDue(free)).toMatchObject([{ kind: 'deliver' }])
       expect(reopened.runtime.listActions(scope.id)).toEqual([])
     }
-    return [...hardIds, senseId, flexibleId, resultId].map(id => {
+    return [...hardIds, senseId, plannedReportId, flexibleId, resultId].map(id => {
       const receipt = reopened.dsh.receipts.get(id)!
       return { id, status: receipt.status, source: receipt.channel.source, address: receipt.channel.address, text: receipt.text }
     })

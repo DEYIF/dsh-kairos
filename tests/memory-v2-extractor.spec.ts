@@ -254,6 +254,25 @@ describe('semantic extraction', () => {
       evidenceIds: ['connector'], personId: 'child' }] : [])
   })
 
+  it.each([
+    ['供水传感器离线，暂时无法确认读数。', '读数', null],
+    ['供水传感器离线，备用表确认读数是54度。下游没有读数。', '供水传感器离线，备用表确认读数是54度。下游没有读数。', 1],
+  ] as const)('checks a cited refutation in a connector report with uncertain data in %s', async (text, quote, id) => {
+    const hint = { key: 'supply_temperature_above_60', value: true }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'refutes', quote }] }))
+      .mockResolvedValueOnce(completion({ id }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: [hint],
+      evidence: [{ id: 'sensor', kind: 'connector', observedPersonId: 'child', text }] })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const second = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))
+    expect(second.response_format.json_schema.name).toBe('kairos_refutation_citations')
+    expect(result.facts).toEqual(id === null ? [] : [{ ...hint, truth: false, origin: 'observed',
+      evidenceIds: ['sensor'], personId: 'child' }])
+  })
+
   it.each([false, true])('recovers the explicit activity and preserves the separate permission with duplicated condition %s',
     async duplicatedPermission => {
       const permission = '你可以继续看老师发的课程短视频'
