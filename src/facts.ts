@@ -147,6 +147,8 @@ export class FactStore {
 
   get(id: string): Fact | undefined { return this.state.get<Fact>(this.key(id)) }
 
+  remove(id: string): void { this.state.set(this.key(id), undefined) }
+
   list(): Fact[] {
     return this.state.keys(PREFIX)
       .map(key => this.state.get<Fact>(key))

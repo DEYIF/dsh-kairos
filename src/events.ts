@@ -139,6 +139,16 @@ export class EventStore {
     return this.list().find(event => event.eventKey === eventKey)
   }
 
+  remove(id: string): void {
+    for (const event of this.list()) {
+      if (event.id === id) continue
+      const links = event.links.filter(link => link.toEventId !== id)
+      // Removing a link leaves the other event's content and service revision intact.
+      if (links.length !== event.links.length) this.state.set(this.key(event.id), { ...event, links })
+    }
+    this.state.set(this.key(id), undefined)
+  }
+
   upsert(input: EventInput, now = new Date()): EventMemory {
     const existing = this.findByKey(input.eventKey)
     const at = now.toISOString()

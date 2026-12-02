@@ -31,10 +31,12 @@ Use -RoomAudioGateway with -DeviceGateway to expose the authorized room-audio ca
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-  [ValidateSet('Start', 'Status', 'Stop')]
+  [ValidateSet('Start', 'Status', 'Stop', 'StatusJson', 'ProfileUrl')]
   [string] $Action = 'Start',
   [ValidateRange(1024, 65535)]
   [int] $Port = 3183,
+  [ValidateRange(1024, 65535)]
+  [int] $StatusPort,
   [ValidatePattern('^[a-z][a-z0-9-]*$')]
   [string] $RuntimeName,
   [ValidateRange(1, 65535)]
@@ -251,6 +253,62 @@ $terminalPatch
 
 $running = Get-OwnedProcess $runtimeFile
 $runningGateway = Get-OwnedProcess $gatewayRuntimeFile
+if ($StatusPort) {
+  $reservedPorts = @(3080, 3083, 3084, 8788, 8790, 8791)
+  if ($Port -eq $StatusPort -or $Port -in $reservedPorts -or $StatusPort -in $reservedPorts) {
+    throw 'Select distinct development profile and status ports outside the production Kairos ports.'
+  }
+  if ($DeviceGateway -and $StatusPort -in @($GatewayHttpPort, $GatewayWssPort)) {
+    throw 'Select a status port distinct from both development gateway ports.'
+  }
+  if ($running) {
+    $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
+    if ($runtime.port -ne $Port) { throw 'The selected development runtime owns a different DSH port.' }
+  }
+}
+
+if ($Action -in @('StatusJson', 'ProfileUrl')) {
+  $listeners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+  $listener = $listeners | Where-Object LocalAddress -eq '127.0.0.1'
+  $ready = [bool]($running -and $listener.OwningProcess -contains $running.Id)
+  $url = if ($ready) {
+    $serverOut = Join-Path $runDir 'server.out.log'
+    $pattern = "http://127\.0\.0\.1:$Port/\?token=\S+"
+    $match = Select-String -LiteralPath $serverOut -Pattern $pattern -ErrorAction SilentlyContinue | Select-Object -Last 1
+    if ($match) { $match.Matches[0].Value }
+  }
+  if ($Action -eq 'ProfileUrl') {
+    if ($url) { Write-Output $url }
+    return
+  }
+  $gatewayPort = 0
+  $gatewayReady = $false
+  if ($runningGateway) {
+    $gatewayMeta = Get-Content -LiteralPath $gatewayRuntimeFile -Raw | ConvertFrom-Json
+    $gatewayPort = [int]$gatewayMeta.httpPort
+    $gatewayListener = Get-NetTCPConnection -LocalPort $gatewayPort -LocalAddress '127.0.0.1' -State Listen -ErrorAction SilentlyContinue
+    $gatewayReady = $gatewayListener.OwningProcess -contains $runningGateway.Id
+  }
+  [ordered]@{
+    profile = $profile
+    supervisor = @{
+      status = if ($ready) { 'running' } elseif ($running) { 'starting' } else { 'stopped' }
+      pid = 0; scheduledTask = ''; taskState = 'Development'
+    }
+    services = @{
+      server = @{ enabled = $true; ready = $ready; alive = [bool]$running; pid = [int]$running.Id; port = $Port }
+      feishu = @{ enabled = $false; ready = $false; alive = $false; pid = 0; port = 0 }
+      voice = @{ enabled = $false; ready = $false; alive = $false; pid = 0; port = 0 }
+      esp32 = @{ enabled = [bool]$runningGateway; ready = $gatewayReady; alive = [bool]$runningGateway
+        pid = [int]$runningGateway.Id; port = $gatewayPort }
+    }
+    canStart = [bool](-not $running -and -not $runningGateway -and -not $listeners)
+    canStop = [bool]($running -or $runningGateway)
+    canOpenKairos = [bool]$url
+  } | ConvertTo-Json -Depth 5 -Compress
+  return
+}
+
 if ($Action -eq 'Stop') {
   Stop-OwnedProcess $runningGateway
   Stop-OwnedProcess $running
@@ -353,6 +411,7 @@ try {
     Environment = @{
       ELECTRON_RUN_AS_NODE = '1'
       DSH_HOME = $dshHome
+      KAIROS_STATUS_PORT = if ($StatusPort) { [string]$StatusPort } else { $null }
       KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $physicalDeviceToken }
       KAIROS_ESP32_BRIDGE_URL = $deviceBridgeUrl
       KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()

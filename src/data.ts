@@ -67,7 +67,8 @@ function asRecord(value: unknown): Record<string, unknown> {
  * amount of Router memory is small, and a text file is inspectable and easy to back up.
  */
 export class JsonState implements KeyValueState {
-  private readonly values: Record<string, unknown>
+  private values: Record<string, unknown>
+  private pending?: Record<string, unknown>
   private readonly file: string
 
   constructor(file: string) {
@@ -87,22 +88,38 @@ export class JsonState implements KeyValueState {
     }
   }
 
-  get<V>(key: string): V | undefined { return this.values[key] as V | undefined }
+  get<V>(key: string): V | undefined { return (this.pending ?? this.values)[key] as V | undefined }
 
   set<V>(key: string, value: V | undefined): void {
-    if (value === undefined) delete this.values[key]
-    else this.values[key] = value
-    this.flush()
+    const values = this.pending ?? this.values
+    if (value === undefined) delete values[key]
+    else values[key] = value
+    if (this.pending === undefined) this.flush()
   }
 
   keys(prefix: string): string[] {
-    return Object.keys(this.values).filter(key => key.startsWith(prefix))
+    return Object.keys(this.pending ?? this.values).filter(key => key.startsWith(prefix))
   }
 
-  private flush(): void {
+  /** Stage related synchronous updates and publish the new state only after one successful file replacement. */
+  transaction<T>(work: () => T): T {
+    if (this.pending !== undefined) return work()
+    const pending = { ...this.values }
+    this.pending = pending
+    try {
+      const result = work()
+      this.flush(pending)
+      this.values = pending
+      return result
+    } finally {
+      this.pending = undefined
+    }
+  }
+
+  private flush(values = this.values): void {
     mkdirSync(dirname(this.file), { recursive: true })
     const tmp = `${this.file}.tmp`
-    writeFileSync(tmp, `${JSON.stringify(this.values)}\n`, 'utf8')
+    writeFileSync(tmp, `${JSON.stringify(values)}\n`, 'utf8')
     renameSync(tmp, this.file)
   }
 }

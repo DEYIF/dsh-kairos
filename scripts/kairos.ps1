@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true, Position = 0)]
-  [ValidateSet('install', 'uninstall', 'start', 'stop', 'status', 'logs', 'supervise')]
-  [string]$Action
+  [ValidateSet('install', 'uninstall', 'start', 'stop', 'status', 'status-json', 'status-ui', 'profile-url', 'logs', 'supervise')]
+  [string]$Action,
+  [switch]$SkipStatusUi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +45,8 @@ $esp32GatewayHost = [string]$cfg.esp32GatewayHost
 $esp32GatewayPort = 8791
 if ($cfg.esp32GatewayPort) { $esp32GatewayPort = [int]$cfg.esp32GatewayPort }
 $supervisorLog = Join-Path $logDir 'supervisor.log'
+$statusPort = 3084
+if ($cfg.statusPort) { $statusPort = [int]$cfg.statusPort }
 
 $voiceGatewayEnabled = $false
 if ($cfg.PSObject.Properties.Name -contains 'voiceGatewayEnabled') {
@@ -427,6 +430,7 @@ function Start-ServerProcess {
   $previousPath = $env:PATH
   $previousDataDir = $env:KAIROS_DATA_DIR
   $previousConfigDir = $env:KAIROS_CONFIG_DIR
+  $previousStatusPort = $env:KAIROS_STATUS_PORT
   $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_DEVICE_GATEWAY_TOKEN')
   $previousSecrets = @{}
   foreach ($name in $secretNames) {
@@ -444,6 +448,7 @@ function Start-ServerProcess {
     $env:ELECTRON_RUN_AS_NODE = '1'
     $env:KAIROS_DATA_DIR = $dataDir
     $env:KAIROS_CONFIG_DIR = $configDir
+    $env:KAIROS_STATUS_PORT = [string]$statusPort
     if (Test-Path -LiteralPath $gitUsrBin) {
       $env:PATH = $gitUsrBin + ';' + $env:PATH
     }
@@ -470,6 +475,11 @@ function Start-ServerProcess {
       Remove-Item Env:\KAIROS_CONFIG_DIR -ErrorAction SilentlyContinue
     } else {
       $env:KAIROS_CONFIG_DIR = $previousConfigDir
+    }
+    if ($null -eq $previousStatusPort) {
+      Remove-Item Env:\KAIROS_STATUS_PORT -ErrorAction SilentlyContinue
+    } else {
+      $env:KAIROS_STATUS_PORT = $previousStatusPort
     }
     foreach ($name in $secretNames) {
       $old = $previousSecrets[$name]
@@ -662,34 +672,51 @@ function Stop-Kairos {
   Write-Host "Kairos stopped."
 }
 
-function Show-Status {
+function Get-KairosStatus {
   $task = Get-Task
   $state = Read-State
-  $serverAlive = $false
-  $bridgeAlive = $false
+  $serverPid = [int]$state.serverPid
+  $bridgePid = [int]$state.bridgePid
   $voicePid = Get-VoiceGatewayPid
-  $voiceAlive = $false
   $esp32Pid = Get-Esp32BridgePid
-  $esp32Alive = $false
-  if ($state) {
-    $serverAlive = Test-ExpectedProcess ([int]$state.serverPid) $serverPattern
-    $bridgeAlive = Test-ExpectedProcess ([int]$state.bridgePid) $bridgePattern
+  $serverAlive = Test-ExpectedProcess $serverPid $serverPattern
+  $bridgeAlive = Test-ExpectedProcess $bridgePid $bridgePattern
+  $serverReady = Test-ServerReady
+  $taskRunning = $task -and $task.State -eq 'Running'
+  $managed = $taskRunning -or $serverAlive -or $bridgeAlive
+  return [ordered]@{
+    profile = 'kairos'
+    supervisor = [ordered]@{
+      status = $(if ($state) { [string]$state.status } else { 'unknown' })
+      pid = [int]$state.supervisorPid
+      scheduledTask = [string]$cfg.taskName
+      taskState = $(if ($task) { [string]$task.State } else { 'NotInstalled' })
+    }
+    services = [ordered]@{
+      server = @{ enabled = $true; ready = $serverReady; alive = $serverAlive; pid = $serverPid; port = [int]$cfg.serverPort }
+      feishu = @{ enabled = $true; ready = (Test-BridgeReady); alive = $bridgeAlive; pid = $bridgePid; port = [int]$cfg.bridgePort }
+      voice = @{ enabled = $voiceGatewayEnabled; ready = (Test-VoiceGatewayReady); alive = (Test-ExpectedProcess $voicePid $voiceGatewayPattern); pid = $voicePid; port = $voiceGatewayPort }
+      esp32 = @{ enabled = $esp32BridgeEnabled; ready = (Test-Esp32BridgeReady); alive = (Test-ExpectedProcess $esp32Pid $esp32BridgePattern); pid = $esp32Pid; port = $esp32BridgePort }
+    }
+    canStart = [bool]($task -and -not $managed -and -not $serverReady)
+    canStop = [bool]$managed
+    canOpenKairos = [bool]($serverReady -and $serverAlive -and (Get-ServerUrl))
   }
-  if ($voicePid -gt 0) {
-    $voiceAlive = Test-ExpectedProcess $voicePid $voiceGatewayPattern
-  }
-  if ($esp32Pid -gt 0) {
-    $esp32Alive = Test-ExpectedProcess $esp32Pid $esp32BridgePattern
-  }
+}
+
+function Show-Status {
+  $status = Get-KairosStatus
+  $state = Read-State
+  $services = $status.services
   Write-Host "Kairos status"
   Write-Host "  profile:       kairos (independent)"
   Write-Host "  dataDir:       $dataDir"
   Write-Host "  configDir:     $configDir"
   Write-Host "  stateDir:      $stateDir"
   Write-Host "  scheduledTask: $($cfg.taskName)"
-  if ($task) {
+  if ($status.supervisor.taskState -ne 'NotInstalled') {
     $info = Get-TaskInfo
-    Write-Host "  taskState:     $($task.State)"
+    Write-Host "  taskState:     $($status.supervisor.taskState)"
     if ($info) {
       Write-Host "  lastRun:       $($info.LastRunTime)"
       Write-Host "  lastResult:    $($info.LastTaskResult)"
@@ -699,19 +726,46 @@ function Show-Status {
   }
   if ($state) {
     Write-Host "  supervisor:    $($state.status) (pid $($state.supervisorPid))"
-    Write-Host "  serverPid:     $($state.serverPid) (alive: $serverAlive)"
-    Write-Host "  bridgePid:     $($state.bridgePid) (alive: $bridgeAlive)"
+    Write-Host "  serverPid:     $($services.server.pid) (alive: $($services.server.alive))"
+    Write-Host "  bridgePid:     $($services.feishu.pid) (alive: $($services.feishu.alive))"
     if ($state.lastError) { Write-Host "  lastError:     $($state.lastError)" }
   } else {
     Write-Host "  supervisor:    no state file"
   }
-  Write-Host "  serverReady:   $(Test-ServerReady)"
-  Write-Host "  bridgeReady:   $(Test-BridgeReady)"
-  Write-Host "  voiceGateway:  $(if (Test-VoiceGatewayReady) { 'ready' } else { 'unavailable' }) (port $voiceGatewayPort, pid $voicePid, alive $voiceAlive)"
-  Write-Host "  esp32Bridge:  $(if (Test-Esp32BridgeReady) { 'ready' } else { 'unavailable' }) (port $esp32BridgePort, pid $esp32Pid, alive $esp32Alive)"
+  Write-Host "  serverReady:   $($services.server.ready)"
+  Write-Host "  bridgeReady:   $($services.feishu.ready)"
+  Write-Host "  voiceGateway:  $(if ($services.voice.ready) { 'ready' } else { 'unavailable' }) (port $voiceGatewayPort, pid $($services.voice.pid), alive $($services.voice.alive))"
+  Write-Host "  esp32Bridge:  $(if ($services.esp32.ready) { 'ready' } else { 'unavailable' }) (port $esp32BridgePort, pid $($services.esp32.pid), alive $($services.esp32.alive))"
   $url = Get-ServerUrl
   if ($url) { Write-Host "  url:           $url" }
   Write-Host "  logs:          $logDir"
+}
+
+function Test-StatusUi {
+  try {
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$statusPort/health" -TimeoutSec 1
+    return $health.service -eq 'kairos-status' -and $health.version -eq 1
+  } catch {
+    return $false
+  }
+}
+
+function Start-StatusUi {
+  if (Test-StatusUi) { return }
+  if (Test-TcpPort $statusPort) { throw "Status UI port $statusPort is already in use." }
+  Ensure-Dirs
+  $entry = Join-Path $scriptDir 'status\server.mjs'
+  $process = Start-Process -FilePath ([string]$cfg.nodeExe) `
+    -ArgumentList @('"{0}"' -f $entry) `
+    -WorkingDirectory $scriptDir -WindowStyle Hidden -PassThru `
+    -RedirectStandardOutput (Join-Path $logDir 'status-ui.out.log') `
+    -RedirectStandardError (Join-Path $logDir 'status-ui.err.log')
+  for ($i = 0; $i -lt 20; $i++) {
+    if (Test-StatusUi) { return }
+    if ($process.HasExited) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  throw "Kairos status UI did not start. Inspect status-ui.err.log."
 }
 
 function Show-Logs {
@@ -841,9 +895,23 @@ function Invoke-Supervisor {
 switch ($Action) {
   'install'   { Install-Task }
   'uninstall' { Uninstall-Task }
-  'start'     { Start-Kairos }
+  'start'     {
+    if (-not $SkipStatusUi) {
+      try { Start-StatusUi } catch { Write-Warning "Status UI unavailable. $($_.Exception.Message)" }
+    }
+    Start-Kairos
+  }
   'stop'      { Stop-Kairos }
   'status'    { Show-Status }
+  'status-json' { Get-KairosStatus | ConvertTo-Json -Depth 5 -Compress }
+  'status-ui' {
+    Start-StatusUi
+    Start-Process "http://127.0.0.1:$statusPort/"
+  }
+  'profile-url' {
+    $state = Read-State
+    if ((Test-ExpectedProcess ([int]$state.serverPid) $serverPattern) -and (Test-ServerReady)) { Get-ServerUrl }
+  }
   'logs'      { Show-Logs }
   'supervise' { Invoke-Supervisor }
 }

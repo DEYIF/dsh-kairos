@@ -4,6 +4,7 @@ import { factChannels, factDelivery } from '../facts.ts'
 import { INBOX_KIND } from '../inbox-kind.ts'
 import { reminderOutboundId, reminderText, type LegacyReminderAttempt } from '../source.ts'
 import { sourceTimestamp } from '../source-time.ts'
+import { isLegacyDeleted } from './legacy.ts'
 import { evaluateOpportunity, type SemanticDecision } from './semantics.ts'
 import type { MemoryStore } from './store.ts'
 
@@ -20,6 +21,7 @@ export interface LegacyNoticeApproval {
 type State = 'enrolled' | 'owned' | 'attempting' | 'submitted' | 'sent' | 'dropped' | 'unknown'
 type Row = {
   outbound_id: string
+  fact_id: string
   approval_json: string
   content_key: string
   state: State
@@ -58,6 +60,8 @@ export class LegacyNoticeHandoff {
     if (!eligible(fact) || !this.authorized(approval, now)) throw new Error('Legacy reminder handoff is not authorized')
     const outboundId = reminderOutboundId(fact)
     return this.store.transaction(() => {
+      if (isLegacyDeleted(this.store, 'fact', fact.id)
+        || (fact.eventId && isLegacyDeleted(this.store, 'event', fact.eventId))) throw new Error('Legacy reminder was deleted')
       const previous = this.row(outboundId)
       const contentKey = fingerprint(fact)
       const { scopeId, recipientId, grantId, purpose, channel } = approval
@@ -83,16 +87,23 @@ export class LegacyNoticeHandoff {
 
   /** Reads outstanding DSH receipts even after legacy marks its Fact done at submission. */
   reconcile(now = Date.now()): void {
-    const outstanding = this.store.db.prepare(`SELECT * FROM v2_legacy_notice
-      WHERE state IN ('attempting', 'submitted', 'unknown')`).all() as unknown as Row[]
+    const outstanding = this.store.db.prepare(`SELECT notice.*, deletion.original_id IS NOT NULL AS deleted
+      FROM v2_legacy_notice AS notice LEFT JOIN v2_legacy_deletion AS deletion
+      ON deletion.kind='fact' AND deletion.original_id=notice.fact_id
+      WHERE notice.state IN ('attempting', 'submitted', 'unknown')
+        OR (deletion.original_id IS NOT NULL AND notice.state IN ('enrolled', 'owned'))`)
+      .all() as unknown as (Row & { deleted: number })[]
     for (const row of outstanding) {
       let status = this.status(row.outbound_id)
-      if (status === 'pending' && row.owner === 'v2' && this.withdraw
-        && !this.authorized(JSON.parse(row.approval_json) as LegacyNoticeApproval, now)) {
+      const hadPendingReceipt = status === 'pending'
+      if (hadPendingReceipt && this.withdraw && (row.deleted || (row.owner === 'v2'
+        && !this.authorized(JSON.parse(row.approval_json) as LegacyNoticeApproval, now)))) {
         this.withdraw(row.outbound_id)
         status = this.status(row.outbound_id)
       }
-      const state = status ? receiptState(status) : 'unknown'
+      // DSH removes a pending receipt on withdrawal. An already running send can still recreate it.
+      const unsubmittedDeletion = row.deleted && !hadPendingReceipt && ['enrolled', 'owned'].includes(row.state)
+      const state = status ? receiptState(status) : unsubmittedDeletion ? 'dropped' : 'unknown'
       if (state !== row.state) this.setState(row.outbound_id, state, row.owner ?? 'legacy')
     }
   }
@@ -100,6 +111,8 @@ export class LegacyNoticeHandoff {
   handle(attempt: LegacyReminderAttempt): boolean {
     const { outboundId } = attempt
     const reserved = this.store.transaction(() => {
+      const { id, eventId } = attempt.fact
+      if (isLegacyDeleted(this.store, 'fact', id) || (eventId && isLegacyDeleted(this.store, 'event', eventId))) return 'hold'
       const row = this.row(outboundId)
       if (!row) return 'legacy'
       attempt.claimV2()

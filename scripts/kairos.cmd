@@ -6,7 +6,12 @@ if "%~1"=="" goto usage
 if /i "%~1"=="archive" goto archive
 if /i "%~1"=="restore" goto restore
 if /i "%~1"=="verify-archive" goto verify
+if /i "%~1"=="status-ui-dev" goto status-ui-dev
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Action "%~1"
+exit /b %errorlevel%
+
+:status-ui-dev
+pwsh.exe -NoProfile -File "%~dp0kairos-dev-status.ps1" -Open
 exit /b %errorlevel%
 
 :archive
@@ -23,7 +28,8 @@ exit /b %errorlevel%
 
 :usage
 echo Usage:
-echo   kairos.cmd install^|uninstall^|start^|stop^|status^|logs
+echo   kairos.cmd install^|uninstall^|start^|stop^|status^|status-ui^|logs
+echo   kairos.cmd status-ui-dev
 echo   kairos.cmd archive [label]
 echo   kairos.cmd verify-archive ^<snapshot^>
 echo   kairos.cmd restore ^<snapshot^>

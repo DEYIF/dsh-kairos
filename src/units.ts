@@ -62,6 +62,11 @@ export class UnitStore implements UnitLookup {
 
   get(id: string): ProactiveUnit | undefined { return this.state.get<ProactiveUnit>(this.key(id)) }
 
+  remove(id: string): void {
+    for (const marker of this.state.keys(`${PREFIX}prompted:${id}:`)) this.state.set(marker, undefined)
+    this.state.set(this.key(id), undefined)
+  }
+
   list(): ProactiveUnit[] {
     return this.state.keys(PREFIX)
       // `watchUnits` stores its prompt marker under the same prefix. It is not a unit and has no updatedAt.

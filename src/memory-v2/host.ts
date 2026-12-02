@@ -12,6 +12,7 @@ import { MemoryStore } from './store.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
 import { LegacyNoticeHandoff } from './legacy-notices.ts'
+import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
 import type { LegacyReminderAttempt } from '../source.ts'
 import type { ReportStore } from '../reports.ts'
@@ -40,6 +41,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
   handoffReminder(attempt: LegacyReminderAttempt): boolean
+  reconcileLegacyDeletions(): void
   dispose(): void
 } {
   const dir = join(options.dataDir, 'memory-v2')
@@ -62,6 +64,9 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   }
   const handoff = options.mode === 'active' && host.outbox?.status && options.facts
     ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
+  const withdrawOutbox = host.outbox?.withdraw.bind(host.outbox)
+  const reconcileLegacyDeletions = () => reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [], withdrawOutbox)
+  reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [])
   const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
@@ -94,7 +99,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
-      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork, captureSchedules,
+      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
@@ -112,6 +117,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     await source.ready
     while (running) {
       try {
+        reconcileLegacyDeletions()
         native?.tick()
         captureSchedules?.tick()
         if (automaticWork && !checkingWork) {
@@ -142,6 +148,11 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     },
     handoffReminder(attempt) {
       return running && (handoff?.handle(attempt) ?? false)
+    },
+    reconcileLegacyDeletions() {
+      if (!running) return
+      reconcileLegacyDeletions()
+      handoff?.reconcile()
     },
     dispose() {
       running = false

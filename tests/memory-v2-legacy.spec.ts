@@ -1,12 +1,12 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { JsonState } from '../src/data.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
 import { ObservationStore } from '../src/observations.ts'
-import { importLegacyMemory, legacyMemoryId } from '../src/memory-v2/legacy.ts'
+import { importLegacyMemory, legacyMemoryId, reconcileLegacyMemoryDeletions } from '../src/memory-v2/legacy.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import type { Scope } from '../src/memory-v2/types.ts'
@@ -121,6 +121,81 @@ it('imports observations past the legacy recent limit without passing storage ti
     const unknown = store.getEvidence(scope.id, legacyMemoryId('observation', observations[0]!.id))!
     expect(unknown).toMatchObject({ receivedAt: started.getTime(), timeQuality: 'unknown' })
     expect(unknown.occurredFrom).toBeUndefined()
+  } finally {
+    store.close()
+    f.cleanup()
+  }
+})
+
+it('keeps deletion across restarts and stale imports while retrying pending delivery withdrawal', async () => {
+  const f = fixture()
+  let store = new MemoryStore(f.newPath)
+  try {
+    const copyScope = { ...scope, id: 'legacy-copy' }
+    const neighbor = f.sources.events.upsert({ eventKey: 'related-review', title: '另一次评审',
+      facts: [{ kind: 'schedule', text: '也引用白板', observationIds: [f.observation.id] }] }, started)
+    importLegacyMemory(store, scope, f.sources, importAt)
+    f.sources.events.update(f.event.id, { title: '设计评审改期' }, revisionTime)
+    importLegacyMemory(store, scope, f.sources, importAt + 1)
+    importLegacyMemory(store, copyScope, f.sources, importAt + 1)
+    const eventId = legacyMemoryId('event', f.event.id)
+    const pendingId = legacyMemoryId('fact', f.pending.id)
+    const basis = store.getClaim(scope.id, pendingId)!.evidence[0]!.evidenceId
+    const due = importAt + 5
+    const runtime = new MemoryRuntime(store, 'active')
+    store.putPerson({ scopeId: scope.id, id: 'owner' })
+    store.appendEvidence({ scopeId: scope.id, id: 'owner-permission', sourceKey: 'fixture', externalId: 'confirmation',
+      kind: 'confirmation', receivedAt: importAt })
+    store.putGrant({ scopeId: scope.id, id: 'deliver', subjectPersonId: 'owner', grantedByPersonId: 'owner',
+      granteeRef: 'kairos', purpose: 'office', operation: 'deliver', validFrom: importAt,
+      confirmationEvidenceId: 'owner-permission', restrictions: { channels: ['local-file'] } })
+    for (const id of ['sent', 'submitted', 'queued']) {
+      runtime.putIntent({ rule: { scope_id: scope.id, id, source: 'explicit_request', due_at: due },
+        basisEvidenceId: basis, recipientId: 'owner', purpose: 'office', channel: 'local-file',
+        state: 'active', revision: 1, text: '需要删除的评审提醒' })
+    }
+    runtime.evaluateDue(due)
+    await runtime.dispatchNext(() => 'sent', due)
+    await runtime.dispatchNext(() => 'submitted', due)
+    const original = runtime.listActions(scope.id)
+    expect(original.map(row => row.status)).toEqual(['sent', 'submitted', 'queued'])
+
+    const deletion = { eventId: f.event.id, factIds: [f.pending.id], deletedAt: due + 1 }
+    const reportFailure = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      reconcileLegacyMemoryDeletions(runtime, [deletion], () => { throw new Error('DSH unavailable') })
+      expect(reportFailure).toHaveBeenCalledTimes(2)
+    } finally {
+      reportFailure.mockRestore()
+    }
+    expect(runtime.listActions(scope.id).map(row => [row.status, row.action.text]))
+      .toEqual([['sent', ''], ['canceled', ''], ['canceled', '']])
+    store.close()
+    store = new MemoryStore(f.newPath)
+    const restarted = new MemoryRuntime(store, 'active')
+    const withdrawals: string[] = []
+    const withdraw = (actionId: string) => withdrawals.push(actionId)
+    reconcileLegacyMemoryDeletions(restarted, [deletion], withdraw)
+    reconcileLegacyMemoryDeletions(restarted, [deletion], withdraw)
+    expect(withdrawals.sort()).toEqual(original.slice(1).map(row => row.action.id).sort())
+    expect(restarted.evaluateDue(due + 50)).toEqual([])
+
+    for (const partition of [scope, copyScope, { ...scope, id: 'first-import-after-deletion' }]) {
+      expect(importLegacyMemory(store, partition, f.sources, due + 50).factRevisions).toBe(0)
+      expect(store.listClaims(partition.id).filter(claim => claim.state === 'asserted').map(claim => claim.id))
+        .toEqual([legacyMemoryId('event', neighbor.id)])
+      expect(store.getEvidence(partition.id, legacyMemoryId('observation', f.observation.id))?.payload)
+        .toMatchObject({ summary: '白板上有评审时间' })
+    }
+    expect(store.getClaim(scope.id, eventId, 1)).toBeUndefined()
+    expect(store.getClaim(scope.id, eventId, 2)).toBeUndefined()
+    expect(store.getClaim(scope.id, pendingId)).toBeUndefined()
+    expect(store.getClaim(scope.id, legacyMemoryId('fact', f.done.id))).toBeUndefined()
+    expect(store.db.prepare('SELECT revision,state,value_json FROM memory_claim WHERE scope_id=? AND id=? ORDER BY revision')
+      .all(scope.id, eventId)).toEqual([
+      { revision: 1, state: 'retracted', value_json: 'null' },
+      { revision: 2, state: 'retracted', value_json: 'null' },
+    ])
   } finally {
     store.close()
     f.cleanup()

@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto'
 import type { EventMemory, EventStore } from '../events.ts'
 import type { Fact, FactStore } from '../facts.ts'
+import type { LegacyEventDeletion } from '../memory.ts'
 import type { Observation, ObservationStore } from '../observations.ts'
 import { sourceTimestamp } from '../source-time.ts'
+import { withdrawMemoryEvidence } from './correction.ts'
+import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryStore } from './store.ts'
 import type { Claim, JsonValue, Scope } from './types.ts'
 
@@ -10,6 +13,7 @@ export interface LegacyMemorySources {
   events: Pick<EventStore, 'list'>
   facts: Pick<FactStore, 'list'>
   observations: Pick<ObservationStore, 'list'>
+  deletions?: () => readonly LegacyEventDeletion[]
 }
 
 export interface LegacyImportResult {
@@ -23,6 +27,50 @@ type LegacyMemoryValue = { [key: string]: JsonValue }
 
 export function legacyMemoryId(kind: LegacyKind, originalId: string): string {
   return `legacy:${kind}:${originalId}`
+}
+
+export function isLegacyDeleted(store: MemoryStore, kind: 'event' | 'fact', id: string): boolean {
+  return store.db.prepare('SELECT 1 FROM v2_legacy_deletion WHERE kind=? AND original_id=?').get(kind, id) !== undefined
+}
+
+/** The legacy source is profile-local; imported copies in all scopes share its stable IDs. */
+export function reconcileLegacyMemoryDeletions(runtime: MemoryRuntime, deletions: readonly LegacyEventDeletion[],
+  withdrawOutbox?: (id: string) => void): void {
+  const { store } = runtime
+  for (const { eventId, factIds, deletedAt } of deletions) {
+    if (isLegacyDeleted(store, 'event', eventId)) continue
+    store.transaction(() => {
+      const remember = store.db.prepare('INSERT INTO v2_legacy_deletion VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
+      if (!remember.run('event', eventId, deletedAt).changes) return
+      const historicalFacts = store.db.prepare(`SELECT DISTINCT external_id FROM memory_evidence
+        WHERE source_key='legacy:fact' AND json_extract(payload_json,'$.eventId')=?`).all(eventId)
+      const allFacts = [...new Set([...factIds, ...historicalFacts.map(row => String(row.external_id))])]
+      for (const id of allFacts) remember.run('fact', id, deletedAt)
+      const imported = store.db.prepare(`SELECT scope_id, id FROM memory_evidence AS evidence
+        WHERE (source_key='legacy:event' AND external_id=? OR
+               source_key='legacy:fact' AND external_id IN (SELECT value FROM json_each(?)))
+          AND NOT EXISTS (SELECT 1 FROM memory_evidence_withdrawal AS withdrawal
+            WHERE withdrawal.scope_id=evidence.scope_id AND withdrawal.evidence_id=evidence.id)
+        ORDER BY source_key`).all(eventId, JSON.stringify(allFacts))
+      const enqueue = store.db.prepare('INSERT INTO v2_legacy_deletion_withdrawal VALUES (?) ON CONFLICT DO NOTHING')
+      for (const { scope_id: scopeId, id } of imported) {
+        if (store.isEvidenceWithdrawn(String(scopeId), String(id))) continue
+        const { actionIds } = withdrawMemoryEvidence(runtime, String(scopeId), String(id), deletedAt)
+        for (const actionId of actionIds) enqueue.run(actionId)
+      }
+    })
+  }
+  if (runtime.mode !== 'active' || !withdrawOutbox) return
+  const finish = store.db.prepare('DELETE FROM v2_legacy_deletion_withdrawal WHERE action_id=?')
+  for (const row of store.db.prepare('SELECT action_id FROM v2_legacy_deletion_withdrawal').all()) {
+    const id = String(row.action_id)
+    try {
+      withdrawOutbox(id)
+      finish.run(id)
+    } catch {
+      console.error('Kairos will retry a legacy event notice withdrawal', id)
+    }
+  }
 }
 
 /** Imports the current v1 snapshot into the legacy owner's scope, committing each complete record independently. */
@@ -104,6 +152,8 @@ function importClaim(
   now: number,
 ): boolean {
   return store.transaction(() => {
+    if (isLegacyDeleted(store, kind, originalId)
+      || (kind === 'fact' && typeof value.eventId === 'string' && isLegacyDeleted(store, 'event', value.eventId))) return false
     const id = legacyMemoryId(kind, originalId)
     const previous = store.getClaim(scopeId, id)
     const updatedAt = epoch(value.updatedAt) ?? epoch(value.createdAt)

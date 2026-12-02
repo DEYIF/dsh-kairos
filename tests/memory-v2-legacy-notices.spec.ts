@@ -11,7 +11,9 @@ import { SourceRegistry } from '@upstream/sources/registry.ts'
 import type { OutboundMessage, SourceContextLike } from '../src/contracts.ts'
 import { FactStore } from '../src/facts.ts'
 import { inboxKind, INBOX_KIND } from '../src/inbox-kind.ts'
+import { reconcileLegacyMemoryDeletions } from '../src/memory-v2/legacy.ts'
 import { LegacyNoticeHandoff } from '../src/memory-v2/legacy-notices.ts'
+import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { notifyFact, reminderOutboundId, watchMemory } from '../src/source.ts'
 
@@ -99,6 +101,36 @@ it('adopts a pending native receipt without submitting it again', async () => {
     expect(h.ctx.notify).not.toHaveBeenCalled()
     expect(h.facts.get(fact.id)?.status).toBe('done')
     expect(handoff.get(approval.scopeId, outboundId)).toMatchObject({ owner: 'legacy', state: 'submitted' })
+  } finally { await h.close() }
+})
+
+it('withdraws every enrolled delivery version of a deleted legacy reminder and blocks re-enrollment', async () => {
+  const h = setup()
+  try {
+    const fact = { ...h.makeFact('已删除提醒'), eventId: 'deleted-event' }
+    const revised = { ...fact, deliveryVersion: 2 }
+    const handoff = new LegacyNoticeHandoff(h.store, id => h.outbox.status(id), id => h.outbox.withdraw(id))
+    const olderId = handoff.enroll(fact, approval, now)
+    const currentId = handoff.enroll(revised, approval, now)
+    expect(currentId).not.toBe(olderId)
+    for (const id of [olderId, currentId]) {
+      h.outbox.send({ id, kind: 'notice', channel, text: 'pending receipt' })
+    }
+    notifyFact(h.ctx, h.facts, fact, undefined, principal, attempt => handoff.handle(attempt), now)
+    expect(handoff.get(approval.scopeId, olderId)).toMatchObject({ owner: 'legacy', state: 'submitted' })
+    reconcileLegacyMemoryDeletions(new MemoryRuntime(h.store, 'active'), [{
+      eventId: fact.eventId, factIds: [fact.id], deletedAt: now + 1,
+    }])
+    handoff.reconcile(now + 1)
+    for (const id of [olderId, currentId]) {
+      expect(h.outbox.status(id)).toBeUndefined()
+      expect(handoff.get(approval.scopeId, id)?.state).toBe('unknown')
+    }
+    h.dsh.receipts.settle({ id: olderId, kind: 'notice', channel, text: 'already in flight' }, 'sent')
+    handoff.reconcile(now + 2)
+    expect(handoff.get(approval.scopeId, olderId)).toMatchObject({ owner: 'legacy', state: 'sent' })
+    expect(() => handoff.enroll(revised, approval, now + 2)).toThrow('was deleted')
+    expect(h.ctx.notify).not.toHaveBeenCalled()
   } finally { await h.close() }
 })
 

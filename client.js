@@ -19,15 +19,32 @@ window.__ModuleLoader__.load({
       idle: 'var(--dsw-alias-state-idle-primary)',
     }
 
-    const STATUS = {
-      due: { label: '已到期', color: COLORS.danger, order: 0 },
-      waiting: { label: '等待到期', color: COLORS.warning, order: 1 },
-      stored: { label: '长期记忆', color: COLORS.brand, order: 2 },
-      done: { label: '已完成', color: COLORS.success, order: 3 },
-      cancelled: { label: '已取消', color: COLORS.idle, order: 4 },
+    const EVENT_STATUS = {
+      remembered: { label: '已记住', color: COLORS.secondary },
+      upcoming: { label: '即将发生', color: COLORS.brand },
+      scheduled: { label: '已安排服务', color: COLORS.brand },
+      pending_review: { label: '待重审', color: COLORS.warning },
+      pending: { label: '待处理', color: COLORS.warning },
+      in_progress: { label: '执行中', color: COLORS.brand },
+      ended: { label: '已过去', color: COLORS.idle },
+      resolved: { label: '已解决', color: COLORS.success },
+      expired: { label: '已过期', color: COLORS.idle },
+    }
+    const CLOSED_EVENTS = new Set(['ended', 'resolved', 'expired'])
+    const UNIT_STATUS = {
+      draft: { label: '服务待定', color: COLORS.idle },
+      stale: { label: '服务待重审', color: COLORS.warning },
+      cancelled: { label: '服务已取消', color: COLORS.idle },
+    }
+    const SERVICE_STATUS = {
+      due: { label: '已到期', color: COLORS.danger },
+      waiting: { label: '等待到期', color: COLORS.warning },
+      stored: { label: '尚未安排', color: COLORS.secondary },
+      done: { label: '已提交', color: COLORS.brand },
+      cancelled: { label: '已取消', color: COLORS.idle },
     }
 
-    function formatTime(value) {
+    function formatTime(value, timeZone) {
       if (!value) return '未设置时间'
       const date = new Date(value)
       if (Number.isNaN(date.getTime())) return String(value)
@@ -37,6 +54,7 @@ window.__ModuleLoader__.load({
         day: '2-digit',
         hour: '2-digit',
         minute: '2-digit',
+        ...(timeZone ? { timeZone, timeZoneName: 'short' } : {}),
       })
     }
 
@@ -60,8 +78,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function StatusPill({ status }) {
-      const meta = STATUS[status] || STATUS.stored
+    function StatusPill({ meta }) {
       return h(
         'span',
         {
@@ -86,129 +103,162 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function CountCard({ label, value, accent }) {
-      return h(
-        'div',
-        {
-          style: {
-            flex: '1 1 120px',
-            minWidth: '120px',
-            padding: '14px 16px',
-            borderRadius: '12px',
-            background: COLORS.panel,
-            border: '1px solid ' + COLORS.border,
-          },
-        },
-        h('div', { style: { color: COLORS.secondary, fontSize: '12px', marginBottom: '6px' } }, label),
-        h('div', { style: { color: accent || COLORS.primary, fontSize: '24px', fontWeight: 650, lineHeight: '30px' } }, String(value || 0)),
-      )
+    function ticketLabel(ticket) {
+      const outcomes = { completed: '已完成', stopped: '已停止' }
+      const reports = { ready: '已提交成果', waiting: '等待中', blocked: '受阻', failed: '失败', dropped: '已放弃' }
+      const assignments = { pending: '待执行', running: '执行中', ended: '本轮执行已结束' }
+      if (ticket.outcome) return outcomes[ticket.outcome] || ticket.outcome
+      if (ticket.needsAttention) return '待处理'
+      return reports[ticket.reportState] || assignments[ticket.assignmentState] || ticket.state || ticket.stage || '已建单'
+    }
+
+    function serviceStatus(fact, now) {
+      if (fact.status === 'waiting' && Date.parse(fact.dueAt) <= now) return SERVICE_STATUS.due
+      if (fact.status === 'done') {
+        return {
+          ...SERVICE_STATUS.done,
+          label: fact.delivery === 'notify' ? '已提交投递' : '已进入工单流程',
+        }
+      }
+      return SERVICE_STATUS[fact.status] || SERVICE_STATUS.stored
+    }
+
+    const cardStyle = { borderRadius: '12px', border: '1px solid ' + COLORS.border, background: COLORS.panel }
+    const metadataStyle = { display: 'flex', flexWrap: 'wrap', gap: '6px 14px', color: COLORS.secondary, fontSize: '12px' }
+    const textStyle = { color: COLORS.secondary, fontSize: '13px', lineHeight: '21px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }
+    const buttonStyle = {
+      padding: '7px 12px', borderRadius: '8px', border: '1px solid ' + COLORS.border,
+      background: COLORS.panel, color: COLORS.primary, cursor: 'pointer', fontSize: '12px',
+    }
+
+    function eventStatus(event) {
+      return event.displayStatus || (CLOSED_EVENTS.has(event.status) ? event.status : 'remembered')
     }
 
     function TicketChip({ ticket }) {
       return h(
         'span',
         {
-          title: ticket.title || ticket.id,
+          title: ticket.id,
           style: {
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            maxWidth: '100%',
             padding: '4px 9px',
             borderRadius: '7px',
             border: '1px solid ' + COLORS.border,
-            background: COLORS.soft,
+            background: COLORS.panel,
             color: COLORS.secondary,
             fontSize: '12px',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
+            overflowWrap: 'anywhere',
           },
         },
-        h('span', { style: { color: COLORS.primary } }, ticket.title || ticket.id),
-        ticket.state ? h('span', null, ticket.state) : null,
+        h('span', { style: { color: COLORS.primary } }, ticket.title || '工单'),
+        ' · ' + ticketLabel(ticket),
       )
     }
 
-    function FactCard({ fact }) {
-      const meta = STATUS[fact.status] || STATUS.stored
-      const hasEvidence = Boolean(fact.evidence)
+    function ServiceRow({ fact, now }) {
+      const agendaCandidate = fact.status === 'stored' && fact.delivery !== 'notify'
+      const evidence = fact.evidence || (fact.observationIds || []).length > 0
       return h(
-        'article',
-        {
-          style: {
-            padding: '15px 16px',
-            borderRadius: '12px',
-            background: COLORS.panel,
-            border: '1px solid ' + COLORS.border,
-          },
-        },
+        'li',
+        { style: { padding: '12px 14px', borderRadius: '9px', background: COLORS.soft, listStyle: 'none' } },
         h(
           'div',
-          { style: { display: 'flex', alignItems: 'flex-start', gap: '12px', justifyContent: 'space-between' } },
+          { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '6px 12px' } },
+          h('strong', { style: { fontSize: '13px', overflowWrap: 'anywhere' } }, fact.subject),
+          h(StatusPill, { meta: serviceStatus(fact, now) }),
+        ),
+        h('div', { style: { ...metadataStyle, marginTop: '4px' } },
+          h('span', null, fact.delivery === 'notify' ? '提醒' : '交付任务'),
+          fact.dueAt ? h('time', { dateTime: fact.dueAt }, '到期 ' + formatTime(fact.dueAt, fact.dueDetails?.timeZone)) : null,
+          agendaCandidate ? h('span', null, fact.reviewed ? '议程已审视' : '等待议程审视') : null,
+        ),
+        fact.text && fact.text !== fact.subject ? h('p', { style: { ...textStyle, margin: '6px 0 0' } }, fact.text) : null,
+        fact.tickets?.length ? h(
+          'div',
+          { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' } },
+          fact.tickets.map(ticket => h(TicketChip, { key: ticket.id, ticket })),
+        ) : null,
+        evidence ? h(
+          'details',
+          { style: { ...textStyle, marginTop: '6px' } },
+          h('summary', { style: { cursor: 'pointer' } }, '证据与来源'),
+          fact.evidence ? h('div', null, fact.evidence) : null,
+          fact.observationIds?.length ? h('div', null, '观察记录 ' + fact.observationIds.join('、')) : null,
+        ) : null,
+      )
+    }
+
+    const EVENT_FACT_KIND = { schedule: '日程', topic: '议题', need: '需求', preference: '偏好', note: '备注' }
+
+    function EventCard({ event, now, onDelete, deleting, deleteError, canDelete }) {
+      const unit = event.unit
+      const unitStatus = unit && UNIT_STATUS[unit.status]
+      const nextService = (unitStatus ? [] : event.services)
+        .filter(fact => (fact.status === 'waiting' || fact.status === 'due') && fact.dueAt)
+        .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))[0]
+      return h(
+        'details',
+        { style: cardStyle },
+        h(
+          'summary',
+          { style: { padding: '14px 16px', cursor: 'pointer', overflowWrap: 'anywhere', color: COLORS.primary } },
+          h('strong', { style: { marginLeft: '4px', fontSize: '15px' } }, event.title),
           h(
-            'div',
-            { style: { minWidth: 0 } },
-            h('div', { style: { fontSize: '15px', fontWeight: 600, color: COLORS.primary, lineHeight: '22px' } }, fact.subject),
-            h(
-              'div',
-              { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '6px', color: COLORS.secondary, fontSize: '12px' } },
-              h('span', null, fact.kind || 'fact'),
-              h('span', null, formatTime(fact.dueAt)),
-              h('span', null, fact.delivery === 'notify' ? '纯提醒' : '需要交付物'),
-              fact.status === 'stored' ? h('span', null, fact.reviewed ? '议程已审视' : '等待议程审视') : null,
-            ),
+            'span',
+            { style: { ...metadataStyle, alignItems: 'center', marginTop: '8px', paddingLeft: '17px' } },
+            h(StatusPill, { meta: EVENT_STATUS[eventStatus(event)] || EVENT_STATUS.remembered }),
+            unitStatus && eventStatus(event) !== 'pending_review' ? h(StatusPill, { meta: unitStatus }) : null,
+            event.time ? h('time', { dateTime: event.time }, '事件时间 ' + formatTime(event.time, event.timeDetails?.timeZone)) : null,
+            nextService ? h('time', { dateTime: nextService.dueAt }, '下个服务到期 ' + formatTime(nextService.dueAt, nextService.dueDetails?.timeZone)) : null,
+            h('span', null, event.services.length ? event.services.length + ' 项服务' : '暂无主动服务'),
           ),
-          h(StatusPill, { status: fact.status }),
         ),
-        fact.text
-          ? h('p', { style: { margin: '10px 0 0', color: COLORS.secondary, fontSize: '13px', lineHeight: '20px', whiteSpace: 'pre-wrap' } }, fact.text)
-          : null,
-        fact.tickets && fact.tickets.length
-          ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '10px' } }, fact.tickets.map((ticket) => h(TicketChip, { key: ticket.id, ticket })))
-          : null,
-        hasEvidence
-          ? h(
-              'details',
-              { style: { marginTop: '10px', color: COLORS.secondary, fontSize: '12px' } },
-              h('summary', { style: { cursor: 'pointer', color: meta.color } }, '证据与来源'),
-              h('div', { style: { marginTop: '8px', whiteSpace: 'pre-wrap', lineHeight: '19px' } }, fact.evidence),
-            )
-          : null,
-      )
-    }
-
-    function Section({ title, hint, facts }) {
-      return h(
-        'section',
-        { style: { marginTop: '24px' } },
         h(
           'div',
-          { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', marginBottom: '10px' } },
-          h('h2', { style: { margin: 0, fontSize: '15px', fontWeight: 650, color: COLORS.primary } }, title),
-          hint ? h('span', { style: { color: COLORS.secondary, fontSize: '12px' } }, hint) : null,
-        ),
-        facts.length
-          ? h('div', { style: { display: 'grid', gap: '10px' } }, facts.map((fact) => h(FactCard, { key: fact.id, fact })))
-          : h(
-              'div',
-              {
-                style: {
-                  padding: '24px',
-                  borderRadius: '12px',
-                  border: '1px dashed ' + COLORS.borderStrong,
-                  color: COLORS.secondary,
-                  fontSize: '13px',
-                  textAlign: 'center',
-                },
-              },
-              '暂无记录',
+          { style: { borderTop: '1px solid ' + COLORS.border, padding: '14px 16px 16px' } },
+          event.participants.length ? h('div', { style: metadataStyle }, '参与人 ' + event.participants.join('、')) : null,
+          event.context ? h('p', { style: { ...textStyle, margin: '8px 0 0' } }, event.context) : null,
+          event.facts.length ? h(
+            'section',
+            { style: { marginTop: '12px' } },
+            h('h3', { style: { margin: '0 0 5px', fontSize: '13px' } }, '记忆要点'),
+            h('ul', { style: { ...textStyle, margin: 0, paddingLeft: '20px' } }, event.facts.map(fact => h(
+              'li', { key: fact.id },
+              (EVENT_FACT_KIND[fact.kind] || fact.kind) + ' · ' + fact.text + (fact.status === 'resolved' ? '（已解决）' : ''),
+            ))),
+          ) : null,
+          event.cues.length ? h(
+            'section',
+            { style: { marginTop: '12px' } },
+            h('h3', { style: { margin: '0 0 5px', fontSize: '13px' } }, '关注线索'),
+            h('ul', { style: { ...textStyle, margin: 0, paddingLeft: '20px' } }, event.cues.map((cue, index) => h(
+              'li', { key: index }, [cue.at ? formatTime(cue.at, event.timeDetails?.timeZone) : cue.when, cue.reason].filter(Boolean).join(' · '),
+            ))),
+          ) : null,
+          event.services.length ? h(
+            'section',
+            { style: { marginTop: '14px' } },
+            h('h3', { style: { margin: '0 0 6px', fontSize: '13px' } }, '主动服务'),
+            h('ul', { style: { display: 'grid', gap: '8px', margin: 0, padding: 0 } },
+              event.services.map(fact => h(ServiceRow, { key: fact.id, fact, now })),
             ),
+          ) : null,
+          canDelete ? h(
+            'div',
+            { style: { marginTop: '14px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },
+            h('button', {
+              type: 'button', disabled: Boolean(deleting), style: { ...buttonStyle, color: COLORS.danger },
+              onClick: () => void onDelete(event),
+            }, deleting === event.id ? '正在删除…' : '删除事件'),
+            deleteError ? h('span', { role: 'alert', style: { ...textStyle, color: COLORS.danger } }, deleteError) : null,
+          ) : null,
+        ),
       )
     }
 
     function AvailabilitySection({ availability }) {
-      const data = availability || { busy: false, nextAvailableAt: '', items: [] }
+      if (!availability) return h('p', { style: textStyle }, '忙碌时段暂不可用')
+      const data = availability
       const items = Array.isArray(data.items) ? data.items : []
       return h(
         'section',
@@ -302,24 +352,155 @@ window.__ModuleLoader__.load({
       )
     }
 
+
+    const SERVICE_NAMES = { server: 'DSH', feishu: '飞书', voice: 'Duet', esp32: 'ESP32' }
+    const SUPERVISOR_STATES = { running: '运行中', stopped: '已停止', starting: '启动中', stopping: '停止中', error: '异常' }
+
+    async function statusRequest(url, path, options) {
+      const response = await fetch(new URL(path, url), {
+        cache: 'no-store', signal: AbortSignal.timeout(20000), ...options,
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status)
+      return result
+    }
+
+    function StatusSection({ url }) {
+      const [status, setStatus] = React.useState(null)
+      const [refreshing, setRefreshing] = React.useState(false)
+      const [sending, setSending] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [openedOperation, setOpenedOperation] = React.useState(false)
+      const refreshInFlight = React.useRef(null)
+      const refresh = React.useCallback(async () => {
+        if (refreshInFlight.current) return refreshInFlight.current
+        setRefreshing(true)
+        const request = statusRequest(url, 'api/status')
+          .then(result => { setStatus(result); setError('') })
+          .catch(cause => { setError(cause.message === 'Failed to fetch' ? '无法连接本机状态监控器' : cause.message) })
+          .finally(() => { refreshInFlight.current = null; setRefreshing(false) })
+        refreshInFlight.current = request
+        return request
+      }, [url])
+
+      const working = ['pending', 'running'].includes(status?.operation?.state)
+      React.useEffect(() => { void refresh() }, [refresh])
+      React.useEffect(() => {
+        if (!working) return
+        const timer = setInterval(() => void refresh(), 1500)
+        return () => clearInterval(timer)
+      }, [working, refresh])
+
+      async function action(name) {
+        if (name === 'stop' && !window.confirm('停止 Kairos？正在运行的任务可能中断。独立监控页仍可用于启动。')) return
+        setSending(true)
+        try {
+          const result = await statusRequest(url, 'api/' + name, {
+            method: 'POST', headers: { 'X-Kairos-CSRF': status.csrfToken },
+          })
+          if (name === 'open-kairos') {
+            window.location.assign(result.url)
+            return
+          }
+          setOpenedOperation(true)
+          setStatus(current => ({ ...current, operation: result.operation }))
+          if (refreshInFlight.current) await refreshInFlight.current
+          await refresh()
+        } catch (cause) {
+          setError(cause.message)
+        } finally {
+          setSending(false)
+        }
+      }
+
+      const blocked = working || sending || Boolean(error)
+      const supervisorState = status?.supervisor?.status
+      const statusLabel = status
+        ? SUPERVISOR_STATES[supervisorState] || (status.services?.server?.ready ? '运行中' : '状态未知')
+        : refreshing ? '正在检查' : '状态未知'
+      const operationError = status?.operation?.error
+      const badgeColor = error ? COLORS.danger : status?.services?.server?.ready ? COLORS.success : COLORS.secondary
+      return h(
+        'section',
+        { style: { ...cardStyle, padding: '14px 16px', marginTop: '14px' }, 'aria-label': 'Kairos Status' },
+        h(
+          'div',
+          { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 12px' } },
+          h('h2', { style: { margin: 0, fontSize: '15px' } }, 'Kairos Status'),
+          h(StatusPill, { meta: { label: error ? '连接异常' : statusLabel, color: badgeColor } }),
+          h('span', { style: { flex: '1 1 0' } }),
+          h('button', { type: 'button', disabled: refreshing || sending, style: buttonStyle, onClick: () => void refresh() }, '刷新状态'),
+          h('button', { type: 'button', disabled: blocked || !status?.canStart, style: buttonStyle, onClick: () => void action('start') }, '启动 Kairos'),
+          h('button', { type: 'button', disabled: blocked || !status?.canStop, style: buttonStyle, onClick: () => void action('stop') }, '停止 Kairos'),
+        ),
+        status ? h(
+          'div',
+          { style: { ...metadataStyle, marginTop: '10px' } },
+          Object.entries(SERVICE_NAMES).map(([name, label]) => {
+            const service = status.services?.[name]
+            const serviceState = service?.ready ? '就绪' : service?.enabled === false ? '未启用' : service?.alive ? '运行中' : '未就绪'
+            return h('span', { key: name }, label + ' · ' + serviceState)
+          }),
+        ) : null,
+        error || operationError ? h('p', { role: 'alert', style: { ...textStyle, color: COLORS.danger, margin: '8px 0 0' } }, error || operationError) : null,
+        working ? h('p', { role: 'status', style: { ...textStyle, margin: '8px 0 0' } }, status.operation.action === 'start' ? '正在启动 Kairos…' : '正在停止 Kairos…') : null,
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '8px' } },
+          h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', style: { color: COLORS.brand, fontSize: '12px' } }, '打开独立监控'),
+          openedOperation && status?.canOpenKairos && !blocked ? h(
+            'button', { type: 'button', style: buttonStyle, onClick: () => void action('open-kairos') }, '重新打开 Kairos',
+          ) : null,
+        ),
+      )
+    }
+
     function Panel() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
       const [loading, setLoading] = React.useState(true)
+      const [filter, setFilter] = React.useState('all')
+      const [deleting, setDeleting] = React.useState(null)
+      const [deleteError, setDeleteError] = React.useState(null)
+      const loadVersion = React.useRef(0)
 
       const load = React.useCallback(async () => {
+        const version = ++loadVersion.current
         try {
-          const response = await fetch('/kairos/api/overview', { headers: { accept: 'application/json' } })
+          const response = await fetch('/kairos/api/overview', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(8000) })
           if (!response.ok) throw new Error('HTTP ' + response.status)
           const next = await response.json()
+          if (version !== loadVersion.current) return
           setData(next)
           setError('')
         } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+          if (version === loadVersion.current) setError(cause.message)
         } finally {
-          setLoading(false)
+          if (version === loadVersion.current) setLoading(false)
         }
       }, [])
+
+      async function deleteEvent(event) {
+        if (deleting || !window.confirm('删除「' + event.title + '」？未触发的关联提醒和计划将一并移除。')) return
+        setDeleting(event.id)
+        setDeleteError(null)
+        try {
+          const response = await fetch('/kairos/api/events/delete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'X-Kairos-Request': '1' },
+            body: JSON.stringify({ eventId: event.id }),
+            signal: AbortSignal.timeout(10000),
+          })
+          const result = await response.json()
+          if (!response.ok || !result.ok) throw new Error(result.error || 'HTTP ' + response.status)
+          void load()
+          setData(current => ({ ...current, events: current.events.filter(item => item.id !== event.id) }))
+        } catch (cause) {
+          setDeleteError({ id: event.id, message: cause.message })
+        } finally {
+          setDeleting(null)
+        }
+      }
 
       React.useEffect(() => {
         void load()
@@ -327,43 +508,17 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer)
       }, [load])
 
-      if (loading && !data) {
-        return h('div', { style: { padding: '48px', color: COLORS.secondary, background: COLORS.bg, minHeight: '100%' } }, '正在读取 Kairos 记忆…')
-      }
-
-      if (error && !data) {
-        return h(
-          'div',
-          { style: { padding: '48px', color: COLORS.primary, background: COLORS.bg, minHeight: '100%' } },
-          h('h1', { style: { fontSize: '20px', margin: '0 0 8px' } }, 'Kairos 暂时不可用'),
-          h('p', { style: { color: COLORS.secondary, lineHeight: '22px' } }, error),
-          h('button', {
-            onClick: () => void load(),
-            style: {
-              marginTop: '8px',
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: '1px solid ' + COLORS.borderStrong,
-              background: COLORS.panel,
-              color: COLORS.primary,
-              cursor: 'pointer',
-            },
-          }, '重试'),
-        )
-      }
-
-      const counts = data.counts || {}
-      const facts = data.facts || []
-      const upcoming = facts
-        .filter((fact) => fact.status === 'due' || fact.status === 'waiting')
-        .sort((a, b) => String(a.dueAt || '').localeCompare(String(b.dueAt || '')))
-      const memories = facts
-        .filter((fact) => fact.status === 'stored')
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
-      const history = facts
-        .filter((fact) => fact.status === 'done' || fact.status === 'cancelled')
-        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-        .slice(0, 20)
+      const events = data?.events || []
+      const active = events.filter(event => !CLOSED_EVENTS.has(eventStatus(event)))
+      const closed = events.filter(event => CLOSED_EVENTS.has(eventStatus(event)))
+      const filters = [
+        { key: 'all', label: '全部', events },
+        { key: 'active', label: '未结束', events: active },
+        { key: 'closed', label: '已结束', events: closed },
+      ]
+      const visible = filters.find(item => item.key === filter).events
+      const unlinked = data?.unlinkedFacts || data?.facts || []
+      const now = Date.parse(data?.generatedAt)
 
       return h(
         'div',
@@ -388,10 +543,7 @@ window.__ModuleLoader__.load({
               null,
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
                 h('span', { style: { display: 'inline-flex', color: COLORS.brand } }, h(KairosIcon, { size: 24, active: true })),
-                h('h1', { style: { margin: 0, fontSize: '22px', fontWeight: 650 } }, 'Kairos 记忆与议程'),
-              ),
-              h('p', { style: { margin: '8px 0 0', color: COLORS.secondary, fontSize: '13px', lineHeight: '21px' } },
-                'Router 记住的长期事实、即将到来的提醒，以及它们产生的工单。只读视图。',
+                h('h1', { style: { margin: 0, fontSize: '22px', fontWeight: 650 } }, 'Kairos 事件记忆'),
               ),
             ),
             h('button', {
@@ -408,40 +560,46 @@ window.__ModuleLoader__.load({
               },
             }, loading ? '刷新中…' : '刷新'),
           ),
-          error ? h('div', { style: { marginTop: '12px', color: COLORS.danger, fontSize: '12px' } }, '刷新失败：' + error) : null,
+          h(AvailabilitySection, { availability: data?.availability }),
+          data?.statusUrl ? h(StatusSection, { url: data.statusUrl }) : null,
+          error ? h('div', { role: 'status', style: { marginTop: '12px', color: COLORS.danger, fontSize: '12px' } }, '事件记忆刷新失败：' + error) : null,
           h(
             'div',
-            { style: { display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '20px' } },
-            h(CountCard, { label: '待审视长期记忆', value: counts.pendingReview, accent: COLORS.brand }),
-            h(CountCard, { label: '等待到期', value: counts.waiting, accent: COLORS.warning }),
-            h(CountCard, { label: '已到期', value: counts.due, accent: COLORS.danger }),
-            h(CountCard, { label: '已完成', value: counts.done, accent: COLORS.success }),
-          ),
-          h(
-            'div',
-            {
+            { role: 'group', 'aria-label': '按事件状态筛选', style: { display: 'flex', flexWrap: 'wrap', gap: '8px', margin: '20px 0 12px' } },
+            filters.map(item => h('button', {
+              key: item.key,
+              type: 'button',
+              'aria-pressed': filter === item.key,
+              onClick: () => setFilter(item.key),
               style: {
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: '8px',
-                marginTop: '14px',
-                padding: '11px 14px',
-                borderRadius: '10px',
-                background: COLORS.soft,
-                border: '1px solid ' + COLORS.border,
-                color: COLORS.secondary,
-                fontSize: '12px',
+                padding: '7px 12px',
+                borderRadius: '8px',
+                border: '1px solid ' + (filter === item.key ? COLORS.brand : COLORS.border),
+                background: COLORS.panel,
+                color: filter === item.key ? COLORS.brand : COLORS.secondary,
+                cursor: 'pointer',
               },
-            },
-            h('span', null, '议程审视每 ' + Math.round((data.agenda?.intervalSeconds || 900) / 60) + ' 分钟一次'),
-            h('span', null, '每轮最多 ' + (data.agenda?.maxFacts || 8) + ' 条'),
-            h('span', null, '共 ' + (counts.total || 0) + ' 条事实'),
-            data.stateDir ? h('span', { title: data.stateDir }, '本地记忆库') : null,
+            }, item.label + ' ' + item.events.length)),
           ),
-          h(AvailabilitySection, { availability: data.availability }),
-          h(Section, { title: '接下来的提醒', hint: '按到期时间排序', facts: upcoming }),
-          h(Section, { title: '长期记忆', hint: '尚无到期时间；由议程审视决定是否安排', facts: memories }),
-          h(Section, { title: '最近完成与取消', hint: '最多显示 20 条', facts: history }),
+          visible.length
+            ? h('div', { style: { display: 'grid', gap: '10px' } }, visible.map(event => h(EventCard, {
+                key: event.id, event, now, onDelete: deleteEvent, deleting,
+                canDelete: data?.canDeleteEvents === true && !error,
+                deleteError: deleteError?.id === event.id ? deleteError.message : null,
+              })))
+            : h('div', { style: { ...cardStyle, padding: '24px', textAlign: 'center', color: COLORS.secondary } },
+                loading ? '正在读取事件记忆…' : data?.events === undefined ? '当前服务尚未加载事件视图' : filter === 'all' ? '暂无事件记忆' : '暂无此状态的事件',
+              ),
+          unlinked.length ? h(
+            'details',
+            { style: { ...cardStyle, marginTop: '14px' } },
+            h('summary', { style: { padding: '12px 16px', cursor: 'pointer', color: COLORS.secondary } },
+              (data?.events === undefined ? '现有服务 ' : '未关联事件的服务 ') + unlinked.length,
+            ),
+            h('ul', { style: { display: 'grid', gap: '8px', margin: 0, padding: '0 16px 16px' } },
+              unlinked.map(fact => h(ServiceRow, { key: fact.id, fact, now })),
+            ),
+          ) : null,
         ),
       )
     }

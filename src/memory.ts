@@ -1,4 +1,5 @@
 import type { EventInput, EventMemory, EventStore } from './events.ts'
+import type { JsonState } from './data.ts'
 import type { Fact, FactStore } from './facts.ts'
 import type { UnitServiceInput, RebuildUnitInput } from './unit-service.ts'
 import { rebuildUnit, resolveServiceTime } from './unit-service.ts'
@@ -36,6 +37,59 @@ export interface MemoryApplyResult {
   unit: ProactiveUnit
   facts: ReturnType<typeof rebuildUnit>['facts']
   cancelled: ReturnType<typeof rebuildUnit>['cancelled']
+}
+
+export interface EventDeletionStores {
+  events: EventStore
+  units: UnitStore
+  facts: FactStore
+  state: Pick<JsonState, 'set' | 'transaction'>
+}
+
+export interface LegacyEventDeletion {
+  eventId: string
+  factIds: string[]
+  deletedAt: number
+}
+
+const DELETION_PREFIX = 'kairos-memory:event-deletion:'
+
+export function listLegacyEventDeletions(state: Pick<JsonState, 'keys' | 'get'>): LegacyEventDeletion[] {
+  return state.keys(DELETION_PREFIX).flatMap(key => {
+    const marker = state.get<LegacyEventDeletion>(key)
+    return marker ? [marker] : []
+  })
+}
+
+interface EventDeletionEffects {
+  withdrawReminder?: (fact: Fact) => void
+  preserveCompletion?: (fact: Fact) => void
+}
+
+/** Remove the Kairos aggregate and inbound links with one commit. DSH owns any already-created Tickets. */
+export function deleteEvent(
+  { events, units, facts, state }: EventDeletionStores,
+  eventId: string,
+  { withdrawReminder, preserveCompletion }: EventDeletionEffects = {},
+): boolean {
+  if (events.get(eventId) === undefined) return false
+  const ownedUnits = units.list().filter(unit => unit.eventId === eventId)
+  const unitIds = new Set(ownedUnits.map(unit => unit.id))
+  const ownedFacts = facts.list().filter(fact => fact.eventId === eventId || (fact.unitId !== undefined && unitIds.has(fact.unitId)))
+  // Withdrawal is idempotent. Do it before the commit so a failed withdrawal can be retried with the same Fact ids.
+  for (const fact of ownedFacts) withdrawReminder?.(fact)
+  state.transaction(() => {
+    state.set<LegacyEventDeletion>(DELETION_PREFIX + eventId, {
+      eventId, factIds: ownedFacts.map(fact => fact.id), deletedAt: Date.now(),
+    })
+    for (const fact of ownedFacts) {
+      preserveCompletion?.(fact)
+      facts.remove(fact.id)
+    }
+    for (const unit of ownedUnits) units.remove(unit.id)
+    events.remove(eventId)
+  })
+  return true
 }
 
 function snapshotFor(fact: {

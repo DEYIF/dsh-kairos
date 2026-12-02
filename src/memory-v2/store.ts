@@ -127,6 +127,17 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS memory_claim_evidence_reverse ON memory_claim_evidence(scope_id, evidence_id);
 
+  CREATE TABLE IF NOT EXISTS v2_legacy_deletion (
+    kind TEXT NOT NULL CHECK(kind IN ('event', 'fact')),
+    original_id TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, original_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS v2_legacy_deletion_withdrawal (
+    action_id TEXT PRIMARY KEY NOT NULL
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS memory_grant (
     scope_id TEXT NOT NULL,
     id TEXT NOT NULL CHECK(length(trim(id)) > 0),

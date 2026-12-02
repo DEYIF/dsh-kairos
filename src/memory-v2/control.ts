@@ -153,6 +153,7 @@ export interface MemoryControlOptions {
   automaticWork?: AutomaticWorkReports
   captureSchedules?: CaptureSchedules
   withdrawOutbox?: (id: string) => void
+  reconcileLegacyDeletions?: () => void
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -188,6 +189,7 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     }
     case 'import-legacy': {
       if (!options.legacy) throw new Error('Legacy sources are unavailable')
+      options.reconcileLegacyDeletions?.()
       return importLegacyMemory(runtime.store, input.input, options.legacy)
     }
     case 'native-bind': {

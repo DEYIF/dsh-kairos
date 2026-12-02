@@ -96,10 +96,18 @@ export async function watchUnits({
           const now = Date.now()
           if (last !== undefined && now - last < retryMs) continue
           const event = events.get(current.eventId)
+          if (event === undefined) continue
           const base = promptFor(current, event, template)
           const text = availability === undefined ? base : `${base}\n\n## 用户可用性\n${availability.render()}`
           const requestId = `kairos-unit:${current.id}:${current.eventRevision}:${now}`
-          await host.sessions.prompt(host.masterId, requestId, text, 'queue')
+          const stillCurrent = () => {
+            const latest = units.get(current.id)
+            return latest?.status === 'stale' && latest.eventRevision === current.eventRevision
+          }
+          await host.sessions.prompt(host.masterId, requestId, text, 'queue', () => {
+            if (!stillCurrent()) throw new Error('Unit was deleted or revised')
+          })
+          if (!stillCurrent()) continue
           ctx.state.set(key, now)
           ctx.threads.describe(`unit:${current.id}`, {
             label: `主动单元：${eventLine(event, current.title)}`,

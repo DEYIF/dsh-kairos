@@ -13,6 +13,8 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 `KAIROS_DSH_SOURCE_DIR` 用于在任意 worktree 找到现有的上游源码测试依赖。相邻检出的上游仓库可继续使用默认路径。`kairos-dev.ps1` 的 `DshInstallDir`、`SuperagentDir` 和 `Port` 参数可覆盖本机默认路径。
 
+Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，默认由 `127.0.0.1:3185` 管理 `3183` 上的开发实例。状态页可以在 DSH 停止时启动。使用命名实例时，运行 `pwsh -File scripts/kairos-dev-status.ps1 -Port 3194 -StatusPort 3196 -RuntimeName demo -Open`。状态页只控制指定开发实例。用相同的端口和名称加 `-Action Stop` 可单独关闭状态页。
+
 现有 DSH 安装的启动检查要求 GitHub 仓库身份。脚本为开发 profile 在 `.tmp-dsh/superagent-bundle` 生成可离线运行的上游构建副本。该副本使用原 Engine 和 Outbox，使用离线部署身份，禁用 GitHub、飞书和设备桥。开发实例的投递目标是 `.tmp-dsh/data/memory-v2/deliveries` 中按动作 ID 幂等写入的文件。
 
 开发控制 API 为 `/kairos/api/memory-v2`。持有 `.tmp-dsh/run/memory-v2-control.token` 中的本地 token 才能通过 `x-kairos-control-token` 发送管理命令。`project` 需要为此 profile 配置语义提取模型。开发 API 用于可信测试来源和回放。正式连接器会从已验证账号、设备和来源配置得到作用域及归属。
@@ -229,6 +231,8 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 用 `work-subscribe` 按工单 ID 和指定的投递授权开启自动交付。后台读取已受理工单和报告版本，不依赖界面轮询。用 `work-subscription` 查看订阅和最近排队版本，用 `work-unsubscribe` 停止后续自动交付。发送前会重新核对工作读取许可、投递授权和当前订阅。
 
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
+
+在事件面板删除旧事件时，旧库在同一次提交中保存事件和相关服务的删除标记。V2 读取标记后撤回这个来源下各作用域中的导入副本和衍生证据，保留独立 Observation 及其他事件。旧快照再次导入也会跳过已删除的 ID。待发提醒按原投递 ID 撤回，重启会补做尚未完成的撤回。已发送的回执保留。若撤回时外部发送已开始且结果未返回，继续按原 ID 核对状态。已受理的 DSH 工单仍可交付结果。
 
 ### 终端投递
 
