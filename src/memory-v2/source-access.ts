@@ -5,11 +5,17 @@ import { connectorActivitySetupSchema, type ConnectorActivityPlan } from './nati
 
 const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+const roomAudio = z.strictObject({
+  addressees: z.array(z.strictObject({
+    key, aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
+  })).min(1).max(12),
+})
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,
     activity: connectorActivitySetupSchema.omit({ endpointId: true }).optional() }),
-  z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key }),
+  z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key,
+    audio: roomAudio.optional() }),
 ])
 export const sourceCredentialIdSchema = z.uuid()
 
@@ -36,6 +42,7 @@ interface StoredCredential {
   binding_revision: number
   speaker_key: string | null
   addressee_key: string | null
+  audio_plan_json: string | null
 }
 
 const schema = `
@@ -58,7 +65,15 @@ const schema = `
     credential_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_source_credential(id),
     plan_json TEXT NOT NULL CHECK(json_valid(plan_json))
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_source_room_audio_permission (
+    credential_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_source_credential(id),
+    plan_json TEXT NOT NULL CHECK(json_valid(plan_json))
+  ) STRICT;
 `
+
+const credentialSelection = `SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key,
+  audio.plan_json AS audio_plan_json FROM v2_source_credential AS credential
+  LEFT JOIN v2_source_room_audio_permission AS audio ON audio.credential_id=credential.id`
 
 function digest(token: string): Buffer {
   return createHash('sha256').update(token, 'ascii').digest()
@@ -67,9 +82,14 @@ function digest(token: string): Buffer {
 function roomPairIsEnrolled(route: SourceCredentialRoute, binding: SourceBindingSnapshot): boolean {
   if (route.source === 'connector') return true
   const people = binding.peopleBySender
-  if (!people || !Object.hasOwn(people, route.speakerKey) || !Object.hasOwn(people, route.addresseeKey)) return false
-  return Boolean(people[route.speakerKey] && people[route.addresseeKey]
-    && people[route.speakerKey] !== people[route.addresseeKey])
+  if (!people || !Object.hasOwn(people, route.speakerKey)) return false
+  const speaker = people[route.speakerKey]
+  const enrolledTarget = (key: string) => Object.hasOwn(people, key) && Boolean(people[key]) && people[key] !== speaker
+  if (!speaker || !enrolledTarget(route.addresseeKey)) return false
+  if (!route.audio) return true
+  const targets = route.audio.addressees
+  return targets.some(target => target.key === route.addresseeKey) && targets.every(target => enrolledTarget(target.key))
+    && new Set(targets.map(target => people[target.key])).size === targets.length
 }
 
 export class SourceAccess {
@@ -101,10 +121,8 @@ export class SourceAccess {
   rotate(id: string, now = Date.now()): IssuedSourceCredential | undefined {
     if (!sourceCredentialIdSchema.safeParse(id).success) return
     return this.store.transaction(() => {
-      const current = this.store.db.prepare(`
-        SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key
-        FROM v2_source_credential WHERE id = ? AND revoked_at IS NULL
-      `).get(id) as StoredCredential | undefined
+      const current = this.store.db.prepare(`${credentialSelection} WHERE credential.id = ? AND revoked_at IS NULL`)
+        .get(id) as StoredCredential | undefined
       const route = current && this.currentRoute(current)
       if (!current || !route) return
       const activity = this.store.db.prepare('SELECT plan_json FROM v2_source_activity_permission WHERE credential_id=?').get(id)
@@ -128,10 +146,8 @@ export class SourceAccess {
   ): Extract<SourceCredentialRoute, { source: S }> | undefined {
     if (!tokenPattern.test(token)) return
     // Index a digest of a random 256-bit token. Neither the prefix nor the UUID grants access.
-    const current = this.store.db.prepare(`
-      SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key
-      FROM v2_source_credential WHERE token_digest = ? AND source = ? AND revoked_at IS NULL
-    `).get(digest(token), expectedSource) as StoredCredential | undefined
+    const current = this.store.db.prepare(`${credentialSelection} WHERE token_digest = ? AND source = ? AND revoked_at IS NULL`)
+      .get(digest(token), expectedSource) as StoredCredential | undefined
     return (current && this.currentRoute(current)) as Extract<SourceCredentialRoute, { source: S }> | undefined
   }
 
@@ -180,6 +196,9 @@ export class SourceAccess {
     )
     if (activity) this.store.db.prepare('INSERT INTO v2_source_activity_permission VALUES (?, ?)')
       .run(id, JSON.stringify(activity))
+    if (route.source === 'room-dialogue' && route.audio) {
+      this.store.db.prepare('INSERT INTO v2_source_room_audio_permission VALUES (?, ?)').run(id, JSON.stringify(route.audio))
+    }
     return { id, token }
   }
 
@@ -188,9 +207,11 @@ export class SourceAccess {
     if (!binding || binding.revision !== current.binding_revision) return
     if (current.source === 'connector') return { source: current.source, endpointId: current.endpoint_id }
     if (!current.speaker_key || !current.addressee_key) return
+    const audio = current.audio_plan_json ? roomAudio.parse(JSON.parse(current.audio_plan_json)) : undefined
     const route = {
       source: current.source, endpointId: current.endpoint_id,
       speakerKey: current.speaker_key, addresseeKey: current.addressee_key,
+      ...(audio && { audio }),
     }
     if (roomPairIsEnrolled(route, binding)) return route
   }

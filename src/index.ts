@@ -145,6 +145,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
         url: options.memoryV2FeishuBridgeUrl, token: process.env.KAIROS_MEMORY_V2_FEISHU_TOKEN,
       } : undefined,
       esp32: configuredEsp32,
+      roomAudio: perception,
       captureVision: configuredEsp32 && perception && (perception.describeImage || perception.describeImages)
         ? createScheduledVision(perception, configuredEsp32) : undefined,
     })

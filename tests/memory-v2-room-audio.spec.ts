@@ -1,0 +1,188 @@
+import { existsSync, readFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { DeviceApiHost } from '../src/device-api.ts'
+import { registerMemoryRoomAudio } from '../src/memory-v2/control.ts'
+import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
+import { NativeIngress } from '../src/memory-v2/native.ts'
+import { InvalidRoomWavError, resolveRoomAddressee, transcribeRoomAudio } from '../src/memory-v2/room-audio.ts'
+import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import { SourceAccess } from '../src/memory-v2/source-access.ts'
+import { MemoryStore } from '../src/memory-v2/store.ts'
+import type { PerceptionProvider } from '../src/perception.ts'
+
+const scopeId = 'home'
+const roomSource = 'registered-room-mic'
+const purpose = 'family-assistance'
+const speakerKey = 'guard-voice'
+const addresseeKey = 'first-child-voice'
+const secondKey = 'second-child-voice'
+const endpointId = 'room-mic'
+const roomRoute = { source: 'room-dialogue', endpointId, speakerKey, addresseeKey } as const
+const transcript = '苗苗，以后在这个房间做功课时，先做完再开视频。'
+const speaker = 'guardian'
+const first = 'first-child'
+const second = 'second-child'
+
+let store: MemoryStore | undefined
+afterEach(() => { store?.close(); store = undefined })
+
+function monoWav() {
+  const sampleBytes = 3200
+  const wav = Buffer.alloc(44 + sampleBytes)
+  wav.write('RIFF', 0)
+  wav.writeUInt32LE(wav.length - 8, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(16_000, 24)
+  wav.writeUInt32LE(32_000, 28)
+  wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36)
+  wav.writeUInt32LE(sampleBytes, 40)
+  wav.writeInt16LE(100, 46)
+  return wav
+}
+
+type Transcribe = NonNullable<PerceptionProvider['transcribeAudio']>
+type RoomRoute = Parameters<DeviceApiHost['register']>[0]
+
+function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enrolled = [first, second]) {
+  const db = store = new MemoryStore(':memory:')
+  const runtime = new MemoryRuntime(db, 'active')
+  const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
+  const native = new NativeIngress(runtime, extractor)
+  const access = new SourceAccess(db, (source, endpoint) => native.credentialBinding(source, endpoint))
+  const now = Date.now()
+  const capturedFrom = now - 3000
+  const capturedTo = capturedFrom + 100
+  db.putScope({ id: scopeId, kind: 'household', timeZone: 'Asia/Hong_Kong' })
+  for (const personId of [speaker, first, second]) db.putPerson({ scopeId, id: personId })
+  db.appendEvidence({ scopeId, id: 'permission', externalId: 'permission', sourceKey: 'trusted-setup', kind: 'confirmation', receivedAt: now - 60_000 })
+  native.bind({ source: 'room-dialogue', scopeId, endpointId, sourceKey: roomSource, purpose, timeZone: 'Asia/Hong_Kong',
+    peopleBySender: { [speakerKey]: speaker, [addresseeKey]: first, [secondKey]: second },
+  })
+  const grant = (personId: string, operation: 'capture' | 'remember') => db.putGrant({
+    scopeId, id: `${operation}-${personId}`, grantedByPersonId: personId, subjectPersonId: personId,
+    purpose, operation, granteeRef: 'kairos', confirmationEvidenceId: 'permission', validFrom: now - 60_000,
+    restrictions: { sourceKeys: [roomSource], kinds: ['asr'] },
+  })
+  const token = access.issue({ ...roomRoute, audio: { addressees: [
+    { key: addresseeKey, aliases: ['苗苗'] }, ...(enrolled.includes(second) ? [{ key: secondKey, aliases: ['森森'] }] : []),
+  ] } }).token
+  const routes: RoomRoute[] = []
+  registerMemoryRoomAudio({ register(route) { routes.push(route); return () => {} } }, native, access, { transcribeAudio: transcribe })
+  expect(routes.map(route => [route.kind, route.path])).toEqual([['exact', '/kairos/api/memory-v2/room-audio']])
+
+  async function post(input: { id?: string; token?: string; body?: Buffer } = {}) {
+    const req = Object.assign(Readable.from([input.body ?? monoWav()]), {
+      method: 'POST', headers: {
+        'content-type': 'audio/wav', 'x-kairos-source-token': input.token ?? token,
+        'x-kairos-source-event-id': input.id ?? 'fixture-clip',
+        'x-kairos-captured-from': new Date(capturedFrom).toISOString(), 'x-kairos-captured-to': new Date(capturedTo).toISOString(),
+      },
+    }) as unknown as IncomingMessage
+    let status = 0
+    let body: unknown
+    const res = { writeHead: (code: number) => { status = code }, end: (data: string) => { body = JSON.parse(data) } }
+    await routes[0]!.handler(req, res as unknown as ServerResponse)
+    return { status, body }
+  }
+
+  const grantAll = () => {
+    for (const personId of [speaker, ...enrolled]) {
+      grant(personId, 'capture')
+      grant(personId, 'remember')
+    }
+  }
+  const drain = async () => { native.tick(Date.now()); await native.idle() }
+  return { db, runtime, access, native, extractor, transcribe, grant, grantAll, post, drain, capturedFrom }
+}
+
+describe('room audio intake', () => {
+  it('transcribes verified WAV bytes, removes its temporary copy, and rejects malformed input before ASR', async () => {
+    const wav = monoWav()
+    let staged = ''
+    const transcribe = vi.fn<Transcribe>(async ({ path, contentType }) => {
+      staged = path
+      expect(contentType).toBe('audio/wav')
+      expect(readFileSync(path)).toEqual(wav)
+      return { transcript: ` ${transcript} ` }
+    })
+    expect(await transcribeRoomAudio(wav, { transcribeAudio: transcribe })).toBe(transcript)
+    expect(staged).not.toBe('')
+    expect(existsSync(staged)).toBe(false)
+    const truncated = wav.subarray(0, wav.length - 1)
+    await expect(transcribeRoomAudio(truncated, { transcribeAudio: transcribe })).rejects.toBeInstanceOf(InvalidRoomWavError)
+    expect(transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts a clear opening vocative and abstains on mentions, shared aliases, or self-address', () => {
+    const aliases = [{ personId: first, aliases: ['苗苗', '孩子'] }, { personId: second, aliases: ['森森', '孩子'] }]
+    expect(resolveRoomAddressee(transcript, aliases, speaker)).toBe(first)
+    expect(resolveRoomAddressee('森森，记得拿借阅卡。', aliases, speaker)).toBe(second)
+    for (const text of ['我刚才想到了苗苗。', '孩子，先看看计划。', '苗苗、森森，大家都来。', '苗苗、访客，大家都来。']) {
+      expect(resolveRoomAddressee(text, aliases, speaker)).toBeUndefined()
+    }
+    expect(resolveRoomAddressee(transcript, aliases, first)).toBeUndefined()
+  })
+
+  it('projects the enrolled speaker and resolved addressee exactly once through the native queue', async () => {
+    const spokenToSecond = '森森，回家以后记得把图书放好。'
+    const h = setup(vi.fn<Transcribe>(async () => ({ transcript: spokenToSecond })))
+    h.grantAll()
+    expect(await h.post()).toEqual({ status: 202, body: { queued: true } })
+    expect(await h.post()).toEqual({ status: 202, body: { queued: false } })
+    expect(h.transcribe).toHaveBeenCalledTimes(1)
+    expect(h.extractor).not.toHaveBeenCalled()
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledTimes(1)
+    expect(h.extractor.mock.calls[0]?.[0].evidence[0]).toMatchObject({ kind: 'asr', text: spokenToSecond,
+      speakerPersonId: speaker, addresseePersonId: second, occurredAt: h.capturedFrom,
+    })
+    expect(await h.post()).toEqual({ status: 202, body: { queued: false } })
+    expect(h.transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('checks an audio-capable token and capture and remember grants for every enrolled candidate before ASR', async () => {
+    const h = setup()
+    const ordinary = h.access.issue(roomRoute)
+    expect((await h.post({ token: '' })).status).toBe(401)
+    expect((await h.post({ token: ordinary.token })).status).toBe(401)
+    for (const person of [speaker, first]) { h.grant(person, 'capture'); h.grant(person, 'remember') }
+    expect((await h.post()).status).toBe(403)
+    h.grant(second, 'capture')
+    expect((await h.post()).status).toBe(403)
+    expect(h.transcribe).not.toHaveBeenCalled()
+    expect(h.extractor).not.toHaveBeenCalled()
+  })
+
+  it('discards an ambiguous transcript without queuing any evidence', async () => {
+    const h = setup(vi.fn<Transcribe>(async () => ({ transcript: '苗苗、森森，回来以后先看计划。' })))
+    h.grantAll()
+    expect(await h.post()).toEqual({ status: 202, body: { queued: false } })
+    await h.drain()
+    expect(h.transcribe).toHaveBeenCalledTimes(1)
+    expect(h.extractor).not.toHaveBeenCalled()
+    expect(h.runtime.listActions(scopeId)).toEqual([])
+    expect(h.db.db.prepare('SELECT COUNT(*) AS count FROM memory_evidence').get()?.count).toBe(1)
+  })
+
+  it.each(['capture', 'remember'] as const)('checks %s again after ASR returns', async operation => {
+    let finish!: () => void
+    const transcribe = vi.fn<Transcribe>(() => new Promise(resolve => { finish = () => resolve({ transcript }) }))
+    const h = setup(transcribe)
+    h.grantAll()
+    const pending = h.post()
+    await vi.waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1))
+    h.db.revokeGrant(scopeId, `${operation}-${first}`, Date.now())
+    finish()
+    expect((await pending).status).toBe(403)
+    await h.drain()
+    expect(h.extractor).not.toHaveBeenCalled()
+    expect(h.db.db.prepare('SELECT COUNT(*) AS count FROM memory_evidence').get()?.count).toBe(1)
+  })
+})

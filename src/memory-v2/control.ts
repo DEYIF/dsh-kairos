@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DeviceApiHost } from '../device-api.ts'
+import type { PerceptionProvider } from '../perception.ts'
 import { isTimeZone, timeOriginSchema } from '../time.ts'
 import type { SemanticExtractor } from './extractor.ts'
 import { importLegacyMemory } from './legacy.ts'
@@ -22,6 +23,7 @@ import type { AutomaticWorkReports } from './auto-work.ts'
 import { captureScheduleSchema, type CaptureSchedules } from './capture-schedule.ts'
 import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
 import { explainAction } from './explain.ts'
+import { InvalidRoomWavError, MAX_ROOM_WAV_BYTES, resolveRoomAddressee, transcribeRoomAudio } from './room-audio.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -309,7 +311,7 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
           ? access.withCredential(token, source, route => native.enqueue({
             ...payload, source, endpointId: route.endpointId, mode: 'ambient', kind: 'connector',
           }))
-          : access.withCredential(token, source, route => native.enqueueRoomUtterance({
+          : access.withCredential(token, source, route => !route.audio && native.enqueueRoomUtterance({
             ...payload, endpointId: route.endpointId, speakerKey: route.speakerKey, addresseeKey: route.addresseeKey,
           }))
       } catch {
@@ -319,6 +321,89 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
       return send(response, { queued }, 202)
     },
   })
+}
+
+const roomAudioHeaders = nativeRoomUtteranceSchema.pick({ externalId: true, capturedFrom: true }).extend({
+  capturedTo: z.iso.datetime({ offset: true }),
+})
+
+export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
+  perception: Pick<PerceptionProvider, 'transcribeAudio'>): () => void {
+  const pending = new Set<string>()
+  let active = true
+  const unregister = web.register({
+    kind: 'exact', path: '/kairos/api/memory-v2/room-audio',
+    async handler(request, response) {
+      if (!active) return send(response, { error: 'Room audio is unavailable' }, 503)
+      const token = request.headers['x-kairos-source-token']
+      const route = typeof token === 'string' && access.authorize(token, 'room-dialogue')
+      if (!route || !route.audio || typeof token !== 'string') return send(response, { error: 'Unauthorized' }, 401)
+      if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
+      if (request.headers['content-type']?.toLowerCase() !== 'audio/wav') {
+        return send(response, { error: 'Expected audio/wav' }, 415)
+      }
+      const parsed = roomAudioHeaders.safeParse({
+        externalId: request.headers['x-kairos-source-event-id'],
+        capturedFrom: request.headers['x-kairos-captured-from'], capturedTo: request.headers['x-kairos-captured-to'],
+      })
+      if (!parsed.success) return send(response, { error: 'Invalid audio event headers' }, 400)
+      const { externalId, capturedFrom, capturedTo } = parsed.data
+      const startsAt = Date.parse(capturedFrom)
+      const endsAt = Date.parse(capturedTo)
+      if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || startsAt < 0 || endsAt <= startsAt
+        || endsAt > Date.now() || endsAt - startsAt > 30_000) {
+        return send(response, { error: 'Invalid audio capture interval' }, 400)
+      }
+      const admit = (current: typeof route) => native.roomAudioAdmission({ endpointId: current.endpointId, externalId,
+        speakerKey: current.speakerKey, addresseeKeys: current.audio?.addressees.map(target => target.key) ?? [], capturedFrom: startsAt })
+      const status = admit(route)
+      if (status === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
+      if (status === 'duplicate') return send(response, { queued: false }, 202)
+      const identity = JSON.stringify([route.endpointId, externalId])
+      if (pending.has(identity)) return send(response, { error: 'Audio event is already in progress' }, 409)
+      if (pending.size >= 4) return send(response, { error: 'Room audio is busy' }, 503)
+      if (Number(request.headers['content-length']) > MAX_ROOM_WAV_BYTES) return send(response, { error: 'Audio too large' }, 413)
+      pending.add(identity)
+      try {
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+          size += chunk.byteLength
+          if (size > MAX_ROOM_WAV_BYTES) return send(response, { error: 'Audio too large' }, 413)
+          chunks.push(chunk)
+        }
+        if (!active) return send(response, { error: 'Room audio is unavailable' }, 503)
+        const current = access.authorize(token, 'room-dialogue')
+        if (!current?.audio) return send(response, { error: 'Unauthorized' }, 401)
+        const statusBeforeAsr = admit(current)
+        if (statusBeforeAsr === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
+        if (statusBeforeAsr === 'duplicate') return send(response, { queued: false }, 202)
+        const transcript = await transcribeRoomAudio(Buffer.concat(chunks, size), perception)
+        if (!active) return send(response, { error: 'Room audio is unavailable' }, 503)
+        const result = access.withCredential(token, 'room-dialogue', current => {
+          if (!current.audio) return 'unauthorized'
+          const admission = admit(current)
+          if (admission === 'denied') return 'denied'
+          if (admission === 'duplicate' || !transcript) return false
+          const addressee = resolveRoomAddressee(transcript,
+            current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases })), current.speakerKey)
+          return addressee !== undefined && native.enqueueRoomUtterance({
+            endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript,
+            speakerKey: current.speakerKey, addresseeKey: addressee,
+          })
+        })
+        if (result === undefined || result === 'unauthorized') return send(response, { error: 'Unauthorized' }, 401)
+        if (result === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
+        return send(response, { queued: result }, 202)
+      } catch (error) {
+        if (error instanceof InvalidRoomWavError) return send(response, { error: 'Invalid WAV clip' }, 400)
+        return send(response, { error: 'Room audio could not be processed' }, 503)
+      } finally {
+        pending.delete(identity)
+      }
+    },
+  })
+  return () => { active = false; unregister() }
 }
 
 const activityEvent = z.discriminatedUnion('operation', [

@@ -8,22 +8,24 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { householdCandidates, householdSmoke } from './memory-v2-household-smoke.mjs'
+import { householdCandidates, householdDialogue, householdSmoke } from './memory-v2-household-smoke.mjs'
 import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke.mjs'
 import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
 import { holdoutCandidates, holdoutSmoke } from './memory-v2-holdout-smoke.mjs'
+import { createRoomAudioFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout']
+const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout', '--room-audio']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
-const withHousehold = args.includes('--household') || withIngress
+const withRoomAudio = args.includes('--room-audio')
+const withHousehold = args.includes('--household') || withIngress || withRoomAudio
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
 const withMemberPanel = args.includes('--member-panel')
@@ -55,6 +57,7 @@ const deviceId = `fixture-esp32-${runId}`
 const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
+const roomAudioFixture = withRoomAudio ? createRoomAudioFixture(householdDialogue) : undefined
 
 async function readJson(req) {
   const chunks = []
@@ -104,6 +107,7 @@ const fixture = createServer(async (req, res) => {
       return
     }
     if (terminalFixture && await terminalFixture.handle(req, res, readJson)) return
+    if (roomAudioFixture && await roomAudioFixture.handle(req, res)) return
     assert(!withTerminals, 'Terminal transport verification does not need the model fixture.')
     assert.equal(req.method, 'POST')
     assert.equal(req.url, '/v1/chat/completions')
@@ -132,7 +136,13 @@ async function runLauncher(action, modelPort) {
   if ((withVoice || withTerminals) && modelPort) args.push('-DeviceFixture')
   if (withTerminals && modelPort) args.push('-TerminalFixture')
   if (realModel && action === 'Start') args.push('-RealModel')
-  const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit' })
+  const roomAudioEnv = withRoomAudio && action === 'Start' ? {
+    ...process.env, KAIROS_DEV_ASR_URL: 'http://127.0.0.1:' + modelPort + '/v1',
+    KAIROS_DEV_ASR_NAME: roomAudioModel, KAIROS_DEV_ASR_API_KEY: '',
+    KAIROS_DEV_VLM_URL: '', KAIROS_DEV_VLM_NAME: '', KAIROS_DEV_VLM_API_KEY: '',
+  } : undefined
+  if (roomAudioEnv) args.push('-DevicePerception')
+  const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit', env: roomAudioEnv })
   const [exitCode] = await once(child, 'exit')
   if (exitCode !== 0) throw new Error(`Kairos Dev launcher exited with code ${exitCode}.`)
 }
@@ -269,7 +279,8 @@ async function smoke() {
   }
 
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
-    ingress: withIngress ? { base, controlUrl } : undefined })
+    ingress: withIngress ? { base, controlUrl } : undefined,
+    roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture } : undefined })
   if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withMemberPanel) return memberPanelSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests })

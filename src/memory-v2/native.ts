@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
-import type { MemoryRuntime } from './runtime.ts'
+import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import { noticeChannel as channel } from './terminal-routes.ts'
 import { isTimeZone } from '../time.ts'
@@ -169,6 +169,12 @@ function own<T>(map: Record<string, T> | undefined, name: string | undefined): T
 
 function isEpisodeSource(value: NativeSource): boolean {
   return value === 'esp32-sense' || value === 'connector'
+}
+
+function nativeEvidenceId(binding: NativeBinding, externalId: string, kind: NativeSignal['kind']): string {
+  return 'native:' + createHash('sha256').update(JSON.stringify([
+    binding.scopeId, binding.source, binding.endpointId, externalId, kind,
+  ])).digest('hex')
 }
 
 function connectorEpisodeId(plan: ConnectorActivityPlan, activityId: string): string {
@@ -367,6 +373,30 @@ export class NativeIngress {
     }, now)
   }
 
+  roomAudioAdmission(input: { endpointId: string; externalId: string; speakerKey: string; addresseeKeys: readonly string[];
+    capturedFrom: number }, now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
+    const row = this.binding('room-dialogue', input.endpointId)
+    if (!row || !input.addresseeKeys.length) return 'denied'
+    const binding = JSON.parse(row.payload) as NativeBinding
+    const people = [input.speakerKey, ...input.addresseeKeys].map(key => own(binding.peopleBySender, key))
+    const { scopeId, purpose, sourceKey } = binding
+    const grants = this.runtime.store.listGrants(scopeId, now).filter(grant => grant.validFrom <= input.capturedFrom)
+    const allowed = people.every(person => person && grants.some(grant => canRememberEvidence(grant, person, purpose, sourceKey, 'asr'))
+      && grants.some(grant => {
+        if (grant.subjectPersonId !== person || grant.operation !== 'capture' || grant.granteeRef !== 'kairos'
+          || grant.purpose !== purpose) return false
+        const restrictions = grant.restrictions
+        return restrictions && typeof restrictions === 'object' && !Array.isArray(restrictions)
+          && Array.isArray(restrictions.sourceKeys) && restrictions.sourceKeys.includes(sourceKey)
+          && Array.isArray(restrictions.kinds) && restrictions.kinds.includes('asr')
+          && Object.keys(restrictions).every(key => key === 'sourceKeys' || key === 'kinds')
+      }))
+    if (!allowed) return 'denied'
+    const id = nativeEvidenceId(binding, input.externalId, 'asr')
+    return this.runtime.store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(id)
+      || this.runtime.store.getEvidence(scopeId, id) ? 'duplicate' : 'allowed'
+  }
+
   enqueue(signal: NativeSignal, now = Date.now()): boolean {
     return this.runtime.store.transaction(() => {
       const row = this.binding(signal.source, signal.endpointId)
@@ -534,9 +564,7 @@ export class NativeIngress {
     if ((signal.actorKey && !person) || (signal.addresseeKey && !addressee)) return
     if (person && observation && activity && person !== activity.actorId) return
     const subjectPersonIds = [...new Set([person, addressee, activity?.actorId].filter((value): value is string => Boolean(value)))]
-    const id = 'native:' + createHash('sha256').update(JSON.stringify([
-      binding.scopeId, signal.source, binding.endpointId, signal.externalId, signal.kind,
-    ])).digest('hex')
+    const id = nativeEvidenceId(binding, signal.externalId, signal.kind)
     const speaker = observation || sense ? undefined : person
     const participants: EvidenceParticipant[] = subjectPersonIds.map(personId => ({
       ref: personId, relation: 'data_subject', personId,

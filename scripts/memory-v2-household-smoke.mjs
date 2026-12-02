@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createIngressSmoke } from './memory-v2-ingress-smoke.mjs'
+import { createRoomAudioSmoke } from './memory-v2-room-audio-smoke.mjs'
 
 const timezone = 'Asia/Hong_Kong'
 const purpose = 'household-acceptance'
@@ -15,7 +16,7 @@ const phoneEndpoint = 'phone-activity-feed'
 const roomSource = 'room-dialogue'
 const deskSource = 'desk-sensor'
 const phoneSource = 'phone-state'
-const dialogue = '苗苗，以后写作业时如果手机正在播娱乐短视频，就先把作业写完。看老师发的课程视频时可以继续。'
+export const householdDialogue = '苗苗，以后写作业时如果手机正在播娱乐短视频，就先把作业写完。看老师发的课程视频时可以继续。'
 const deskText = '书桌观察记录。参与者在写作业。'
 const entertainment = '手机状态记录。娱乐短视频正在播放。课程查阅状态为关闭。'
 const classVideo = '手机状态记录。短视频正在播放，当前视频是这次作业需要查阅的课程。'
@@ -31,7 +32,7 @@ export function householdCandidates(evidence, people) {
   const { id, kind, occurredAt, text } = evidence
   assert(Number.isSafeInteger(occurredAt), 'Native household input must preserve source time.')
   if (kind === 'asr') {
-    assert.equal(text, dialogue)
+    assert.equal(text, householdDialogue)
     assert.equal(evidence.speakerPersonId, adult)
     assert.equal(evidence.addresseePersonId, child)
     assert.equal(evidence.timeOrigin.kind, 'observation')
@@ -64,7 +65,7 @@ export function householdCandidates(evidence, people) {
   }
 }
 
-export async function householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests, ingress }) {
+export async function householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests, ingress, roomAudio }) {
   const scopeId = `household-${runId}`
   const now = Date.now()
   const spokenAt = now - 2 * 60 * 60_000
@@ -79,6 +80,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
   const memory = new DatabaseSync(memoryPath, { readOnly: true })
   const dsh = new DatabaseSync(dshPath, { readOnly: true })
   let sourceIngress
+  let audioIngress
 
   async function bind(source, endpointId, sourceKey, extra) {
     await command('native-bind', { input: { ...shared, source, endpointId, sourceKey, ...extra } })
@@ -130,6 +132,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
   }
 
   async function submitRoom(input) {
+    if (audioIngress) return audioIngress.submit(input)
     if (sourceIngress) return sourceIngress.submit('room-dialogue', input)
     return command('native-room-utterance', { input })
   }
@@ -152,6 +155,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     } })
     for (const id of [adult, child, sibling]) {
       await grant(id, 'remember', { sourceKeys: [roomSource, deskSource, phoneSource] })
+      if (roomAudio) await grant(id, 'capture', { sourceKeys: [roomSource], kinds: ['asr'] })
     }
     await grant(child, 'deliver', { channels: ['local-file'], sourceKeys: [roomSource] })
     await bind('room-dialogue', roomEndpoint, roomSource, {
@@ -164,9 +168,13 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
 
     const roomInput = {
       endpointId: roomEndpoint, externalId: 'room-agreement', speakerKey: 'voice-guardian', addresseeKey: 'voice-child',
-      capturedFrom: stamp(spokenAt), capturedTo: stamp(spokenEnd), text: dialogue,
+      capturedFrom: stamp(spokenAt), capturedTo: stamp(spokenEnd), text: householdDialogue,
     }
-    if (ingress) {
+    if (roomAudio) {
+      audioIngress = await createRoomAudioSmoke({ ...roomAudio, command, roomInput })
+      assert.equal(memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total, 0)
+      assert.equal(observedRequests.length, 0)
+    } else if (ingress) {
       sourceIngress = await createIngressSmoke({ ...ingress, command, roomInput, deskEndpoint, phoneEndpoint, deskText })
       assert.equal(memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total, 0)
       assert.equal(observedRequests.length, 0)
@@ -174,8 +182,8 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       assert.deepEqual(await submitRoom({ ...roomInput, externalId: 'unbound-room-speaker', speakerKey: 'unknown-voice' }),
         { queued: false })
     }
-    assert.deepEqual(await submitRoom(roomInput), { queued: true })
-    const spoken = await waitFor(() => observedRequests.find(item => item.text === dialogue), 'room dialogue inference')
+    assert.equal((await submitRoom(roomInput)).queued, true)
+    const spoken = await waitFor(() => observedRequests.find(item => item.text === householdDialogue), 'room dialogue inference')
     const agreement = await waitFor(() => projectionOf(spoken), 'room dialogue projection')
     assert.equal(agreement.sourceTime, spokenAt)
     assert.equal(agreement.sourceEnd, spokenEnd)
@@ -230,9 +238,12 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       submitRoom(roomInput), submitConnector(desk.input), submitConnector(phone.input),
     ])
     if (sourceIngress) assert.deepEqual(repeats, [{ queued: false }, { queued: false }, { queued: false }])
+    if (audioIngress) assert.equal(repeats[0].queued, false)
     await sourceIngress?.revokePhone()
+    await audioIngress?.revoke()
     await waitFor(() => memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total === 0 || undefined, 'native queue drain')
     assert.equal(observedRequests.length, callsBeforeReplay)
+    if (roomAudio) assert.equal(roomAudio.fixture.requests, 2, 'Only the ambiguous and attributed clips should reach ASR.')
     assert.deepEqual(await command('actions', { scopeId }), [dispatched])
     assert.equal(receiptCount(), 1)
     const files = (await readdir(deliveries)).filter(filename => filename.endsWith('.json'))
@@ -245,6 +256,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       outbox: 'sent', evidence: [desk.id, phone.id], delivered, modelCalls: observedRequests.length,
       silentCases: ['actor_mismatch', 'exception_applies', 'independent_sources_missing', 'evidence_missing'],
       ingressRejections: sourceIngress?.checks,
+      roomAudio: roomAudio && { asrCalls: roomAudio.fixture.requests, ambiguous: 'silent', revoked: 'rejected' },
     }, null, 2))
   } finally {
     memory.close()

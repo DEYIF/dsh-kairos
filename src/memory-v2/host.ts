@@ -3,8 +3,9 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeLike, SourceContextLike } from '../contracts.ts'
 import type { DeviceApiHost } from '../device-api.ts'
+import type { PerceptionProvider } from '../perception.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from './channel.ts'
-import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, type MemoryControlOptions } from './control.ts'
+import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, registerMemoryRoomAudio, type MemoryControlOptions } from './control.ts'
 import { NativeIngress, type NativeSignal } from './native.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
@@ -32,6 +33,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   feishu?: { url: string; token?: string }
   esp32?: { url: string; token?: string }
   captureVision?: CaptureVision
+  roomAudio?: Pick<PerceptionProvider, 'transcribeAudio'>
   connection?: MemberPanelConnection
 }
 
@@ -96,6 +98,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
+  const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
+    ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio) : undefined
   const unregisterActivity = sourceAccess && native && registerMemoryActivity(web, native, sourceAccess,
     id => host.outbox?.withdraw(id))
   const unregisterPanel = options.connection && registerMemberPanel(web, options.connection, runtime,
@@ -142,6 +146,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       running = false
       unregisterControl?.()
       unregisterIngress?.()
+      unregisterRoomAudio?.()
       unregisterActivity?.()
       unregisterPanel?.()
       unregisterWork?.()

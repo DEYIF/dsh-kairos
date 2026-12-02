@@ -34,6 +34,16 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 飞书的独立 V2 游标允许收件箱在旧 Router 无法响应时继续接收有稳定来源标识的记录。已写入脚本的先行验证可由 `node scripts/memory-v2-native-smoke.mjs --voice` 重跑。该命令会在独立的临时 profile 中启动本地模型替身，送入飞书文件与 ESP32 合成转写，检查真实 DSH Outbox 和本地投递结果。
 
+### 房间原始音频接入
+
+语义提取和 ASR 都配置后，Kairos 注册 `POST /kairos/api/memory-v2/room-audio`。开发实例可用 `-RealModel -DevicePerception` 启动。房间采集端须先确认这一段的说话人，再选择绑定到该人的来源凭据。`native-bind` 为同一房间登记设备侧的说话人和可能受话人键，键对应同一家庭分区中的成员。
+
+签发 `source-credential-issue` 时，在房间输入中加入 `audio.addressees`，例如 `[{"key":"voice-child","aliases":["小宇"]},{"key":"voice-sibling","aliases":["苗苗"]}]`。列表包含 `addresseeKey`，每个键对应不同的已登记成员。每位候选受话人及说话人都需要覆盖采集时刻且仍有效的 `capture`、`remember` 授权。`capture` 需在 `restrictions.sourceKeys` 和 `restrictions.kinds` 分别限定该房间来源及 `asr`。现有文本凭据继续经 `/kairos/api/memory-v2/ingress` 提交已归因文本。启用音频的凭据通过音频入口执行上述授权校验。
+
+音频请求体直接传 WAV，使用 `Content-Type: audio/wav`。请求头还包括 `x-kairos-source-token`、`x-kairos-source-event-id`、`x-kairos-captured-from` 和 `x-kairos-captured-to`。时间使用带偏移的 ISO 时间，最长 30 秒，音频不超过 2 MiB。采集端用稳定的事件 ID 重试。只有转写开头清楚点名一位已登记受话人时，才把该段作为环境对话送入现有语义提取。受话人不明、多人并称和已入队的重复提交都返回 HTTP 202 和 `queued:false`。转写完成后再次检查凭据和授权。音频调用结束后删除临时文件，符合条件的转写按分区证据规则保存。
+
+`node scripts/memory-v2-native-smoke.mjs --room-audio` 在独立 DSH profile 中，验证 WAV 原始字节提交给 ASR、两名受话人歧义保持静默、令牌撤销、稳定事件去重，以及一条家庭约定经两路后续观察产生一条真实 DSH 本地投递。此用例使用可控转写和语义响应。无人点名时结合上下文判断受话人，以及房间采集端的自动说话人识别，仍待实地验收。
+
 ### 家庭场景回放
 
 ~~~powershell
