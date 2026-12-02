@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { CaptureSchedules } from '../src/memory-v2/capture-schedule.ts'
+import { CaptureSchedules, type CaptureVision } from '../src/memory-v2/capture-schedule.ts'
 import { createScheduledVision } from '../src/memory-v2/scheduled-vision.ts'
 import { NativeIngress } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
@@ -79,5 +79,68 @@ it('captures a verified activity through the V2 native queue and stops projectin
     await schedules.idle()
     expect(sense).toHaveBeenCalledTimes(2)
     expect(schedules.status('family', id)?.active).toBe(false)
+  } finally { store.close() }
+})
+
+it('keeps the automatic capture window anchored to its opening activity across restarts', async () => {
+  const store = new MemoryStore(':memory:')
+  try {
+    const openedAt = 1_800_000_000_000
+    let now = openedAt
+    const runtime = new MemoryRuntime(store, 'active')
+    const ingress = new NativeIngress(runtime, async () => ({ facts: [], intents: [] }))
+    const { scopeId, purpose, devicePersonId } = { scopeId: 'family', purpose: 'study-help', devicePersonId: 'member' }
+    const timeZone = 'Asia/Hong_Kong'
+    const board = { source: 'esp32-sense' as const, endpointId: 'board', sourceKey: 'desk' }
+    const driver = { source: 'connector' as const, endpointId: 'focus-source', sourceKey: 'focus' }
+    const shared = { scopeId, purpose, devicePersonId, timeZone }
+    store.putScope({ id: scopeId, timeZone, kind: 'household' })
+    store.putPerson({ scopeId, id: devicePersonId })
+    store.appendEvidence({ scopeId, id: 'confirmation', kind: 'confirmation', sourceKey: 'setup', externalId: 'yes', receivedAt: now })
+    ingress.bind({ ...board, ...shared })
+    ingress.bind({ ...driver, ...shared })
+    const grant = { scopeId, subjectPersonId: devicePersonId, grantedByPersonId: devicePersonId,
+      purpose, granteeRef: 'kairos', confirmationEvidenceId: 'confirmation', validFrom: now }
+    store.putGrant({ ...grant, id: 'desk-capture', operation: 'capture', restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] } })
+    store.putGrant({ ...grant, id: 'desk-remember', operation: 'remember', restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] } })
+    store.putGrant({ ...grant, id: 'focus-remember', operation: 'remember', restrictions: { sourceKeys: ['focus'], kinds: ['connector'] } })
+    const plan = ingress.resolveConnectorActivityPlan({ endpointId: driver.endpointId, actorId: devicePersonId,
+      endpoints: [{ source: board.source, endpointId: board.endpointId }], maxDurationMs: 60_000 })
+    const predicate = { key: 'focus.session', value: true }
+    const id = 'opening-credential'
+    const activity = { plan, predicate, credentialId: id }
+    const permission = { id, activity, capture: { endpointId: board.endpointId, grantId: 'desk-capture',
+      intervalMs: 2_000, maxWindowMs: 5_000 } }
+    const permissions = {
+      listObservedCapturePermissions: () => [permission],
+      observedCapturePermission: (credentialId: string) => credentialId === id ? permission : undefined,
+    }
+    const capture = vi.fn<CaptureVision>(async ({ current }) => {
+      expect(current()).toBe(true)
+    })
+    const at = () => now
+
+    let schedules = new CaptureSchedules(runtime, ingress, capture, at, permissions)
+    schedules.tick()
+    await schedules.idle()
+    expect(capture).not.toHaveBeenCalled()
+    expect(ingress.recordStructuredConnector({ endpointId: driver.endpointId, externalId: 'start',
+      capturedFrom: new Date(now).toISOString(), facts: [{ ...predicate, truth: true }] }, now, activity)).toBe('recorded')
+    now += 1_000
+    schedules.tick()
+    await schedules.idle()
+    expect(capture).toHaveBeenCalledOnce()
+
+    schedules = new CaptureSchedules(runtime, ingress, capture, at, permissions)
+    now += 2_000
+    schedules.tick()
+    await schedules.idle()
+    expect(capture).toHaveBeenCalledTimes(2)
+    now = openedAt + permission.capture.maxWindowMs
+    schedules.tick()
+    await schedules.idle()
+    expect(capture).toHaveBeenCalledTimes(2)
+    expect(ingress.captureTarget(scopeId, board.endpointId, now)).toBeDefined()
+    expect(store.db.prepare('SELECT COUNT(*) AS schedules FROM v2_capture_schedule').get()?.schedules).toBe(1)
   } finally { store.close() }
 })

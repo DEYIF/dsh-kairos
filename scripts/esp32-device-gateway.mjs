@@ -543,9 +543,11 @@ export async function createDeviceGateway({
     return { entry, result, sessionId, startedAt }
   }
 
-  async function sense(body, frameLimit, seconds) {
+  async function sense(body, frameLimit, seconds, requireAutonomous = false) {
     const session = getActive(body.deviceId ?? body.device)
-    const { entry, result, sessionId, startedAt } = await captureSense(session, frameLimit, seconds)
+    if (requireAutonomous && !session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+    const { entry, result, sessionId, startedAt } = await captureSense(session, frameLimit, seconds, requireAutonomous)
+    if (result.status === 'disabled') throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
     const dir = join(dataDir, 'perceptions', sessionId)
     await mkdir(dir, { recursive: true })
     const frames = await Promise.all(entry.frames.map(async ({ bytes, capturedAt }, index) => {
@@ -811,9 +813,7 @@ export async function createDeviceGateway({
         if (!name(deviceId) || deviceId === 'local' || deviceId === 'kairos-szpi') {
           throw new GatewayError('Scheduled vision requires the exact device ID', 400, 'failed', false)
         }
-        const session = getActive(deviceId)
-        if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
-        json(res, 200, await sense(body, 1, 0))
+        json(res, 200, await sense(body, 1, 0, true))
         return
       }
       if (req.method === 'POST' && req.url === '/sense') {

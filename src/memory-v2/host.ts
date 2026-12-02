@@ -72,7 +72,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))
   const captureSchedules = options.mode === 'active' && native && options.captureVision
-    ? new CaptureSchedules(runtime, native, options.captureVision) : undefined
+    ? new CaptureSchedules(runtime, native, options.captureVision, Date.now, sourceAccess) : undefined
   if (options.mode === 'active') runtime.recover()
   const local = createLocalNoticeTransport(join(dir, 'deliveries'), action => reportDelivery?.attachment(action))
   const feishu = options.feishu && createFeishuNoticeTransport({

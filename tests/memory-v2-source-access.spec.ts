@@ -84,10 +84,74 @@ describe('external source access', () => {
 
     const replacement = access.rotate(allowed.id)!
     expect(access.authorizeObservedActivity(allowed.token)).toBeUndefined()
-    expect(access.authorizeObservedActivity(replacement.token)).toEqual(routed)
+    expect(access.authorizeObservedActivity(replacement.token)).toEqual({ ...routed, credentialId: replacement.id })
     expect(access.authorizeActivity(replacement.token)).toBeUndefined()
     expect(access.revoke(replacement.id)).toBe(true)
     expect(access.authorizeObservedActivity(replacement.token)).toBeUndefined()
+  })
+
+  it('enrolls capture for a named camera in an observed activity and rejects stale or revoked plans', () => {
+    const db = store = new MemoryStore(':memory:')
+    const timeZone = 'Asia/Hong_Kong'
+    const scopeId = 'household'
+    db.putScope({ id: scopeId, kind: 'household', timeZone })
+    db.putPerson({ scopeId, id: 'participant' })
+    const native = new NativeIngress(new MemoryRuntime(db, 'active'), async () => ({ facts: [], intents: [] }))
+    const shared = { scopeId, timeZone, purpose: 'focus', devicePersonId: 'participant' }
+    const camera = { ...shared, source: 'esp32-sense' as const, endpointId: 'desk-sensor', sourceKey: 'desk-vision' }
+    const other = { ...shared, source: 'connector' as const, endpointId: 'task-feed', sourceKey: 'task-status' }
+    native.bind({ ...shared, ...connector, sourceKey: 'focus-session' })
+    native.bind(camera)
+    native.bind(other)
+    const access = new SourceAccess(db, (source, endpointId) => native.credentialBinding(source, endpointId),
+      input => native.resolveConnectorActivityPlan(input))
+    const capture = { endpointId: camera.endpointId, grantId: 'vision-grant', intervalMs: 1_000, maxWindowMs: 10_000 }
+    const observed = { key: 'session.active', value: true }
+    const evidence = [{ key: observed.key, values: [observed.value] }]
+    const endpoints = [{ source: camera.source, endpointId: camera.endpointId },
+      { source: other.source, endpointId: other.endpointId }]
+    const setup = { actorId: shared.devicePersonId, endpoints, maxDurationMs: 30_000 }
+    const activity = { ...setup, observed, capture }
+    expect(() => access.issue({ ...connector, activity: { ...setup, capture } })).toThrow(/requires an observed condition/)
+    expect(() => access.issue({ ...connector, evidence, activity: {
+      ...activity, capture: { ...capture, endpointId: other.endpointId },
+    } })).toThrow(/ESP32 endpoint/)
+    expect(() => access.issue({ ...connector, evidence, activity: { ...activity, endpoints: [] } })).toThrow(/ESP32 endpoint/)
+    expect(sourceCredentialIssueSchema.safeParse({ ...connector, evidence, activity: {
+      ...activity, capture: { ...capture, intervalMs: 999 },
+    } }).success).toBe(false)
+    expect(sourceCredentialIssueSchema.safeParse({ ...connector, evidence, activity: {
+      ...activity, capture: { ...capture, maxWindowMs: 0 },
+    } }).success).toBe(false)
+
+    const issued = access.issue({ ...connector, activity, evidence })
+    const second = access.issue({ ...connector, activity, evidence })
+    const withoutCapture = access.issue({ ...connector, activity: { ...setup, observed }, evidence })
+    const current = access.observedCapturePermission(issued.id)
+    expect(current).toEqual({ id: issued.id, activity: access.authorizeObservedActivity(issued.token), capture })
+    expect(current?.activity.credentialId).toBe(issued.id)
+    expect(access.observedCapturePermission('invalid')).toBeUndefined()
+    expect(access.observedCapturePermission(withoutCapture.id)).toBeUndefined()
+    expect(access.listObservedCapturePermissions().map(item => item.id)).toEqual(
+      expect.arrayContaining([issued.id, second.id]),
+    )
+    expect(access.listObservedCapturePermissions()).toHaveLength(2)
+
+    const rotated = access.rotate(issued.id)!
+    expect(access.observedCapturePermission(issued.id)).toBeUndefined()
+    expect(access.observedCapturePermission(rotated.id)).toEqual({
+      id: rotated.id, activity: access.authorizeObservedActivity(rotated.token), capture,
+    })
+    expect(access.observedCapturePermission(rotated.id)?.activity.credentialId).toBe(rotated.id)
+    expect(access.revoke(second.id)).toBe(true)
+    expect(access.listObservedCapturePermissions().map(item => item.id)).toEqual([rotated.id])
+    native.bind({ ...other, sourceKey: 'task-status-updated' })
+    expect(access.observedCapturePermission(rotated.id)).toBeUndefined()
+    expect(access.rotate(rotated.id)).toBeUndefined()
+    const fresh = access.issue({ ...connector, activity, evidence })
+    expect(access.observedCapturePermission(fresh.id)?.capture).toEqual(capture)
+    native.bind({ ...camera, sourceKey: 'desk-vision-updated' })
+    expect(access.listObservedCapturePermissions()).toEqual([])
   })
 
   it('requires enrolled endpoints and a fixed room pair and rejects neighboring privileges', () => {

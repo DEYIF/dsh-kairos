@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { NativeIngress, NativeSignal } from './native.ts'
 import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
+import type { SourceAccess } from './source-access.ts'
 
 const key = z.string().min(1).max(200)
 const epoch = z.number().int().nonnegative()
@@ -10,7 +11,8 @@ export const captureScheduleSchema = z.strictObject({
   intervalMs: z.number().int().min(1_000),
 })
 type CaptureInput = z.infer<typeof captureScheduleSchema>
-type Target = NonNullable<ReturnType<NativeIngress['captureTarget']>>
+type Target = NonNullable<ReturnType<NativeIngress['captureTarget']>> & { credentialId?: string }
+type CapturePermissions = Pick<SourceAccess, 'listObservedCapturePermissions' | 'observedCapturePermission'>
 
 export interface ScheduledCaptureRequest {
   endpointId: string
@@ -44,7 +46,8 @@ export class CaptureSchedules {
   private pending?: Promise<void>
 
   constructor(private readonly runtime: MemoryRuntime, private readonly ingress: NativeIngress,
-    private readonly capture: CaptureVision, private readonly clock: () => number = Date.now) {
+    private readonly capture: CaptureVision, private readonly clock: () => number = Date.now,
+    private readonly permissions?: CapturePermissions) {
     runtime.store.db.exec(schema)
     runtime.store.db.prepare("UPDATE v2_capture_schedule SET result='unknown' WHERE result='capturing'").run()
   }
@@ -57,8 +60,13 @@ export class CaptureSchedules {
     if (!target || input.endsAt > target.endsAt || !this.authorized(input, target, now)) {
       throw new Error('Scheduled capture requires a verified activity and active source authorization')
     }
+    return this.register(input, target, now)
+  }
+
+  private register(input: CaptureInput, target: Target, now: number): string {
     const id = 'capture:' + createHash('sha256').update(JSON.stringify([
       input.scopeId, input.endpointId, target.episodeId, input.grantId, input.startsAt, input.endsAt, input.intervalMs,
+      ...(target.credentialId ? [target.credentialId] : []),
     ])).digest('hex')
     return this.runtime.store.transaction(() => {
       const db = this.runtime.store.db
@@ -66,7 +74,7 @@ export class CaptureSchedules {
       db.prepare('UPDATE v2_capture_schedule SET active=0 WHERE endpoint_id=? AND active=1 AND json_extract(settings, \'$.endsAt\')<=?')
         .run(input.endpointId, now)
       db.prepare('INSERT INTO v2_capture_schedule VALUES (?, ?, ?, ?, ?, ?, 0, 1, NULL)')
-        .run(input.scopeId, id, input.endpointId, JSON.stringify(input), JSON.stringify(target), starts)
+        .run(input.scopeId, id, input.endpointId, JSON.stringify(input), JSON.stringify(target), Math.max(input.startsAt, now))
       return id
     })
   }
@@ -94,6 +102,7 @@ export class CaptureSchedules {
     const db = this.runtime.store.db
     const due = this.runtime.store.transaction(() => {
       db.prepare("UPDATE v2_capture_schedule SET active=0 WHERE active=1 AND json_extract(settings, '$.endsAt')<=?").run(now)
+      this.reconcileObservedSchedules(now)
       const row = db.prepare('SELECT * FROM v2_capture_schedule WHERE active=1 AND next_at<=? ORDER BY next_at,id LIMIT 1')
         .get(now) as Row | undefined
       if (!row) return
@@ -123,9 +132,39 @@ export class CaptureSchedules {
     }
   }
 
+  private reconcileObservedSchedules(now: number): void {
+    if (!this.permissions) return
+    const db = this.runtime.store.db
+    const active = db.prepare(`SELECT * FROM v2_capture_schedule WHERE active=1
+      AND json_extract(target, '$.credentialId') IS NOT NULL`).all() as unknown as Row[]
+    for (const row of active) {
+      const input = JSON.parse(row.settings) as CaptureInput
+      const target = JSON.parse(row.target) as Target
+      if (!this.matches(input, target, now)) {
+        db.prepare("UPDATE v2_capture_schedule SET active=0,result='denied' WHERE scope_id=? AND id=?")
+          .run(input.scopeId, row.id)
+      }
+    }
+
+    const occupied = db.prepare('SELECT 1 FROM v2_capture_schedule WHERE endpoint_id=? AND active=1')
+    for (const { id, activity, capture } of this.permissions.listObservedCapturePermissions()) {
+      if (occupied.get(capture.endpointId)) continue
+      const current = this.ingress.observedCaptureTarget(activity, capture.endpointId, now)
+      if (!current) continue
+      const target = { ...current, credentialId: id }
+      const input = { scopeId: current.scopeId, endpointId: capture.endpointId, grantId: capture.grantId,
+        startsAt: current.openedAt, endsAt: Math.min(current.endsAt, current.openedAt + capture.maxWindowMs),
+        intervalMs: capture.intervalMs }
+      if (input.endsAt > now && this.authorized(input, target, now)) this.register(input, target, now)
+    }
+  }
+
   private matches(input: CaptureInput, target: Target, now: number): boolean {
     if (now >= input.endsAt) return false
-    const current = this.ingress.captureTarget(input.scopeId, input.endpointId, now)
+    const credential = target.credentialId && this.permissions?.observedCapturePermission(target.credentialId)
+    const current = target.credentialId
+      ? (credential ? this.ingress.observedCaptureTarget(credential.activity, input.endpointId, now) : undefined)
+      : this.ingress.captureTarget(input.scopeId, input.endpointId, now)
     return current?.episodeId === target.episodeId && current.actorId === target.actorId
       && current.sourceKey === target.sourceKey && current.purpose === target.purpose && current.endsAt >= input.endsAt
       && this.authorized(input, target, now)

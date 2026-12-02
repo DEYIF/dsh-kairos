@@ -1,13 +1,23 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { MemoryStore } from './store.ts'
-import { connectorActivitySetupSchema, type ConnectorActivityPlan } from './native.ts'
+import { connectorActivitySetupSchema, type ConnectorActivityPlan, type ObservedConnectorActivity } from './native.ts'
 
 const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const typedFactKey = z.string().trim().min(1).max(120)
 const typedFactValue = z.union([z.boolean(), z.number(), z.string().trim().min(1).max(400)])
 const activityPredicate = z.strictObject({ key: typedFactKey, value: typedFactValue })
+const activityCapture = z.strictObject({
+  endpointId: key,
+  grantId: key,
+  intervalMs: z.number().int().min(1_000),
+  maxWindowMs: z.number().int().positive(),
+})
+const activitySetup = connectorActivitySetupSchema.omit({ endpointId: true }).extend({
+  observed: activityPredicate.optional(),
+  capture: activityCapture.optional(),
+}).refine(input => !input.capture || input.observed !== undefined, 'Activity capture requires an observed condition')
 const typedEvidencePermission = z.array(z.strictObject({ key: typedFactKey,
   values: z.array(typedFactValue).min(1).max(20) })).min(1).max(24)
   .refine(items => new Set(items.map(item => item.key)).size === items.length)
@@ -21,7 +31,7 @@ const roomAudio = z.strictObject({
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,
-    activity: connectorActivitySetupSchema.omit({ endpointId: true }).extend({ observed: activityPredicate.optional() }).optional(),
+    activity: activitySetup.optional(),
     evidence: typedEvidencePermission.optional() }),
   z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key,
     audio: roomAudio.optional() }),
@@ -31,7 +41,15 @@ export const sourceCredentialIdSchema = z.uuid()
 export type SourceCredentialRoute = z.infer<typeof sourceCredentialIssueSchema>
 export type ExternalIngressSource = SourceCredentialRoute['source']
 type ActivitySetup = z.infer<typeof connectorActivitySetupSchema>
-type ActivityPermission = ConnectorActivityPlan & { observed?: z.infer<typeof activityPredicate> }
+type ActivityPermission = ConnectorActivityPlan & { observed?: z.infer<typeof activityPredicate>; capture?: ActivityCapturePermission }
+
+export type ActivityCapturePermission = z.infer<typeof activityCapture>
+
+export interface ObservedCapturePermission {
+  id: string
+  activity: ObservedConnectorActivity
+  capture: ActivityCapturePermission
+}
 
 export interface SourceBindingSnapshot {
   revision: number
@@ -54,6 +72,13 @@ interface StoredCredential {
   addressee_key: string | null
   audio_plan_json: string | null
   evidence_plan_json: string | null
+}
+
+interface StoredObservedCapture {
+  id: string
+  endpoint_id: string
+  binding_revision: number
+  plan_json: string
 }
 
 const schema = `
@@ -90,6 +115,12 @@ const credentialSelection = `SELECT source, endpoint_id, binding_revision, speak
   audio.plan_json AS audio_plan_json, typed.plan_json AS evidence_plan_json FROM v2_source_credential AS credential
   LEFT JOIN v2_source_room_audio_permission AS audio ON audio.credential_id=credential.id
   LEFT JOIN v2_source_typed_evidence_permission AS typed ON typed.credential_id=credential.id`
+
+const observedCaptureSelection = `SELECT credential.id, credential.endpoint_id, credential.binding_revision, permission.plan_json
+  FROM v2_source_credential AS credential
+  JOIN v2_source_activity_permission AS permission ON permission.credential_id=credential.id
+  WHERE credential.source='connector' AND credential.revoked_at IS NULL
+    AND json_type(permission.plan_json,'$.capture')='object'`
 
 function digest(token: string): Buffer {
   return createHash('sha256').update(token, 'ascii').digest()
@@ -128,13 +159,16 @@ export class SourceAccess {
         throw new Error('Room source access requires two distinct enrolled principals')
       }
       if (route.source === 'connector' && route.activity) {
-        const { observed, ...setup } = route.activity
+        const { observed, capture, ...setup } = route.activity
         if (!this.resolveActivityPlan) throw new Error('Connector activity control is unavailable')
         if (observed && !route.evidence?.some(field => field.key === observed.key && field.values.includes(observed.value))) {
           throw new Error('Observed activity requires the exact typed connector value to be enrolled')
         }
         const plan = this.resolveActivityPlan({ ...setup, endpointId: route.endpointId })
-        return this.insert(route, binding.revision, now, observed ? { ...plan, observed } : plan)
+        if (capture && !plan.endpoints.some(endpoint => endpoint.source === 'esp32-sense' && endpoint.endpointId === capture.endpointId)) {
+          throw new Error('Activity capture requires an ESP32 endpoint in the enrolled activity')
+        }
+        return this.insert(route, binding.revision, now, { ...plan, observed, capture })
       }
       return this.insert(route, binding.revision, now)
     })
@@ -149,6 +183,7 @@ export class SourceAccess {
       if (!current || !route) return
       const activity = this.store.db.prepare('SELECT plan_json FROM v2_source_activity_permission WHERE credential_id=?').get(id)
       const plan = typeof activity?.plan_json === 'string' ? JSON.parse(activity.plan_json) as ActivityPermission : undefined
+      if (plan?.capture && !this.observedCapturePermission(id)) return
       const issued = this.insert(route, current.binding_revision, now, plan)
       this.revoke(id, now)
       return issued
@@ -187,23 +222,59 @@ export class SourceAccess {
   }
 
   authorizeActivity(token: string): ConnectorActivityPlan | undefined {
-    const permission = this.activityPermission(token)
+    const permission = this.activityPermission(token)?.permission
     if (permission && !permission.observed) return permission
   }
 
-  authorizeObservedActivity(token: string) {
-    const permission = this.activityPermission(token)
-    if (!permission?.observed) return
-    const { observed: predicate, ...plan } = permission
-    return { plan, predicate }
+  authorizeObservedActivity(token: string): ObservedConnectorActivity | undefined {
+    const current = this.activityPermission(token)
+    if (!current?.permission.observed) return
+    const { observed: predicate, capture: _capture, ...plan } = current.permission
+    return { plan, predicate, credentialId: current.id }
   }
 
-  private activityPermission(token: string): ActivityPermission | undefined {
+  listObservedCapturePermissions(): ObservedCapturePermission[] {
+    const statement = this.store.db.prepare(`${observedCaptureSelection} ORDER BY credential.created_at, credential.id`)
+    const rows = statement.all() as unknown as StoredObservedCapture[]
+    return rows.map(row => this.currentObservedCapture(row)).filter(item => item !== undefined)
+  }
+
+  observedCapturePermission(id: string): ObservedCapturePermission | undefined {
+    if (!sourceCredentialIdSchema.safeParse(id).success) return
+    const row = this.store.db.prepare(`${observedCaptureSelection} AND credential.id=?`)
+      .get(id) as StoredObservedCapture | undefined
+    if (row) return this.currentObservedCapture(row)
+  }
+
+  private currentObservedCapture(row: StoredObservedCapture): ObservedCapturePermission | undefined {
+    if (this.resolveBinding('connector', row.endpoint_id)?.revision !== row.binding_revision || !this.resolveActivityPlan) return
+    const { observed: predicate, capture, ...plan } = JSON.parse(row.plan_json) as ActivityPermission
+    if (!predicate || !capture || plan.endpointId !== row.endpoint_id) return
+    let current
+    try {
+      current = this.resolveActivityPlan({
+        endpointId: row.endpoint_id, actorId: plan.actorId, maxDurationMs: plan.maxDurationMs,
+        endpoints: plan.endpoints.filter(endpoint => endpoint.source !== 'connector' || endpoint.endpointId !== row.endpoint_id)
+          .map(({ source, endpointId }) => ({ source, endpointId })),
+      })
+    } catch { return }
+    if (current.scopeId !== plan.scopeId || current.purpose !== plan.purpose
+      || current.endpoints.length !== plan.endpoints.length || !current.endpoints.every((endpoint, index) => {
+        const enrolled = plan.endpoints[index]
+        return endpoint.source === enrolled?.source && endpoint.endpointId === enrolled.endpointId
+          && endpoint.bindingRevision === enrolled.bindingRevision
+      })) return
+    return { id: row.id, activity: { plan, predicate, credentialId: row.id }, capture }
+  }
+
+  private activityPermission(token: string): { id: string; permission: ActivityPermission } | undefined {
     if (!this.authorize(token, 'connector')) return
-    const row = this.store.db.prepare(`SELECT permission.plan_json FROM v2_source_activity_permission AS permission
+    const row = this.store.db.prepare(`SELECT credential.id, permission.plan_json FROM v2_source_activity_permission AS permission
       JOIN v2_source_credential AS credential ON credential.id=permission.credential_id
       WHERE credential.token_digest=? AND credential.revoked_at IS NULL`).get(digest(token))
-    if (typeof row?.plan_json === 'string') return JSON.parse(row.plan_json) as ActivityPermission
+    if (typeof row?.id === 'string' && typeof row.plan_json === 'string') {
+      return { id: row.id, permission: JSON.parse(row.plan_json) as ActivityPermission }
+    }
   }
 
   withActivityCredential<T>(token: string, callback: (plan: ConnectorActivityPlan) => T): T | undefined {

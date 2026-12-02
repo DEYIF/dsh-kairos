@@ -371,6 +371,77 @@ function connectorLifecycleSetup(extractor: SemanticExtractor, path = ':memory:'
   return { db, runtime, ingress, now, plan, common, owner, camera }
 }
 
+it('admits automatic capture only for the credential, plan and endpoint that opened the observed episode', () => {
+  const { ingress, now, common, owner, camera } = connectorLifecycleSetup(async () => ({ intents: [], facts: [] }))
+  const sharedCamera = { ...camera, endpointId: 'shared-camera' }
+  ingress.bind({ ...common, ...sharedCamera, sourceKey: 'shared-camera', devicePersonId: undefined })
+  const plan = ingress.resolveConnectorActivityPlan({ endpointId: owner.endpointId, actorId: 'child',
+    endpoints: [camera, sharedCamera], maxDurationMs: 60_000 })
+  const predicate = { key: 'focus.state', value: true }
+  const approved = { plan, predicate, credentialId: 'opener' }
+  const rotated = { ...approved, credentialId: 'rotated' }
+  const send = (externalId: string, at: number, truth: boolean, permission = approved) => ingress.recordStructuredConnector({
+    endpointId: owner.endpointId, externalId, capturedFrom: new Date(at).toISOString(), facts: [{ ...predicate, truth }],
+  }, now, permission)
+
+  const manual = ingress.openConnectorActivity(plan, { activityId: 'manual', startedAt: now - 30 }, now)
+  expect(ingress.captureTarget('home', camera.endpointId, now)?.episodeId).toBe(manual.episodeId)
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toBeUndefined()
+  ingress.closeConnectorActivity(plan, { activityId: 'manual', endedAt: now - 25 }, now)
+  expect(send('on', now - 20, true)).toBe('recorded')
+  const first = ingress.observedCaptureTarget(approved, camera.endpointId, now)
+  expect(first).toEqual({ ...ingress.captureTarget('home', camera.endpointId, now), openedAt: now - 20 })
+  expect(ingress.captureTarget('home', sharedCamera.endpointId, now)?.episodeId).toBe(first?.episodeId)
+  expect(ingress.observedCaptureTarget(approved, sharedCamera.endpointId, now)).toBeUndefined()
+  expect(first?.episodeId).not.toBe(manual.episodeId)
+  expect(ingress.observedCaptureTarget({ plan, predicate }, camera.endpointId, now)).toBeUndefined()
+  expect(ingress.observedCaptureTarget(rotated, camera.endpointId, now)).toBeUndefined()
+  expect(ingress.observedCaptureTarget({ ...approved, predicate: { key: 'different', value: true } }, camera.endpointId, now))
+    .toBeUndefined()
+  expect(ingress.observedCaptureTarget({ ...approved, plan: { ...plan, maxDurationMs: plan.maxDurationMs + 1 } }, camera.endpointId, now))
+    .toBeUndefined()
+  const anotherCamera = { ...camera, endpointId: 'other-camera' }
+  ingress.bind({ ...common, ...anotherCamera, sourceKey: 'other-camera' })
+  ingress.setActivity({ ...anotherCamera, episodeId: first!.episodeId, actorId: 'child', startsAt: now - 20, endsAt: first!.endsAt })
+  expect(ingress.captureTarget('home', anotherCamera.endpointId, now)?.episodeId).toBe(first!.episodeId)
+  expect(ingress.observedCaptureTarget(approved, anotherCamera.endpointId, now)).toBeUndefined()
+
+  expect(send('still-on', now - 15, true, rotated)).toBe('recorded')
+  expect(ingress.observedCaptureTarget(rotated, camera.endpointId, now)).toBeUndefined()
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toEqual(first)
+  expect(send('off', now - 10, false, rotated)).toBe('recorded')
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toBeUndefined()
+  expect(send('new-on', now - 5, true, rotated)).toBe('recorded')
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toBeUndefined()
+  expect(ingress.observedCaptureTarget(rotated, camera.endpointId, now)).toMatchObject({ openedAt: now - 5 })
+  ingress.bind({ ...common, ...camera, sourceKey: 'camera-rebound' })
+  expect(ingress.observedCaptureTarget(rotated, camera.endpointId, now)).toBeUndefined()
+})
+
+it('checks the observed opening evidence and its ongoing connector grant before automatic capture', () => {
+  const { db, ingress, now, plan, owner, camera } = connectorLifecycleSetup(async () => ({ intents: [], facts: [] }))
+  const predicate = { key: 'report.active', value: true }
+  const approved = { plan, predicate, credentialId: 'opener' }
+  const send = (externalId: string, at: number, truth: boolean) => ingress.recordStructuredConnector({
+    endpointId: owner.endpointId, externalId, capturedFrom: new Date(at).toISOString(), facts: [{ ...predicate, truth }],
+  }, now, approved)
+  expect(send('on', now - 100, true)).toBe('recorded')
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toMatchObject({ openedAt: now - 100 })
+  db.revokeGrant('home', 'remember', now - 50)
+  const { revokedAt: _revoked, ...previous } = db.getGrant('home', 'remember')!
+  db.putGrant({ ...previous, id: 'renewed', validFrom: now - 49 })
+  expect(ingress.captureTarget('home', camera.endpointId, now)).toBeDefined()
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toBeUndefined()
+
+  expect(send('off', now - 40, false)).toBe('recorded')
+  expect(send('new-on', now - 30, true)).toBe('recorded')
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toMatchObject({ openedAt: now - 30 })
+  const opening = db.db.prepare("SELECT id FROM memory_evidence WHERE scope_id='home' AND occurred_from=?").get(now - 30)
+  expect(typeof opening?.id).toBe('string')
+  db.withdrawEvidence('home', String(opening?.id), now)
+  expect(ingress.observedCaptureTarget(approved, camera.endpointId, now)).toBeUndefined()
+})
+
 it('starts and ends an episode from ordered scoped structured observations', async () => {
   const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
     key: 'work.activity', value: 'writing', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],

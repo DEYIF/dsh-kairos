@@ -140,7 +140,7 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 连接器按原始采集时间将结构化事实送到 `/connector-evidence`。如事实是 `{"key":"focus.session","value":true,"truth":true}`，Kairos 在同一事务中开启活动并记录证据。后续为真时沿用该活动。将同一键和值的 `truth` 上报为 `false` 会结束活动，之后新的真值才可开启下一次。原始时间较早的更新以及重复事件不能改变较新的活动。达到最长时长时活动关闭，持续的真值不会自行打开下一次。这个凭据的活动控制由该字段决定。
 
-活动使用已登记的成员、用途和端点版本，活动来源需要在采集时和处理时获得记忆授权。报告的 `validUntil` 决定该报告能否被采用及其作为证据的期限，活动窗口由 `maxDurationMs` 约束。活动开始后，各来源仍须符合各自的记忆、采集及投递要求。ESP32 定时取帧使用独立的采集计划。
+活动使用已登记的成员、用途和端点版本，活动来源需要在采集时和处理时获得记忆授权。报告的 `validUntil` 决定该报告能否被采用及其作为证据的期限，活动窗口由 `maxDurationMs` 约束。活动开始后，各来源仍须符合各自的记忆、采集及投递要求。ESP32 可使用手动采集计划或经下述授权随活动自动取帧。
 
 `node scripts/memory-v2-native-smoke.mjs --family-observed-activity` 在独立 DSH 中用同一条家庭约定跑两次活动。每次由结构化来源开启和结束，分别验证手机条件为假、仅有单路观察、旧结束事件重放和两次独立投递。该回放使用合成输入与模型替身，投递经过实际 DSH Outbox。另以本地 Qwen3-4B 复验自然家庭约定、合成视觉摘要和带凭据的结构化状态，正例产生一条待发提醒，活动结束后取消。
 
@@ -203,7 +203,22 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 
 为真实设备登记 `esp32-sense` 来源和已确认活动，再为该成员登记同一用途的 `capture` 和 `remember` 授权。定时采集的授权限制使用 `sourceKeys` 和 `kinds:['vlm']`。调用 `capture-schedule-arm` 时传入 `scopeId`、`endpointId`、`grantId`、`startsAt`、`endsAt` 和 `intervalMs`。采集计划必须落在已登记的活动窗口内。设备处于自主模式且 ID 匹配时，网关每次采集一帧，音频请求为零秒。`capture-schedule-status` 查看结果，`capture-schedule-stop` 停止采集。设备解绑、活动关闭、授权结束或撤销也会使采集失效。
 
+为同一个结构化活动凭据加入 `activity.capture`，可以随活动自动安排取帧。相机须列在该活动的端点中，且其 `devicePersonId` 与活动成员一致。此配置用于已经绑定到单个成员的采集位置。多人共享画面的身份需要另有可信来源确认。
+
+~~~json
+{
+  "endpointId": "desk-camera",
+  "grantId": "child-desk-capture",
+  "intervalMs": 6000,
+  "maxWindowMs": 24000
+}
+~~~
+
+取帧窗口从活动的原始开始时间计，最长不超过活动本身。每次取帧前后检查活动、开启它的来源凭据、原始开启证据、连接器记忆权限，以及摄像头的采集和记忆权限。活动结束、凭据轮换或撤销、证据撤回及授权失效都会停止取帧。轮换后的凭据可以为后续活动授权。设备退出自主模式时，网关会取消正在进行的取帧。成功采集的原始 JPEG 沿用设备网关的感知目录，V2 使用有来源时间的视觉摘要。
+
 `node scripts/memory-v2-scheduled-vision-smoke.mjs` 使用独立 DSH、真实 TLS 网关、合成 WSS 设备和两个本地模型替身。它检查一帧无音频、真实来源时间、已绑定成员和 V2 记忆写入。
+
+`node scripts/memory-v2-scheduled-vision-smoke.mjs --automatic` 复验三个活动，各由结构化报告自动触发一次取帧。活动结束、撤销取帧授权和撤销发起活动的凭据分别使后续周期静默。重新授权并开启新活动后恢复取帧。模型与板端响应均使用测试替身。
 
 ### 使用专用模型复验
 

@@ -85,6 +85,7 @@ export interface ConnectorActivityPlan {
 export interface ObservedConnectorActivity {
   plan: ConnectorActivityPlan
   predicate: { key: string; value: SemanticValue }
+  credentialId?: string
 }
 
 export interface ConnectorActivityResult {
@@ -127,7 +128,12 @@ type ConnectorActivityRow = {
   ends_at: number
   closed_at: number | null
 }
-type ObservedActivityRow = { plan_hash: string; last_event_at: number; activity_id: string | null }
+type ObservedActivityRow = {
+  plan_hash: string
+  last_event_at: number
+  activity_id: string | null
+  opening_credential_id: string | null
+}
 type BindingRow = { payload: string; revision: number }
 type Job = {
   id: string
@@ -170,6 +176,7 @@ const schema = `
     plan_hash TEXT NOT NULL,
     last_event_at INTEGER NOT NULL,
     activity_id TEXT,
+    opening_credential_id TEXT,
     PRIMARY KEY(scope_id, owner_endpoint_id)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_native_event_receipt (id TEXT PRIMARY KEY NOT NULL) STRICT;
@@ -207,11 +214,24 @@ function connectorPlanHash(plan: ConnectorActivityPlan): string {
   ])).digest('hex')
 }
 
+const OBSERVED_ACTIVITY_PREFIX = 'observed:'
+
+function observedPlanHash({ plan, predicate }: ObservedConnectorActivity): string {
+  return createHash('sha256').update(JSON.stringify([connectorPlanHash(plan), predicate.key, predicate.value])).digest('hex')
+}
+
 export class NativeIngress {
   private worker: Promise<void> | undefined
 
   constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor) {
-    runtime.store.db.exec(schema)
+    runtime.store.transaction(() => {
+      const { db } = runtime.store
+      db.exec(schema)
+      const columns = db.prepare('PRAGMA table_info(v2_connector_observed_activity)').all()
+      if (!columns.some(column => column.name === 'opening_credential_id')) {
+        db.exec('ALTER TABLE v2_connector_observed_activity ADD COLUMN opening_credential_id TEXT')
+      }
+    })
     runtime.setStructuredSourceCurrent(({ scopeId, sourceKey, endpointId, bindingRevision }) => {
       const row = this.binding('connector', endpointId)
       if (row?.revision !== bindingRevision) return false
@@ -390,6 +410,38 @@ export class NativeIngress {
       actorId: activity.actorId, episodeId: activity.episodeId, endsAt: activity.endsAt }
   }
 
+  /** Requires a current capture permission from the credential that opened this observed episode. */
+  observedCaptureTarget(observed: ObservedConnectorActivity, endpointId: string, now: number):
+    (NativeCaptureTarget & { openedAt: number }) | undefined {
+    const { plan, credentialId } = observed
+    if (!credentialId || !epochMillis.safeParse(now).success || !this.currentConnectorPlan(plan)
+      || !plan.endpoints.some(endpoint => endpoint.source === 'esp32-sense' && endpoint.endpointId === endpointId)) return
+    const camera = this.binding('esp32-sense', endpointId)
+    if (!camera || (JSON.parse(camera.payload) as NativeBinding).devicePersonId !== plan.actorId) return
+    const state = this.observedActivityState(plan)
+    if (!state?.activity_id?.startsWith(OBSERVED_ACTIVITY_PREFIX) || state.opening_credential_id !== credentialId
+      || state.plan_hash !== observedPlanHash(observed)) return
+
+    const episodeId = connectorEpisodeId(plan, state.activity_id)
+    const episode = this.connectorActivity(episodeId)
+    const target = this.captureTarget(plan.scopeId, endpointId, now)
+    if (!episode || episode.scope_id !== plan.scopeId || episode.owner_endpoint_id !== plan.endpointId
+      || episode.plan_hash !== connectorPlanHash(plan) || episode.closed_at !== null || episode.starts_at === null
+      || !target || target.episodeId !== episodeId || target.actorId !== plan.actorId || target.purpose !== plan.purpose
+      || episode.ends_at !== target.endsAt) return
+
+    const owner = this.binding('connector', plan.endpointId)
+    if (!owner) return
+    const binding = JSON.parse(owner.payload) as NativeBinding
+    if (!this.canRememberConnectorState(binding, plan.actorId, episode.starts_at, now)) return
+    const evidenceId = 'native:' + state.activity_id.slice(OBSERVED_ACTIVITY_PREFIX.length)
+    const { store } = this.runtime
+    const evidence = store.getEvidence(plan.scopeId, evidenceId)
+    if (!evidence || evidence.sourceKey !== binding.sourceKey || evidence.occurredFrom !== episode.starts_at
+      || store.isEvidenceWithdrawn(plan.scopeId, evidenceId)) return
+    return { ...target, openedAt: episode.starts_at }
+  }
+
   /** Called by the authenticated room-provider ingress. Binding resolves both provider principals. */
   enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now(), attributionEvidenceId?: string): boolean {
     const verified = nativeRoomUtteranceSchema.safeParse(input)
@@ -526,12 +578,18 @@ export class NativeIngress {
       && canRememberEvidence(grant, personId, binding.purpose, binding.sourceKey, 'connector'))
   }
 
-  private applyObservedConnectorState({ plan, predicate }: ObservedConnectorActivity, evidenceId: string,
+  private observedActivityState(plan: ConnectorActivityPlan): ObservedActivityRow | undefined {
+    return this.runtime.store.db.prepare(`SELECT plan_hash,last_event_at,activity_id,opening_credential_id
+      FROM v2_connector_observed_activity WHERE scope_id=? AND owner_endpoint_id=?`)
+      .get(plan.scopeId, plan.endpointId) as ObservedActivityRow | undefined
+  }
+
+  private applyObservedConnectorState(observed: ObservedConnectorActivity, evidenceId: string,
     active: boolean, capturedAt: number, captureEnd: number, now: number): 'active' | 'recorded' | 'ignored' {
+    const { plan, credentialId } = observed
     const { db } = this.runtime.store
-    const hash = createHash('sha256').update(JSON.stringify([connectorPlanHash(plan), predicate.key, predicate.value])).digest('hex')
-    const previous = db.prepare(`SELECT plan_hash,last_event_at,activity_id FROM v2_connector_observed_activity
-      WHERE scope_id=? AND owner_endpoint_id=?`).get(plan.scopeId, plan.endpointId) as ObservedActivityRow | undefined
+    const hash = observedPlanHash(observed)
+    const previous = this.observedActivityState(plan)
     if (previous && capturedAt <= previous.last_event_at) return 'ignored'
 
     const occupation = this.activity('connector', plan.endpointId)
@@ -540,12 +598,14 @@ export class NativeIngress {
     if (previousEpisode && live?.episodeId === previousEpisode && previous?.plan_hash !== hash) return 'ignored'
 
     let activityId = previous?.activity_id ?? null
+    let openingCredentialId = previous?.opening_credential_id ?? null
     let status: 'active' | 'recorded' | 'ignored' = 'active'
     if (active) {
       if (activityId === null) {
         if (live || captureEnd > capturedAt + plan.maxDurationMs) return 'ignored'
-        activityId = 'observed:' + evidenceId.slice('native:'.length)
+        activityId = OBSERVED_ACTIVITY_PREFIX + evidenceId.slice('native:'.length)
         if (this.openConnectorActivity(plan, { activityId, startedAt: capturedAt }, now).status !== 'opened') return 'ignored'
+        openingCredentialId = credentialId ?? null
       } else {
         if (previous?.plan_hash !== hash || (live && (live.episodeId !== previousEpisode || captureEnd > live.endsAt))) return 'ignored'
         // A sustained state after the window ends advances the source clock without opening a new window.
@@ -554,12 +614,15 @@ export class NativeIngress {
     } else {
       if (activityId && previous?.plan_hash === hash) this.closeConnectorActivity(plan, { activityId, endedAt: capturedAt }, now)
       activityId = null
+      openingCredentialId = null
       status = 'recorded'
     }
-    db.prepare(`INSERT INTO v2_connector_observed_activity VALUES (?, ?, ?, ?, ?)
+    db.prepare(`INSERT INTO v2_connector_observed_activity
+      (scope_id,owner_endpoint_id,plan_hash,last_event_at,activity_id,opening_credential_id) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(scope_id,owner_endpoint_id) DO UPDATE SET plan_hash=excluded.plan_hash,
-        last_event_at=excluded.last_event_at,activity_id=excluded.activity_id`)
-      .run(plan.scopeId, plan.endpointId, hash, capturedAt, activityId)
+        last_event_at=excluded.last_event_at,activity_id=excluded.activity_id,
+        opening_credential_id=excluded.opening_credential_id`)
+      .run(plan.scopeId, plan.endpointId, hash, capturedAt, activityId, openingCredentialId)
     if (status !== 'active') db.prepare('INSERT INTO v2_native_event_receipt VALUES (?)').run(evidenceId)
     return status
   }
