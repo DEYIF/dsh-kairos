@@ -33,6 +33,12 @@ async function discard(response) {
   await response.body?.cancel().catch(() => {})
 }
 
+async function captureBusy(response) {
+  if (response.status !== 503 || response.headers.get('x-kairos-capture-busy') !== '1') return false
+  await discard(response)
+  return true
+}
+
 async function boundedBody(response, maxBytes) {
   if (!response.body || Number(response.headers.get('content-length')) > maxBytes) {
     await discard(response)
@@ -141,6 +147,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         headers: { accept: 'audio/wav', 'content-type': 'application/json', authorization: `Bearer ${gatewayToken}` },
         body: JSON.stringify({ deviceId, seconds, ...(continuousAudio && { roomPcmClock: true }) }),
       })
+      if (await captureBusy(response)) return
       const metadata = captureMetadata(response.headers, deviceId)
       const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
       if (response.status !== 200 || contentType !== 'audio/wav' || !metadata
@@ -205,6 +212,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         headers: { accept: 'application/x-ndjson', 'content-type': 'application/json', authorization: `Bearer ${gatewayToken}` },
         body: JSON.stringify({ deviceId, seconds }),
       })
+      if (await captureBusy(response)) return { status: 'busy' }
       for await (const block of readRoomAudioStream(response, { deviceId, seconds })) {
         await authorize(readerSignal)
         for (const turn of segmenter.push(block)) {
@@ -239,6 +247,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         if (streamAudio) return await submitStream(signal)
         const clip = await capture(signal)
+        if (!clip) return { status: 'busy' }
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         await authorize(signal)
         if (signal?.aborted) throw new Error('Room audio capture was canceled')

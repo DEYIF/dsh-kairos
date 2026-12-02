@@ -119,7 +119,8 @@ function stageOldPrerequisite(intent, pending, episodeId) {
     const actionId = hashId('kairos-v2:', [scopeId, id, episodeId, intent.recipientId, intent.channel])
     const oldWhen = intent.rule.when.filter(item => item.connector?.key === rain.key)
     assert.equal(oldWhen.length, 1)
-    const old = { ...intent, rule: { ...intent.rule, id, when: oldWhen } }
+    const { valid_from: _validFrom, future_episodes_only: _futureEpisodesOnly, ...oldRule } = intent.rule
+    const old = { ...intent, rule: { ...oldRule, id, when: oldWhen } }
     const action = { ...pending.action, id: actionId, intentId: id }
     const change = (sql, ...params) => assert.equal(fixture.prepare(sql).run(...params).changes, 1)
     change('UPDATE v2_evidence_projection SET intents_json=? WHERE scope_id=? AND evidence_id=? AND purpose=?',
@@ -209,6 +210,8 @@ try {
 
   const primary = await enroll('owner')
   const other = await enroll('other-scope')
+  const oldActivityId = 'departure-before-request'
+  const oldEpisodeId = await start(primary, oldActivityId, requestAt - 500)
   const policy = { sourceKey: requestSourceKey, scopeId: primary.scopeId, timeZone, purpose,
     addressedReminders: { [person]: 'local-file' } }
   if (wav) {
@@ -250,6 +253,15 @@ try {
   openDatabases()
   let intent = await waitFor(() => memory.prepare("SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'")
     .get(primary.scopeId), 'real model personal standing reminder').then(row => JSON.parse(row.payload))
+  assert.equal(intent.rule.valid_from, requestAt)
+  assert.equal(intent.rule.future_episodes_only, true)
+  assert.deepEqual(await publish(primary.entryToken, 'late-evidence-old-departure', departure, true), { status: 'recorded' })
+  assert.deepEqual(await publish(primary.weatherToken, 'late-evidence-old-forecast', rain, true), { status: 'recorded' })
+  assert.equal(decision(primary, oldEpisodeId)?.reason, 'episode_outside_validity')
+  assert.deepEqual(await command('actions', { scopeId: primary.scopeId }), [])
+  assert.deepEqual(await sourcePost('activity', primary.entryToken, {
+    operation: 'end', activityId: oldActivityId, endedAt: Date.now(),
+  }), { status: 'closed', episodeId: oldEpisodeId })
   let restored
   if (upgrade) {
     await pauseExecutor(true)
@@ -276,6 +288,8 @@ try {
     assert.equal(intent.revision, pending.action.revision + 1)
     assert.equal(intent.prerequisiteReview, 'repaired')
     assert.equal(intent.state, 'active')
+    assert.equal(intent.rule.valid_from, requestAt)
+    assert.equal(intent.rule.future_episodes_only, true)
     restored.action = (await command('actions', { scopeId: primary.scopeId })).find(item => item.action.id === restored.actionId)
     assert.equal(restored.action?.status, 'canceled')
     assert.equal(receipt(restored.actionId), undefined)
@@ -300,8 +314,8 @@ try {
   assert.deepEqual(memory.prepare("SELECT id FROM v2_notice_intent WHERE scope_id=? AND state='active'").all(other.scopeId), [])
   assert.match(intent.text, umbrella)
 
-  async function start(scope, activityId) {
-    const result = await sourcePost('activity', scope.entryToken, { operation: 'start', activityId, startedAt: Date.now() })
+  async function start(scope, activityId, startedAt = Date.now()) {
+    const result = await sourcePost('activity', scope.entryToken, { operation: 'start', activityId, startedAt })
     assert(result.episodeId)
     return result.episodeId
   }
@@ -309,9 +323,9 @@ try {
     assert.deepEqual(await command('actions', { scopeId: scope.scopeId }),
       restored && scope.scopeId === primary.scopeId ? [restored.action] : [])
   }
-  const latest = memory.prepare('SELECT payload FROM v2_notice_decision WHERE scope_id = ? AND occurrence_id = ? ORDER BY sequence DESC LIMIT 1')
-  const decision = (scope, episodeId) => {
-    const row = latest.get(scope.scopeId, episodeId)
+  function decision(scope, episodeId) {
+    const row = memory.prepare('SELECT payload FROM v2_notice_decision WHERE scope_id = ? AND occurrence_id = ? ORDER BY sequence DESC LIMIT 1')
+      .get(scope.scopeId, episodeId)
     return row && JSON.parse(row.payload).result
   }
   assert.deepEqual(await publish(primary.weatherToken, 'outside-episode', rain, true), { status: 'ignored' })
@@ -369,7 +383,8 @@ try {
     intentId: intent.rule.id, actionId: action.action.id, inputs, outbox: 'sent',
     ...(restored && { upgrade: { revision: intent.revision, prerequisiteReview: intent.prerequisiteReview,
       previousPending: restored.actionId, previousReceipt: 'withdrawn' } }),
-    controls: { rainOnly: beforeEntryway.reason, otherScope: 'quiet', missingEvidence: 'evidence_missing', dry: 'condition_refuted' } }, null, 2))
+    controls: { earlierEpisode: 'episode_outside_validity', rainOnly: beforeEntryway.reason, otherScope: 'quiet',
+      missingEvidence: 'evidence_missing', dry: 'condition_refuted' } }, null, 2))
 } finally {
   dsh?.close()
   memory?.close()

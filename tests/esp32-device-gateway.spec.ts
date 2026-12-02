@@ -9,6 +9,8 @@ import { expect, test, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
+import { createRoomSpeakerCapture } from '../scripts/room-speaker-capture.mjs'
+import { captureEsp32VisionFrame } from '../src/esp32-kind.ts'
 
 const token = 'a-local-test-token-20'
 const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9])
@@ -184,6 +186,74 @@ test('streaming vision returns one authenticated in-memory frame and discards in
     expect(await readdir(dir)).not.toContain('perceptions')
   } finally {
     socket.terminate()
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('room audio and scheduled vision share a board and recheck authorization before retrying', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-camera-room-audio-'))
+  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0,
+    roomAudio: true, log: () => {},
+  })
+  const captures: Array<{ id: number; frames: number; seconds: number }> = []
+  const board = await connect(gateway.deviceAddress.port, () => (bytes, binary) => {
+    if (binary) return
+    const message = JSON.parse(bytes.toString())
+    if (message.type === 'sense') captures.push(message)
+  })
+  const gatewayUrl = `http://127.0.0.1:${gateway.localAddress.port}`
+  const baseUrl = 'http://127.0.0.1:3183'
+  const deviceId = 'lckfb-szpi'
+  const approveCapture = vi.fn(() => Response.json({ endpointId: deviceId }))
+  const submit = vi.fn(async () => ({ status: 'queued' }))
+  const room = createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken: token,
+    captureToken: 'kairos-src-' + 'x'.repeat(43), deviceId, seconds: 2, source: { submit },
+    fetchImpl: (url: string, options: RequestInit) =>
+      String(url).startsWith(baseUrl + '/') ? Promise.resolve(approveCapture()) : fetch(url, options),
+  })
+  const firstAudio = new AbortController()
+  const secondAudio = new AbortController()
+  const visionSignal = AbortSignal.timeout(4_000)
+  const visionOptions = { bridgeUrl: gatewayUrl + '/say', token, deviceId, signal: visionSignal }
+  try {
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await client(gateway.localAddress.port)('/health')).data.autonomous).toBe(true)
+
+    const beforeImage = room.sample({ signal: firstAudio.signal }).catch((error: unknown) => error)
+    await expect.poll(() => captures.length).toBe(1)
+    expect(captures[0]).toMatchObject({ frames: 0, seconds: 2 })
+    const stillApproved = vi.fn(() => true)
+    const pendingImage = captureEsp32VisionFrame({ ...visionOptions, current: stillApproved })
+    await expect.poll(() => stillApproved.mock.calls.length).toBeGreaterThan(1)
+    expect(captures).toHaveLength(1)
+    sendPcm(board, 2, captures[0]!.id, Buffer.alloc(64_000))
+    board.send(JSON.stringify({ type: 'sense.done', id: captures[0]!.id, status: 'ok' }))
+    expect(await beforeImage).toEqual({ status: 'queued' })
+    await expect.poll(() => captures.length).toBe(2)
+    const image = captures[1]!
+    expect(image).toMatchObject({ frames: 1, seconds: 0 })
+    await expect(room.sample({})).resolves.toEqual({ status: 'busy' })
+    expect(approveCapture).toHaveBeenCalledTimes(3)
+    expect(captures).toHaveLength(2)
+    sendPcm(board, 3, image.id, jpeg)
+    board.send(JSON.stringify({ type: 'sense.done', id: image.id, status: 'ok' }))
+    expect(Buffer.from((await pendingImage)!.bytes)).toEqual(jpeg)
+
+    const resumedAudio = room.sample({ signal: secondAudio.signal }).catch((error: unknown) => error)
+    await expect.poll(() => captures.length).toBe(3)
+    expect(approveCapture).toHaveBeenCalledTimes(4)
+    const revoked = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+    await expect(captureEsp32VisionFrame({ ...visionOptions, current: revoked })).resolves.toBeUndefined()
+    expect(revoked).toHaveBeenCalledTimes(2)
+    expect(captures).toHaveLength(3)
+    secondAudio.abort()
+    expect(await resumedAudio).toMatchObject({ message: 'Room audio capture failed' })
+    expect(submit).toHaveBeenCalledOnce()
+  } finally {
+    firstAudio.abort()
+    secondAudio.abort()
+    board.terminate()
     await gateway.close()
     await rm(dir, { recursive: true, force: true })
   }

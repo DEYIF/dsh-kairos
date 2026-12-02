@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
-  compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, matchesObservationBinding,
+  compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, episodePredatesIntent, evaluateOpportunity, matchesObservationBinding,
   type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticObservationBinding, type SemanticValue,
   type SemanticPredicate,
 } from './semantics.ts'
@@ -261,7 +261,7 @@ export class MemoryRuntime {
 
   /** Applies a source-reconciled condition set, or pauses an unrepairable standing personal rule. */
   reconcilePersonalPrerequisites(scopeId: string, id: string, expectedRevision: number,
-    when?: readonly SemanticPredicate[]): string[] {
+    when?: readonly SemanticPredicate[], prospectiveFrom?: number): string[] {
     return this.store.transaction(() => {
       const current = this.getIntent(scopeId, id)
       if (!current || current.revision !== expectedRevision || current.prerequisiteReview
@@ -270,14 +270,38 @@ export class MemoryRuntime {
         || current.rule.due_at !== undefined || !current.rule.when?.length || when?.length === 0) return []
 
       const intent: NoticeIntent = {
-        ...current, revision: current.revision + 1,
-        ...(when ? { rule: { ...current.rule, when }, prerequisiteReview: 'repaired' as const }
+        ...current,
+        rule: {
+          ...current.rule, ...(when && { when }),
+          ...(prospectiveFrom !== undefined && current.rule.valid_from === undefined
+            && { valid_from: prospectiveFrom, future_episodes_only: true }),
+        },
+        ...(when ? { prerequisiteReview: 'repaired' as const }
           : { state: 'paused' as const, prerequisiteReview: 'required' as const }),
       }
-      this.store.db.prepare('UPDATE v2_notice_intent SET revision=?, state=?, payload=? WHERE scope_id=? AND id=?')
-        .run(intent.revision, intent.state, JSON.stringify(intent), scopeId, id)
-      return this.withdrawPendingRevisionActions(scopeId, id, current.revision)
+      return this.saveReconciledPersonalIntent(intent)
     })
+  }
+
+  /** The original native projection establishes the request's effective time. */
+  reconcilePersonalProspectiveStart(scopeId: string, id: string, expectedRevision: number, prospectiveFrom: number): string[] {
+    return this.store.transaction(() => {
+      const current = this.getIntent(scopeId, id)
+      if (!current || current.revision !== expectedRevision || current.state === 'canceled'
+        || current.rule.source !== 'explicit_request' || current.rule.valid_from !== undefined
+        || !Number.isSafeInteger(prospectiveFrom) || prospectiveFrom < 0) return []
+      return this.saveReconciledPersonalIntent({
+        ...current, rule: { ...current.rule, valid_from: prospectiveFrom, future_episodes_only: true },
+      })
+    })
+  }
+
+  private saveReconciledPersonalIntent(intent: NoticeIntent): string[] {
+    const { scope_id: scopeId, id } = intent.rule
+    const revision = intent.revision + 1
+    this.store.db.prepare('UPDATE v2_notice_intent SET revision=?, state=?, payload=? WHERE scope_id=? AND id=?')
+      .run(revision, intent.state, JSON.stringify({ ...intent, revision }), scopeId, id)
+    return this.withdrawPendingRevisionActions(scopeId, id, intent.revision)
   }
 
   /** The projection has verified the linked dialogue and resolved the new exception predicates. */
@@ -426,7 +450,7 @@ export class MemoryRuntime {
       const { rule } = intent
       if (intent.purpose !== purpose || compareActor(rule.actor, episode.actor) !== 'match'
         || ((!rule.actor?.person_id && !rule.actor?.role) && intent.recipientId !== episode.actor?.person_id)
-        || (rule.valid_from !== undefined && episode.event_at < rule.valid_from)
+        || episodePredatesIntent(episode, rule)
         || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
         if (predicate.connector || (accept && !accept(predicate))) continue

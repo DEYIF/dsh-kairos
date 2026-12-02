@@ -59,6 +59,7 @@ export interface SemanticEpisode {
   id: string
   scope_id: string
   event_at: number
+  starts_at?: number
   ends_at?: number
   actor?: SemanticActor
 }
@@ -74,6 +75,7 @@ export interface SemanticIntent {
   exceptions?: readonly (readonly SemanticPredicate[])[]
   due_at?: number
   valid_from?: number
+  future_episodes_only?: true
   valid_until?: number
   max_evidence_age_ms?: number
 }
@@ -166,7 +168,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     return { kind: 'wait', reason: 'episode_in_future', evidence_ids: [], wake_at: episode.event_at }
   }
   if ((episode.ends_at !== undefined && now >= episode.ends_at)
-    || (valid_from !== undefined && episode.event_at < valid_from)) {
+    || episodePredatesIntent(episode, intent)) {
     return { kind: 'silent', reason: 'episode_outside_validity', evidence_ids: [] }
   }
 
@@ -272,6 +274,12 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     ? evidence.valid_until!
     : Math.min(evidence.valid_until ?? Infinity, evidence.event_at + maxAge)))
   return { ...result, proof_expires_at: proofExpiresAt }
+}
+
+export function episodePredatesIntent(episode: SemanticEpisode, intent: SemanticIntent): boolean {
+  if (intent.valid_from === undefined) return false
+  const eventAt = intent.future_episodes_only ? episode.starts_at ?? episode.event_at : episode.event_at
+  return eventAt < intent.valid_from
 }
 
 function scheduledContext(item: SemanticEvidence, fact: SemanticFact, episode: SemanticEpisode): boolean {

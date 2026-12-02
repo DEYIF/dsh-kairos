@@ -1030,6 +1030,7 @@ export class NativeIngress {
       addresseePersonId: addressee,
       episode: activity && capturedFrom !== undefined ? {
         id: activity.episodeId, scope_id: binding.scopeId, event_at: capturedFrom,
+        starts_at: activity.startsAt,
         actor: { person_id: activity.actorId, certainty: 'confirmed' },
         ...(activity.providerActivityWindow && { ends_at: activity.endsAt }),
       } : undefined,

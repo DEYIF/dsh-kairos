@@ -162,7 +162,9 @@ async function runCapture(config, source, tokenFor, until) {
         if (controller.signal.aborted || Date.now() >= endsAt) break
         throw error
       }
-      const wait = Math.min(endsAt - Date.now(), start + gateway.intervalMs - Date.now())
+      const finishedAt = Date.now()
+      const nextAt = Math.max(start + gateway.intervalMs, finishedAt + 500)
+      const wait = Math.min(endsAt, nextAt) - finishedAt
       if (wait > 0) await delay(wait, undefined, { signal: controller.signal })
     }
   } catch (error) {

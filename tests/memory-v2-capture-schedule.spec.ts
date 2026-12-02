@@ -154,7 +154,7 @@ it.each([undefined, 3])('keeps the automatic capture window anchored across rest
     await schedules.idle()
     expect(capture).toHaveBeenCalledOnce()
     expect(capture.mock.calls[0]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
-      ...(frameCount && { frameCount, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 } }),
+      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 },
     })
 
     schedules = new CaptureSchedules(runtime, ingress, capture, at, permissions)
@@ -163,7 +163,7 @@ it.each([undefined, 3])('keeps the automatic capture window anchored across rest
     await schedules.idle()
     expect(capture).toHaveBeenCalledTimes(2)
     expect(capture.mock.calls[1]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
-      ...(frameCount && { frameCount, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 } }),
+      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 },
     })
     now = openedAt + permission.capture.maxWindowMs
     schedules.tick()

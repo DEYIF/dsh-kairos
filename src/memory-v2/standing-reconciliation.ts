@@ -19,7 +19,8 @@ export function reconcilePersonalStandingPrerequisites(runtime: MemoryRuntime, n
       ON json_extract(projected.value,'$.id')=notice.id AND json_extract(projected.value,'$.state')='active'
     WHERE notice.state IN ('active','paused') AND notice.due_at IS NULL
       AND json_extract(notice.payload,'$.rule.source')='explicit_request'
-      AND json_type(notice.payload,'$.prerequisiteReview') IS NULL
+      AND (json_type(notice.payload,'$.prerequisiteReview') IS NULL
+        OR json_type(notice.payload,'$.rule.valid_from') IS NULL)
   `).all() as { notice_json: string; projection_json: string }[]
   const withdrawn: string[] = []
   for (const row of rows) {
@@ -43,11 +44,18 @@ export function reconcilePersonalStandingPrerequisites(runtime: MemoryRuntime, n
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue
     const text = evidence.kind === 'asr' ? payload.transcript : payload.text
     if (typeof text !== 'string') continue
-    const required = missingPersonalPrerequisites(text, intent.text, candidate.when.map(item => String(item.value)))
-    if (!required) continue
-    const when = native?.rebindRepairedPersonalConditions(intent, candidate,
-      required.map(value => ({ key: 'condition', value })), evidence.sourceKey, now)
-    withdrawn.push(...runtime.reconcilePersonalPrerequisites(scopeId, id, intent.revision, when))
+    const sourceTimestamp = evidence.occurredFrom
+    const prospectiveFrom = sourceTimestamp !== undefined && Number.isSafeInteger(sourceTimestamp)
+      && sourceTimestamp >= 0 && sourceTimestamp <= now ? sourceTimestamp : undefined
+    const required = !intent.prerequisiteReview
+      && missingPersonalPrerequisites(text, intent.text, candidate.when.map(item => String(item.value)))
+    if (required) {
+      const when = native?.rebindRepairedPersonalConditions(intent, candidate,
+        required.map(value => ({ key: 'condition', value })), evidence.sourceKey, now)
+      withdrawn.push(...runtime.reconcilePersonalPrerequisites(scopeId, id, intent.revision, when, prospectiveFrom))
+    } else if (intent.rule.valid_from === undefined && prospectiveFrom !== undefined) {
+      withdrawn.push(...runtime.reconcilePersonalProspectiveStart(scopeId, id, intent.revision, prospectiveFrom))
+    }
   }
   return withdrawn
 }

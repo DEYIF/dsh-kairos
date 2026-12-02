@@ -523,6 +523,9 @@ function activeNotice(
   if (ambient && (basis.addressee !== recipient || !targetsRecipient)) return 'party_mismatch'
   if (ambient && !candidate.when.length) return 'conditions_missing'
   const acrossEpisodes = ambient && candidate.appliesTo === 'future_episodes'
+  const prospectiveRequest = !ambient && candidate.appliesTo === 'future_episodes' && candidate.when.length > 0
+  const sourceTime = basis.evidence.occurredFrom
+  if (prospectiveRequest && (sourceTime === undefined || sourceTime > now)) return 'standing_window_unavailable'
   let validUntil: number | undefined
   if (acrossEpisodes) {
     const start = basis.evidence.occurredFrom
@@ -581,7 +584,8 @@ function activeNotice(
       when: conditions.when,
       exceptions: conditions.exceptions,
       due_at: dueAt,
-      valid_from: ambient ? basis.evidence.occurredFrom : undefined,
+      valid_from: ambient || prospectiveRequest ? sourceTime : undefined,
+      ...(prospectiveRequest && { future_episodes_only: true }),
       valid_until: validUntil,
     },
     basisEvidenceId: basis.evidence.id,

@@ -572,7 +572,7 @@ export async function createDeviceGateway({
   } = {}) {
     if (signal?.aborted) throw new GatewayError('ESP32 capture was canceled', 409, 'interrupted', false)
     if ([...session.pending.values()].some(pending => pending.kind === 'sense')) {
-      throw new GatewayError('ESP32 capture is busy', 503)
+      throw new GatewayError('ESP32 capture is busy', 503, 'capture_busy')
     }
     const id = allocateId()
     const startedAt = new Date().toISOString()
@@ -1085,6 +1085,7 @@ export async function createDeviceGateway({
     })().catch(error => {
       const known = error instanceof GatewayError
       if (!known) trace('request.failed', { path: req.url, error: String(error) })
+      if (known && error.result === 'capture_busy') res.setHeader('x-kairos-capture-busy', '1')
       json(res, known ? error.status : 502, {
         ok: false, status: known ? error.result : 'failed', retryable: known ? error.retryable : true,
         error: error instanceof Error ? error.message : String(error),

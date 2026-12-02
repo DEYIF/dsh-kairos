@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { ChannelLink, OutboundMessage, SourceChannel, SourceKindLike } from './contracts.ts'
 
@@ -16,6 +17,7 @@ const esp32Schema = z.object({
 }).strict()
 const MAX_SCHEDULED_JPEG_BYTES = 256 * 1024
 const MAX_SCHEDULED_JPEG_BASE64 = Math.ceil(MAX_SCHEDULED_JPEG_BYTES / 3) * 4
+export const SCHEDULED_VISION_TIMEOUT_MS = 30_000
 
 export type Esp32Config = z.infer<typeof esp32Schema> & Record<string, unknown>
 
@@ -95,7 +97,11 @@ export interface Esp32VisionFrame {
   bytes: Uint8Array
 }
 
-interface ScheduledVisionOptions extends BridgeOptions { deviceId: string; signal?: AbortSignal }
+interface ScheduledVisionOptions extends BridgeOptions {
+  deviceId: string
+  signal?: AbortSignal
+  current?(): boolean
+}
 
 export interface Esp32VisionBurst {
   sessionId: string
@@ -105,26 +111,29 @@ export interface Esp32VisionBurst {
 
 async function requestScheduledVision(options: ScheduledVisionOptions, frames?: number): Promise<Response | undefined> {
   if (!options.token || options.signal?.aborted) return
-  const requestTimeout = AbortSignal.timeout(20_000)
+  const requestTimeout = AbortSignal.timeout(SCHEDULED_VISION_TIMEOUT_MS)
   const signal = options.signal ? AbortSignal.any([requestTimeout, options.signal]) : requestTimeout
-  let response: Response
   try {
-    response = await fetch(bridgeEndpoint('/sense/vision-frame', options.bridgeUrl), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
-      body: JSON.stringify({ deviceId: options.deviceId, ...(frames !== undefined && { frames }) }),
-      redirect: 'error', signal,
-    })
+    while (!signal.aborted && options.current?.() !== false) {
+      const response = await fetch(bridgeEndpoint('/sense/vision-frame', options.bridgeUrl), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
+        body: JSON.stringify({ deviceId: options.deviceId, ...(frames !== undefined && { frames }) }),
+        redirect: 'error', signal,
+      })
+      if (response.ok) return response
+      await response.body?.cancel().catch(() => {})
+      if (response.status === 503 && response.headers.get('x-kairos-capture-busy') === '1' && options.current) {
+        await delay(250, undefined, { signal })
+        continue
+      }
+      if ([404, 409, 502, 503].includes(response.status)) return
+      throw new Error(`ESP32 scheduled vision HTTP ${response.status}`)
+    }
   } catch (error) {
-    if (options.signal?.aborted) return
+    if (signal.aborted) return
     throw error
   }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {})
-    if ([404, 409, 502, 503].includes(response.status)) return
-    throw new Error(`ESP32 scheduled vision HTTP ${response.status}`)
-  }
-  return response
 }
 
 async function readScheduledVisionBytes(body: ReadableStream<Uint8Array>, length: number): Promise<Uint8Array> {

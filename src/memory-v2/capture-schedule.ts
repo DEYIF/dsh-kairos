@@ -128,9 +128,7 @@ export class CaptureSchedules {
     const captureWindow = { startsAt: Math.max(now, input.startsAt), endsAt: Math.min(input.endsAt, target.endsAt) }
     let result = 'unavailable'
     try {
-      const signal = await this.capture({ endpointId: input.endpointId, current,
-        ...(frameCount > 1 && { frameCount, captureWindow }),
-      })
+      const signal = await this.capture({ endpointId: input.endpointId, current, frameCount, captureWindow })
       if (!current()) result = 'denied'
       else if (signal?.source === 'esp32-sense' && signal.kind === 'vlm' && signal.endpointId === input.endpointId) {
         const receivedAt = this.clock()

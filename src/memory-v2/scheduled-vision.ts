@@ -1,4 +1,4 @@
-import { captureEsp32VisionFrame, captureEsp32VisionFrames } from '../esp32-kind.ts'
+import { captureEsp32VisionFrame, captureEsp32VisionFrames, SCHEDULED_VISION_TIMEOUT_MS } from '../esp32-kind.ts'
 import type { PerceptionProvider } from '../perception.ts'
 import { sourceTimestamp } from '../source-time.ts'
 import type { CaptureVision } from './capture-schedule.ts'
@@ -11,13 +11,14 @@ export function createScheduledVision(
 ): CaptureVision {
   return async ({ endpointId, current, frameCount = 1, captureWindow }) => {
     if (!current()) return
-    const options = { bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId }
+    const remaining = captureWindow ? captureWindow.endsAt - Date.now() : SCHEDULED_VISION_TIMEOUT_MS
+    if (remaining <= 0) return
+    const options = { bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId, current,
+      signal: AbortSignal.timeout(Math.min(remaining, SCHEDULED_VISION_TIMEOUT_MS)) }
     const source = { source: 'esp32-sense', endpointId, kind: 'vlm', mode: 'ambient' } as const
     if (frameCount > 1) {
       if (!perception.describeImages || !captureWindow) return
-      const remaining = captureWindow.endsAt - Date.now()
-      if (remaining <= 0) return
-      const burst = await captureFrames({ ...options, frameCount, signal: AbortSignal.timeout(Math.min(remaining, 20_000)) })
+      const burst = await captureFrames({ ...options, frameCount })
       if (!current() || !burst || burst.deviceId !== endpointId || burst.frames.length !== frameCount) return
       const first = sourceTimestamp(burst.frames[0]?.capturedAt)
       const last = sourceTimestamp(burst.frames.at(-1)?.capturedAt)

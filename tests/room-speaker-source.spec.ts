@@ -167,6 +167,57 @@ it('refuses clocked audio without a matching device sample span', async () => {
   expect(reset).toHaveBeenCalledOnce()
 })
 
+it('reauthorizes after a busy room stream and rejects other 503 responses', async () => {
+  const busyCancel = vi.fn()
+  const busy = new Response(new ReadableStream({ cancel: busyCancel }), {
+    status: 503, headers: { 'x-kairos-capture-busy': '1' },
+  })
+  const block = {
+    type: 'block', externalId: 'next-block', continuityId: 'next-capture', capturedFrom, capturedTo,
+    firstSample: '100', nextSample: '32100', wav: clip.wav.toString('base64'),
+  }
+  const stream = new Response(JSON.stringify(block) + '\n' + JSON.stringify({ type: 'done' }) + '\n', {
+    headers: { 'content-type': 'application/x-ndjson', 'x-kairos-device-id': 'board' },
+  })
+  const gateway = vi.fn().mockReturnValueOnce(busy).mockReturnValueOnce(stream)
+    .mockReturnValueOnce(new Response(null, { status: 503 }))
+  const order: string[] = []
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    if (init?.method === 'GET') {
+      expect(String(input)).toBe(baseUrl + '/kairos/api/memory-v2/room-audio')
+      expect(new Headers(init.headers).get('x-kairos-source-token')).toBe(token)
+      order.push('authorize')
+      return Response.json({ endpointId: 'board' })
+    }
+    expect(String(input)).toBe('http://127.0.0.1:19101/sense/room-audio-stream')
+    order.push('capture')
+    return gateway()
+  })
+  const push = vi.fn(() => [{ ...clip, externalId: block.externalId, breakBefore: true }])
+  const submit = vi.fn(async () => {
+    order.push('submit')
+    return { status: 'queued', speakerId: 'room-person' }
+  })
+  const capture = createRoomSpeakerCapture({ baseUrl, gatewayUrl: 'http://127.0.0.1:19101', gatewayToken: 'gateway-proof',
+    captureToken: token, deviceId: 'board', seconds: 2, continuousAudio: true, streamAudio: true,
+    source: { submit }, segmenter: { push, reset: vi.fn() }, fetchImpl })
+
+  await expect(capture.sample()).resolves.toEqual({ status: 'busy' })
+  expect(order).toEqual(['authorize', 'capture'])
+  expect(busyCancel).toHaveBeenCalledOnce()
+  expect(push).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+
+  await expect(capture.sample()).resolves.toEqual({
+    status: 'segmented', turns: [{ externalId: block.externalId, status: 'queued', speakerId: 'room-person' }],
+  })
+  expect(order.slice(2)).toEqual(['authorize', 'capture', 'authorize', 'authorize', 'submit'])
+  await expect(capture.sample()).rejects.toThrow('Room audio stream failed')
+  expect(order.slice(7)).toEqual(['authorize', 'capture'])
+  expect(push).toHaveBeenCalledOnce()
+  expect(submit).toHaveBeenCalledOnce()
+})
+
 it('continues reading the room stream while sending previous turns in order', async () => {
   const time = (offset: number) => new Date(Date.parse(capturedFrom) + offset).toISOString()
   const makeBlock = (index: number) => ({ type: 'block', externalId: 'block-' + index, continuityId: 'lease-1',
