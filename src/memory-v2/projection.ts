@@ -34,7 +34,7 @@ export interface ScopedEvidenceProjectionPolicy {
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
   futureEpisodeWindowMs?: number
-  bindStandingConditions?: (candidate: CandidateIntent, now: number) => CandidateIntent | undefined
+  bindStandingConditions?: (candidate: CandidateIntent, authorizedRecipient: string, now: number) => CandidateIntent | undefined
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
   /** Clock used to recheck expiry after waiting for the extractor. */
   clock?: () => number
@@ -197,9 +197,8 @@ export async function projectScopedEvidence(
       const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
       const needsReview = result.standingReviewRequired && (candidate.when.length > 0 || candidate.appliesTo === 'future_episodes')
-      const bound = result.compiledStanding && policy.bindStandingConditions
-        ? policy.bindStandingConditions(candidate, now) : candidate
-      const notice = needsReview || !bound ? undefined : activeNotice(runtime, input, policy, basis, basisAccess, bound, origin, episode, id, now)
+      const notice = needsReview ? undefined : activeNotice(runtime, input, policy, basis, basisAccess,
+        candidate, origin, episode, id, now, result.compiledStanding === true)
       if (notice) runtime.putIntent(notice)
       intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
     }
@@ -374,6 +373,7 @@ function activeNotice(
   episode: SemanticEpisode | undefined,
   id: string,
   now: number,
+  compiledStanding: boolean,
 ): NoticeIntent | undefined {
   const recipient = candidate.recipientPersonId
   if (!recipient || !basis.speaker || (input.kind !== 'message' && input.kind !== 'asr')) return
@@ -421,6 +421,14 @@ function activeNotice(
   if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return
   if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return
 
+  let conditions = candidate
+  if (compiledStanding && policy.bindStandingConditions) {
+    if (recipient !== (ambient ? basis.addressee : basis.speaker) || candidate.actor?.personId !== recipient) return
+    const bound = policy.bindStandingConditions(candidate, recipient, now)
+    if (!bound) return
+    conditions = bound
+  }
+
   return {
     rule: {
       scope_id: policy.scopeId,
@@ -429,8 +437,8 @@ function activeNotice(
       actor: ambient ? { person_id: recipient } : candidate.actor === null ? undefined : {
         person_id: candidate.actor.personId, role: candidate.actor.role,
       },
-      when: candidate.when,
-      exceptions: candidate.exceptions,
+      when: conditions.when,
+      exceptions: conditions.exceptions,
       due_at: dueAt,
       valid_from: ambient ? basis.evidence.occurredFrom : undefined,
       valid_until: validUntil,

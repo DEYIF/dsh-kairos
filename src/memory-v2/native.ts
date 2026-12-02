@@ -612,23 +612,32 @@ export class NativeIngress {
       addressedReminders: binding.addressedReminders && { channelsByRecipient: binding.addressedReminders },
       ambientReminders: binding.ambientReminders && { channelsBySpeakerAndRecipient: binding.ambientReminders },
       futureEpisodeWindowMs: binding.futureEpisodeWindowMs,
-      bindStandingConditions: (candidate, now) => {
-        const personId = candidate.actor?.personId
-        if (!personId || personId !== candidate.recipientPersonId) return candidate
+      bindStandingConditions: (candidate, personId, now) => {
         const grants = this.runtime.store.listGrants(binding.scopeId, now)
         const targets: ConnectorPredicateTarget[] = []
+        const approvedSources = new Set<string>()
         for (const row of this.runtime.store.db.prepare('SELECT payload,revision FROM v2_native_binding WHERE source=?')
           .all('connector') as BindingRow[]) {
           const source = JSON.parse(row.payload) as NativeBinding
           if (source.scopeId !== binding.scopeId || source.purpose !== binding.purpose || source.devicePersonId !== personId
-            || !source.predicateCatalog?.length || !grants.some(grant =>
-              canRememberEvidence(grant, personId, binding.purpose, source.sourceKey, 'connector'))) continue
+            || !source.predicateCatalog?.length) continue
+          if (grants.some(grant => canRememberEvidence(grant, personId, binding.purpose, source.sourceKey, 'connector'))) {
+            approvedSources.add(source.sourceKey)
+          }
           targets.push(...source.predicateCatalog.map(definition => ({ ...definition, sourceKey: source.sourceKey,
             endpointId: source.endpointId, bindingRevision: row.revision })))
         }
         const predicates = [...candidate.when, ...candidate.exceptions.flat()]
-        if (predicates.some(predicate => matchingConnectorPredicates(predicate, targets).length > 1)) return
-        const bind = (predicate: typeof predicates[number]) => bindConnectorPredicate(predicate, targets) ?? predicate
+        const bound = new Map<typeof predicates[number], typeof predicates[number]>()
+        for (const predicate of predicates) {
+          const matches = matchingConnectorPredicates(predicate, targets)
+          if (!matches.length) continue
+          // A cataloged condition requires an authorized, unambiguous connector.
+          const typed = bindConnectorPredicate(predicate, matches.filter(match => approvedSources.has(match.sourceKey)))
+          if (!typed) return
+          bound.set(predicate, typed)
+        }
+        const bind = (predicate: typeof predicates[number]) => bound.get(predicate) ?? predicate
         return { ...candidate, when: candidate.when.map(bind), exceptions: candidate.exceptions.map(group => group.map(bind)) }
       },
     }

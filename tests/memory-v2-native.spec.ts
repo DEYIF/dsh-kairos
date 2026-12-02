@@ -192,6 +192,79 @@ it('projects an authenticated room agreement and two later native inputs across 
   }
 })
 
+it.each([
+  { scenario: 'the addressee grants the source and the speaker may propose assistance', phoneGrant: true, ambientRoute: true },
+  { scenario: 'the addressee’s connector grant has expired', phoneGrant: false, ambientRoute: true },
+  { scenario: 'the confirmed speaker has no ambient assistance route', phoneGrant: true, ambientRoute: false },
+])('checks native catalog authority when $scenario', async ({ phoneGrant, ambientRoute }) => {
+  const phrase = '手机在放娱乐视频'
+  const predicate = { key: 'condition', value: phrase }
+  const field = { key: 'phone.playback', value: 'entertainment' }
+  const { db, runtime, ingress, now } = setup(async ({ evidence }) => ({
+    compiledStanding: true, facts: [],
+    intents: [{
+      evidenceIds: [evidence[0]!.id], actor: { personId: 'child' }, recipientPersonId: 'child',
+      appliesTo: 'future_episodes', when: [{ key: 'condition', value: '在写作业' }, predicate],
+      exceptions: [], time: null, message: '先做完作业。',
+    }],
+  }))
+  const shared = { scopeId: 'home', timeZone: 'Asia/Hong_Kong', purpose: 'assist' }
+  db.putScope({ id: 'other-home', kind: 'household', timeZone: shared.timeZone })
+  for (const [scopeId, id] of [['home', 'guardian'], ['home', 'child'], ['home', 'sibling'], ['other-home', 'child']] as const) {
+    db.putPerson({ scopeId, id })
+  }
+  ingress.bind({
+    ...shared, source: 'room-dialogue', endpointId: 'room', sourceKey: 'room-audio',
+    peopleBySender: { parent: 'guardian', xiaoyu: 'child' },
+    ambientReminders: ambientRoute ? { guardian: { child: 'local-file' } } : undefined,
+    futureEpisodeWindowMs: 60_000,
+  })
+  const phone = { ...shared, source: 'connector' as const, endpointId: 'phone', sourceKey: 'child-phone',
+    devicePersonId: 'child', predicateCatalog: [{ ...field, aliases: [phrase] }] }
+  ingress.bind(phone)
+  ingress.bind({ ...phone, endpointId: 'sibling-phone', sourceKey: 'sibling-phone', devicePersonId: 'sibling' })
+  ingress.bind({ ...phone, endpointId: 'other-phone', scopeId: 'other-home' })
+
+  const grant = { scopeId: shared.scopeId, purpose: shared.purpose, granteeRef: 'kairos',
+    confirmationEvidenceId: 'permission', validFrom: now - 2_000 }
+  for (const person of ['guardian', 'child']) db.putGrant({
+    ...grant, id: 'room-' + person, operation: 'remember', grantedByPersonId: person, subjectPersonId: person,
+    restrictions: { sourceKeys: ['room-audio'], kinds: ['asr'] },
+  })
+  db.putGrant({ ...grant, id: 'deliver', operation: 'deliver', grantedByPersonId: 'child', subjectPersonId: 'child',
+    restrictions: { sourceKeys: ['room-audio'], channels: ['local-file'] } })
+  db.putGrant({ ...grant, id: 'child-digital', operation: 'remember', grantedByPersonId: 'child', subjectPersonId: 'child',
+    validTo: phoneGrant ? undefined : now - 500, restrictions: { sourceKeys: ['child-phone'], kinds: ['connector'] } })
+  db.putGrant({ ...grant, id: 'guardian-digital', operation: 'remember', grantedByPersonId: 'guardian', subjectPersonId: 'guardian',
+    restrictions: { sourceKeys: ['child-phone'], kinds: ['connector'] } })
+  db.putGrant({ ...grant, id: 'sibling-digital', operation: 'remember', grantedByPersonId: 'sibling', subjectPersonId: 'sibling',
+    restrictions: { sourceKeys: ['sibling-phone'], kinds: ['connector'] } })
+
+  expect(ingress.enqueueRoomUtterance({
+    endpointId: 'room', externalId: 'standing', speakerKey: 'parent', addresseeKey: 'xiaoyu',
+    capturedFrom: new Date(now - 1_000).toISOString(), capturedTo: new Date(now - 750).toISOString(),
+    text: '小宇，以后你在写作业，要是手机在放娱乐视频，就先做完作业。',
+  }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+
+  const projection = db.db.prepare("SELECT intents_json FROM v2_evidence_projection WHERE scope_id='home'").get()
+  const [intent] = JSON.parse(String(projection?.intents_json))
+  if (phoneGrant && ambientRoute) {
+    expect(intent.state).toBe('active')
+    expect(runtime.getIntent('home', intent.id)).toMatchObject({
+      recipientId: 'child', rule: { source: 'ambient_claim', actor: { person_id: 'child' },
+        when: [{ key: 'condition', value: '在写作业' }, { ...predicate, connector: {
+          ...field, sourceKey: phone.sourceKey, endpointId: phone.endpointId, bindingRevision: 1,
+        } }],
+      },
+    })
+  } else {
+    expect(intent.state).toBe('proposed')
+    expect(runtime.getIntent('home', intent.id)).toBeUndefined()
+  }
+})
+
 
 it('keeps a group atomic when endpoints belong to different scopes or repeat the same evidence source', () => {
   const { db, ingress, now, binding } = setup(async () => ({ facts: [], intents: [] }))
