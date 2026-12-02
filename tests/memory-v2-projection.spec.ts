@@ -237,10 +237,30 @@ describe('evidence projection', () => {
     const policy = standingPolicy(86_400_000)
     grantChannel(runtime, policy, 'child', 'room-audio')
     const result = await projectScopedEvidence(runtime,
-      async () => ({ ...standingAgreement, standingReviewRequired: true }), standingBasis, policy)
+      async () => ({ ...standingAgreement, standingReviewRequired: 'conditional' }), standingBasis, policy)
     expect(result.intents).toMatchObject([{ state: 'proposed' }])
     expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
     expect(runtime.listActions('home')).toEqual([])
+  })
+
+  it('permits a bounded fallback in the verified episode while reviewing a model-proposed persistent intent', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = standingPolicy(86_400_000)
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const [candidate] = ambientIntent.intents
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      choices: [{ message: { content: JSON.stringify({ facts: [], intents: [
+        { ...candidate!, appliesTo: 'current_episode' }, { ...candidate!, appliesTo: 'future_episodes' },
+      ] }) } }],
+    }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake', compactStanding: true, fetchImpl })
+    const result = await projectScopedEvidence(runtime, extract, {
+      ...ambientBasis, evidence: { ...ambientBasis.evidence, payload: { transcript: '苗苗，今天这次写作业的时候不要玩手机。' } },
+    }, policy)
+    expect(result.intents).toMatchObject([{ state: 'active' }, { state: 'proposed' }])
+    expect(runtime.getIntent('home', result.intents[0]!.id)?.episodeId).toBe('study')
+    expect(runtime.getIntent('home', result.intents[1]!.id)).toBeUndefined()
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('only supplies exact predicate hints for the verified actor and currently authorized agreement', async () => {

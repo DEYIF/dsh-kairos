@@ -191,12 +191,137 @@ describe('semantic extraction', () => {
     const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
       responseFormat: 'json_schema', compactStanding: true, fetchImpl })
     expect((await extract(withoutName)).intents[0]?.recipientPersonId).toBe('child')
-    await expect(extract(oneTime)).resolves.toEqual({ intents: [], facts: [] })
+    await expect(extract(oneTime)).resolves.toEqual({ intents: [], facts: [], standingReviewRequired: 'future_episodes' })
     const [compact, generic] = fetchImpl.mock.calls.map(([, request]) => JSON.parse(String(request?.body)))
     expect(JSON.parse(compact.messages[1].content)).toEqual({
       interaction: 'ambient_addressee', text: withoutName.evidence[0]!.text,
     })
     expect(generic.response_format.json_schema.name).toBe('kairos_semantic_candidates')
+  })
+
+  it.each([
+    ['林林，写作业的时候不要玩手机。查资料可以。', {
+      targetQuote: '林林', standingQuote: '写作业的时候', conditions: ['写作业', '玩手机'],
+      exceptionGroups: [['查资料']], actionQuote: '不要玩手机',
+    }],
+    ['While you reconcile invoices, please verify the payee. Invoices you already approved are exempt.', {
+      targetQuote: 'you', standingQuote: 'While you reconcile invoices', conditions: ['reconcile invoices'],
+      exceptionGroups: [['Invoices you already approved']], actionQuote: 'please verify the payee',
+    }],
+    ['煮饭时记得关火。', {
+      targetQuote: null, standingQuote: '煮饭时', conditions: ['煮饭'],
+      exceptionGroups: [], actionQuote: '记得关火',
+    }],
+  ] as const)('compiles a habitual ambient directive in %s using exact activity and action spans', async (text, rule) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const { response_format: format } = JSON.parse(String(init?.body))
+      expect(format.json_schema.name).toBe('kairos_standing_intent')
+      return completion({ rule })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] })
+    expect(result).toEqual({ compiledStanding: true, facts: [], intents: [{
+      evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',
+      appliesTo: 'future_episodes', when: rule.conditions.map(value => ({ key: 'condition', value })),
+      exceptions: rule.exceptionGroups.map(group => group.map(value => ({ key: 'condition', value }))),
+      time: null, message: rule.actionQuote,
+    }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    '林林，今天写作业的时候不要玩手机。',
+    '林林，今天写完作业以后不要玩手机。',
+    '林林，这次开车时请关掉通知。',
+    '林林，现在开车时不要玩手机。',
+    '林林，下次煮饭时记得关火。',
+    'When you drive next time, please silence notifications.',
+    'While you cook today, please open the window.',
+    '这个故事里说：“写作业的时候不要玩手机。”',
+    '写作业的时候手机都在桌上。',
+  ])('leaves bounded or merely described activity to generic extraction in %s', async text => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const { response_format: format } = JSON.parse(String(init?.body))
+      expect(format.json_schema.name).toBe('kairos_semantic_candidates')
+      return completion({ intents: [], facts: [] })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toEqual({ intents: [], facts: [], standingReviewRequired: 'future_episodes' })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { conditions: ['玩手机'] },
+    { actionQuote: '玩手机' },
+    { actionQuote: '查资料可以' },
+    { targetQuote: '小王' },
+    { standingQuote: '写作业' },
+  ])('keeps an implicit rule advisory with ungrounded compact slots %j', async override => {
+    const text = '林林，写作业的时候不要玩手机。查资料可以。'
+    const rule = { targetQuote: '林林', standingQuote: '写作业的时候', conditions: ['写作业', '玩手机'],
+      exceptionGroups: [['查资料']], actionQuote: '不要玩手机', ...override }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule }))
+      .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toEqual({ intents: [], facts: [], standingReviewRequired: 'future_episodes' })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['林林，写作业的时候不要玩手机。查资料可以。', '写作业的时候不要玩手机。查资料可以。', '写作业', '不要玩手机。', '玩手机'],
+    ['林林！录音的时候别讲话！紧急情况可以开口。', '录音的时候别讲话', '录音的时候', '别讲话！', '讲话'],
+  ])('grounds an omitted prohibited behavior and a misplaced pronoun in %s', async (text, standingQuote, activity, actionQuote, behavior) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+      targetQuote: '你', standingQuote, conditions: [activity], exceptionGroups: [], actionQuote,
+    } }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toMatchObject({ compiledStanding: true, intents: [{
+        actor: { personId: 'child' }, recipientPersonId: 'child',
+        when: [activity, behavior].map(value => ({ key: 'condition', value })),
+        message: actionQuote,
+      }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['林林，录音师说录音的时候别讲话，紧急情况可以开口。我刚听他这么说。', '录音的时候'],
+    ['林林，录音的时候别讲话。', '讲话'],
+    ['录音时别讲话，林林是下一个录音员。', '录音'],
+  ])('does not promote reported speech, an action-only condition, or a non-vocative name in %s', async (text, condition) => {
+    const standingQuote = text.includes('录音的时候') ? '录音的时候别讲话' : '录音时别讲话'
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule: {
+        targetQuote: '你', standingQuote, conditions: [condition], exceptionGroups: [], actionQuote: '别讲话',
+      } }))
+      .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toMatchObject({ intents: [], standingReviewRequired: 'future_episodes' })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('preserves an explicit from-now rule with a separately bounded exception', async () => {
+    const text = '林林，从现在起写作业的时候不要玩手机。今天查资料可以。'
+    const input = { ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+      targetQuote: '林林', standingQuote: '从现在起', conditions: ['写作业', '玩手机'],
+      exceptionGroups: [['今天查资料']], actionQuote: '不要玩手机',
+    } }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract(input)).resolves.toMatchObject({ compiledStanding: true, intents: [{
+      appliesTo: 'future_episodes', message: '不要玩手机',
+    }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('rejects permission fields and reports model failures without surfacing the response body', async () => {

@@ -196,7 +196,8 @@ export async function projectScopedEvidence(
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
       const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
-      const needsReview = result.standingReviewRequired && (candidate.when.length > 0 || candidate.appliesTo === 'future_episodes')
+      const needsReview = result.standingReviewRequired !== undefined && (candidate.appliesTo === 'future_episodes'
+        || (result.standingReviewRequired === 'conditional' && candidate.when.length > 0))
       const notice = needsReview ? undefined : activeNotice(runtime, input, policy, basis, basisAccess,
         candidate, origin, episode, id, now, result.compiledStanding === true)
       if (notice) runtime.putIntent(notice)

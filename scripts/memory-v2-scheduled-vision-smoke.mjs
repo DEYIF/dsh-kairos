@@ -10,11 +10,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family', '--family-android'].includes(args[0])),
-  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family|--family-android]')
+assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family', '--family-android', '--family-implicit'].includes(args[0])),
+  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family|--family-android|--family-implicit]')
 const automatic = args.includes('--automatic')
 const android = args.includes('--family-android')
-const family = args.includes('--family') || android
+const implicit = args.includes('--family-implicit')
+const family = args.includes('--family') || android || implicit
 const runtime = 'scheduled-vision-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
 const devPort = 3184
@@ -27,9 +28,13 @@ const jpeg = Buffer.from(
 )
 const personId = family ? 'xiaoyu' : 'member'
 const deskWork = '写作业'
-const phoneUse = '刷娱乐视频'
-const notice = '先把作业写完再玩'
-const agreement = '小宇，以后你在写作业时如果手机在刷娱乐视频，就先把作业写完再玩。'
+const phoneUse = implicit ? '玩手机' : '刷娱乐视频'
+const notice = implicit ? '不要玩手机' : '先把作业写完再玩'
+const agreement = implicit ? '小宇，写作业的时候不要玩手机。查资料可以。'
+  : '小宇，以后你在写作业时如果手机在刷娱乐视频，就先把作业写完再玩。'
+const episodeBoundAgreement = '小宇，这次写作业不要玩手机。查资料可以。'
+const researchException = '查资料'
+const researchState = { key: 'digital.phone.research', value: true }
 const phoneState = android
   ? { key: 'digital.phone.foreground_category', value: 'short-video' }
   : { key: 'digital.phone.recreation', value: true }
@@ -39,6 +44,7 @@ const packageCategories = { [playerPackage]: 'short-video', [studyPackage]: 'stu
 let visualCalls = 0
 let extractionCalls = 0
 let standingCalls = 0
+let episodeBoundCalls = 0
 let captureCalls = 0
 const observations = []
 
@@ -67,8 +73,16 @@ const server = createServer(async (request, response) => {
         assert(family)
         standingCalls++
         assert.deepEqual(input, { interaction: 'ambient_addressee', text: agreement, listenerName: '小宇' })
-        content = { rule: { targetQuote: '你', standingQuote: '以后', conditions: [deskWork, phoneUse],
-          exceptionGroups: [], actionQuote: notice } }
+        content = { rule: { targetQuote: implicit ? '小宇' : '你', standingQuote: implicit ? '写作业的时候' : '以后',
+          conditions: [deskWork, phoneUse], exceptionGroups: implicit ? [[researchException]] : [], actionQuote: notice } }
+      } else if (implicit && input.evidence?.[0]?.text === episodeBoundAgreement) {
+        const [basis] = input.evidence
+        assert.equal(basis.kind, 'asr')
+        assert.equal(basis.addresseePersonId, personId)
+        episodeBoundCalls++
+        content = { facts: [], intents: [{ evidenceIds: [basis.id], actor: { personId }, recipientPersonId: personId,
+          appliesTo: 'future_episodes', when: [deskWork, phoneUse].map(value => ({ key: 'condition', value })),
+          exceptions: [], time: null, message: '这次不要玩手机' }] }
       } else {
         extractionCalls++
         const { evidence, people } = input
@@ -309,7 +323,11 @@ try {
     const phoneSource = 'xiaoyu-digital-state'
     const shared = { scopeId, purpose, timeZone: 'Asia/Hong_Kong' }
     const actions = () => command({ command: 'actions', scopeId })
-    const toTyped = (externalId, truth) => timedEvidence(externalId, { facts: [{ ...phoneState, truth }] })
+    function toTyped(externalId, truth, researching = false) {
+      const facts = [{ ...phoneState, truth }]
+      if (implicit) facts.push({ ...researchState, truth: researching })
+      return timedEvidence(externalId, { facts })
+    }
 
     function decision(episodeId) {
       const row = memory.prepare('SELECT payload FROM v2_notice_decision WHERE scope_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1')
@@ -329,8 +347,10 @@ try {
 
     await command({ command: 'person', input: { scopeId, id: 'mother', displayName: '妈妈' } })
     await enrollDesk()
+    const predicateCatalog = [{ ...phoneState, aliases: [phoneUse] }]
+    if (implicit) predicateCatalog.push({ ...researchState, aliases: [researchException] })
     await command({ command: 'native-bind', input: { ...shared, ...phone, sourceKey: phoneSource,
-      devicePersonId: personId, predicateCatalog: [{ ...phoneState, aliases: [phoneUse] }] } })
+      devicePersonId: personId, predicateCatalog } })
     await command({ command: 'native-bind', input: { ...shared, ...room, sourceKey: room.source,
       peopleBySender: { 'voice-mother': 'mother', 'voice-xiaoyu': personId },
       ambientReminders: { mother: { [personId]: 'local-file' } }, futureEpisodeWindowMs: 3_600_000 } })
@@ -340,9 +360,9 @@ try {
     await grant('deliver-xiaoyu-room', 'deliver', { sourceKeys: [room.source], channels: ['local-file'] })
 
     const desk = await issueDesk('capture', [phone])
-    const enrolledPhone = await command({ command: 'source-credential-issue', input: {
-      ...phone, evidence: [{ key: phoneState.key, values: android ? Object.values(packageCategories) : [phoneState.value] }],
-    } })
+    const evidencePermissions = [{ key: phoneState.key, values: android ? Object.values(packageCategories) : [phoneState.value] }]
+    if (implicit) evidencePermissions.push({ key: researchState.key, values: [researchState.value] })
+    const enrolledPhone = await command({ command: 'source-credential-issue', input: { ...phone, evidence: evidencePermissions } })
     const adapter = android ? await import('./android-foreground-source.mjs') : undefined
     const androidConfig = {
       baseUrl: 'http://127.0.0.1:' + devPort, tokenEnv: 'KAIROS_DEV_ANDROID_SOURCE_TOKEN',
@@ -365,7 +385,7 @@ try {
       })
     }
 
-    async function publishPhone(externalId, playing) {
+    async function publishPhone(externalId, playing, researching = false) {
       if (adapter) {
         const result = await sampleAndroid(playing ? playerPackage : studyPackage)
         assert(result.event, 'A recognized foreground app must produce typed source evidence.')
@@ -375,7 +395,7 @@ try {
         assert(!JSON.stringify(result.event).includes('org.fixture.'))
         return result
       }
-      const event = toTyped(externalId, playing)
+      const event = toTyped(externalId, playing, researching)
       const response = await sourcePost('connector-evidence', enrolledPhone, event)
       return { ...response, event }
     }
@@ -383,6 +403,33 @@ try {
     const enrolledRoom = await command({ command: 'source-credential-issue', input: {
       ...room, speakerKey: 'voice-mother', addresseeKey: 'voice-xiaoyu',
     } })
+    let earlierEpisode
+    if (implicit) {
+      const oneTime = timedEvidence('mother-to-xiaoyu-this-time', { source: room.source, text: episodeBoundAgreement })
+      assert.deepEqual(await sourcePost('ingress', enrolledRoom, oneTime), { queued: true })
+      const proposed = await waitFor(() => {
+        if (episodeBoundCalls === 0) return
+        return memory.prepare(
+          'SELECT p.intents_json FROM memory_evidence e JOIN v2_evidence_projection p '
+          + 'ON p.evidence_id=e.id AND p.scope_id=e.scope_id WHERE e.scope_id=? AND e.source_key=? '
+          + "AND json_extract(e.payload_json, '$.transcript')=? AND p.intents_json IS NOT NULL",
+        ).get(scopeId, room.source, episodeBoundAgreement)
+      }, 'one-time ambient agreement')
+      assert.equal(episodeBoundCalls, 1)
+      assert.equal(standingCalls, 0)
+      const candidates = JSON.parse(proposed.intents_json)
+      assert.equal(candidates.length, 1)
+      assert.equal(candidates[0].state, 'proposed')
+      assert.equal(candidates[0].candidate.appliesTo, 'future_episodes')
+      assert.equal(memory.prepare("SELECT count(*) AS count FROM v2_notice_intent WHERE scope_id=? AND state='active'")
+        .get(scopeId).count, 0)
+      earlierEpisode = await begin(desk, 'one-time-agreement-later-study', 1)
+      assert.equal((await publishPhone('one-time-later-recreation', true)).status, 'recorded')
+      assert.equal(decision(earlierEpisode.id), undefined)
+      assert.deepEqual(await actions(), [])
+      await report(desk, 'one-time-later-study-end', false)
+      assert.equal(activity(), undefined)
+    }
     const utterance = timedEvidence('mother-to-xiaoyu', { source: room.source, text: agreement })
     assert.deepEqual(await sourcePost('ingress', enrolledRoom, utterance), { queued: true })
     const intent = await waitFor(() => memory.prepare(
@@ -394,12 +441,15 @@ try {
     assert.equal(standing.episodeId, undefined)
     assert.deepEqual(standing.rule.when.find(item => item.value === phoneUse)?.connector,
       { ...phoneState, sourceKey: phoneSource, endpointId: phone.endpointId, bindingRevision: 1 })
+    if (implicit) assert.deepEqual(standing.rule.exceptions, [[{ key: 'condition', value: researchException,
+      connector: { ...researchState, sourceKey: phoneSource, endpointId: phone.endpointId, bindingRevision: 1 } }]])
     assert.equal(standingCalls, 1)
-    assert.equal(captureCalls, 0)
+    const previousCaptures = implicit ? 1 : 0
+    assert.equal(captureCalls, previousCaptures)
     assert.deepEqual(await actions(), [])
     assert.equal((await publishPhone('phone-without-activity', true)).status, 'ignored')
 
-    const first = await begin(desk, 'quiet-study-start', 1)
+    const first = await begin(desk, 'quiet-study-start', previousCaptures + 1)
     assert.equal(decision(first.id)?.reason, 'evidence_missing')
     assert.equal((await publishPhone('phone-idle', false)).status, 'recorded')
     assert.equal(decision(first.id)?.reason, 'condition_refuted')
@@ -407,10 +457,10 @@ try {
     await report(desk, 'quiet-study-end', false)
     assert.equal(activity(), undefined)
     assert.equal((await publishPhone('phone-after-closure', true)).status, 'ignored')
-    await staysQuiet(1)
+    await staysQuiet(previousCaptures + 1)
     assert.deepEqual(await actions(), [])
 
-    const second = await begin(desk, 'active-study-start', 2)
+    const second = await begin(desk, 'active-study-start', previousCaptures + 2)
     assert.notEqual(second.id, first.id)
     assert.equal(decision(second.id)?.reason, 'evidence_missing')
     assert.deepEqual(await actions(), [])
@@ -422,12 +472,21 @@ try {
       assert.equal(androidReports, before)
       assert.equal(decision(second.id)?.reason, 'evidence_missing')
     }
+    let exceptionEvent
+    if (implicit) {
+      const result = await publishPhone('phone-research-permitted', true, true)
+      assert.equal(result.status, 'recorded')
+      exceptionEvent = result.event
+      assert.equal(decision(second.id)?.reason, 'exception_applies')
+      assert.deepEqual(await actions(), [])
+    }
     const { status: phoneStatus, event: recreation } = await publishPhone('phone-recreation', true)
     assert.equal(phoneStatus, 'recorded')
+    if (exceptionEvent) assert(Date.parse(recreation.capturedFrom) > Date.parse(exceptionEvent.capturedFrom))
     const reasoning = decision(second.id)
     assert.equal(reasoning?.reason, 'conditions_supported')
     assert.equal(reasoning.evidence_ids.length, 2)
-    assert(reasoning.evidence_ids.includes(observations[1].id))
+    assert(reasoning.evidence_ids.includes(observations.at(-1).id))
     const evidence = reasoning.evidence_ids.map(id => memory.prepare(
       'SELECT source_key, kind, occurred_from FROM memory_evidence WHERE scope_id=? AND id=?').get(scopeId, id))
     assert.deepEqual(evidence.map(({ source_key, kind }) => [source_key, kind]).sort(),
@@ -443,7 +502,7 @@ try {
     assert.equal((await sourcePost('connector-evidence', enrolledPhone, recreation)).status, 'duplicate')
     await report(desk, 'active-study-end', false)
     assert.equal(activity(), undefined)
-    await staysQuiet(2)
+    await staysQuiet(previousCaptures + 2)
     assert.deepEqual(await actions(), [delivery])
 
     const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
@@ -461,9 +520,11 @@ try {
       { id: action.id, scopeId, recipientId: personId, text: notice })
     await assertNoScheduledMediaFiles()
     if (adapter) assert.equal(androidReports, 4)
-    console.log(JSON.stringify({ scopeId, mode: android ? 'family-android' : 'family', standingIntent: standing.rule.id, episodes: [first, second],
+    const mode = implicit ? 'family-implicit' : android ? 'family-android' : 'family'
+    console.log(JSON.stringify({ scopeId, mode, standingIntent: standing.rule.id, episodes: [first, second],
       phoneFalse: 'quiet', closedWindow: 'quiet', evidence: reasoning.evidence_ids, captures: captureCalls,
       ...(android && { androidReports, androidUnmapped: 'quiet' }),
+      ...(implicit && { episodeLimited: 'quiet', narrowPermission: 'quiet', earlierEpisode }),
       framesPerCapture: 1, audioSeconds: 0, persistedMediaFiles: 0, standingCalls, actionId: action.id, outbox: 'sent' }))
   }
 

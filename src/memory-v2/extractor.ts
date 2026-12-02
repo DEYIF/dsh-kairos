@@ -95,7 +95,7 @@ const groundingPrompt = [
 export type SemanticExtractionInput = z.input<typeof extractionInput>
 export type SemanticExtractionResult = z.output<typeof extractionResult> & {
   observationGrounding?: 'judged' | 'no_conditions'
-  standingReviewRequired?: true
+  standingReviewRequired?: 'conditional' | 'future_episodes'
   compiledStanding?: true
 }
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
@@ -187,7 +187,11 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (!parsed.success) throw new Error('Semantic extraction result violates the candidate schema')
     const result = parsed.data
     validateExtractionReferences(result, knownEvidence, people)
-    if (standing) return { ...result, standingReviewRequired: true }
+    if (standing?.scope === 'explicit') return { ...result, standingReviewRequired: 'conditional' }
+    if (options.compactStanding && interactionMode === 'ambient'
+      && evidence.some(item => item.kind === 'asr' || item.kind === 'message')) {
+      return { ...result, standingReviewRequired: 'future_episodes' }
+    }
     return ground ? { ...result, observationGrounding: 'no_conditions' } : result
   }
 }
