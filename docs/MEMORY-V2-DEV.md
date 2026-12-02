@@ -224,6 +224,32 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family` 通过房间凭据提交成员的原话约定，由结构化报告开启活动，再经真实网关从模拟设备取帧。回放核对手机状态与视觉依据、DSH 投递状态，以及推理期间和结束后的感知目录。图像、对话与模型响应使用合成夹具。
 
+### Android 前台应用试用
+
+开发机可通过 `scripts/android-foreground-source.mjs` 将已授权 USB 调试的 Android 测试设备接入隔离 Kairos。脚本按配置的设备序列号调用 ADB，读取 ActivityTaskManager 的 resumed activity，将包名在本机映射成已登记的类别。发送给 Kairos 的字段为类别事实、采集时间和有效期。系统输出含多个用户或应用、明确锁屏或息屏、或当前应用未登记时，这次采样保持未知。前台应用类别只支持应用是否在前台的判断。 [Android ADB](https://developer.android.com/tools/adb) · [AOSP 活动输出](https://android.googlesource.com/platform/frameworks/base/+/f8c50163a02f1a815cb3e56ea1c251a4c56aa16f/services/core/java/com/android/server/wm/Task.java#5755)
+
+为指定成员登记 `connector` 来源，给该来源记忆授权，并在对应凭据的 `evidence` 中登记字段及全部允许类别。需要和其他来源共同判断时，将手机端点加入相关活动。试用配置可以存放在 worktree 的 `.tmp-dsh` 下。
+
+~~~json
+{
+  "baseUrl": "http://127.0.0.1:3183",
+  "tokenEnv": "KAIROS_ANDROID_SOURCE_TOKEN",
+  "serial": "TEST_DEVICE_SERIAL",
+  "adbPath": "adb",
+  "pollIntervalMs": 3000,
+  "evidenceTtlMs": 8000,
+  "fieldKey": "digital.phone.foreground_category",
+  "packageCategories": {
+    "org.fixture.player": "short-video",
+    "org.fixture.study": "study"
+  }
+}
+~~~
+
+按测试手机实际安装的应用替换示例包名。将签发的令牌设到配置指定的进程环境变量，再运行 `node scripts/android-foreground-source.mjs --config .tmp-dsh/android-foreground.json --once`。省略 `--once` 可持续采样。开发入口只接受本机环回地址。
+
+`node scripts/memory-v2-scheduled-vision-smoke.mjs --family-android` 使用 ADB 输出夹具和真实隔离 DSH，验证已登记的不同类别可以支持或反驳同一条件，未登记应用保持静默。相机证据和登记类别齐备后只投递一次。本机尚未发现可用于 USB ADB 联测的 Android 测试设备。
+
 ### 使用专用模型复验
 
 在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。

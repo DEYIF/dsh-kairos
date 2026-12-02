@@ -10,10 +10,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family'].includes(args[0])),
-  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family]')
+assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family', '--family-android'].includes(args[0])),
+  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family|--family-android]')
 const automatic = args.includes('--automatic')
-const family = args.includes('--family')
+const android = args.includes('--family-android')
+const family = args.includes('--family') || android
 const runtime = 'scheduled-vision-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
 const devPort = 3184
@@ -29,7 +30,12 @@ const deskWork = '写作业'
 const phoneUse = '刷娱乐视频'
 const notice = '先把作业写完再玩'
 const agreement = '小宇，以后你在写作业时如果手机在刷娱乐视频，就先把作业写完再玩。'
-const phoneState = { key: 'digital.phone.recreation', value: true }
+const phoneState = android
+  ? { key: 'digital.phone.foreground_category', value: 'short-video' }
+  : { key: 'digital.phone.recreation', value: true }
+const playerPackage = 'org.fixture.player'
+const studyPackage = 'org.fixture.study'
+const packageCategories = { [playerPackage]: 'short-video', [studyPackage]: 'study' }
 let visualCalls = 0
 let extractionCalls = 0
 let standingCalls = 0
@@ -335,8 +341,45 @@ try {
 
     const desk = await issueDesk('capture', [phone])
     const enrolledPhone = await command({ command: 'source-credential-issue', input: {
-      ...phone, evidence: [{ key: phoneState.key, values: [phoneState.value] }],
+      ...phone, evidence: [{ key: phoneState.key, values: android ? Object.values(packageCategories) : [phoneState.value] }],
     } })
+    const adapter = android ? await import('./android-foreground-source.mjs') : undefined
+    const androidConfig = {
+      baseUrl: 'http://127.0.0.1:' + devPort, tokenEnv: 'KAIROS_DEV_ANDROID_SOURCE_TOKEN',
+      serial: 'fixture-android-serial', adbPath: 'adb.exe', pollIntervalMs: 1_000,
+      evidenceTtlMs: 5_000, fieldKey: phoneState.key, packageCategories,
+    }
+    let androidReports = 0
+
+    function sampleAndroid(packageName) {
+      return adapter.sampleAndPublish(androidConfig, {
+        token: enrolledPhone.token,
+        queryForeground: async () => [
+          'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)',
+          '  mResumedActivity: ActivityRecord{7d9900 u0 ' + packageName + '/.MainActivity t41}',
+        ].join('\n'),
+        fetchImpl: (...request) => {
+          androidReports++
+          return fetch(...request)
+        },
+      })
+    }
+
+    async function publishPhone(externalId, playing) {
+      if (adapter) {
+        const result = await sampleAndroid(playing ? playerPackage : studyPackage)
+        assert(result.event, 'A recognized foreground app must produce typed source evidence.')
+        const { facts } = result.event
+        assert.deepEqual([...facts].sort((a, b) => a.value.localeCompare(b.value)),
+          [{ ...phoneState, truth: playing }, { key: phoneState.key, value: 'study', truth: !playing }])
+        assert(!JSON.stringify(result.event).includes('org.fixture.'))
+        return result
+      }
+      const event = toTyped(externalId, playing)
+      const response = await sourcePost('connector-evidence', enrolledPhone, event)
+      return { ...response, event }
+    }
+
     const enrolledRoom = await command({ command: 'source-credential-issue', input: {
       ...room, speakerKey: 'voice-mother', addresseeKey: 'voice-xiaoyu',
     } })
@@ -354,16 +397,16 @@ try {
     assert.equal(standingCalls, 1)
     assert.equal(captureCalls, 0)
     assert.deepEqual(await actions(), [])
-    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-without-activity', true))).status, 'ignored')
+    assert.equal((await publishPhone('phone-without-activity', true)).status, 'ignored')
 
     const first = await begin(desk, 'quiet-study-start', 1)
     assert.equal(decision(first.id)?.reason, 'evidence_missing')
-    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-idle', false))).status, 'recorded')
+    assert.equal((await publishPhone('phone-idle', false)).status, 'recorded')
     assert.equal(decision(first.id)?.reason, 'condition_refuted')
     assert.deepEqual(await actions(), [])
     await report(desk, 'quiet-study-end', false)
     assert.equal(activity(), undefined)
-    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-after-closure', true))).status, 'ignored')
+    assert.equal((await publishPhone('phone-after-closure', true)).status, 'ignored')
     await staysQuiet(1)
     assert.deepEqual(await actions(), [])
 
@@ -371,8 +414,16 @@ try {
     assert.notEqual(second.id, first.id)
     assert.equal(decision(second.id)?.reason, 'evidence_missing')
     assert.deepEqual(await actions(), [])
-    const recreation = toTyped('phone-recreation', true)
-    assert.equal((await sourcePost('connector-evidence', enrolledPhone, recreation)).status, 'recorded')
+    if (adapter) {
+      const before = androidReports
+      const unknown = await sampleAndroid('org.fixture.unmapped')
+      assert.equal(unknown.status, 'unknown')
+      assert.equal(unknown.event, undefined)
+      assert.equal(androidReports, before)
+      assert.equal(decision(second.id)?.reason, 'evidence_missing')
+    }
+    const { status: phoneStatus, event: recreation } = await publishPhone('phone-recreation', true)
+    assert.equal(phoneStatus, 'recorded')
     const reasoning = decision(second.id)
     assert.equal(reasoning?.reason, 'conditions_supported')
     assert.equal(reasoning.evidence_ids.length, 2)
@@ -409,8 +460,10 @@ try {
     assert.deepEqual(JSON.parse(await readFile(join(deliveryDir, files[0]), 'utf8')),
       { id: action.id, scopeId, recipientId: personId, text: notice })
     await assertNoScheduledMediaFiles()
-    console.log(JSON.stringify({ scopeId, mode: 'family', standingIntent: standing.rule.id, episodes: [first, second],
+    if (adapter) assert.equal(androidReports, 4)
+    console.log(JSON.stringify({ scopeId, mode: android ? 'family-android' : 'family', standingIntent: standing.rule.id, episodes: [first, second],
       phoneFalse: 'quiet', closedWindow: 'quiet', evidence: reasoning.evidence_ids, captures: captureCalls,
+      ...(android && { androidReports, androidUnmapped: 'quiet' }),
       framesPerCapture: 1, audioSeconds: 0, persistedMediaFiles: 0, standingCalls, actionId: action.id, outbox: 'sent' }))
   }
 
