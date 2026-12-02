@@ -1,6 +1,6 @@
-const continuationWindowMs = 30_000
-const maxTurns = 6
-const retentionMs = continuationWindowMs * 2
+export const roomContinuationWindowMs = 30_000
+export const roomMaxTurns = 6
+const retentionMs = roomContinuationWindowMs * 2
 const maxRooms = 128
 
 export type RoomAttribution =
@@ -64,7 +64,7 @@ export class RoomConversation {
     const directed = previous?.directed
     if (attribution.kind === 'ambiguous' || !recentTurn(turn) || !previous || !directed
       || turn.previousExternalId !== previous.externalId || turn.capturedFrom < previous.capturedTo
-      || turn.capturedTo - directed.anchorEndedAt > continuationWindowMs || directed.turnCount >= maxTurns) return
+      || turn.capturedTo - directed.anchorEndedAt > roomContinuationWindowMs || directed.turnCount >= roomMaxTurns) return
     const priorCredential = directed.credentials.get(turn.speakerKey)
     if (priorCredential && priorCredential !== turn.credentialKey) return
     const sameSpeaker = turn.speakerKey === previous.speakerKey
@@ -111,7 +111,7 @@ function validTurn(turn: RoomConversationTurn): boolean {
 }
 
 function recentTurn(turn: RoomConversationTurn): boolean {
-  return turn.now - turn.capturedTo <= continuationWindowMs
+  return turn.now - turn.capturedTo <= roomContinuationWindowMs
 }
 
 function sameTurn(previous: RoomState, turn: RoomConversationTurn): boolean {

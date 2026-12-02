@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
 import type { SemanticExtractionResult, SemanticExtractor } from '../src/memory-v2/extractor.ts'
+import { withdrawMemoryEvidence } from '../src/memory-v2/correction.ts'
 import { projectScopedEvidence } from '../src/memory-v2/projection.ts'
 import type { ScopedEvidenceProjectionInput, ScopedEvidenceProjectionPolicy } from '../src/memory-v2/projection.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
@@ -124,6 +125,73 @@ async function observe(
 }
 
 describe('evidence projection', () => {
+  it.each(['allowed', 'wrong_author', 'unverified_link', 'revoked_during_inference'] as const)(
+    'refines the existing standing agreement only from an authorized related turn (%s)', async scenario => {
+      const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+      const policy = { ...standingPolicy(60_000), verifyRoomContinuations: true as const }
+      grantChannel(runtime, policy, 'child', 'room-audio')
+      const original = { ...standingBasis, now: now + 100, evidence: { ...standingBasis.evidence, kind: 'asr' } }
+      const initial = (await projectScopedEvidence(runtime, async () => standingAgreement, original, policy)).intents[0]!
+      const next: ScopedEvidenceProjectionInput = {
+        ...original,
+        now: now + 400,
+        evidence: { ...original.evidence, id: 'clarification', externalId: 'different-turn', occurredFrom: now + 200,
+          occurredTo: now + 300, receivedAt: now + 400, parentIds: ['basis'],
+          payload: { transcript: '你查课程资料时可以用手机。' },
+          ...(scenario === 'wrong_author' && { participants: [{ ref: 'speaker', relation: 'speaker', personId: 'child' },
+            { ref: 'listener', relation: 'addressee', personId: 'adult' }] }),
+        },
+      }
+      const exceptions = [[{ key: 'course_lookup', value: 'required' }]]
+      const extraction = vi.fn<SemanticExtractor>(async input => {
+        if (scenario === 'wrong_author' || scenario === 'unverified_link') expect(input.standingException).toBeUndefined()
+        else expect(input.standingException).toMatchObject({ originalText: expect.stringContaining('苗苗'), action: '先把作业做完。' })
+        if (scenario === 'revoked_during_inference') runtime.store.revokeGrant('home', 'delivery', input.evidence[0]!.occurredAt!)
+        return { intents: [], facts: [], standingException: { exceptions } }
+      })
+      const activePolicy = scenario === 'unverified_link' ? { ...policy, verifyRoomContinuations: undefined } : policy
+      await projectScopedEvidence(runtime, extraction, next, activePolicy)
+      const current = runtime.getIntent('home', initial.id)
+      expect(current?.revision).toBe(scenario === 'allowed' ? 2 : 1)
+      expect(current?.basisEvidenceId).toBe(scenario === 'allowed' ? 'clarification' : 'basis')
+      expect(current?.rule.exceptions).toEqual(scenario === 'allowed' ? exceptions : [])
+      expect(current?.rule.valid_until).toBe(now + 60_000)
+      expect((await projectScopedEvidence(runtime, extraction, next, activePolicy)).status).toBe('duplicate')
+      expect(extraction).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('keeps one standing rule through multiple additions and cancels it if supporting speech is withdrawn', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = { ...standingPolicy(60_000), verifyRoomContinuations: true as const }
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const original = { ...standingBasis, now: now + 100, evidence: { ...standingBasis.evidence, kind: 'asr' } }
+    const initial = (await projectScopedEvidence(runtime, async () => standingAgreement, original, policy)).intents[0]!
+    const first = { key: 'condition', value: '查资料' }
+    const second = { key: 'condition', value: '老师要求录音' }
+    const additions = [
+      { id: 'first-addition', parent: 'basis', condition: first, expectedRevision: 2 },
+      { id: 'repeated-permission', parent: 'first-addition', condition: first, expectedRevision: 2 },
+      { id: 'second-addition', parent: 'repeated-permission', condition: second, expectedRevision: 3 },
+    ]
+    for (const [index, addition] of additions.entries()) {
+      const at = now + 200 + index * 100
+      const next = { ...original, now: at + 20, evidence: {
+        ...original.evidence, id: addition.id, externalId: addition.id, parentIds: [addition.parent],
+        occurredFrom: at, occurredTo: at + 10, receivedAt: at + 20,
+      } }
+      await projectScopedEvidence(runtime, async input => {
+        expect(input.standingException?.action).toBe('先把作业做完。')
+        return { intents: [], facts: [], standingException: { exceptions: [[addition.condition]] } }
+      }, next, policy)
+      expect(runtime.getIntent('home', initial.id)?.revision).toBe(addition.expectedRevision)
+    }
+    expect(runtime.getIntent('home', initial.id)?.rule.exceptions).toEqual([[first], [second]])
+    expect(withdrawMemoryEvidence(runtime, 'home', 'first-addition', now + 500).evidenceIds)
+      .toEqual(expect.arrayContaining(['first-addition', 'repeated-permission', 'second-addition']))
+    expect(runtime.getIntent('home', initial.id)?.state).toBe('canceled')
+  })
+
   it.each([false, true])('projects an overheard obligation and uses two independent observations with opt-in %s', async enabled => {
     const runtime = setup('home', 'household', ['adult', 'child'], 'household')
     grantChannel(runtime, homePolicy, 'child', 'room-audio')

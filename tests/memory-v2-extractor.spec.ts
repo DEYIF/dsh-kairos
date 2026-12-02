@@ -195,6 +195,98 @@ describe('semantic extraction', () => {
       .rejects.toThrow('invalid judgment reference')
   })
 
+  it.each([
+    {
+      originalText: '苗苗，每次写作业的时候不要用手机。',
+      action: '不要用手机', conditions: ['写作业', '用手机'],
+      text: '你如果要查资料，可以用手机。', exception: '查资料',
+    },
+    {
+      originalText: '苗苗，每次寫作業的時候不要用手機。',
+      action: '不要用手機', conditions: ['寫作業', '用手機'],
+      text: '你查資料可以。', exception: '查資料',
+    },
+    {
+      originalText: 'Lin, when recording, do not speak.',
+      action: 'do not speak', conditions: ['recording', 'speak'],
+      text: 'You may speak if someone needs help.', exception: 'someone needs help',
+    },
+  ])('compiles a separately cited permission for $action while retaining its exact prerequisite',
+    async ({ originalText, action, conditions, text, exception }) => {
+      const followUpInput = {
+        ...standingDialogue,
+        evidence: [{ ...standingDialogue.evidence[0]!, text }],
+        standingException: { originalText, action, conditions },
+      }
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+        const { messages, response_format: format } = JSON.parse(String(init?.body))
+        expect(format.json_schema.name).toBe('kairos_standing_exception')
+        expect(JSON.parse(messages[1].content)).toEqual({ task: 'standing_exception', text, originalText, action, conditions })
+        return completion({ amendment: { anchorQuote: action, permissionQuote: text, conditions: [exception] } })
+      })
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+        responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+
+      await expect(extract(followUpInput)).resolves.toEqual({
+        intents: [], facts: [], standingException: { exceptions: [[{ key: 'condition', value: exception }]] },
+      })
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it.each([
+    {
+      originalText: '苗苗，每次写作业的时候不要用手机。',
+      action: '不要用手机', conditions: ['写作业', '用手机'],
+      text: '你如果要查资料而且老师同意，可以用手机。', exceptions: ['查资料', '老师同意'],
+    },
+    {
+      originalText: 'Lin, when recording, do not speak.',
+      action: 'do not speak', conditions: [],
+      text: 'You may speak if someone needs help.', exceptions: ['someone needs help'],
+    },
+  ])('keeps conditional permission for $action when the model declines but the behavior is repeated literally',
+    async ({ originalText, action, conditions, text, exceptions }) => {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ amendment: null }))
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+        responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+      await expect(extract({
+        ...standingDialogue,
+        evidence: [{ ...standingDialogue.evidence[0]!, text }],
+        standingException: { originalText, action, conditions },
+      })).resolves.toEqual({
+        intents: [], facts: [], standingException: { exceptions: [exceptions.map(value => ({ key: 'condition', value }))] },
+      })
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it.each([
+    { text: '你今天查资料可以。', permissionQuote: '你今天查资料可以。', condition: '查资料' },
+    { text: '你查资料不可以。', permissionQuote: '你查资料不可以。', condition: '查资料' },
+    { text: '她說：「你查资料可以。」另外你可以休息。', permissionQuote: '你查资料可以。', condition: '查资料' },
+    { text: '你要查资料，可以用电脑。', permissionQuote: '你要查资料，可以用电脑。', condition: '查资料' },
+    { text: '你查资料而且老师同意，可以用手机。', permissionQuote: '你查资料而且老师同意，可以用手机。', condition: '查资料' },
+    { text: '有人听说你查资料可以。', permissionQuote: '你查资料可以。', condition: '查资料' },
+    { text: '你查资料，可以用手机。', permissionQuote: '可以用手机。', condition: '查资料' },
+    { text: '你今天如果要查资料，可以用手机。', permissionQuote: '你今天如果要查资料，可以用手机。', condition: '查资料' },
+    { text: '你如果要查资料，可以使用手机。', permissionQuote: '你如果要查资料，可以使用手机。', condition: '查资料' },
+  ])('falls back to ordinary extraction for an unsupported amendment in $text',
+    async ({ text, permissionQuote, condition }) => {
+      const fetchImpl = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(completion({ amendment: { anchorQuote: '不要用手机', permissionQuote, conditions: [condition] } }))
+        .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+        responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+      await expect(extract({
+        ...standingDialogue,
+        evidence: [{ ...standingDialogue.evidence[0]!, text }],
+        standingException: { originalText: '苗苗，每次写作业的时候不要用手机。', action: '不要用手机', conditions: ['用手机'] },
+      })).resolves.toEqual({ intents: [], facts: [], standingReviewRequired: 'future_episodes' })
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+    },
+  )
+
   it('compiles literal permission and trigger quotes against the verified household listener', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
       const { messages, response_format: format } = JSON.parse(String(init?.body))

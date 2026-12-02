@@ -14,15 +14,16 @@ import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
 import { boundStandingFixture, holdoutCandidates, holdoutSmoke } from './memory-v2-holdout-smoke.mjs'
 import { familyBoundCandidates, familyBoundSmoke, familyStandingFixture } from './memory-v2-family-bound-smoke.mjs'
-import { createRoomAudioFixture, createRoomDialogueTurnsFixture, createRoomSpeakerFixture, roomAcknowledgementCandidates,
-  roomAudioModel, roomDialogueTurnsSmoke } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomAudioFixture, createRoomDialogueTurnsFixture, createRoomSpeakerFixture, createRoomStandingAmendmentFixture,
+  roomAcknowledgementCandidates, roomAudioModel, roomDialogueTurnsSmoke, roomStandingAmendment,
+  roomStandingAmendmentCandidates } from './memory-v2-room-audio-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
   '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
-  '--room-audio', '--room-speaker', '--room-dialogue-turns']
+  '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -30,7 +31,8 @@ const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
 const withRoomSpeaker = args.includes('--room-speaker')
 const withRoomDialogueTurns = args.includes('--room-dialogue-turns')
-const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker || withRoomDialogueTurns
+const withRoomStandingAmendment = args.includes('--room-standing-amendment')
+const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker || withRoomDialogueTurns || withRoomStandingAmendment
 const withHousehold = args.includes('--household') || withIngress || withRoomAudio
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
@@ -68,7 +70,8 @@ const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
 const roomSpeaker = withRoomSpeaker ? await createRoomSpeakerFixture(householdContinuation, repo) : undefined
-const roomAudioFixture = withRoomDialogueTurns ? createRoomDialogueTurnsFixture(householdContinuation)
+const roomAudioFixture = withRoomStandingAmendment ? createRoomStandingAmendmentFixture()
+  : withRoomDialogueTurns ? createRoomDialogueTurnsFixture(householdContinuation)
   : roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
 
 async function readJson(req) {
@@ -128,23 +131,26 @@ const fixture = createServer(async (req, res) => {
     assert.equal(body.model, modelName)
     assert.equal(body.response_format.type, 'json_object')
     const request = JSON.parse(body.messages.find(message => message.role === 'user').content)
-    const compactFixture = withBoundConnector && request.interaction === 'addressed_self' ? boundStandingFixture
-      : withFamilyBoundConnector && request.interaction === 'ambient_addressee' ? familyStandingFixture : undefined
-    if (compactFixture) {
-      const result = compactFixture(request)
-      observedRequests.push({ text: request.text })
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }))
-      return
+    let candidates
+    if (withRoomStandingAmendment) {
+      candidates = roomStandingAmendmentCandidates(request)
+    } else {
+      const compactFixture = withBoundConnector && request.interaction === 'addressed_self' ? boundStandingFixture
+        : withFamilyBoundConnector && request.interaction === 'ambient_addressee' ? familyStandingFixture : undefined
+      if (compactFixture) {
+        candidates = compactFixture(request)
+        observedRequests.push({ text: request.text })
+      } else {
+        assert.equal(request.evidence.length, 1)
+        const excerpt = request.evidence[0]
+        if (!withHousehold && !withHoldout && !withFamilyBoundConnector) assert.deepEqual(request.people.map(person => person.id), [speaker])
+        const acknowledgement = withRoomDialogueTurns ? roomAcknowledgementCandidates(excerpt) : undefined
+        candidates = withFamilyBoundConnector ? familyBoundCandidates(excerpt, request.people)
+          : withHousehold ? acknowledgement ?? householdCandidates(excerpt, request.people)
+          : withHoldout ? holdoutCandidates(excerpt, request.people, { boundConnector: withBoundConnector }) : candidatesFor(excerpt)
+        observedRequests.push(excerpt)
+      }
     }
-    assert.equal(request.evidence.length, 1)
-    const excerpt = request.evidence[0]
-    if (!withHousehold && !withHoldout && !withFamilyBoundConnector) assert.deepEqual(request.people.map(person => person.id), [speaker])
-    const acknowledgement = withRoomDialogueTurns ? roomAcknowledgementCandidates(excerpt) : undefined
-    const candidates = withFamilyBoundConnector ? familyBoundCandidates(excerpt, request.people)
-      : withHousehold ? acknowledgement ?? householdCandidates(excerpt, request.people)
-      : withHoldout ? holdoutCandidates(excerpt, request.people, { boundConnector: withBoundConnector }) : candidatesFor(excerpt)
-    observedRequests.push(excerpt)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: JSON.stringify(candidates) } }] }))
   } catch (error) {
@@ -165,8 +171,8 @@ async function runLauncher(action, modelPort) {
     KAIROS_DEV_VLM_URL: '', KAIROS_DEV_VLM_NAME: '', KAIROS_DEV_VLM_API_KEY: '',
   } : undefined
   if (roomAudioEnv) args.push('-DevicePerception')
-  const env = (withBoundConnector || withFamilyBoundConnector) && action === 'Start'
-    ? { ...process.env, KAIROS_DEV_COMPACT_STANDING: '1' } : roomAudioEnv
+  const env = (withBoundConnector || withFamilyBoundConnector || withRoomStandingAmendment) && action === 'Start'
+    ? { ...(roomAudioEnv ?? process.env), KAIROS_DEV_COMPACT_STANDING: '1' } : roomAudioEnv
   const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit', env })
   const [exitCode] = await once(child, 'exit')
   if (exitCode !== 0) throw new Error(`Kairos Dev launcher exited with code ${exitCode}.`)
@@ -303,8 +309,9 @@ async function smoke() {
     return body.result
   }
 
-  if (withRoomDialogueTurns) return roomDialogueTurnsSmoke({
-    base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture: roomAudioFixture, continuation: householdContinuation,
+  if (withRoomDialogueTurns || withRoomStandingAmendment) return roomDialogueTurnsSmoke({
+    base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture: roomAudioFixture,
+    continuation: withRoomStandingAmendment ? roomStandingAmendment : householdContinuation, amendment: withRoomStandingAmendment,
   })
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined,

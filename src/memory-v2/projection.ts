@@ -5,6 +5,7 @@ import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtract
 import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent, type ObservationBinding } from './runtime.ts'
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
+import { roomContinuationWindowMs, roomMaxTurns } from './room-conversation.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
 type CandidateIntent = SemanticExtractionResult['intents'][number]
@@ -37,6 +38,8 @@ export interface ScopedEvidenceProjectionPolicy {
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
   futureEpisodeWindowMs?: number
+  /** Set only by the native room audio adapter, which supplies verified predecessor references. */
+  verifyRoomContinuations?: true
   bindStandingConditions?: (candidate: CandidateIntent, authorizedRecipient: string, now: number) =>
     { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } | undefined
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
@@ -65,6 +68,7 @@ export interface ScopedEvidenceProjectionResult {
   claims: Claim[]
   intents: ProjectedIntent[]
   decisions: SemanticDecision[]
+  withdrawnActionIds?: string[]
 }
 
 interface PredicateContext {
@@ -155,6 +159,7 @@ export async function projectScopedEvidence(
       .map(({ key, value, exclusive }) => ({ key, value, exclusive })) : []
   const noScopedPredicates = observationPredicates !== undefined
     && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
+  const standingContext = standingExceptionContext(runtime, input, policy, basis, input.now)
   const result: SemanticExtractionResult = noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' }
     : await extractor({
     scopeId: policy.scopeId,
@@ -178,6 +183,12 @@ export async function projectScopedEvidence(
     predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now)
       .filter(key => observationPredicates === undefined || observationPredicates.some(predicate => predicate.key === key)),
     ...(predicateHints.length && { predicateHints }),
+    ...(standingContext && { standingException: {
+      originalText: standingContext.originalText,
+      action: standingContext.candidate.message,
+      conditions: standingContext.candidate.when
+        .map(predicate => predicate.value).filter((value): value is string => typeof value === 'string'),
+    } }),
   })
 
   return store.transaction(() => {
@@ -222,6 +233,9 @@ export async function projectScopedEvidence(
     }
 
     const basisAccess: EvidenceAccess = { kind: input.kind, subjectIds: [...knownPeople] }
+    const withdrawnActionIds = result.standingException && standingContext
+      ? applyStandingException(runtime, input, policy, basis, standingContext.intent, result.standingException, now)
+      : []
     const intents = new Map<string, ProjectedIntent>()
     for (const candidate of result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
@@ -253,7 +267,8 @@ export async function projectScopedEvidence(
     } else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
       decisions = runtime.evaluateEpisode(episode, now)
     }
-    const committed: ScopedEvidenceProjectionResult = { status: 'projected', claims, intents: [...intents.values()], decisions }
+    const committed: ScopedEvidenceProjectionResult = { status: 'projected', claims, intents: [...intents.values()], decisions,
+      ...(withdrawnActionIds.length && { withdrawnActionIds }) }
     store.db.prepare(`UPDATE v2_evidence_projection SET intents_json = ?
       WHERE scope_id = ? AND evidence_id = ? AND purpose = ?`)
       .run(JSON.stringify(committed.intents), policy.scopeId, basis.evidence.id, policy.purpose)
@@ -390,6 +405,84 @@ function isObservation(kind: ExtractionEvidence['kind']): boolean {
 
 function citesBasis(candidate: { evidenceIds: string[] }, basis: Basis): boolean {
   return candidate.evidenceIds.length === 1 && candidate.evidenceIds[0] === basis.evidence.id
+}
+
+/** Walk only ordered, admitted turns between the same two people in the same room and purpose. */
+function standingExceptionContext(
+  runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis, now: number,
+): { intent: NoticeIntent; candidate: CandidateIntent; originalText: string } | undefined {
+  const { evidence, speaker, addressee } = basis
+  if (!policy.verifyRoomContinuations || input.kind !== 'asr' || input.mode !== 'ambient'
+    || !speaker || !addressee || basis.people.length !== 2 || evidence.occurredTo === undefined
+    || evidence.parentIds?.length !== 1) return
+  const seen = new Set([evidence.id])
+  const candidates = new Map<string, { candidate: CandidateIntent; originalText: string }>()
+  let turn = evidence
+  while (turn.parentIds?.length) {
+    const [previousId] = turn.parentIds
+    if (turn.parentIds.length !== 1 || !previousId || seen.size >= roomMaxTurns || seen.has(previousId)) return
+    const previous = runtime.store.getEvidence(policy.scopeId, previousId)
+    if (!previous || previous.kind !== 'asr' || previous.sourceKey !== evidence.sourceKey || previous.occurredTo === undefined
+      || turn.occurredFrom === undefined || previous.occurredTo > turn.occurredFrom
+      || evidence.occurredTo - previous.occurredTo > roomContinuationWindowMs) return
+    const parties = authorize(runtime, { ...input, requesterPersonId: undefined, addresseePersonId: undefined, episode: undefined },
+      policy, previous, now)
+    const sameDirection = parties?.speaker === speaker && parties?.addressee === addressee
+    if (!sameDirection && (parties?.speaker !== addressee || parties.addressee !== speaker)) return
+    const projection = readProjection(runtime, previousId, policy)
+    if (!projection?.intents_json) return
+    if (sameDirection) {
+      for (const { id, state, candidate } of JSON.parse(projection.intents_json) as ProjectedIntent[]) {
+        if (state !== 'active' || candidate.appliesTo !== 'future_episodes' || candidate.time || !candidate.when.length
+          || candidate.actor?.personId !== addressee || candidate.recipientPersonId !== addressee || candidate.evidenceIds[0] !== previousId) continue
+        candidates.set(id, { candidate, originalText: evidenceText(previous, 'asr') })
+      }
+    }
+    seen.add(previousId)
+    turn = previous
+  }
+  const matches = [...candidates].flatMap(([id, origin]) => {
+    const intent = runtime.getIntent(policy.scopeId, id)
+    const channel = ownValue(ownValue(policy.ambientReminders?.channelsBySpeakerAndRecipient, speaker), addressee)
+    if (!intent || intent.state === 'canceled' || intent.rule.source !== 'ambient_claim' || intent.episodeId
+      || intent.recipientId !== addressee || intent.purpose !== policy.purpose || intent.channel !== channel
+      || !seen.has(intent.basisEvidenceId) || !origin.originalText
+      || intent.rule.valid_until === undefined || intent.rule.valid_until <= now) return []
+    const terminal = runtime.terminalFor(policy.scopeId, addressee, intent.channel)
+    if (intent.channel !== 'local-file' && (!terminal || terminal.id !== intent.terminal?.id || terminal.revision !== intent.terminal.revision)) return []
+    const grants = runtime.store.listGrants(policy.scopeId, now)
+    if (!grants.some(grant => matchesDelivery(grant, addressee, intent.channel, policy.purpose, evidence.sourceKey, true, terminal?.id))) return []
+    return [{ intent, ...origin }]
+  })
+  if (matches.length === 1) return matches[0]
+}
+
+function applyStandingException(
+  runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis,
+  startingIntent: NoticeIntent, amendment: NonNullable<SemanticExtractionResult['standingException']>, now: number,
+): string[] {
+  const current = standingExceptionContext(runtime, input, policy, basis, now)
+  if (!current || current.intent.rule.id !== startingIntent.rule.id
+    || current.intent.basisEvidenceId !== startingIntent.basisEvidenceId) return []
+  const { intent, candidate } = current
+  const appended = amendment.exceptions
+  const bound = policy.bindStandingConditions
+    ? policy.bindStandingConditions({ ...candidate, when: [], exceptions: appended }, intent.recipientId, now)?.exceptions
+    : appended
+  if (!bound?.length) return []
+  const previousExceptions = intent.rule.exceptions ?? []
+  const exceptions = previousExceptions.map(group => [...group])
+  const groupKey = (group: readonly SemanticPredicate[]) => JSON.stringify(group.map(condition => JSON.stringify(condition)).sort())
+  const present = new Set(exceptions.map(groupKey))
+  for (const group of bound) {
+    if (!group.length) continue
+    const key = groupKey(group)
+    if (present.has(key)) continue
+    present.add(key)
+    exceptions.push(group)
+  }
+  if (exceptions.length === previousExceptions.length) return []
+  return runtime.reviseStandingExceptions(policy.scopeId, intent.rule.id, intent.revision, basis.evidence.id, exceptions)?.withdrawnActionIds ?? []
 }
 
 function validCandidatePeople(candidate: CandidateIntent, known: Set<string>, policy: ScopedEvidenceProjectionPolicy): boolean {

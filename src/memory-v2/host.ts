@@ -110,7 +110,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const withdrawOutbox = host.outbox?.withdraw.bind(host.outbox)
   const reconcileLegacyDeletions = () => reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [], withdrawOutbox)
   reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [])
-  const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
+  const native = options.extractor ? new NativeIngress(runtime, options.extractor, options.mode === 'active' ? withdrawOutbox : undefined) : undefined
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))

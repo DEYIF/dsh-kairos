@@ -242,7 +242,8 @@ function observedPlanHash({ plan, predicate }: ObservedConnectorActivity): strin
 export class NativeIngress {
   private worker: Promise<void> | undefined
 
-  constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor) {
+  constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor,
+    private readonly withdrawOutbox?: (id: string) => void) {
     runtime.store.transaction(() => {
       const { db } = runtime.store
       db.exec(schema)
@@ -762,15 +763,16 @@ export class NativeIngress {
     if (row?.revision === job.binding_revision) {
       const binding = JSON.parse(row.payload) as NativeBinding
       const input = JSON.parse(job.payload) as ScopedEvidenceProjectionInput
-      const pendingParent = input.evidence.parentIds?.find(id => !this.runtime.store.getEvidence(binding.scopeId, id))
-      if (pendingParent) {
-        const pending = db.prepare('SELECT available_at FROM v2_native_job WHERE id=?').get(pendingParent)
+      for (const parentId of input.evidence.parentIds ?? []) {
+        const pending = db.prepare('SELECT available_at FROM v2_native_job WHERE id=?').get(parentId)
         if (typeof pending?.available_at === 'number') {
           db.prepare('UPDATE v2_native_job SET available_at=? WHERE id=?').run(Math.max(now + 500, pending.available_at), job.id)
-        } else {
-          db.prepare('DELETE FROM v2_native_job WHERE id=?').run(job.id)
+          return
         }
-        return
+        if (!this.runtime.store.getEvidence(binding.scopeId, parentId)) {
+          db.prepare('DELETE FROM v2_native_job WHERE id=?').run(job.id)
+          return
+        }
       }
       const connector = input.episode && this.connectorActivity(input.episode.id)
       const active = () => {
@@ -780,9 +782,13 @@ export class NativeIngress {
         return current?.closed_at === null && current.ends_at > Math.max(now, Date.now())
       }
       try {
-        await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, {
+        const projection = await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, {
           ...this.policy(binding, row.revision), active, clock: Date.now,
+          ...(job.source === 'room-dialogue' && { verifyRoomContinuations: true }),
         })
+        for (const id of projection.withdrawnActionIds ?? []) {
+          try { this.withdrawOutbox?.(id) } catch { console.error('Kairos could not withdraw a previous agreement reminder') }
+        }
       } catch {
         const backoff = Math.min(60_000, 1_000 * 2 ** Math.min(job.attempts, 6))
         db.prepare('UPDATE v2_native_job SET attempts=attempts+1,available_at=? WHERE id=?').run(Date.now() + backoff, job.id)

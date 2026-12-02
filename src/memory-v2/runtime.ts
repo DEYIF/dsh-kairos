@@ -251,6 +251,32 @@ export class MemoryRuntime {
     })
   }
 
+  /** The projection has verified the linked dialogue and resolved the new exception predicates. */
+  reviseStandingExceptions(scopeId: string, id: string, expectedRevision: number, basisEvidenceId: string,
+    exceptions: readonly (readonly SemanticPredicate[])[]): { intent: NoticeIntent; withdrawnActionIds: string[] } | undefined {
+    return this.store.transaction(() => {
+      const current = this.getIntent(scopeId, id)
+      if (!current || current.revision !== expectedRevision || current.state === 'canceled'
+        || current.rule.source !== 'ambient_claim' || current.episodeId !== undefined || current.report
+        || !current.rule.when?.length || basisEvidenceId === current.basisEvidenceId
+        || !this.store.getEvidence(scopeId, basisEvidenceId, false)
+        || this.store.isEvidenceWithdrawn(scopeId, current.basisEvidenceId)
+        || this.store.isEvidenceWithdrawn(scopeId, basisEvidenceId)) return
+
+      const intent: NoticeIntent = {
+        ...current, basisEvidenceId, revision: current.revision + 1,
+        rule: { ...current.rule, exceptions },
+      }
+      this.store.db.prepare('UPDATE v2_notice_intent SET revision=?, payload=? WHERE scope_id=? AND id=?')
+        .run(intent.revision, JSON.stringify(intent), scopeId, id)
+      const withdrawnActionIds = this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+        WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
+          AND status IN ('queued','dispatching','submitted','unknown') AND json_extract(payload,'$.revision')<=?
+        RETURNING id`).all(scopeId, id, current.revision).map(row => String(row.id))
+      return { intent, withdrawnActionIds }
+    })
+  }
+
   /** A trusted end event is final for this occurrence. Duplicate and later end events are idempotent. */
   closeEpisode(scopeId: string, episodeId: string, endedAt: number, now = Date.now()): SemanticDecision[] {
     if (!episodeId.trim() || !Number.isSafeInteger(endedAt) || !Number.isSafeInteger(now) || endedAt > now) {

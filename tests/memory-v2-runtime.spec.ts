@@ -278,4 +278,79 @@ describe('memory v2 persistent runtime', () => {
     runtime.markDelivered(sending)
     expect(runtime.listActions('home').map(item => item.status)).toEqual(['canceled', 'sent', 'sent', 'unknown', 'canceled', 'canceled'])
   })
+
+  it('atomically revises exceptions while retiring only actions that have not entered terminal delivery', async () => {
+    const runtime = setup()
+    installAmbientRule(runtime)
+    const current = runtime.getIntent('home', 'study')!
+    const { store } = runtime
+    const firstBasis = store.getEvidence('home', 'talk')!
+    store.appendEvidence({ ...firstBasis, id: 'follow-up', externalId: 'follow-up', parentIds: ['talk'], receivedAt: now })
+    const revisedExceptions = [[{ key: 'phone.activity', value: 'reference', exclusive: true }],
+      [{ key: 'break.allowed', value: true }]]
+    const occurrences = ['submitted', 'sent', 'sending', 'uncertain', 'unknown', 'dispatching', 'queued']
+    for (const occurrence of occurrences) {
+      const context = episode(occurrence)
+      observe(runtime, context, 'camera', [{ key: 'activity', value: 'homework' }])
+      observe(runtime, context, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
+      observe(runtime, context, 'agreement-panel', [{ key: 'break.allowed', value: true, truth: false }])
+    }
+    const ids = runtime.listActions('home').map(({ action }) => action.id)
+    const [submitted, sent, sending, uncertain, unknown, dispatching, queued] = ids as
+      [string, string, string, string, string, string, string]
+    for (let index = 0; index < 4; index++) await runtime.dispatchNext(() => 'submitted', now)
+    await runtime.dispatchNext(() => 'unknown', now)
+    runtime.markDelivered(sent)
+    expect(runtime.beginDelivery(sending)).toBe(true)
+    expect(runtime.beginDelivery(uncertain)).toBe(true)
+    runtime.markUnknown(uncertain)
+    const handoff = Promise.withResolvers<'submitted'>()
+    const pending = runtime.dispatchNext(() => handoff.promise, now)
+
+    const revised = runtime.reviseStandingExceptions('home', 'study', 1, 'follow-up', revisedExceptions)
+    expect(revised?.intent).toEqual({ ...current, revision: 2, basisEvidenceId: 'follow-up',
+      rule: { ...current.rule, exceptions: revisedExceptions } })
+    expect(revised?.withdrawnActionIds).toHaveLength(4)
+    expect(revised?.withdrawnActionIds).toEqual(expect.arrayContaining([submitted, unknown, dispatching, queued]))
+    handoff.resolve('submitted')
+    await pending
+    expect(runtime.listActions('home').map(({ status }) => status))
+      .toEqual(['canceled', 'sent', 'sending', 'unknown', 'canceled', 'canceled', 'canceled'])
+    expect(runtime.validateDelivery(submitted, submitted, current.text, now + 1)).toBeUndefined()
+    runtime.markDelivered(sending)
+
+    for (const occurrence of occurrences) runtime.evaluateEpisode(episode(occurrence), now + 1)
+    const actions = runtime.listActions('home')
+    expect(actions.map(({ status }) => status)).toEqual(['canceled', 'sent', 'sent', 'unknown', 'canceled', 'canceled', 'queued'])
+    expect(actions.at(-1)?.action).toMatchObject({ id: queued, revision: 2, basisEvidenceId: 'follow-up' })
+    expect(actions.find(({ action }) => action.id === sent)?.action.revision).toBe(1)
+    const future = episode('future-study')
+    observe(runtime, future, 'camera', [{ key: 'activity', value: 'homework' }])
+    observe(runtime, future, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
+    expect(observe(runtime, future, 'agreement-panel', [{ key: 'break.allowed', value: true }]))
+      .toMatchObject([{ kind: 'silent', reason: 'exception_applies' }])
+    expect(runtime.listActions('home')).toHaveLength(7)
+  })
+
+  it('preserves a paused and muted agreement and rejects stale, missing and withdrawn revisions', () => {
+    const runtime = setup()
+    installAmbientRule(runtime)
+    const { store } = runtime
+    const firstBasis = store.getEvidence('home', 'talk')!
+    for (const id of ['follow-up', 'withdrawn']) store.appendEvidence({ ...firstBasis, id, externalId: id })
+    store.withdrawEvidence('home', 'withdrawn', now)
+    runtime.setIntentState('home', 'study', 1, 'paused')
+    runtime.setRecipientNoticeMuted('home', 'study', 'child', 'household-assistance', true, now)
+    const exceptions = [[{ key: 'phone.activity', value: 'reference' }]]
+    expect(runtime.reviseStandingExceptions('home', 'study', 1, 'follow-up', exceptions)).toBeUndefined()
+    expect(runtime.reviseStandingExceptions('home', 'study', 2, 'missing', exceptions)).toBeUndefined()
+    expect(runtime.reviseStandingExceptions('home', 'study', 2, 'withdrawn', exceptions)).toBeUndefined()
+    const revised = runtime.reviseStandingExceptions('home', 'study', 2, 'follow-up', exceptions)
+    expect(revised).toMatchObject({ intent: { revision: 3, state: 'paused', recipientId: 'child', basisEvidenceId: 'follow-up' },
+      withdrawnActionIds: [] })
+    expect(runtime.listRecipientNotices('home', 'child', 'household-assistance')).toEqual([{ intent: revised?.intent, muted: true }])
+    runtime.setIntentState('home', 'study', 3, 'canceled')
+    expect(runtime.reviseStandingExceptions('home', 'study', 4, 'talk', exceptions)).toBeUndefined()
+    expect(runtime.getIntent('home', 'study')).toMatchObject({ revision: 4, state: 'canceled', basisEvidenceId: 'follow-up' })
+  })
 })

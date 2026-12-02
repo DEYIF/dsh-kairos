@@ -1,7 +1,10 @@
 import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
 import { affirmationNeedsCitation, groundingWindows, onlyReportsVisualSetup, refutationNeedsCitation } from './grounding-citations.ts'
-import { compileStandingIntent, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt } from './standing-extractor.ts'
+import {
+  compileStandingException, compileStandingIntent, exactStandingException, standingExceptionInput, standingExceptionJsonSchema,
+  standingExceptionPrompt, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt,
+} from './standing-extractor.ts'
 
 const reference = z.string().min(1).max(400)
 const predicateKey = z.string().min(1).max(120)
@@ -30,6 +33,11 @@ const extractionInput = z.strictObject({
   })).max(40),
   predicateKeys: z.array(predicateKey).max(60).optional(),
   predicateHints: z.array(predicate).max(24).optional(),
+  standingException: z.strictObject({
+    originalText: z.string().min(1).max(8000),
+    action: z.string().min(1).max(600),
+    conditions: z.array(z.string().min(1).max(600)).max(12),
+  }).optional(),
 })
 
 const extractionResult = z.strictObject({
@@ -134,6 +142,7 @@ export type SemanticExtractionResult = Omit<z.output<typeof extractionResult>, '
   observationGrounding?: 'judged' | 'no_conditions'
   standingReviewRequired?: 'conditional' | 'future_episodes'
   compiledStanding?: true
+  standingException?: { exceptions: Array<Array<{ key: string; value: string }>> }
 }
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
 
@@ -208,6 +217,14 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (evidence.some(item => [item.speakerPersonId, item.addresseePersonId, item.observedPersonId]
       .some(id => id && !knownPeople.has(id)))) {
       throw new Error('Semantic extraction input contains an unknown person reference')
+    }
+
+    const exception = options.compactStanding ? standingExceptionInput(parsedInput) : undefined
+    if (exception) {
+      const raw = await complete(standingExceptionPrompt, exception, 'kairos_standing_exception', standingExceptionJsonSchema)
+        .catch(() => undefined)
+      const compiled = (raw === undefined ? undefined : compileStandingException(exception, raw)) ?? exactStandingException(exception)
+      if (compiled) return { intents: [], facts: [], standingException: compiled }
     }
 
     const standing = options.compactStanding ? standingIntentInput(parsedInput) : undefined
