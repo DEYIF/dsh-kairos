@@ -24,7 +24,13 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 3. 以相同的 `episodeId` 登记参与同一活动的多个来源。数字测试信号可通过 `connector-event` 进入相同的队列。来自同一个采集源的衍生信号共用 `sourceKey`。
 4. 启用了旁听提醒的成员关系可配置 `ambientReminders`。持续性约定另配置 `futureEpisodeWindowMs`，有效期从原始证据发生时间起算。没有已确认说话者或受话者的语音可留作后续判断；确认的成员、来源和权限满足时，系统才激活长期约定。
 
-`native-room-utterance` 接受已登记说话者、受话者和原始采集时间。当前控制接口由开发 token 鉴权，接入实际家庭时需要可信提供方给出这些身份。`native-activity-group` 将相机和独立的数字信号绑定到同一人和时间窗。
+`native-room-utterance` 是开发控制接口，用于登记已确认说话者、受话者和原始采集时间。`native-activity-group` 将相机和独立的数字信号绑定到同一人和时间窗。
+
+### 来源接入凭据
+
+管理员通过 `source-credential-issue` 为已登记的数字连接器或房间语音签发凭据。签发请求包含 `source` 和 `endpointId`。房间语音还须提供已绑定的 `speakerKey` 和 `addresseeKey`。接口只在签发和轮换时返回原始令牌。
+
+提供方用 `x-kairos-source-token` 请求头向 `POST /kairos/api/memory-v2/ingress` 提交 `source`、`externalId`、`text`、`capturedFrom` 和可选的 `capturedTo`。服务端从凭据解析已登记的来源及成员。复用同一来源事件 ID 返回 HTTP 202 和 `queued:false`。绑定变更、`source-credential-rotate` 或 `source-credential-revoke` 均使旧令牌失效。开发实例只监听本机，实际部署由装配环境提供受保护的网络入口。
 
 飞书的独立 V2 游标允许收件箱在旧 Router 无法响应时继续接收有稳定来源标识的记录。已写入脚本的先行验证可由 `node scripts/memory-v2-native-smoke.mjs --voice` 重跑。该命令会在独立的临时 profile 中启动本地模型替身，送入飞书文件与 ESP32 合成转写，检查真实 DSH Outbox 和本地投递结果。
 
@@ -32,9 +38,12 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --household
+node scripts/memory-v2-native-smoke.mjs --ingress
 ~~~
 
 回放使用独立的临时 profile 与本地模型替身。先通过已登记的房间对话入口提交一条长期家庭约定，再配置书桌观察和手机状态两个独立连接器，将它们关联到同一成员的活动。读回 SQLite，核对约定和有效期使用原始对话时间，并验证成员不匹配、课程视频例外、单源观察、过期书桌观察以及当前仅有书桌观察都保持静默。两路当前证据到齐后，检查投递决定引用的证据、DSH Outbox `sent` 回执和本地投递文件。重放相同来源事件后仍是一次投递。
+
+`--ingress` 通过独立来源凭据重跑相同家庭场景，并核对越权字段、来源类别、令牌轮换和撤销。
 
 书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。
 
@@ -49,6 +58,8 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 该模式在 `127.0.0.1:3184` 启动临时 profile，通过专用端点提取合成飞书消息和合成转写，并验证原消息追加一分钟的绝对到期时间、群聊静默、转写归因和唯一的本地投递。语音输入经受控 ESP32 HTTP 入口提交转写。运行产物在 `.tmp-dsh/native-smoke-*`，脚本结束时停止临时实例。配置专用模型后，也可以用 `pwsh -File scripts/kairos-dev.ps1 -Action Start -RealModel` 启动常规开发 profile。
 
 `work-request` 记录具备作用域许可的 DSH 工单请求。`work-status` 查阅已接收的 Trigger、匹配的 Ticket 和报告版本，或登记 Worker 工作目录中的唯一成果。`work-deliver` 需要同一个人的报告投递授权，其中 `actions` 包含 `report_result`，`workIds` 包含工单 ID，`channels` 包含本次选用的渠道。默认写入带报告版本及附件摘要的本地投递文件，配置了飞书桥与本人私聊绑定时也可提交附件。工单的原生回执进入内部通道。
+
+用 `work-subscribe` 按工单 ID 和指定的投递授权开启自动交付。后台读取已受理工单和报告版本，不依赖界面轮询。用 `work-subscription` 查看订阅和最近排队版本，用 `work-unsubscribe` 停止后续自动交付。发送前会重新核对工作读取许可、投递授权和当前订阅。
 
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
 

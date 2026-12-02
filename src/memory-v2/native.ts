@@ -95,6 +95,7 @@ const schema = `
     payload TEXT NOT NULL, attempts INTEGER NOT NULL, available_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS v2_native_job_available ON v2_native_job(available_at);
+  CREATE TABLE IF NOT EXISTS v2_native_event_receipt (id TEXT PRIMARY KEY NOT NULL) STRICT;
 `
 
 function millis(time: string | undefined): number | undefined {
@@ -112,6 +113,16 @@ export class NativeIngress {
 
   constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor) {
     runtime.store.db.exec(schema)
+  }
+
+  credentialBinding(source: 'connector' | 'room-dialogue', endpointId: string): {
+    revision: number
+    peopleBySender?: Readonly<Record<string, string>>
+  } | undefined {
+    const row = this.binding(source, endpointId)
+    if (!row) return
+    const { peopleBySender } = JSON.parse(row.payload) as NativeBinding
+    return { revision: row.revision, peopleBySender }
   }
 
   bind(input: NativeBinding): void {
@@ -182,8 +193,13 @@ export class NativeIngress {
       const binding = JSON.parse(row.payload) as NativeBinding
       const normalized = this.normalize(binding, signal, now)
       if (!normalized || !canProjectEvidence(this.runtime, normalized, this.policy(binding))) return false
-      const result = this.runtime.store.db.prepare('INSERT INTO v2_native_job VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT DO NOTHING')
-        .run(normalized.evidence.id, signal.source, signal.endpointId, row.revision, JSON.stringify(normalized), now, now + 86_400_000)
+      const db = this.runtime.store.db
+      const id = normalized.evidence.id
+      if (this.runtime.store.getEvidence(binding.scopeId, id)) return false
+      const receipt = db.prepare('INSERT INTO v2_native_event_receipt VALUES (?) ON CONFLICT DO NOTHING').run(id)
+      if (receipt.changes !== 1) return false
+      const result = db.prepare('INSERT INTO v2_native_job VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT DO NOTHING')
+        .run(id, signal.source, signal.endpointId, row.revision, JSON.stringify(normalized), now, now + 86_400_000)
       return result.changes === 1
     })
   }

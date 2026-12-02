@@ -14,14 +14,15 @@ import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-assert(args.every(arg => ['--voice', '--real-model', '--household', '--terminals'].includes(arg)),
-  'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], --household, or --terminals')
+assert(args.every(arg => ['--voice', '--real-model', '--household', '--ingress', '--terminals'].includes(arg)),
+  'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], --household, --ingress, or --terminals')
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
-const withHousehold = args.includes('--household')
+const withIngress = args.includes('--ingress')
+const withHousehold = args.includes('--household') || withIngress
 const withTerminals = args.includes('--terminals')
 assert(!(withHousehold || withTerminals) || args.length === 1,
-  'Run --household and --terminals as separate local-fixture scenarios.')
+  'Run --household, --ingress and --terminals as separate local-fixture scenarios.')
 if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
   throw new Error('Real-model smoke needs KAIROS_DEV_MODEL_URL and KAIROS_DEV_MODEL_NAME from the dedicated test configuration.')
 }
@@ -259,7 +260,8 @@ async function smoke() {
     return body.result
   }
 
-  if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests })
+  if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
+    ingress: withIngress ? { base, controlUrl } : undefined })
   if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })
 
   const scopeId = `native-office-${runId}`

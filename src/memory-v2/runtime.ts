@@ -25,6 +25,7 @@ export interface ReportActionRef {
   version: number
   digest: string
   grantId: string
+  automatic?: true
 }
 
 export interface EvidenceAccess {

@@ -1,0 +1,162 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { MemoryStore } from './store.ts'
+
+const key = z.string().min(1).max(200)
+const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+
+export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
+  z.strictObject({ source: z.literal('connector'), endpointId: key }),
+  z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key }),
+])
+export const sourceCredentialIdSchema = z.uuid()
+
+export type SourceCredentialRoute = z.infer<typeof sourceCredentialIssueSchema>
+export type ExternalIngressSource = SourceCredentialRoute['source']
+
+export interface SourceBindingSnapshot {
+  revision: number
+  peopleBySender?: Readonly<Record<string, string>>
+}
+
+export type ResolveSourceBinding = (source: ExternalIngressSource, endpointId: string) => SourceBindingSnapshot | undefined
+
+export interface IssuedSourceCredential {
+  id: string
+  /** Sent once to the administrator at issuance or rotation. */
+  token: string
+}
+
+interface StoredCredential {
+  source: ExternalIngressSource
+  endpoint_id: string
+  binding_revision: number
+  speaker_key: string | null
+  addressee_key: string | null
+}
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS v2_source_credential (
+    id TEXT PRIMARY KEY NOT NULL,
+    token_digest BLOB NOT NULL UNIQUE CHECK(length(token_digest) = 32),
+    source TEXT NOT NULL CHECK(source IN ('connector', 'room-dialogue')),
+    endpoint_id TEXT NOT NULL,
+    binding_revision INTEGER NOT NULL CHECK(binding_revision > 0),
+    speaker_key TEXT,
+    addressee_key TEXT,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    CHECK (
+      (source = 'connector' AND speaker_key IS NULL AND addressee_key IS NULL)
+      OR (source = 'room-dialogue' AND speaker_key IS NOT NULL AND addressee_key IS NOT NULL)
+    )
+  ) STRICT;
+`
+
+function digest(token: string): Buffer {
+  return createHash('sha256').update(token, 'ascii').digest()
+}
+
+function roomPairIsEnrolled(route: SourceCredentialRoute, binding: SourceBindingSnapshot): boolean {
+  if (route.source === 'connector') return true
+  const people = binding.peopleBySender
+  if (!people || !Object.hasOwn(people, route.speakerKey) || !Object.hasOwn(people, route.addresseeKey)) return false
+  return Boolean(people[route.speakerKey] && people[route.addresseeKey]
+    && people[route.speakerKey] !== people[route.addresseeKey])
+}
+
+export class SourceAccess {
+  constructor(private readonly store: MemoryStore, private readonly resolveBinding: ResolveSourceBinding) {
+    store.db.exec(schema)
+  }
+
+  issue(input: SourceCredentialRoute, now = Date.now()): IssuedSourceCredential {
+    const route = sourceCredentialIssueSchema.parse(input)
+    return this.store.transaction(() => {
+      const binding = this.resolveBinding(route.source, route.endpointId)
+      if (!binding || !Number.isSafeInteger(binding.revision) || binding.revision < 1) {
+        throw new Error('Source access requires an enrolled native endpoint')
+      }
+      if (!roomPairIsEnrolled(route, binding)) {
+        throw new Error('Room source access requires two distinct enrolled principals')
+      }
+      return this.insert(route, binding.revision, now)
+    })
+  }
+
+  rotate(id: string, now = Date.now()): IssuedSourceCredential | undefined {
+    if (!sourceCredentialIdSchema.safeParse(id).success) return
+    return this.store.transaction(() => {
+      const current = this.store.db.prepare(`
+        SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key
+        FROM v2_source_credential WHERE id = ? AND revoked_at IS NULL
+      `).get(id) as StoredCredential | undefined
+      const route = current && this.currentRoute(current)
+      if (!current || !route) return
+      const issued = this.insert(route, current.binding_revision, now)
+      this.revoke(id, now)
+      return issued
+    })
+  }
+
+  revoke(id: string, now = Date.now()): boolean {
+    if (!sourceCredentialIdSchema.safeParse(id).success) return false
+    return this.store.db.prepare(`
+      UPDATE v2_source_credential SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL
+    `).run(now, id).changes === 1
+  }
+
+  authorize<S extends ExternalIngressSource>(
+    token: string,
+    expectedSource: S,
+  ): Extract<SourceCredentialRoute, { source: S }> | undefined {
+    if (!tokenPattern.test(token)) return
+    // Index a digest of a random 256-bit token. Neither the prefix nor the UUID grants access.
+    const current = this.store.db.prepare(`
+      SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key
+      FROM v2_source_credential WHERE token_digest = ? AND source = ? AND revoked_at IS NULL
+    `).get(digest(token), expectedSource) as StoredCredential | undefined
+    return (current && this.currentRoute(current)) as Extract<SourceCredentialRoute, { source: S }> | undefined
+  }
+
+  /** Recheck the credential and enqueue under the same write lock as rotation and rebinding. */
+  withCredential<S extends ExternalIngressSource, T>(
+    token: string,
+    expectedSource: S,
+    callback: (route: Extract<SourceCredentialRoute, { source: S }>) => T,
+  ): T | undefined {
+    if (!tokenPattern.test(token)) return
+    return this.store.transaction(() => {
+      const route = this.authorize(token, expectedSource)
+      if (route) return callback(route)
+    })
+  }
+
+  private insert(route: SourceCredentialRoute, bindingRevision: number, now: number): IssuedSourceCredential {
+    const id = randomUUID()
+    const token = 'kairos-src-' + randomBytes(32).toString('base64url')
+    this.store.db.prepare(`
+      INSERT INTO v2_source_credential (
+        id, token_digest, source, endpoint_id, binding_revision, speaker_key, addressee_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id, digest(token), route.source, route.endpointId, bindingRevision,
+      route.source === 'room-dialogue' ? route.speakerKey : null,
+      route.source === 'room-dialogue' ? route.addresseeKey : null,
+      now,
+    )
+    return { id, token }
+  }
+
+  private currentRoute(current: StoredCredential): SourceCredentialRoute | undefined {
+    const binding = this.resolveBinding(current.source, current.endpoint_id)
+    if (!binding || binding.revision !== current.binding_revision) return
+    if (current.source === 'connector') return { source: current.source, endpointId: current.endpoint_id }
+    if (!current.speaker_key || !current.addressee_key) return
+    const route = {
+      source: current.source, endpointId: current.endpoint_id,
+      speakerKey: current.speaker_key, addresseeKey: current.addressee_key,
+    }
+    if (roomPairIsEnrolled(route, binding)) return route
+  }
+}

@@ -13,6 +13,7 @@ const deliveryPurpose = 'report_result'
 function digest(content: Buffer): string { return createHash('sha256').update(content).digest('hex') }
 
 export interface ReportAttachment { name: string; content: Buffer }
+export type ReportDeliveryChannel = 'local-file' | 'feishu-private'
 
 interface ReportTicket {
   execution?: { directory?: string }
@@ -43,7 +44,7 @@ export class ScopedReportDelivery {
   }
 
   queue(runtime: MemoryRuntime, scopeId: string, id: string, grantId: string, now = Date.now(),
-    channel: 'local-file' | 'feishu-private' = 'local-file'): NoticeIntent {
+    channel: ReportDeliveryChannel = 'local-file', origin: 'explicit' | 'automatic' = 'explicit'): NoticeIntent {
     const work = this.refresh(scopeId, id)
     const pointer = work?.report
     if (!work || !pointer || !this.tracker.canReadResult(work, now)) throw new Error('Report is not available in this work scope')
@@ -65,13 +66,22 @@ export class ScopedReportDelivery {
       terminal: runtime.terminalFor(scopeId, workRequest.requesterId, channel),
       revision: 1,
       state: 'active',
-      report: { workId: id, id: pointer.id, version: pointer.version, digest: digest(output.content), grantId },
+      report: { workId: id, id: pointer.id, version: pointer.version, digest: digest(output.content), grantId,
+        ...(origin === 'automatic' ? { automatic: true } : {}),
+      },
     }
-    if (intent.report?.grantId !== grantId || !this.allowed(runtime.store, intent, now)) {
+    let approved = intent
+    if (existing?.report?.automatic && (origin === 'explicit' || existing.report.grantId !== grantId)) {
+      const { automatic: _automatic, ...report } = existing.report
+      approved = { ...existing, revision: existing.revision + 1,
+        report: { ...report, grantId, ...(origin === 'automatic' ? { automatic: true } : {}) },
+      }
+    }
+    if (approved.report?.grantId !== grantId || !this.allowed(runtime.store, approved, now)) {
       throw new Error('Report delivery is not authorized')
     }
-    runtime.putIntent(intent)
-    return intent
+    runtime.putIntent(approved)
+    return approved
   }
 
   allowed(store: MemoryRuntime['store'], intent: NoticeIntent, now: number): boolean {
@@ -81,15 +91,19 @@ export class ScopedReportDelivery {
     if (!work || work.state !== 'reported' || work.request.requesterId !== intent.recipientId
       || work.request.purpose !== intent.purpose || work.request.basisEvidenceId !== intent.basisEvidenceId
       || work.report?.id !== pointer.id || work.report.version !== pointer.version || !this.tracker.canReadResult(work, now)) return false
-    const grant = store.listGrants(intent.rule.scope_id, now).find(value => value.id === pointer.grantId)
+    return this.grantAllows(store, work, pointer.grantId, intent.channel, intent.terminal?.id, now)
+  }
+
+  grantAllows(store: MemoryRuntime['store'], work: ScopedWorkRecord, grantId: string, channel: string, routeId: string | undefined, now: number): boolean {
+    const grant = store.listGrants(work.request.scopeId, now).find(value => value.id === grantId)
     if (!grant || grant.operation !== 'deliver' || grant.granteeRef !== 'kairos'
-      || grant.subjectPersonId !== intent.recipientId || grant.purpose !== intent.purpose) return false
+      || grant.subjectPersonId !== work.request.requesterId || grant.purpose !== work.request.purpose) return false
     const limits = grant.restrictions
     return Boolean(limits && typeof limits === 'object' && !Array.isArray(limits)
       && Array.isArray(limits.actions) && limits.actions.includes(deliveryPurpose)
-      && Array.isArray(limits.channels) && limits.channels.includes(intent.channel)
-      && Array.isArray(limits.workIds) && limits.workIds.includes(pointer.workId)
-      && (intent.channel === 'local-file' || (intent.terminal && Array.isArray(limits.routeIds) && limits.routeIds.includes(intent.terminal.id))))
+      && Array.isArray(limits.channels) && limits.channels.includes(channel)
+      && Array.isArray(limits.workIds) && limits.workIds.includes(work.id)
+      && (channel === 'local-file' || (routeId && Array.isArray(limits.routeIds) && limits.routeIds.includes(routeId))))
   }
 
   attachment(action: NoticeAction): ReportAttachment | undefined {

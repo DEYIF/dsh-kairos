@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createIngressSmoke } from './memory-v2-ingress-smoke.mjs'
 
 const timezone = 'Asia/Hong_Kong'
 const purpose = 'household-acceptance'
@@ -63,7 +64,7 @@ export function householdCandidates(evidence, people) {
   }
 }
 
-export async function householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests }) {
+export async function householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests, ingress }) {
   const scopeId = `household-${runId}`
   const now = Date.now()
   const spokenAt = now - 2 * 60 * 60_000
@@ -77,6 +78,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
   const deliveries = join(devDir, 'data', 'memory-v2', 'deliveries')
   const memory = new DatabaseSync(memoryPath, { readOnly: true })
   const dsh = new DatabaseSync(dshPath, { readOnly: true })
+  let sourceIngress
 
   async function bind(source, endpointId, sourceKey, extra) {
     await command('native-bind', { input: { ...shared, source, endpointId, sourceKey, ...extra } })
@@ -122,10 +124,20 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     assert.deepEqual(result, { attached: true })
   }
 
+  async function submitConnector(input) {
+    if (sourceIngress) return sourceIngress.submit('connector', input)
+    return command('connector-event', { input })
+  }
+
+  async function submitRoom(input) {
+    if (sourceIngress) return sourceIngress.submit('room-dialogue', input)
+    return command('native-room-utterance', { input })
+  }
+
   async function emitSource(endpointId, externalId, text, capturedAt = Date.now()) {
     const before = observedRequests.length
     const input = { endpointId, externalId, text, capturedFrom: stamp(capturedAt) }
-    assert.deepEqual(await command('connector-event', { input }), { queued: true })
+    assert.deepEqual(await submitConnector(input), { queued: true })
     const excerpt = await waitFor(() => observedRequests.slice(before).find(item => item.text === text), `inference for ${externalId}`)
     const projection = await waitFor(() => projectionOf(excerpt), `projection for ${externalId}`)
     assert.equal(projection.sourceTime, capturedAt)
@@ -154,10 +166,15 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       endpointId: roomEndpoint, externalId: 'room-agreement', speakerKey: 'voice-guardian', addresseeKey: 'voice-child',
       capturedFrom: stamp(spokenAt), capturedTo: stamp(spokenEnd), text: dialogue,
     }
-    assert.deepEqual(await command('native-room-utterance', {
-      input: { ...roomInput, externalId: 'unbound-room-speaker', speakerKey: 'unknown-voice' },
-    }), { queued: false })
-    assert.deepEqual(await command('native-room-utterance', { input: roomInput }), { queued: true })
+    if (ingress) {
+      sourceIngress = await createIngressSmoke({ ...ingress, command, roomInput, deskEndpoint, phoneEndpoint, deskText })
+      assert.equal(memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total, 0)
+      assert.equal(observedRequests.length, 0)
+    } else {
+      assert.deepEqual(await submitRoom({ ...roomInput, externalId: 'unbound-room-speaker', speakerKey: 'unknown-voice' }),
+        { queued: false })
+    }
+    assert.deepEqual(await submitRoom(roomInput), { queued: true })
     const spoken = await waitFor(() => observedRequests.find(item => item.text === dialogue), 'room dialogue inference')
     const agreement = await waitFor(() => projectionOf(spoken), 'room dialogue projection')
     assert.equal(agreement.sourceTime, spokenAt)
@@ -176,6 +193,8 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     await emitSource(deskEndpoint, 'sibling-desk', deskText)
     await emitSource(phoneEndpoint, 'sibling-phone', entertainment)
     await assertSilent('sibling-study', 'actor_mismatch')
+
+    await sourceIngress?.rotateDesk()
 
     await attachActivity('required-class-video', child)
     await emitSource(phoneEndpoint, 'class-phone', classVideo)
@@ -207,9 +226,11 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     verifyOutbox(dispatched.action.id)
 
     const callsBeforeReplay = observedRequests.length
-    await command('native-room-utterance', { input: roomInput })
-    await command('connector-event', { input: desk.input })
-    await command('connector-event', { input: phone.input })
+    const repeats = await Promise.all([
+      submitRoom(roomInput), submitConnector(desk.input), submitConnector(phone.input),
+    ])
+    if (sourceIngress) assert.deepEqual(repeats, [{ queued: false }, { queued: false }, { queued: false }])
+    await sourceIngress?.revokePhone()
     await waitFor(() => memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total === 0 || undefined, 'native queue drain')
     assert.equal(observedRequests.length, callsBeforeReplay)
     assert.deepEqual(await command('actions', { scopeId }), [dispatched])
@@ -223,6 +244,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     console.log(JSON.stringify({ scopeId, sourceTime: stamp(spokenAt), intentId, actionId: dispatched.action.id,
       outbox: 'sent', evidence: [desk.id, phone.id], delivered, modelCalls: observedRequests.length,
       silentCases: ['actor_mismatch', 'exception_applies', 'independent_sources_missing', 'evidence_missing'],
+      ingressRejections: sourceIngress?.checks,
     }, null, 2))
   } finally {
     memory.close()

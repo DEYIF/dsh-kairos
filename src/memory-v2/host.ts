@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeLike, SourceContextLike } from '../contracts.ts'
 import type { DeviceApiHost } from '../device-api.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from './channel.ts'
-import { registerMemoryControl, type MemoryControlOptions } from './control.ts'
+import { registerMemoryControl, registerMemoryIngress, type MemoryControlOptions } from './control.ts'
 import { NativeIngress, type NativeSignal } from './native.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
@@ -17,6 +17,8 @@ import type { ReportStore } from '../reports.ts'
 import { TerminalRoutes, type ExternalChannel } from './terminal-routes.ts'
 import { createFeishuNoticeTransport, FEISHU_NOTICE_CHANNEL } from './terminal-feishu.ts'
 import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp32.ts'
+import { SourceAccess } from './source-access.ts'
+import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -44,11 +46,18 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const workSource = options.workSource
   const tracker = workSource && new ScopedWorkTracker(store)
   const reportDelivery = tracker && workSource && options.reports && new ScopedReportDelivery(tracker, workSource, options.reports)
+  let automaticWork: AutomaticWorkReports | undefined
   const runtime = new MemoryRuntime(store, options.mode,
-    (intent, now) => reportDelivery?.allowed(store, intent, now) === true, routes)
+    (intent, now) => reportDelivery?.allowed(store, intent, now) === true
+      && (!intent.report?.automatic || automaticWork?.allows(intent, now) === true), routes)
+  if (tracker && workSource && reportDelivery) {
+    automaticWork = new AutomaticWorkReports(runtime, tracker, reportDelivery, workSource,
+      work => findAcceptedWorkTicket(host, work))
+  }
   const handoff = options.mode === 'active' && host.outbox?.status && options.facts
     ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
   const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
+  const sourceAccess = native && new SourceAccess(store, (source, endpointId) => native.credentialBinding(source, endpointId))
   if (options.mode === 'active') runtime.recover()
   const local = createLocalNoticeTransport(join(dir, 'deliveries'), action => reportDelivery?.attachment(action))
   const feishu = options.feishu && createFeishuNoticeTransport({
@@ -74,14 +83,23 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const work = tracker && workSource && { tracker, source: workSource, delivery: reportDelivery }
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
   const unregisterControl = options.controlToken
-    ? registerMemoryControl(web, runtime, options.controlToken, { ...options, native, work, legacyNotices, routes }) : undefined
+    ? registerMemoryControl(web, runtime, options.controlToken, {
+      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork,
+    }) : undefined
+  const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
   const controller = new AbortController()
+  let checkingWork: Promise<void> | undefined
   let running = true
   void (async () => {
     await source.ready
     while (running) {
       try {
         native?.tick()
+        if (automaticWork && !checkingWork) {
+          checkingWork = automaticWork.tick()
+            .catch(error => { if (running) console.error('Kairos automatic report check failed', error) })
+            .finally(() => { checkingWork = undefined })
+        }
         handoff?.reconcile()
         runtime.evaluateDue(Date.now())
         for (let count = 0; count < 20 && running; count++) {
@@ -95,6 +113,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     if (running) console.error('Kairos Memory V2 stopped', error)
   }).finally(async () => {
     await native?.idle()
+    await checkingWork
     store.close()
   })
   return {
@@ -107,6 +126,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     dispose() {
       running = false
       unregisterControl?.()
+      unregisterIngress?.()
       unregisterWork?.()
       unregisterSource()
       controller.abort()

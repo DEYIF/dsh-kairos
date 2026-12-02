@@ -14,6 +14,8 @@ import type { ScopedReportDelivery } from './report-delivery.ts'
 import type { LegacyNoticeHandoff } from './legacy-notices.ts'
 import type { FactStore } from '../facts.ts'
 import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './terminal-routes.ts'
+import { sourceCredentialIdSchema, sourceCredentialIssueSchema, type SourceAccess } from './source-access.ts'
+import type { AutomaticWorkReports } from './auto-work.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -95,8 +97,15 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
   z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id,
     channel: z.enum(['local-file', 'feishu-private']).optional() }),
+  z.strictObject({ command: z.literal('work-subscribe'), scopeId: id, id, grantId: id,
+    channel: z.enum(['local-file', 'feishu-private']).optional() }),
+  z.strictObject({ command: z.literal('work-unsubscribe'), scopeId: id, id }),
+  z.strictObject({ command: z.literal('work-subscription'), scopeId: id, id }),
   z.object({ command: z.literal('terminal-bind'), input: terminalBindingSchema }),
   z.object({ command: z.literal('terminal-disable'), scopeId: id, id }),
+  z.strictObject({ command: z.literal('source-credential-issue'), input: sourceCredentialIssueSchema }),
+  z.strictObject({ command: z.literal('source-credential-rotate'), id: sourceCredentialIdSchema }),
+  z.strictObject({ command: z.literal('source-credential-revoke'), id: sourceCredentialIdSchema }),
   z.object({ command: z.literal('legacy-enroll-reminder'), factId: id, input: z.object({
     scopeId: id, recipientId: id, grantId: id, purpose: id,
     channel: z.object({ source: id, thread: id, address: z.record(id, id) }),
@@ -125,6 +134,8 @@ export interface MemoryControlOptions {
   work?: { tracker: ScopedWorkTracker; source: SourceContextLike; delivery?: ScopedReportDelivery }
   legacyNotices?: { tracker: LegacyNoticeHandoff; facts: Pick<FactStore, 'get'> }
   routes?: TerminalRoutes
+  sourceAccess?: SourceAccess
+  automaticWork?: AutomaticWorkReports
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -197,11 +208,28 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId, Date.now(), input.channel)
       return { intentId: intent.rule.id }
     }
+    case 'work-subscribe': {
+      if (!options.automaticWork) throw new Error('Automatic report delivery is unavailable')
+      const { scopeId, id: workId, grantId, channel } = input
+      return options.automaticWork.subscribe({ scopeId, workId, grantId, channel })
+    }
+    case 'work-unsubscribe': return options.automaticWork?.unsubscribe(input.scopeId, input.id)
+    case 'work-subscription': return options.automaticWork?.get(input.scopeId, input.id)
     case 'terminal-bind': {
       if (!options.routes) throw new Error('Terminal configuration is unavailable')
       return options.routes.bind(input.input)
     }
     case 'terminal-disable': return { disabled: options.routes?.disable(input.scopeId, input.id) ?? false }
+    case 'source-credential-issue': {
+      if (!options.sourceAccess) throw new Error('External source ingress is unavailable')
+      return options.sourceAccess.issue(input.input)
+    }
+    case 'source-credential-rotate': {
+      const credential = options.sourceAccess?.rotate(input.id)
+      if (!credential) throw new Error('Source credential is unavailable')
+      return credential
+    }
+    case 'source-credential-revoke': return { revoked: options.sourceAccess?.revoke(input.id) ?? false }
     case 'legacy-enroll-reminder': {
       const notices = options.legacyNotices
       if (!notices) throw new Error('Legacy reminder handoff is unavailable')
@@ -213,6 +241,53 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return options.legacyNotices?.tracker.get(input.scopeId, input.outboundId)
     }
   }
+}
+
+const ingressEvent = z.strictObject({
+  source: z.enum(['connector', 'room-dialogue']),
+  externalId: id,
+  text: z.string().trim().min(1).max(4000),
+  capturedFrom: z.iso.datetime({ offset: true }),
+  capturedTo: z.iso.datetime({ offset: true }).optional(),
+}).refine(input => {
+  const from = Date.parse(input.capturedFrom)
+  return Number.isSafeInteger(from) && from >= 0 && (input.capturedTo === undefined
+    || Date.parse(input.capturedTo) >= from)
+}, 'Invalid source capture interval')
+
+export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress, access: SourceAccess): () => void {
+  return web.register({
+    kind: 'exact',
+    path: '/kairos/api/memory-v2/ingress',
+    async handler(request, response) {
+      const token = request.headers['x-kairos-source-token']
+      if (typeof token !== 'string' || !(access.authorize(token, 'connector') || access.authorize(token, 'room-dialogue'))) {
+        return send(response, { error: 'Unauthorized' }, 401)
+      }
+      if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
+      let event: z.infer<typeof ingressEvent>
+      try {
+        event = ingressEvent.parse(await boundedJson(request))
+      } catch {
+        return send(response, { error: 'Invalid source event' }, 400)
+      }
+      const { source, ...payload } = event
+      let queued: boolean | undefined
+      try {
+        queued = source === 'connector'
+          ? access.withCredential(token, source, route => native.enqueue({
+            ...payload, source, endpointId: route.endpointId, mode: 'ambient', kind: 'connector',
+          }))
+          : access.withCredential(token, source, route => native.enqueueRoomUtterance({
+            ...payload, endpointId: route.endpointId, speakerKey: route.speakerKey, addresseeKey: route.addresseeKey,
+          }))
+      } catch {
+        return send(response, { error: 'Source queue unavailable' }, 503)
+      }
+      if (queued === undefined) return send(response, { error: 'Unauthorized' }, 401)
+      return send(response, { queued }, 202)
+    },
+  })
 }
 
 /** The development profile's administrative API. Connector identities use separate credentials. */
