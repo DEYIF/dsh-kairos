@@ -1,4 +1,4 @@
-import { senseOnEsp32 } from '../esp32-kind.ts'
+import { captureEsp32VisionFrame } from '../esp32-kind.ts'
 import type { PerceptionProvider } from '../perception.ts'
 import { sourceTimestamp } from '../source-time.ts'
 import type { CaptureVision } from './capture-schedule.ts'
@@ -6,25 +6,21 @@ import type { CaptureVision } from './capture-schedule.ts'
 export function createScheduledVision(
   perception: PerceptionProvider,
   bridge: { url: string; token?: string },
-  sense = senseOnEsp32,
+  capture = captureEsp32VisionFrame,
 ): CaptureVision {
   return async ({ endpointId, current }) => {
     if (!current()) return
-    const raw = await sense({
-      bridgeUrl: bridge.url, token: bridge.token, device: endpointId, captureMode: 'scheduled-vision',
-    })
-    if (!current() || raw === 'gone' || raw.device !== endpointId || raw.status !== 'ok') return
-    if (raw.frames.length !== 1 || raw.audio !== null) return
-    const frame = raw.frames[0]!
+    const frame = await capture({ bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId })
+    if (!current() || !frame || frame.deviceId !== endpointId) return
     const capturedFrom = sourceTimestamp(frame.capturedAt)
-    if (!capturedFrom || frame.likelyBlank) return
-    const image = { path: frame.path, contentType: frame.contentType, capturedAt: capturedFrom }
+    if (!capturedFrom) return
+    const image = { bytes: frame.bytes, contentType: 'image/jpeg', capturedAt: capturedFrom }
     const analysis = perception.describeImage
       ? await perception.describeImage(image)
       : await perception.describeImages?.({ frames: [image] })
     if (!analysis?.summary.trim() || !current()) return
     return {
-      source: 'esp32-sense', endpointId, externalId: raw.sessionId, kind: 'vlm', mode: 'ambient',
+      source: 'esp32-sense', endpointId, externalId: frame.sessionId, kind: 'vlm', mode: 'ambient',
       text: analysis.summary, capturedFrom,
     }
   }

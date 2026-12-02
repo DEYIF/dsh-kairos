@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -60,9 +60,9 @@ describe('perception adapter', () => {
     expect(result).toMatchObject({ summary: '桌面上有一杯水', tags: ['水杯'], confidence: 0.9, model: 'vision-test' })
   })
 
-  it('sends multiple frames in one VLM request and parses changes', async () => {
+  it('sends path and memory frames in order in one VLM request and parses changes', async () => {
     const first = await fixture('frame-1.jpg', Buffer.from([1, 2, 3]))
-    const second = await fixture('frame-2.jpg', Buffer.from([4, 5, 6]))
+    const second = new Uint8Array([0, 4, 5, 6, 0]).subarray(1, 4)
     let capturedBody: Record<string, unknown> = {}
     const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
@@ -86,13 +86,16 @@ describe('perception adapter', () => {
     const result = await provider?.describeImages?.({
       frames: [
         { path: first, contentType: 'image/jpeg', capturedAt: '2026-11-28T01:00:00Z' },
-        { path: second, contentType: 'image/jpeg', capturedAt: '2026-11-28T01:00:01Z' },
+        { bytes: second, contentType: 'image/jpeg', capturedAt: '2026-11-28T01:00:01Z' },
       ],
     })
 
     const content = (capturedBody.messages as Array<{ content: unknown[] }>)[0]!.content
-    expect(content.filter(part => (part as { type?: string }).type === 'image_url')).toHaveLength(2)
-    expect(JSON.stringify(capturedBody)).toContain('第 1 帧')
+    expect(content.slice(1)).toEqual([
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AQID' } },
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,BAUG' } },
+    ])
+    expect(content[0]).toMatchObject({ text: expect.stringContaining('第 1 帧，拍摄于 2026-11-28T01:00:00Z；第 2 帧，拍摄于 2026-11-28T01:00:01Z') })
     expect(result).toMatchObject({
       summary: '桌面上有一杯水，随后有人把杯子拿起来',
       changes: ['杯子从桌面被拿起'],
@@ -101,6 +104,30 @@ describe('perception adapter', () => {
       confidence: 0.7,
       model: 'vision-test',
     })
+  })
+
+  it('sends a single memory frame and its capture time without a path', async () => {
+    const fakeFetch = vi.fn<typeof fetch>(async () => Response.json({
+      choices: [{ message: { content: '桌上有一杯水' } }],
+    }))
+    const provider = createPerception({ vlmUrl: 'http://127.0.0.1:9000/v1', vlmModel: 'vision-test' }, {}, fakeFetch)
+    const result = await provider?.describeImage?.({
+      bytes: new Uint8Array([7, 8, 9]), contentType: 'image/png', capturedAt: '2026-11-28T01:00:00Z',
+    })
+    expect(result).toEqual({ summary: '桌上有一杯水', model: 'vision-test' })
+    const body = JSON.parse(String(fakeFetch.mock.calls[0]?.[1]?.body))
+    expect(body.messages[0].content[0].text).toContain('拍摄于 2026-11-28T01:00:00Z')
+    expect(body.messages[0].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,BwgJ' } })
+  })
+
+  it('rejects empty and oversized memory frames before calling the provider', async () => {
+    const fakeFetch = vi.fn<typeof fetch>()
+    const provider = createPerception({ vlmUrl: 'http://127.0.0.1:9000/v1', vlmModel: 'vision-test' }, {}, fakeFetch)
+    const contentType = 'image/jpeg'
+    await expect(provider?.describeImage?.({ bytes: new Uint8Array(), contentType })).rejects.toThrow('perception image is empty')
+    await expect(provider?.describeImage?.({ bytes: new Uint8Array(15 * 1024 * 1024 + 1), contentType }))
+      .rejects.toThrow('perception input is too large')
+    expect(fakeFetch).not.toHaveBeenCalled()
   })
 
   it('transcribes audio through an OpenAI-compatible endpoint', async () => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -10,20 +10,39 @@ import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && args[0] === '--automatic'),
-  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic]')
+assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family'].includes(args[0])),
+  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family]')
 const automatic = args.includes('--automatic')
+const family = args.includes('--family')
 const runtime = 'scheduled-vision-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
 const devPort = 3184
-const gatewayPort = automatic ? 18890 : 18790
-const wssPort = automatic ? 18891 : 18791
+const gatewayPort = family ? 18990 : automatic ? 18890 : 18790
+const wssPort = gatewayPort + 1
 const deviceId = 'kairos-vision-test'
-const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9])
+const jpeg = Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABkQAAEFAAAAAAAAAAAAAAAAAAAEByQxov/aAAgBAQAAPwAo2eqNk//Z',
+  'base64',
+)
+const personId = family ? 'xiaoyu' : 'member'
+const deskWork = '写作业'
+const phoneUse = '刷娱乐视频'
+const notice = '先把作业写完再玩'
+const agreement = '小宇，以后你在写作业时如果手机在刷娱乐视频，就先把作业写完再玩。'
+const phoneState = { key: 'digital.phone.recreation', value: true }
 let visualCalls = 0
 let extractionCalls = 0
+let standingCalls = 0
 let captureCalls = 0
 const observations = []
+
+async function assertNoScheduledMediaFiles() {
+  // This runtime gives the gateway and Kairos the same isolated data root.
+  const entries = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
+  assert.deepEqual(entries.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name))
+    .map(entry => join(entry.parentPath, entry.name)), [])
+}
+
 const server = createServer(async (request, response) => {
   try {
     const chunks = []
@@ -34,18 +53,28 @@ const server = createServer(async (request, response) => {
       visualCalls++
       assert.equal(request.url, '/v1/chat/completions')
       assert(JSON.stringify(body.messages).includes(jpeg.toString('base64')))
-      content = { summary: 'One person is working at the desk.' }
+      if (family) await assertNoScheduledMediaFiles()
+      content = { summary: family ? '这个人在书桌前写作业。' : 'One person is working at the desk.' }
     } else {
-      extractionCalls++
-      const { evidence, people } = JSON.parse(body.messages.at(-1).content)
-      assert.equal(evidence[0].kind, 'vlm')
-      assert.equal(people[0].id, 'member')
-      assert.equal(typeof evidence[0].occurredAt, 'number')
-      observations.push({ id: evidence[0].id, occurredAt: evidence[0].occurredAt })
-      content = { intents: [], facts: [{
-        key: 'activity', value: 'desk_work', truth: true, origin: 'observed',
-        personId: 'member', evidenceIds: [evidence[0].id],
-      }] }
+      const input = JSON.parse(body.messages.at(-1).content)
+      if (input.interaction === 'ambient_addressee') {
+        assert(family)
+        standingCalls++
+        assert.deepEqual(input, { interaction: 'ambient_addressee', text: agreement, listenerName: '小宇' })
+        content = { rule: { targetQuote: '你', standingQuote: '以后', conditions: [deskWork, phoneUse],
+          exceptionGroups: [], actionQuote: notice } }
+      } else {
+        extractionCalls++
+        const { evidence, people } = input
+        assert.equal(evidence[0].kind, 'vlm')
+        assert.equal(people[0].id, personId)
+        assert.equal(typeof evidence[0].occurredAt, 'number')
+        observations.push({ id: evidence[0].id, occurredAt: evidence[0].occurredAt })
+        content = { intents: [], facts: [{
+          key: family ? 'condition' : 'activity', value: family ? deskWork : 'desk_work', truth: true,
+          origin: 'observed', personId, evidenceIds: [evidence[0].id],
+        }] }
+      }
     }
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }))
@@ -68,6 +97,7 @@ function launcher(action) {
         ...process.env, KAIROS_DEV_VLM_URL: 'http://127.0.0.1:' + modelPort + '/v1',
         KAIROS_DEV_VLM_NAME: 'kairos-scheduled-vision-fixture', KAIROS_DEV_VLM_API_KEY: '',
         KAIROS_DEV_ASR_URL: '', KAIROS_DEV_ASR_NAME: '', KAIROS_DEV_ASR_API_KEY: '',
+        ...(family && { KAIROS_DEV_COMPACT_STANDING: '1' }),
       },
     })
     child.on('error', reject)
@@ -126,20 +156,21 @@ try {
   const presence = { key: 'focus.session', value: true }
   const now = Date.now()
   await command({ command: 'scope', input: { id: scopeId, kind: 'household', timeZone: 'Asia/Hong_Kong' } })
-  await command({ command: 'person', input: { scopeId, id: 'member' } })
+  await command({ command: 'person', input: { scopeId, id: personId, ...(family && { displayName: '小宇' }) } })
   await command({ command: 'native-bind', input: { source: 'esp32-sense', endpointId: deviceId, sourceKey,
-    scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: 'member' } })
+    scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: personId } })
   await command({ command: 'evidence', input: { scopeId, id: 'approval', sourceKey: 'setup',
     externalId: 'approval', kind: 'confirmation', receivedAt: now } })
 
-  function grant(id, operation, source, kind) {
-    return command({ command: 'grant', input: { scopeId, id, grantedByPersonId: 'member',
-      subjectPersonId: 'member', granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: 'approval',
-      validFrom: now, restrictions: { sourceKeys: [source], kinds: [kind] } } })
+  function grant(id, operation, restrictions, subject = personId) {
+    return command({ command: 'grant', input: { scopeId, id, grantedByPersonId: subject,
+      subjectPersonId: subject, granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: 'approval', validFrom: now, restrictions } })
   }
 
-  await grant('capture', 'capture', sourceKey, 'vlm')
-  await grant('remember', 'remember', sourceKey, 'vlm')
+  const memoryGrant = (id, operation, source, kind, subject) =>
+    grant(id, operation, { sourceKeys: [source], kinds: [kind] }, subject)
+  await memoryGrant('capture', 'capture', sourceKey, 'vlm')
+  await memoryGrant('remember', 'remember', sourceKey, 'vlm')
   memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
 
   function activity() {
@@ -176,53 +207,64 @@ try {
     return observed.occurredAt
   }
 
-  async function verifyAutomatic() {
-    const intervalMs = 6_000
-    const maxWindowMs = 24_000
+  const intervalMs = 6_000
+  const maxWindowMs = 24_000
+
+  async function enrollDesk() {
     await command({ command: 'native-bind', input: { source: 'connector', endpointId: ownerEndpoint,
-      sourceKey: ownerSourceKey, scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: 'member' } })
-    await grant('remember-owner', 'remember', ownerSourceKey, 'connector')
+      sourceKey: ownerSourceKey, scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: personId } })
+    await memoryGrant('remember-owner', 'remember', ownerSourceKey, 'connector')
+  }
 
-    function issue(grantId) {
-      return command({ command: 'source-credential-issue', input: {
-        source: 'connector', endpointId: ownerEndpoint, evidence: [{ key: presence.key, values: [presence.value] }],
-        activity: { actorId: 'member', endpoints: [{ source: 'esp32-sense', endpointId: deviceId }],
-          maxDurationMs: 48_000, observed: presence, capture: { endpointId: deviceId, grantId, intervalMs, maxWindowMs } },
-      } })
-    }
+  function issueDesk(grantId, additionalEndpoints = []) {
+    return command({ command: 'source-credential-issue', input: {
+      source: 'connector', endpointId: ownerEndpoint, evidence: [{ key: presence.key, values: [presence.value] }],
+      activity: { actorId: personId, endpoints: [{ source: 'esp32-sense', endpointId: deviceId }, ...additionalEndpoints],
+        maxDurationMs: 48_000, observed: presence, capture: { endpointId: deviceId, grantId, intervalMs, maxWindowMs } },
+    } })
+  }
 
-    async function report(source, externalId, truth, expectedStatus = 202) {
-      const end = Date.now()
-      const start = end - 1
-      const response = await fetch('http://127.0.0.1:' + devPort + '/kairos/api/memory-v2/connector-evidence', {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-kairos-source-token': source.token },
-        body: JSON.stringify({ externalId, capturedFrom: new Date(start).toISOString(), capturedTo: new Date(end).toISOString(),
-          facts: [{ ...presence, truth }] }), signal: AbortSignal.timeout(5_000),
-      })
-      assert.equal(response.status, expectedStatus, externalId)
-      if (expectedStatus === 202) assert.equal((await response.json()).status, 'recorded', externalId)
-      return start
-    }
+  function timedEvidence(externalId, payload, end = Date.now()) {
+    return { externalId, capturedFrom: new Date(end - 1).toISOString(), capturedTo: new Date(end).toISOString(), ...payload }
+  }
 
-    async function begin(source, event, number) {
-      const startsAt = await report(source, event, true)
-      const current = activity()
-      assert.equal(current?.startsAt, startsAt)
-      assert.equal(current?.actorId, 'member')
-      assert.equal(current?.connectorOwner, ownerEndpoint)
-      const capturedAt = await verifyCapture(number, current, startsAt + maxWindowMs)
-      return { id: current.episodeId, capturedAt }
-    }
+  async function sourcePost(path, source, body, expectedStatus = 202) {
+    const response = await fetch('http://127.0.0.1:' + devPort + '/kairos/api/memory-v2/' + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-kairos-source-token': source.token },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5_000),
+    })
+    assert.equal(response.status, expectedStatus, body.externalId)
+    return response.json()
+  }
 
-    async function staysQuiet(captures) {
-      await delay(intervalMs + 1_000)
-      if (boardError) throw boardError
-      assert.equal(captureCalls, captures)
-      assert.equal(visualCalls, captures)
-      assert.equal(extractionCalls, captures)
-    }
+  async function report(source, externalId, truth, expectedStatus = 202) {
+    const body = timedEvidence(externalId, { facts: [{ ...presence, truth }] })
+    const response = await sourcePost('connector-evidence', source, body, expectedStatus)
+    if (expectedStatus === 202) assert.equal(response.status, 'recorded', externalId)
+    return Date.parse(body.capturedFrom)
+  }
 
-    const original = await issue('capture')
+  async function begin(source, event, number) {
+    const startsAt = await report(source, event, true)
+    const current = activity()
+    assert.equal(current?.startsAt, startsAt)
+    assert.equal(current?.actorId, personId)
+    assert.equal(current?.connectorOwner, ownerEndpoint)
+    const capturedAt = await verifyCapture(number, current, startsAt + maxWindowMs)
+    return { id: current.episodeId, capturedAt }
+  }
+
+  async function staysQuiet(captures) {
+    await delay(intervalMs + 1_000)
+    if (boardError) throw boardError
+    assert.equal(captureCalls, captures)
+    assert.equal(visualCalls, captures)
+    assert.equal(extractionCalls, captures)
+  }
+
+  async function verifyAutomatic() {
+    await enrollDesk()
+    const original = await issueDesk('capture')
     assert.equal(captureCalls, 0)
     const first = await begin(original, 'study-start', 1)
     await report(original, 'study-ended', false)
@@ -238,8 +280,8 @@ try {
     await report(original, 'second-study-ended', false)
     assert.equal(activity(), undefined)
 
-    await grant('capture-restored', 'capture', sourceKey, 'vlm')
-    const restored = await issue('capture-restored')
+    await memoryGrant('capture-restored', 'capture', sourceKey, 'vlm')
+    const restored = await issueDesk('capture-restored')
     const third = await begin(restored, 'third-study-start', 3)
     assert.notEqual(third.id, first.id)
     assert.notEqual(third.id, second.id)
@@ -255,7 +297,126 @@ try {
       stoppedBy: ['activity-end', 'capture-grant-revoke', 'source-credential-revoke'] }))
   }
 
-  if (automatic) {
+  async function verifyFamily() {
+    const room = { source: 'room-dialogue', endpointId: 'family-room' }
+    const phone = { source: 'connector', endpointId: 'xiaoyu-phone' }
+    const phoneSource = 'xiaoyu-digital-state'
+    const shared = { scopeId, purpose, timeZone: 'Asia/Hong_Kong' }
+    const actions = () => command({ command: 'actions', scopeId })
+    const toTyped = (externalId, truth) => timedEvidence(externalId, { facts: [{ ...phoneState, truth }] })
+
+    function decision(episodeId) {
+      const row = memory.prepare('SELECT payload FROM v2_notice_decision WHERE scope_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1')
+        .get(scopeId, episodeId)
+      return row && JSON.parse(row.payload).result
+    }
+
+    async function waitFor(read, label) {
+      const deadline = Date.now() + 12_000
+      do {
+        const value = await read()
+        if (value) return value
+        await delay(200)
+      } while (Date.now() < deadline)
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    await command({ command: 'person', input: { scopeId, id: 'mother', displayName: '妈妈' } })
+    await enrollDesk()
+    await command({ command: 'native-bind', input: { ...shared, ...phone, sourceKey: phoneSource,
+      devicePersonId: personId, predicateCatalog: [{ ...phoneState, aliases: [phoneUse] }] } })
+    await command({ command: 'native-bind', input: { ...shared, ...room, sourceKey: room.source,
+      peopleBySender: { 'voice-mother': 'mother', 'voice-xiaoyu': personId },
+      ambientReminders: { mother: { [personId]: 'local-file' } }, futureEpisodeWindowMs: 3_600_000 } })
+    await memoryGrant('remember-phone', 'remember', phoneSource, 'connector')
+    await memoryGrant('remember-mother-room', 'remember', room.source, 'asr', 'mother')
+    await memoryGrant('remember-xiaoyu-room', 'remember', room.source, 'asr')
+    await grant('deliver-xiaoyu-room', 'deliver', { sourceKeys: [room.source], channels: ['local-file'] })
+
+    const desk = await issueDesk('capture', [phone])
+    const enrolledPhone = await command({ command: 'source-credential-issue', input: {
+      ...phone, evidence: [{ key: phoneState.key, values: [phoneState.value] }],
+    } })
+    const enrolledRoom = await command({ command: 'source-credential-issue', input: {
+      ...room, speakerKey: 'voice-mother', addresseeKey: 'voice-xiaoyu',
+    } })
+    const utterance = timedEvidence('mother-to-xiaoyu', { source: room.source, text: agreement })
+    assert.deepEqual(await sourcePost('ingress', enrolledRoom, utterance), { queued: true })
+    const intent = await waitFor(() => memory.prepare(
+      "SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'").get(scopeId), 'standing family agreement')
+    const standing = JSON.parse(intent.payload)
+    assert.equal(standing.rule.source, 'ambient_claim')
+    assert.equal(standing.rule.actor.person_id, personId)
+    assert.equal(standing.recipientId, personId)
+    assert.equal(standing.episodeId, undefined)
+    assert.deepEqual(standing.rule.when.find(item => item.value === phoneUse)?.connector,
+      { ...phoneState, sourceKey: phoneSource, endpointId: phone.endpointId, bindingRevision: 1 })
+    assert.equal(standingCalls, 1)
+    assert.equal(captureCalls, 0)
+    assert.deepEqual(await actions(), [])
+    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-without-activity', true))).status, 'ignored')
+
+    const first = await begin(desk, 'quiet-study-start', 1)
+    assert.equal(decision(first.id)?.reason, 'evidence_missing')
+    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-idle', false))).status, 'recorded')
+    assert.equal(decision(first.id)?.reason, 'condition_refuted')
+    assert.deepEqual(await actions(), [])
+    await report(desk, 'quiet-study-end', false)
+    assert.equal(activity(), undefined)
+    assert.equal((await sourcePost('connector-evidence', enrolledPhone, toTyped('phone-after-closure', true))).status, 'ignored')
+    await staysQuiet(1)
+    assert.deepEqual(await actions(), [])
+
+    const second = await begin(desk, 'active-study-start', 2)
+    assert.notEqual(second.id, first.id)
+    assert.equal(decision(second.id)?.reason, 'evidence_missing')
+    assert.deepEqual(await actions(), [])
+    const recreation = toTyped('phone-recreation', true)
+    assert.equal((await sourcePost('connector-evidence', enrolledPhone, recreation)).status, 'recorded')
+    const reasoning = decision(second.id)
+    assert.equal(reasoning?.reason, 'conditions_supported')
+    assert.equal(reasoning.evidence_ids.length, 2)
+    assert(reasoning.evidence_ids.includes(observations[1].id))
+    const evidence = reasoning.evidence_ids.map(id => memory.prepare(
+      'SELECT source_key, kind, occurred_from FROM memory_evidence WHERE scope_id=? AND id=?').get(scopeId, id))
+    assert.deepEqual(evidence.map(({ source_key, kind }) => [source_key, kind]).sort(),
+      [[sourceKey, 'vlm'], [phoneSource, 'connector']].sort())
+    assert.equal(evidence.find(item => item.kind === 'connector').occurred_from, Date.parse(recreation.capturedFrom))
+
+    const delivery = await waitFor(async () => (await actions()).find(item => item.status === 'sent'), 'DSH delivery')
+    const { action } = delivery
+    assert.equal(action.intentId, standing.rule.id)
+    assert.equal(action.recipientId, personId)
+    assert.equal(action.channel, 'local-file')
+    assert.equal(action.text, notice)
+    assert.equal((await sourcePost('connector-evidence', enrolledPhone, recreation)).status, 'duplicate')
+    await report(desk, 'active-study-end', false)
+    assert.equal(activity(), undefined)
+    await staysQuiet(2)
+    assert.deepEqual(await actions(), [delivery])
+
+    const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
+    try {
+      const receipts = dsh.prepare("SELECT json_extract(value, '$.status') AS status, json_extract(value, '$.channel.source') AS source FROM outbox WHERE id=?")
+        .all(action.id)
+      assert.deepEqual(receipts.map(item => ({ ...item })), [{ status: 'sent', source: 'kairos-action' }])
+    } finally {
+      dsh.close()
+    }
+    const deliveryDir = join(dir, 'data', 'memory-v2', 'deliveries')
+    const files = (await readdir(deliveryDir)).filter(name => name.endsWith('.json'))
+    assert.equal(files.length, 1)
+    assert.deepEqual(JSON.parse(await readFile(join(deliveryDir, files[0]), 'utf8')),
+      { id: action.id, scopeId, recipientId: personId, text: notice })
+    await assertNoScheduledMediaFiles()
+    console.log(JSON.stringify({ scopeId, mode: 'family', standingIntent: standing.rule.id, episodes: [first, second],
+      phoneFalse: 'quiet', closedWindow: 'quiet', evidence: reasoning.evidence_ids, captures: captureCalls,
+      framesPerCapture: 1, audioSeconds: 0, persistedMediaFiles: 0, standingCalls, actionId: action.id, outbox: 'sent' }))
+  }
+
+  if (family) {
+    await verifyFamily()
+  } else if (automatic) {
     await verifyAutomatic()
   } else {
     await command({ command: 'native-activity', input: { source: 'esp32-sense', endpointId: deviceId,

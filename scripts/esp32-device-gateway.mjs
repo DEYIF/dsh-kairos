@@ -466,9 +466,11 @@ export async function createDeviceGateway({
     if (pending?.kind !== 'sense') return
     if (payload[0] === media.sensePcm) {
       if (!collectPcm(pending.audio, bytes, pending.seconds * PCM_BYTES_PER_SECOND + AUDIO_FRAME_BYTES)) pending.invalidAudio = true
-    } else if (payload[0] === media.senseJpeg && pending.frames.length < pending.frameLimit) {
-      if (validJpeg(bytes)) pending.frames.push({ bytes, capturedAt: new Date().toISOString() })
-      else pending.invalidFrame = true
+    } else if (payload[0] === media.senseJpeg) {
+      if (pending.frames.length < pending.frameLimit) {
+        if (validJpeg(bytes)) pending.frames.push({ bytes, capturedAt: new Date().toISOString() })
+        else pending.invalidFrame = true
+      } else if (pending.exactFrame) pending.invalidFrame = true
     }
   }
 
@@ -524,7 +526,8 @@ export async function createDeviceGateway({
     ws.handleUpgrade(req, socket, head, device => ws.emit('connection', device))
   })
 
-  async function captureSense(session, frameLimit, seconds, requireAutonomous = false) {
+  async function captureSense(session, frameLimit, seconds, requireAutonomous = false, { signal, exactFrame = false } = {}) {
+    if (signal?.aborted) throw new GatewayError('ESP32 capture was canceled', 409, 'interrupted', false)
     if ([...session.pending.values()].some(pending => pending.kind === 'sense')) {
       throw new GatewayError('ESP32 capture is busy', 503)
     }
@@ -532,15 +535,24 @@ export async function createDeviceGateway({
     const startedAt = new Date().toISOString()
     const sessionId = `sense-${compactTime()}-${randomUUID().slice(0, 8)}`
     const entry = createPending(session, id, 'sense', Math.max(6000, (seconds + 6) * 1000), {
-      frameLimit, seconds, requireAutonomous, frames: [], audio: { chunks: [], bytes: 0 },
+      frameLimit, seconds, requireAutonomous, exactFrame, frames: [], audio: { chunks: [], bytes: 0 },
     })
-    try {
-      await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
-    } catch {
-      entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
+    const cancel = () => {
+      if (session.pending.get(id) !== entry) return
+      entry.finish({ status: 'interrupted' })
+      void send(session.socket, { type: 'cancel', id }).catch(() => {})
     }
-    const result = await entry.promise
-    return { entry, result, sessionId, startedAt }
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      try {
+        await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
+      } catch {
+        entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
+      }
+      return { entry, result: await entry.promise, sessionId, startedAt }
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+    }
   }
 
   async function sense(body, frameLimit, seconds, requireAutonomous = false) {
@@ -595,6 +607,32 @@ export async function createDeviceGateway({
     }
     const wav = wavFromPcm(Buffer.concat(entry.audio.chunks, entry.audio.bytes))
     return { wav, sessionId, startedAt, endedAt }
+  }
+
+  async function captureVisionFrame(body, signal) {
+    const { deviceId } = body
+    if (Object.keys(body).length !== 1 || !name(deviceId)) {
+      throw new GatewayError('Expected an exact ESP32 device ID', 400, 'invalid', false)
+    }
+    const session = getActive(deviceId)
+    if (session.deviceId !== deviceId) {
+      throw new GatewayError('Vision frame capture requires the exact ESP32 device ID', 400, 'invalid', false)
+    }
+    if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+    const { entry, result, sessionId } = await captureSense(session, 1, 0, true, { signal, exactFrame: true })
+    if (closing || board !== session || session.socket.readyState !== WebSocket.OPEN || result.status === 'offline') {
+      throw new GatewayError('ESP32 disconnected during vision capture', 503, 'offline')
+    }
+    if (!session.autonomous || result.status === 'disabled') {
+      throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+    }
+    if (signal.aborted || result.status === 'interrupted') {
+      throw new GatewayError('ESP32 capture was canceled', 409, 'interrupted', false)
+    }
+    if (result.status !== 'ok' || entry.invalidFrame || entry.invalidAudio || entry.audio.bytes || entry.frames.length !== 1) {
+      throw new GatewayError('ESP32 returned an incomplete vision frame')
+    }
+    return { ...entry.frames[0], sessionId }
   }
 
   function assertPlaybackCurrent(session, body) {
@@ -805,6 +843,32 @@ export async function createDeviceGateway({
           'x-kairos-device-id': body.deviceId,
         })
         res.end(capture.wav)
+        return
+      }
+      if (req.method === 'POST' && req.url === '/sense/vision-frame') {
+        if (!lengthSafeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
+          req.resume()
+          throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
+        }
+        const abort = new AbortController()
+        const cancel = () => abort.abort()
+        res.once('close', cancel)
+        try {
+          const body = await requestBody(req)
+          const capture = await captureVisionFrame(body, abort.signal)
+          if (res.destroyed) return
+          res.writeHead(200, {
+            'content-type': 'image/jpeg',
+            'content-length': capture.bytes.length,
+            'cache-control': 'no-store',
+            'x-kairos-source-event-id': capture.sessionId,
+            'x-kairos-captured-from': capture.capturedAt,
+            'x-kairos-device-id': body.deviceId,
+          })
+          res.end(capture.bytes)
+        } finally {
+          res.off('close', cancel)
+        }
         return
       }
       if (req.method === 'POST' && req.url === '/sense/vision') {

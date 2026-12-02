@@ -6,11 +6,10 @@ export class EmptyTranscriptError extends Error {
 }
 
 /** Small, transport-neutral contract so the plugin can be tested with a fake provider and later swap HTTP/local models. */
-export interface ImageFrameInput {
-  path: string
+export type ImageFrameInput = {
   contentType: string
   capturedAt?: string
-}
+} & ({ path: string; bytes?: never } | { bytes: Uint8Array; path?: never })
 
 export interface ImagePerception {
   summary: string
@@ -30,7 +29,7 @@ export interface AudioPerception {
 }
 
 export interface PerceptionProvider {
-  describeImage?(input: { path: string; contentType: string }): Promise<ImagePerception>
+  describeImage?(input: ImageFrameInput): Promise<ImagePerception>
   describeImages?(input: { frames: ImageFrameInput[] }): Promise<ImagePerception>
   transcribeAudio?(input: { path: string; contentType: string }): Promise<AudioPerception>
 }
@@ -155,10 +154,21 @@ function audioMime(format: string): string {
   }
 }
 
+function checkSize(bytes: Uint8Array, maxBytes: number): void {
+  if (bytes.byteLength > maxBytes) throw new Error(`perception input is too large: ${bytes.byteLength} bytes`)
+}
+
 async function checkedFile(path: string, maxBytes: number): Promise<Buffer> {
   const bytes = await readFile(path)
-  if (bytes.length > maxBytes) throw new Error(`perception input is too large: ${bytes.length} bytes`)
+  checkSize(bytes, maxBytes)
   return bytes
+}
+
+function imageBytes(frame: ImageFrameInput): Buffer | Promise<Buffer> {
+  if (frame.bytes === undefined) return checkedFile(frame.path, MAX_IMAGE_BYTES)
+  checkSize(frame.bytes, MAX_IMAGE_BYTES)
+  if (frame.bytes.byteLength === 0) throw new Error('perception image is empty')
+  return Buffer.from(frame.bytes)
 }
 
 /**
@@ -187,7 +197,7 @@ export function createPerception(
       if (frames.length > 8) throw new Error('too many image frames')
       const images = await Promise.all(frames.map(async frame => ({
         frame,
-        bytes: await checkedFile(frame.path, MAX_IMAGE_BYTES),
+        bytes: await imageBytes(frame),
       })))
       const labels = frames.map((frame, index) => `第 ${index + 1} 帧${frame.capturedAt === undefined ? '' : `，拍摄于 ${frame.capturedAt}`}`)
       const response = await fetchImpl(endpoint(vlmUrl, '/chat/completions'), {
@@ -234,7 +244,7 @@ export function createPerception(
 
   const describeImage: PerceptionProvider['describeImage'] = analyzeImages === undefined
     ? undefined
-    : async ({ path, contentType }) => analyzeImages([{ path, contentType }])
+    : async frame => analyzeImages([frame])
 
   const transcribeAudio: PerceptionProvider['transcribeAudio'] = asrUrl === ''
     ? undefined

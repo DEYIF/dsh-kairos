@@ -4,7 +4,33 @@ import { createScheduledVision } from '../src/memory-v2/scheduled-vision.ts'
 import { NativeIngress } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
-import type { Esp32Sense } from '../src/esp32-kind.ts'
+import { captureEsp32VisionFrame, type Esp32VisionFrame } from '../src/esp32-kind.ts'
+
+it('accepts one bounded JPEG with exact bridge attribution', async () => {
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+  const capturedAt = '2026-12-02T12:30:00.000Z'
+  const headers = { 'content-type': 'image/jpeg', 'content-length': String(bytes.length),
+    'x-kairos-source-event-id': 'frame-1', 'x-kairos-captured-from': capturedAt, 'x-kairos-device-id': 'board-id' }
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(bytes, { headers }))
+    .mockResolvedValueOnce(new Response(bytes, { headers: { ...headers, 'x-kairos-device-id': 'other-board' } }))
+    .mockResolvedValueOnce(new Response(bytes, { headers: { ...headers, 'content-length': String(256 * 1024 + 1) } }))
+    .mockResolvedValueOnce(new Response(bytes, { headers: { ...headers, 'content-length': String(bytes.length + 1) } }))
+  vi.stubGlobal('fetch', fetch)
+  const frameRequest = { bridgeUrl: 'http://127.0.0.1:18790/say', deviceId: 'board-id', token: 'bridge-fixture' }
+  try {
+    await expect(captureEsp32VisionFrame(frameRequest)).resolves.toEqual({
+      bytes, sessionId: 'frame-1', capturedAt, deviceId: 'board-id',
+    })
+    expect(fetch).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:18790/sense/vision-frame', expect.objectContaining({
+      redirect: 'error', headers: expect.objectContaining({ authorization: 'Bearer bridge-fixture' }),
+      body: JSON.stringify({ deviceId: 'board-id' }),
+    }))
+    await expect(captureEsp32VisionFrame(frameRequest)).rejects.toThrow('metadata is invalid')
+    await expect(captureEsp32VisionFrame(frameRequest)).rejects.toThrow('metadata is invalid')
+    await expect(captureEsp32VisionFrame(frameRequest)).rejects.toThrow('frame is incomplete')
+  } finally { vi.unstubAllGlobals() }
+})
 
 it('captures a verified activity through the V2 native queue and stops projecting after revoke', async () => {
   const store = new MemoryStore(':memory:')
@@ -33,12 +59,10 @@ it('captures a verified activity through the V2 native queue and stops projectin
       purpose: 'study-help', granteeRef: 'kairos', confirmationEvidenceId: 'confirm', validFrom: now,
       restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] },
     }
-    const sense = vi.fn(async (): Promise<Esp32Sense> => ({
-      sessionId: 'first', dir: '', startedAt: new Date(now).toISOString(), endedAt: new Date(now + 1).toISOString(),
-      status: 'ok', device: 'board-id', audio: null, frames: [{
-        path: 'test.jpg', bytes: 321, contentType: 'image/jpeg', capturedAt: new Date(now).toISOString(), likelyBlank: false,
-      }],
-    }))
+    const frame = (sessionId: string): Esp32VisionFrame => ({
+      sessionId, deviceId: 'board-id', capturedAt: new Date(now).toISOString(), bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+    })
+    const sense = vi.fn(async () => frame('first'))
     const describeImage = vi.fn(async () => ({ summary: 'One person is working at a desk.' }))
     const capture = createScheduledVision({ describeImage }, { url: 'http://127.0.0.1:18790/say', token: 'local-example' }, sense)
     let schedules = new CaptureSchedules(runtime, ingress, capture, at)
@@ -49,7 +73,7 @@ it('captures a verified activity through the V2 native queue and stops projectin
     schedules.tick()
     await schedules.idle()
     expect(schedules.status('family', id)).toMatchObject({ attempts: 1, result: 'queued' })
-    expect(sense).toHaveBeenCalledWith(expect.objectContaining({ captureMode: 'scheduled-vision', device: 'board-id' }))
+    expect(sense).toHaveBeenCalledWith(expect.objectContaining({ deviceId: 'board-id' }))
     ingress.tick(now)
     await ingress.idle()
     // Registered source, purpose and activity resolve the captured member; camera text supplies only facts.
@@ -63,12 +87,7 @@ it('captures a verified activity through the V2 native queue and stops projectin
     now += task.intervalMs
     sense.mockImplementationOnce(async () => {
       store.revokeGrant('family', task.grantId, now)
-      return {
-        sessionId: 'second', dir: '', startedAt: new Date(now).toISOString(), endedAt: new Date(now + 1).toISOString(),
-        status: 'ok', device: 'board-id', audio: null, frames: [{
-          path: 'second.jpg', bytes: 321, contentType: 'image/jpeg', capturedAt: new Date(now).toISOString(), likelyBlank: false,
-        }],
-      }
+      return frame('second')
     })
     schedules.tick()
     await schedules.idle()

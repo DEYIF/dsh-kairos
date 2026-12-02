@@ -1,5 +1,5 @@
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,6 +89,98 @@ test('scheduled vision requires an exact autonomous board and requests one frame
     disableAfterFrame = true
     expect(await request('/sense/vision', { device: 'lckfb-szpi' }))
       .toMatchObject({ status: 409, data: { status: 'disabled' } })
+  } finally {
+    socket.terminate()
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('streaming vision returns one authenticated in-memory frame and discards interrupted or malformed captures', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-frame-'))
+  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const captures: Array<{ id: number; frames: number; seconds: number }> = []
+  const cancellations: number[] = []
+  let scenario: 'ok' | 'missing' | 'invalid' | 'duplicate' | 'audio' | 'partial' | 'interrupted' | 'disabled' | 'aborted' = 'ok'
+  const socket = await connect(gateway.deviceAddress.port, board => (bytes, binary) => {
+    if (binary) return
+    const command = JSON.parse(bytes.toString())
+    if (command.type === 'cancel') {
+      cancellations.push(command.id)
+      return
+    }
+    if (command.type !== 'sense') return
+    captures.push({ id: command.id, frames: command.frames, seconds: command.seconds })
+    if (scenario !== 'missing') {
+      sendPcm(board, 3, command.id, scenario === 'invalid' ? jpeg.subarray(0, -2) : jpeg)
+    }
+    if (scenario === 'duplicate') sendPcm(board, 3, command.id, jpeg)
+    if (scenario === 'audio') sendPcm(board, 2, command.id, Buffer.alloc(640))
+    if (scenario === 'disabled') board.send(JSON.stringify({ type: 'state', autonomous: false }))
+    if (scenario === 'disabled' || scenario === 'aborted') return
+    board.send(JSON.stringify({ type: 'sense.done', id: command.id,
+      status: scenario === 'partial' || scenario === 'interrupted' ? scenario : 'ok' }))
+  })
+  try {
+    const url = `http://127.0.0.1:${gateway.localAddress.port}/sense/vision-frame`
+    const post = (body: Record<string, string> = { deviceId: 'lckfb-szpi' }, auth = token, signal?: AbortSignal) => fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...(auth && { authorization: `Bearer ${auth}` }) },
+      body: JSON.stringify(body), signal,
+    })
+    const reject = async (response: Response, status: number, result: string) => {
+      expect(response.status).toBe(status)
+      expect(response.headers.get('x-kairos-source-event-id')).toBeNull()
+      expect(await response.json()).toMatchObject({ ok: false, status: result })
+    }
+    await reject(await post(undefined, ''), 401, 'unauthorized')
+    await reject(await post(undefined, 'wrong'), 401, 'unauthorized')
+    await reject(await post({ device: 'lckfb-szpi' }), 400, 'invalid')
+    await reject(await post({ deviceId: 'lckfb-szpi', seconds: '1' }), 400, 'invalid')
+    await reject(await post({ deviceId: 'local' }), 400, 'invalid')
+    await reject(await post({ deviceId: 'other-camera' }), 503, 'offline')
+    await reject(await post(), 409, 'disabled')
+    expect(captures).toHaveLength(0)
+
+    const enable = async () => {
+      socket.send(JSON.stringify({ type: 'state', autonomous: true }))
+      await expect.poll(async () => (await client(gateway.localAddress.port)('/health')).data.autonomous).toBe(true)
+    }
+    await enable()
+    const result = await post()
+    expect(result.status).toBe(200)
+    expect(result.headers.get('content-type')).toBe('image/jpeg')
+    expect(result.headers.get('content-length')).toBe(String(jpeg.length))
+    expect(result.headers.get('cache-control')).toBe('no-store')
+    expect(result.headers.get('x-kairos-device-id')).toBe('lckfb-szpi')
+    expect(result.headers.get('x-kairos-source-event-id')).toMatch(/^sense-/)
+    expect(Number.isFinite(Date.parse(result.headers.get('x-kairos-captured-from')!))).toBe(true)
+    expect(Buffer.from(await result.arrayBuffer())).toEqual(jpeg)
+    expect(captures).toMatchObject([{ frames: 1, seconds: 0 }])
+
+    for (const broken of ['missing', 'invalid', 'duplicate', 'audio', 'partial'] as const) {
+      scenario = broken
+      await reject(await post(), 502, 'failed')
+    }
+    scenario = 'interrupted'
+    await reject(await post(), 409, 'interrupted')
+    scenario = 'disabled'
+    await reject(await post(), 409, 'disabled')
+    await expect.poll(() => cancellations).toContain(captures.at(-1)!.id)
+    await enable()
+
+    scenario = 'aborted'
+    const count = captures.length
+    const controller = new AbortController()
+    const pending = post(undefined, token, controller.signal).catch(error => error)
+    await expect.poll(() => captures.length).toBe(count + 1)
+    controller.abort()
+    expect(await pending).toMatchObject({ name: 'AbortError' })
+    await expect.poll(() => cancellations).toContain(captures.at(-1)!.id)
+    scenario = 'ok'
+    const final = await post()
+    expect(final.status).toBe(200)
+    expect(Buffer.from(await final.arrayBuffer())).toEqual(jpeg)
+    expect(await readdir(dir)).not.toContain('perceptions')
   } finally {
     socket.terminate()
     await gateway.close()
