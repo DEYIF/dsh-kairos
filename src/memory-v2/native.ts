@@ -54,6 +54,36 @@ export const nativeActivityGroupSchema = z.strictObject({
   endpoints: z.array(z.strictObject({ source: episodeSource, endpointId: key })).min(2).max(20),
 })
 
+const connectorEndpointSchema = z.strictObject({ source: episodeSource, endpointId: key })
+const epochMillis = z.number().int().nonnegative().max(8_640_000_000_000_000)
+export const connectorActivitySetupSchema = z.strictObject({
+  endpointId: key,
+  actorId: key,
+  endpoints: z.array(connectorEndpointSchema).max(19),
+  maxDurationMs: z.number().int().positive(),
+})
+export const connectorActivityStartSchema = z.strictObject({ activityId: key, startedAt: epochMillis })
+export const connectorActivityEndSchema = z.strictObject({ activityId: key, endedAt: epochMillis })
+
+export type ConnectorActivitySetup = z.infer<typeof connectorActivitySetupSchema>
+export type ConnectorActivityStart = z.infer<typeof connectorActivityStartSchema>
+export type ConnectorActivityEnd = z.infer<typeof connectorActivityEndSchema>
+
+export interface ConnectorActivityPlan {
+  endpointId: string
+  actorId: string
+  scopeId: string
+  purpose: string
+  maxDurationMs: number
+  endpoints: Array<z.infer<typeof connectorEndpointSchema> & { bindingRevision: number }>
+}
+
+export interface ConnectorActivityResult {
+  status: 'opened' | 'closed' | 'duplicate' | 'ignored'
+  episodeId: string
+  actionIds?: string[]
+}
+
 /** A trusted provider supplies enrolled speaker and addressee principals and the original capture time. */
 export const nativeRoomUtteranceSchema = z.strictObject({
   endpointId: key,
@@ -78,7 +108,16 @@ export interface NativeCaptureTarget {
 }
 
 type Activity = z.infer<typeof nativeActivitySchema>
-type VerifiedActivity = Activity & { actorId: string }
+type VerifiedActivity = Activity & { actorId: string; connectorOwner?: string }
+type ConnectorActivityRow = {
+  episode_id: string
+  scope_id: string
+  owner_endpoint_id: string
+  plan_hash: string
+  starts_at: number | null
+  ends_at: number
+  closed_at: number | null
+}
 type BindingRow = { payload: string; revision: number }
 type Job = {
   id: string
@@ -105,6 +144,16 @@ const schema = `
     payload TEXT NOT NULL, attempts INTEGER NOT NULL, available_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS v2_native_job_available ON v2_native_job(available_at);
+  CREATE TABLE IF NOT EXISTS v2_connector_activity (
+    episode_id TEXT PRIMARY KEY NOT NULL,
+    scope_id TEXT NOT NULL,
+    owner_endpoint_id TEXT NOT NULL,
+    plan_hash TEXT NOT NULL,
+    starts_at INTEGER,
+    ends_at INTEGER NOT NULL,
+    closed_at INTEGER
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS v2_connector_activity_expiry ON v2_connector_activity(ends_at) WHERE closed_at IS NULL;
   CREATE TABLE IF NOT EXISTS v2_native_event_receipt (id TEXT PRIMARY KEY NOT NULL) STRICT;
 `
 
@@ -120,6 +169,18 @@ function own<T>(map: Record<string, T> | undefined, name: string | undefined): T
 
 function isEpisodeSource(value: NativeSource): boolean {
   return value === 'esp32-sense' || value === 'connector'
+}
+
+function connectorEpisodeId(plan: ConnectorActivityPlan, activityId: string): string {
+  return 'connector-episode:' + createHash('sha256')
+    .update(JSON.stringify([plan.scopeId, plan.endpointId, activityId])).digest('hex')
+}
+
+function connectorPlanHash(plan: ConnectorActivityPlan): string {
+  return createHash('sha256').update(JSON.stringify([
+    plan.scopeId, plan.purpose, plan.endpointId, plan.actorId, plan.maxDurationMs,
+    plan.endpoints.map(endpoint => [endpoint.source, endpoint.endpointId, endpoint.bindingRevision]),
+  ])).digest('hex')
 }
 
 export class NativeIngress {
@@ -152,6 +213,7 @@ export class NativeIngress {
       const before = this.binding(source, endpointId)
       const payload = JSON.stringify(input)
       if (before?.payload === payload) return
+      this.clearConnectorActivity(source, endpointId, Date.now())
       db.prepare(`INSERT INTO v2_native_binding VALUES (?, ?, ?, 1) ON CONFLICT(source, endpoint_id)
         DO UPDATE SET payload=excluded.payload, revision=v2_native_binding.revision+1`).run(source, endpointId, payload)
       db.prepare('DELETE FROM v2_native_activity WHERE source=? AND endpoint_id=?').run(source, endpointId)
@@ -169,8 +231,8 @@ export class NativeIngress {
         || (isEpisodeSource(binding.source) && binding.devicePersonId && binding.devicePersonId !== actorId)) {
         throw new Error('Invalid native activity')
       }
-      this.runtime.store.db.prepare(`INSERT INTO v2_native_activity VALUES (?, ?, ?) ON CONFLICT(source, endpoint_id)
-        DO UPDATE SET payload=excluded.payload`).run(activity.source, activity.endpointId, JSON.stringify({ ...activity, actorId }))
+      this.clearConnectorActivity(activity.source, activity.endpointId, Date.now())
+      this.writeActivity({ ...activity, actorId })
     })
   }
 
@@ -194,6 +256,91 @@ export class NativeIngress {
       const actorId = activity.actorId ?? (boundActors.size === 1 ? [...boundActors][0] : undefined)
       if (!actorId) throw new Error('Native activity needs a verified actor')
       for (const endpoint of endpoints) this.setActivity({ ...activity, ...endpoint, actorId })
+    })
+  }
+
+  /** Admin enrollment pins the connector, member, and each joined device to their current bindings. */
+  resolveConnectorActivityPlan(input: ConnectorActivitySetup): ConnectorActivityPlan {
+    const setup = connectorActivitySetupSchema.parse(input)
+    const owner = this.binding('connector', setup.endpointId)
+    if (!owner) throw new Error('Unknown activity owner connector')
+    const { scopeId, purpose } = JSON.parse(owner.payload) as NativeBinding
+    const scope = this.runtime.store.db.prepare('SELECT kind FROM memory_scope WHERE id = ?').get(scopeId)
+    if (scope?.kind !== 'personal' && scope?.kind !== 'household') throw new Error('Connector activity requires a personal or household scope')
+    if (!this.runtime.store.getPerson(scopeId, setup.actorId)) throw new Error('Connector activity requires an enrolled actor')
+
+    const endpoints = [{ source: 'connector' as const, endpointId: setup.endpointId },
+      ...setup.endpoints.filter(endpoint => endpoint.source !== 'connector' || endpoint.endpointId !== setup.endpointId)]
+    const seen = new Set<string>()
+    const destinations = endpoints.map(endpoint => {
+      const row = this.binding(endpoint.source, endpoint.endpointId)
+      if (!row) throw new Error('Unknown connector activity endpoint')
+      const binding = JSON.parse(row.payload) as NativeBinding
+      if (binding.scopeId !== scopeId || binding.purpose !== purpose
+        || (binding.devicePersonId && binding.devicePersonId !== setup.actorId)) {
+        throw new Error('Connector activity endpoint does not match the scope, purpose, and actor')
+      }
+      if (seen.has(binding.sourceKey)) throw new Error('Connector activity endpoints must use distinct source keys')
+      seen.add(binding.sourceKey)
+      return { ...endpoint, bindingRevision: row.revision }
+    }).sort((a, b) => a.source.localeCompare(b.source) || a.endpointId.localeCompare(b.endpointId))
+    return { endpointId: setup.endpointId, actorId: setup.actorId, scopeId, purpose, maxDurationMs: setup.maxDurationMs, endpoints: destinations }
+  }
+
+  openConnectorActivity(plan: ConnectorActivityPlan, input: ConnectorActivityStart, now = Date.now()): ConnectorActivityResult {
+    const { activityId, startedAt } = connectorActivityStartSchema.parse(input)
+    const episodeId = connectorEpisodeId(plan, activityId)
+    const endsAt = startedAt + plan.maxDurationMs
+    const result = (status: ConnectorActivityResult['status']): ConnectorActivityResult => ({ status, episodeId })
+    return this.runtime.store.transaction(() => {
+      const previous = this.connectorActivity(episodeId)
+      if (!epochMillis.safeParse(now).success || !this.currentConnectorPlan(plan)) return result('ignored')
+      if (previous) {
+        return result(previous.starts_at === startedAt && previous.plan_hash === connectorPlanHash(plan) ? 'duplicate' : 'ignored')
+      }
+      if (startedAt > now || endsAt <= now || !epochMillis.safeParse(endsAt).success) return result('ignored')
+      const newest = this.runtime.store.db.prepare(`SELECT MAX(starts_at) AS at FROM v2_connector_activity
+        WHERE scope_id = ? AND owner_endpoint_id = ?`).get(plan.scopeId, plan.endpointId)?.at
+      if (typeof newest === 'number' && startedAt <= newest) return result('ignored')
+
+      const hash = connectorPlanHash(plan)
+      const superseded = new Map<string, ConnectorActivityRow>()
+      for (const { source, endpointId } of plan.endpoints) {
+        const current = this.activity(source, endpointId)
+        if (!current || current.endsAt <= now) continue
+        if (current.connectorOwner !== plan.endpointId || current.startsAt >= startedAt) return result('ignored')
+        const owned = this.connectorActivity(current.episodeId)
+        if (!owned || owned.plan_hash !== hash || owned.closed_at !== null) return result('ignored')
+        superseded.set(owned.episode_id, owned)
+      }
+      const actionIds = [...superseded.values()].flatMap(row => this.finishConnectorActivity(row, startedAt, now))
+      this.runtime.store.db.prepare('INSERT INTO v2_connector_activity VALUES (?, ?, ?, ?, ?, ?, NULL)')
+        .run(episodeId, plan.scopeId, plan.endpointId, hash, startedAt, endsAt)
+      for (const { source, endpointId } of plan.endpoints) {
+        this.writeActivity({ source, endpointId, episodeId, actorId: plan.actorId, startsAt: startedAt, endsAt,
+          connectorOwner: plan.endpointId })
+      }
+      return { ...result('opened'), ...(actionIds.length ? { actionIds } : {}) }
+    })
+  }
+
+  closeConnectorActivity(plan: ConnectorActivityPlan, input: ConnectorActivityEnd, now = Date.now()): ConnectorActivityResult {
+    const { activityId, endedAt } = connectorActivityEndSchema.parse(input)
+    const episodeId = connectorEpisodeId(plan, activityId)
+    return this.runtime.store.transaction(() => {
+      if (!epochMillis.safeParse(now).success || !this.currentConnectorPlan(plan) || endedAt > now) return { status: 'ignored', episodeId }
+      const row = this.connectorActivity(episodeId)
+      const hash = connectorPlanHash(plan)
+      if (!row) {
+        // A stop can arrive first. The external activity ID then remains closed.
+        this.runtime.store.db.prepare('INSERT INTO v2_connector_activity VALUES (?, ?, ?, ?, NULL, ?, ?)')
+          .run(episodeId, plan.scopeId, plan.endpointId, hash, endedAt, endedAt)
+        return { status: 'closed', episodeId }
+      }
+      if (row.plan_hash !== hash || (row.starts_at !== null && endedAt < row.starts_at)) return { status: 'ignored', episodeId }
+      if (row.closed_at !== null && endedAt >= row.ends_at) return { status: 'duplicate', episodeId }
+      const actionIds = this.finishConnectorActivity(row, endedAt, now)
+      return { status: 'closed', episodeId, ...(actionIds.length ? { actionIds } : {}) }
     })
   }
 
@@ -239,6 +386,7 @@ export class NativeIngress {
   }
 
   tick(now = Date.now()): void {
+    this.closeExpiredConnectorActivities(now)
     if (!this.worker) this.worker = this.runOne(now)
       .catch(() => { console.error('Kairos native memory queue could not settle its current job') })
       .finally(() => { this.worker = undefined })
@@ -256,7 +404,13 @@ export class NativeIngress {
     if (row?.revision === job.binding_revision) {
       const binding = JSON.parse(row.payload) as NativeBinding
       const input = JSON.parse(job.payload) as ScopedEvidenceProjectionInput
-      const active = () => this.binding(job.source, job.endpoint_id)?.revision === job.binding_revision
+      const connector = input.episode && this.connectorActivity(input.episode.id)
+      const active = () => {
+        if (this.binding(job.source, job.endpoint_id)?.revision !== job.binding_revision) return false
+        if (!connector) return true
+        const current = this.connectorActivity(connector.episode_id)
+        return current?.closed_at === null && current.ends_at > Math.max(now, Date.now())
+      }
       try {
         await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, { ...this.policy(binding), active, clock: Date.now })
       } catch {
@@ -266,6 +420,64 @@ export class NativeIngress {
       }
     }
     db.prepare('DELETE FROM v2_native_job WHERE id=? AND binding_revision=?').run(job.id, job.binding_revision)
+  }
+
+  private closeExpiredConnectorActivities(now: number): void {
+    const { db } = this.runtime.store
+    const due = db.prepare('SELECT 1 FROM v2_connector_activity WHERE closed_at IS NULL AND ends_at <= ? LIMIT 1')
+    if (!due.get(now)) return
+    this.runtime.store.transaction(() => {
+      const expired = db.prepare('SELECT * FROM v2_connector_activity WHERE closed_at IS NULL AND ends_at <= ?')
+        .all(now) as ConnectorActivityRow[]
+      for (const row of expired) this.finishConnectorActivity(row, row.ends_at, now)
+    })
+  }
+
+  private clearConnectorActivity(source: NativeSource, endpointId: string, now: number): void {
+    const activity = this.activity(source, endpointId)
+    if (!activity?.connectorOwner) return
+    const row = this.connectorActivity(activity.episodeId)
+    if (row?.closed_at === null) this.finishConnectorActivity(row, now, now)
+  }
+
+  private currentConnectorPlan(plan: ConnectorActivityPlan): boolean {
+    const hasOwner = plan.endpoints.some(endpoint => endpoint.source === 'connector' && endpoint.endpointId === plan.endpointId)
+    if (!hasOwner || !this.runtime.store.getPerson(plan.scopeId, plan.actorId)) return false
+    return plan.endpoints.every(endpoint => {
+      const row = this.binding(endpoint.source, endpoint.endpointId)
+      if (row?.revision !== endpoint.bindingRevision) return false
+      const binding = JSON.parse(row.payload) as NativeBinding
+      return binding.scopeId === plan.scopeId && binding.purpose === plan.purpose
+        && (!binding.devicePersonId || binding.devicePersonId === plan.actorId)
+    })
+  }
+
+  private connectorActivity(episodeId: string): ConnectorActivityRow | undefined {
+    return this.runtime.store.db.prepare('SELECT * FROM v2_connector_activity WHERE episode_id = ?')
+      .get(episodeId) as ConnectorActivityRow | undefined
+  }
+
+  private finishConnectorActivity(row: ConnectorActivityRow, endedAt: number, now: number): string[] {
+    const end = Math.min(row.ends_at, endedAt)
+    this.runtime.store.db.prepare('UPDATE v2_connector_activity SET ends_at = ?, closed_at = ? WHERE episode_id = ?')
+      .run(end, now, row.episode_id)
+    this.runtime.store.db.prepare(`DELETE FROM v2_native_activity
+      WHERE json_extract(payload, '$.episodeId') = ? AND json_extract(payload, '$.connectorOwner') = ?`)
+      .run(row.episode_id, row.owner_endpoint_id)
+    const pending = this.runtime.store.db.prepare(`SELECT id FROM v2_notice_action
+      WHERE scope_id = ? AND occurrence_id = ? AND status IN ('queued', 'dispatching', 'submitted', 'unknown')`)
+      .all(row.scope_id, row.episode_id).map(item => item.id as string)
+    this.runtime.closeEpisode(row.scope_id, row.episode_id, end, now)
+    if (!pending.length) return pending
+    return this.runtime.store.db.prepare(`SELECT id FROM v2_notice_action
+      WHERE scope_id = ? AND occurrence_id = ? AND status = 'canceled'
+        AND id IN (SELECT value FROM json_each(?))`)
+      .all(row.scope_id, row.episode_id, JSON.stringify(pending)).map(item => item.id as string)
+  }
+
+  private writeActivity(activity: VerifiedActivity): void {
+    this.runtime.store.db.prepare(`INSERT INTO v2_native_activity VALUES (?, ?, ?) ON CONFLICT(source, endpoint_id)
+      DO UPDATE SET payload=excluded.payload`).run(activity.source, activity.endpointId, JSON.stringify(activity))
   }
 
   private binding(source: NativeSource, endpointId: string): BindingRow | undefined {
@@ -302,6 +514,7 @@ export class NativeIngress {
     const from = capturedFrom === undefined ? {} : { occurredFrom: capturedFrom, occurredTo: capturedTo }
     const configuredActivity = this.activity(binding.source, binding.endpointId)
     const activity = configuredActivity && capturedFrom !== undefined && capturedTo !== undefined
+      && (!configuredActivity.connectorOwner || now < configuredActivity.endsAt)
       && capturedFrom >= configuredActivity.startsAt && capturedTo <= configuredActivity.endsAt ? configuredActivity : undefined
     const sense = signal.source === 'esp32-sense'
     if (sense && (!activity || capturedFrom === undefined || signal.mode !== 'ambient' || signal.actorKey !== undefined || signal.addresseeKey !== undefined

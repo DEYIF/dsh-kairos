@@ -12,11 +12,12 @@ import { householdCandidates, householdSmoke } from './memory-v2-household-smoke
 import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke.mjs'
 import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
+import { holdoutCandidates, holdoutSmoke } from './memory-v2-holdout-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel']
+const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -26,6 +27,7 @@ const withHousehold = args.includes('--household') || withIngress
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
 const withMemberPanel = args.includes('--member-panel')
+const withHoldout = args.includes('--holdout')
 assert(!args.some(arg => standaloneModes.includes(arg)) || args.length === 1,
   'Run each standalone mode as its own local-fixture scenario.')
 if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
@@ -112,8 +114,9 @@ const fixture = createServer(async (req, res) => {
     const request = JSON.parse(body.messages.find(message => message.role === 'user').content)
     assert.equal(request.evidence.length, 1)
     const excerpt = request.evidence[0]
-    if (!withHousehold) assert.deepEqual(request.people.map(person => person.id), [speaker])
-    const candidates = withHousehold ? householdCandidates(excerpt, request.people) : candidatesFor(excerpt)
+    if (!withHousehold && !withHoldout) assert.deepEqual(request.people.map(person => person.id), [speaker])
+    const candidates = withHousehold ? householdCandidates(excerpt, request.people)
+      : withHoldout ? holdoutCandidates(excerpt, request.people) : candidatesFor(excerpt)
     observedRequests.push(excerpt)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: JSON.stringify(candidates) } }] }))
@@ -269,6 +272,7 @@ async function smoke() {
     ingress: withIngress ? { base, controlUrl } : undefined })
   if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withMemberPanel) return memberPanelSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
+  if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests })
   if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })
 
   const scopeId = `native-office-${runId}`

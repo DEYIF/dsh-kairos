@@ -5,7 +5,10 @@ import type { DeviceApiHost } from '../device-api.ts'
 import { isTimeZone, timeOriginSchema } from '../time.ts'
 import type { SemanticExtractor } from './extractor.ts'
 import { importLegacyMemory } from './legacy.ts'
-import { nativeActivityGroupSchema, nativeActivitySchema, nativeBindingSchema, nativeRoomUtteranceSchema, type NativeIngress } from './native.ts'
+import {
+  connectorActivityEndSchema, connectorActivityStartSchema, nativeActivityGroupSchema,
+  nativeActivitySchema, nativeBindingSchema, nativeRoomUtteranceSchema, type NativeIngress,
+} from './native.ts'
 import { projectScopedEvidence } from './projection.ts'
 import type { MemoryRuntime } from './runtime.ts'
 import { structuredWork, type ScopedWorkTracker } from './work.ts'
@@ -314,6 +317,38 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
       }
       if (queued === undefined) return send(response, { error: 'Unauthorized' }, 401)
       return send(response, { queued }, 202)
+    },
+  })
+}
+
+const activityEvent = z.discriminatedUnion('operation', [
+  connectorActivityStartSchema.extend({ operation: z.literal('start') }),
+  connectorActivityEndSchema.extend({ operation: z.literal('end') }),
+])
+
+export function registerMemoryActivity(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
+  withdrawOutbox: (id: string) => void): () => void {
+  return web.register({
+    kind: 'exact', path: '/kairos/api/memory-v2/activity',
+    async handler(request, response) {
+      const token = request.headers['x-kairos-source-token']
+      if (typeof token !== 'string' || !access.authorizeActivity(token)) {
+        return send(response, { error: 'Activity source authorization required' }, 401)
+      }
+      if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
+      try {
+        const event = activityEvent.parse(await boundedJson(request))
+        const result = access.withActivityCredential(token, plan => event.operation === 'start'
+          ? native.openConnectorActivity(plan, { activityId: event.activityId, startedAt: event.startedAt })
+          : native.closeConnectorActivity(plan, { activityId: event.activityId, endedAt: event.endedAt }))
+        if (!result) return send(response, { error: 'Activity source authorization required' }, 401)
+        for (const id of result.actionIds ?? []) {
+          try { withdrawOutbox(id) } catch { console.error('Kairos could not reconcile an ended activity notice') }
+        }
+        return send(response, { status: result.status, episodeId: result.episodeId }, 202)
+      } catch {
+        return send(response, { error: 'Invalid or unavailable activity event' }, 400)
+      }
     },
   })
 }

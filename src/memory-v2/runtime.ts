@@ -68,6 +68,11 @@ const SCHEMA = `
     scope_id TEXT NOT NULL, episode_id TEXT NOT NULL, last_event_at INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (scope_id, episode_id)
   );
+  CREATE TABLE IF NOT EXISTS v2_episode_closure (
+    scope_id TEXT NOT NULL REFERENCES memory_scope(id), episode_id TEXT NOT NULL,
+    ended_at INTEGER NOT NULL, recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (scope_id, episode_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_notice_decision (
     scope_id TEXT NOT NULL, intent_id TEXT NOT NULL, occurrence_id TEXT NOT NULL,
     sequence INTEGER NOT NULL, evaluated_at INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -136,6 +141,53 @@ export class MemoryRuntime {
     return row && payload<NoticeIntent>(row)
   }
 
+  /** A trusted end event is final for this occurrence. Duplicate and later end events are idempotent. */
+  closeEpisode(scopeId: string, episodeId: string, endedAt: number, now = Date.now()): SemanticDecision[] {
+    if (!episodeId.trim() || !Number.isSafeInteger(endedAt) || !Number.isSafeInteger(now) || endedAt > now) {
+      throw new RangeError('Invalid episode end')
+    }
+    return this.store.transaction(() => {
+      const result = this.store.db.prepare(`INSERT INTO v2_episode_closure VALUES(?, ?, ?, ?)
+        ON CONFLICT(scope_id,episode_id) DO UPDATE SET ended_at=excluded.ended_at,recorded_at=excluded.recorded_at
+        WHERE excluded.ended_at<v2_episode_closure.ended_at`).run(scopeId, episodeId, endedAt, now)
+      if (!result.changes) return []
+
+      const impacted = this.store.db.prepare(`SELECT intent.payload FROM v2_notice_intent AS intent
+        WHERE intent.scope_id=? AND intent.state='active' AND (
+          json_extract(intent.payload,'$.episodeId')=? OR EXISTS (
+            SELECT 1 FROM v2_notice_decision AS decision WHERE decision.scope_id=intent.scope_id
+              AND decision.intent_id=intent.id AND decision.occurrence_id=?
+              AND json_extract(decision.payload,'$.revision')=intent.revision
+          )
+        )`).all(scopeId, episodeId, episodeId) as PayloadRow[]
+      const closed: SemanticDecision = { kind: 'silent', reason: 'episode_outside_validity', evidence_ids: [] }
+      const decisions = impacted.map(row => payload<NoticeIntent>(row)).filter(intent =>
+        usesEpisode(intent) && (intent.episodeId === undefined || intent.episodeId === episodeId),
+      ).map(intent => {
+        this.recordDecision(intent, episodeId, now, closed)
+        return closed
+      })
+
+      if (this.mode === 'active') {
+        // Conditioned receipts and clock-only receipts share the occurrence column in older profiles.
+        this.store.db.prepare(`UPDATE v2_notice_action AS action SET status='canceled'
+          WHERE action.scope_id=? AND action.occurrence_id=? AND action.terminal_uncertain=0
+            AND action.status IN ('queued','dispatching','submitted','unknown') AND EXISTS (
+              SELECT 1 FROM v2_notice_decision AS decision WHERE decision.scope_id=action.scope_id
+                AND decision.intent_id=action.intent_id AND decision.occurrence_id=action.occurrence_id
+                AND json_extract(decision.payload,'$.revision')=json_extract(action.payload,'$.revision')
+                AND json_extract(decision.payload,'$.result.reason')='conditions_supported'
+            )`).run(scopeId, episodeId)
+      }
+      return decisions
+    })
+  }
+
+  private episodeClosed(scopeId: string, episodeId: string): boolean {
+    return this.store.db.prepare('SELECT 1 FROM v2_episode_closure WHERE scope_id=? AND episode_id=?')
+      .get(scopeId, episodeId) !== undefined
+  }
+
   /** The observation already belongs to a checked connector scope. Derive provenance from the evidence graph. */
   recordObservation(
     input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
@@ -146,6 +198,7 @@ export class MemoryRuntime {
       throw new Error('Unknown episode participant')
     }
     return this.store.transaction(() => {
+      if (this.episodeClosed(episode.scope_id, episode.id)) return []
       const { evidence } = this.store.appendEvidence(input)
       if (evidence.id !== input.id || this.store.isEvidenceWithdrawn(input.scopeId, evidence.id)) return []
       const observation: StoredSemanticEvidence = {
@@ -174,11 +227,12 @@ export class MemoryRuntime {
   }
 
   evaluateEpisode(episode: SemanticEpisode, now: number): SemanticDecision[] {
+    if (this.episodeClosed(episode.scope_id, episode.id)) return []
     const rows = this.store.db.prepare(`SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'`)
       .all(episode.scope_id) as PayloadRow[]
     const evidence = this.episodeEvidence(episode.scope_id, episode.id)
     return rows.map(row => payload<NoticeIntent>(row))
-      .filter(intent => intent.rule.when?.length || intent.rule.exceptions?.length)
+      .filter(usesEpisode)
       .filter(intent => intent.episodeId === undefined || intent.episodeId === episode.id)
       .map(intent => this.evaluate(intent, episode.id, now, evidence, episode))
   }
@@ -189,12 +243,14 @@ export class MemoryRuntime {
     return rows.map(row => payload<NoticeIntent>(row))
       .filter(intent => intent.rule.valid_until === undefined || intent.rule.valid_until > now)
       .flatMap(intent => {
-        if (!intent.rule.when?.length && !intent.rule.exceptions?.length) {
+        if (!usesEpisode(intent)) {
           return [this.evaluate(intent, 'clock:' + intent.rule.due_at, now, [])]
         }
         const { scope_id: scopeId, max_evidence_age_ms: age = DEFAULT_MAX_EVIDENCE_AGE_MS } = intent.rule
-        const episodes = this.store.db.prepare(`SELECT payload FROM v2_episode_context
-          WHERE scope_id=? AND last_event_at>=? ORDER BY last_event_at DESC`).all(scopeId, now - age) as PayloadRow[]
+        const episodes = this.store.db.prepare(`SELECT context.payload FROM v2_episode_context AS context
+          WHERE context.scope_id=? AND context.last_event_at>=? AND NOT EXISTS (
+            SELECT 1 FROM v2_episode_closure AS closure WHERE closure.scope_id=context.scope_id AND closure.episode_id=context.episode_id
+          ) ORDER BY context.last_event_at DESC`).all(scopeId, now - age) as PayloadRow[]
         return episodes.map(row => payload<SemanticEpisode>(row))
           .filter(episode => intent.episodeId === undefined || intent.episodeId === episode.id)
           .map(episode => this.evaluate(intent, episode.id, now, this.episodeEvidence(scopeId, episode.id), episode))
@@ -210,6 +266,11 @@ export class MemoryRuntime {
   private evaluate(intent: NoticeIntent, occurrence: string, now: number, observed: StoredSemanticEvidence[], episode?: SemanticEpisode): SemanticDecision {
     const { scope_id: scopeId, id } = intent.rule
     return this.store.transaction(() => {
+      if (episode && this.episodeClosed(scopeId, occurrence)) {
+        const closed: SemanticDecision = { kind: 'silent', reason: 'episode_outside_validity', evidence_ids: [] }
+        this.recordDecision(intent, occurrence, now, closed)
+        return closed
+      }
       const evidence = observed.filter(item => this.canUseObservation(intent, item, now))
       const result = evaluateOpportunity({
         intent: intent.rule,
@@ -218,15 +279,7 @@ export class MemoryRuntime {
         now,
         authorization: this.allowed(intent, now) ? 'allowed' : 'denied',
       })
-      const decision = JSON.stringify({ revision: intent.revision, result })
-      const last = this.store.db.prepare(`SELECT sequence, payload FROM v2_notice_decision
-        WHERE scope_id=? AND intent_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1`)
-        .get(scopeId, id, occurrence) as (PayloadRow & { sequence: number }) | undefined
-      const sequence = last?.payload === decision ? last.sequence : (last?.sequence ?? 0) + 1
-      if (last?.payload !== decision) {
-        this.store.db.prepare('INSERT INTO v2_notice_decision VALUES(?, ?, ?, ?, ?, ?)')
-          .run(scopeId, id, occurrence, sequence, now, decision)
-      }
+      const sequence = this.recordDecision(intent, occurrence, now, result)
       if (result.kind === 'deliver' && this.mode === 'active') {
         const matches = new Set(result.evidence_ids)
         const agesOutAt = evidence.filter(item => matches.has(item.id))
@@ -238,6 +291,19 @@ export class MemoryRuntime {
       }
       return result
     })
+  }
+
+  private recordDecision(intent: NoticeIntent, occurrence: string, now: number, result: SemanticDecision): number {
+    const { scope_id: scopeId, id } = intent.rule
+    const decision = JSON.stringify({ revision: intent.revision, result })
+    const last = this.store.db.prepare(`SELECT sequence, payload FROM v2_notice_decision
+      WHERE scope_id=? AND intent_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1`)
+      .get(scopeId, id, occurrence) as (PayloadRow & { sequence: number }) | undefined
+    if (last?.payload === decision) return last.sequence
+    const sequence = (last?.sequence ?? 0) + 1
+    this.store.db.prepare('INSERT INTO v2_notice_decision VALUES(?, ?, ?, ?, ?, ?)')
+      .run(scopeId, id, occurrence, sequence, now, decision)
+    return sequence
   }
 
   private enqueue(intent: NoticeIntent, occurrence: string, expiry: number, decisionSequence: number) {
@@ -338,7 +404,7 @@ export class MemoryRuntime {
       const action = payload<NoticeAction>(row)
       if (action.text !== text) return
       if (row.status === 'sent') return action // Channel transport must use the same idempotency key.
-      if (this.isEligible(action, now) && this.decisionStillAllows(action, row.occurrence_id, now)) return action
+      if (this.isEligible(action, row.occurrence_id, now) && this.decisionStillAllows(action, row.occurrence_id, now)) return action
       this.store.db.prepare("UPDATE v2_notice_action SET status='canceled' WHERE id=?").run(id)
     })
   }
@@ -371,10 +437,11 @@ export class MemoryRuntime {
     return result.changes === 1 || this.store.db.prepare("SELECT 1 FROM v2_notice_action WHERE id=? AND status='sent'").get(id) !== undefined
   }
 
-  private isEligible(action: NoticeAction, now: number): boolean {
+  private isEligible(action: NoticeAction, occurrence: string, now: number): boolean {
     const intent = this.getIntent(action.scopeId, action.intentId)
     return intent?.state === 'active' && intent.revision === action.revision
       && (action.expiresAt === undefined || action.expiresAt > now)
+      && (!usesEpisode(intent) || !this.episodeClosed(action.scopeId, occurrence))
       && this.allowed(intent, now)
   }
 
@@ -395,11 +462,11 @@ export class MemoryRuntime {
   async dispatchNext(send: DispatchNotice, now: number): Promise<boolean> {
     if (this.mode !== 'active') return false
     const next = this.store.transaction(() => {
-      const row = this.store.db.prepare(`SELECT payload FROM v2_notice_action WHERE status='queued' ORDER BY rowid LIMIT 1`)
-        .get() as PayloadRow | undefined
+      const row = this.store.db.prepare(`SELECT payload, occurrence_id FROM v2_notice_action WHERE status='queued' ORDER BY rowid LIMIT 1`)
+        .get() as (PayloadRow & { occurrence_id: string }) | undefined
       if (!row) return
       const action = payload<NoticeAction>(row)
-      const eligible = this.isEligible(action, now)
+      const eligible = this.isEligible(action, row.occurrence_id, now)
       this.store.db.prepare(`UPDATE v2_notice_action SET status=?, attempted=? WHERE id=? AND status='queued'`)
         .run(eligible ? 'dispatching' : 'canceled', eligible ? 1 : 0, action.id)
       return { action, eligible }
@@ -414,6 +481,10 @@ export class MemoryRuntime {
     }
     return true
   }
+}
+
+function usesEpisode(intent: NoticeIntent): boolean {
+  return Boolean(intent.rule.when?.length || intent.rule.exceptions?.length)
 }
 
 export function canRememberEvidence(grant: Grant, subject: string, purpose: string, sourceKey: string, kind: string): boolean {

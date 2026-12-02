@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeLike, SourceContextLike } from '../contracts.ts'
 import type { DeviceApiHost } from '../device-api.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from './channel.ts'
-import { registerMemoryControl, registerMemoryIngress, type MemoryControlOptions } from './control.ts'
+import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, type MemoryControlOptions } from './control.ts'
 import { NativeIngress, type NativeSignal } from './native.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
@@ -61,7 +61,9 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const handoff = options.mode === 'active' && host.outbox?.status && options.facts
     ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
   const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
-  const sourceAccess = native && new SourceAccess(store, (source, endpointId) => native.credentialBinding(source, endpointId))
+  const sourceAccess = native && new SourceAccess(store,
+    (source, endpointId) => native.credentialBinding(source, endpointId),
+    input => native.resolveConnectorActivityPlan(input))
   const captureSchedules = options.mode === 'active' && native && options.captureVision
     ? new CaptureSchedules(runtime, native, options.captureVision) : undefined
   if (options.mode === 'active') runtime.recover()
@@ -94,6 +96,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
+  const unregisterActivity = sourceAccess && native && registerMemoryActivity(web, native, sourceAccess,
+    id => host.outbox?.withdraw(id))
   const unregisterPanel = options.connection && registerMemberPanel(web, options.connection, runtime,
     id => host.outbox?.withdraw(id))
   const controller = new AbortController()
@@ -138,6 +142,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       running = false
       unregisterControl?.()
       unregisterIngress?.()
+      unregisterActivity?.()
       unregisterPanel?.()
       unregisterWork?.()
       unregisterSource()

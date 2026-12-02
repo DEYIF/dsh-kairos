@@ -271,3 +271,127 @@ it('routes bounded native Sense captures through the verified single-person acti
   expect(input[1]?.evidence[0]?.speakerPersonId).toBeUndefined()
   expect(input[1]?.people).toMatchObject([{ id: 'actor' }])
 })
+
+function connectorLifecycleSetup(extractor: SemanticExtractor, path = ':memory:') {
+  const db = store = new MemoryStore(path)
+  const runtime = new MemoryRuntime(db, 'active')
+  const ingress = new NativeIngress(runtime, extractor)
+  const now = Date.now()
+  const owner = { source: 'connector' as const, endpointId: 'phone' }
+  const camera = { source: 'esp32-sense' as const, endpointId: 'camera' }
+  const common = { scopeId: 'home', timeZone: 'Asia/Hong_Kong', purpose: 'study', devicePersonId: 'child' }
+  db.putScope({ id: 'home', kind: 'household', timeZone: common.timeZone })
+  db.putScope({ id: 'elsewhere', kind: 'personal', timeZone: common.timeZone })
+  db.putPerson({ scopeId: 'home', id: 'child' })
+  db.putPerson({ scopeId: 'home', id: 'other-member' })
+  db.putPerson({ scopeId: 'elsewhere', id: 'child' })
+  db.appendEvidence({ scopeId: 'home', id: 'basis', sourceKey: 'setup', externalId: 'basis', kind: 'message', receivedAt: now })
+  for (const operation of ['remember', 'deliver'] as const) db.putGrant({
+    scopeId: 'home', id: operation, grantedByPersonId: 'child', subjectPersonId: 'child', granteeRef: 'kairos',
+    operation, purpose: 'study', confirmationEvidenceId: 'basis', validFrom: now - 1000,
+    restrictions: operation === 'remember' ? { sourceKeys: ['phone-activity', 'camera-sense'] } : { channels: ['local-file'] },
+  })
+  ingress.bind({ ...common, ...owner, sourceKey: 'phone-activity' })
+  ingress.bind({ ...common, ...camera, sourceKey: 'camera-sense' })
+  const plan = ingress.resolveConnectorActivityPlan({ endpointId: owner.endpointId, actorId: 'child',
+    endpoints: [camera], maxDurationMs: 60_000 })
+  return { db, runtime, ingress, now, plan, common, owner, camera }
+}
+
+it('opens a bounded connector-owned episode, combines both enrolled inputs, and withdraws its queued reminder on end', async () => {
+  const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => ({ intents: [], facts: [{
+    key: 'activity', value: 'homework', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] }))
+  const { runtime, ingress, now, plan, camera, owner } = connectorLifecycleSetup(extractor)
+  runtime.putIntent({
+    rule: { scope_id: 'home', id: 'homework', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [{ key: 'activity', value: 'homework' }] },
+    basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: '继续写作业。',
+    channel: 'local-file', revision: 1, state: 'active',
+  })
+  const opened = ingress.openConnectorActivity(plan, { activityId: 'first', startedAt: now - 10 }, now)
+  expect(opened.status).toBe('opened')
+  expect(ingress.captureTarget('home', camera.endpointId, now)).toMatchObject({
+    actorId: 'child', episodeId: opened.episodeId, endsAt: now + 59_990,
+  })
+  expect(ingress.captureTarget('elsewhere', camera.endpointId, now)).toBeUndefined()
+  const capturedFrom = new Date(now).toISOString()
+  const cameraSignal = { ...camera, externalId: 'camera-1', kind: 'vlm' as const, mode: 'ambient' as const,
+    text: '书桌前正在写作业。', capturedFrom }
+  expect(ingress.enqueue(cameraSignal, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+  expect(runtime.listActions('home')).toEqual([])
+  expect(ingress.enqueue({ ...owner, externalId: 'app-1', kind: 'connector',
+    mode: 'ambient', text: '已进入作业页面。', capturedFrom }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+  const action = runtime.listActions('home')[0]!
+  expect(action).toMatchObject({ status: 'queued', action: { recipientId: 'child' } })
+  expect(ingress.closeConnectorActivity(plan, { activityId: 'first', endedAt: now + 10 }, now + 10)).toEqual({
+    status: 'closed', episodeId: opened.episodeId, actionIds: [action.action.id],
+  })
+  expect(ingress.captureTarget('home', camera.endpointId, now + 10)).toBeUndefined()
+  expect(ingress.enqueue({ ...cameraSignal, externalId: 'late-frame' }, now + 11)).toBe(false)
+  expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+  expect(extractor).toHaveBeenCalledTimes(2)
+})
+
+it('preserves connector replay protection and out-of-order stops across a restart', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-connector-activity-'))
+  const path = join(directory, 'memory.sqlite')
+  try {
+    const extractor: SemanticExtractor = async () => ({ intents: [], facts: [] })
+    const { db, ingress, now, plan, camera } = connectorLifecycleSetup(extractor, path)
+    const stop = { activityId: 'stopped-first', endedAt: now - 5 }
+    const first = ingress.closeConnectorActivity(plan, stop, now)
+    expect(first.status).toBe('closed')
+    const older = ingress.openConnectorActivity(plan, { activityId: 'older', startedAt: now - 100 }, now)
+    const latestEvent = { activityId: 'latest', startedAt: now - 20 }
+    const latest = ingress.openConnectorActivity(plan, latestEvent, now)
+    expect(older.status).toBe('opened')
+    expect(latest.status).toBe('opened')
+    expect(latest.episodeId).not.toBe(older.episodeId)
+    db.close()
+
+    const reopened = store = new MemoryStore(path)
+    const runtime = new MemoryRuntime(reopened, 'active')
+    const after = new NativeIngress(runtime, extractor)
+    expect(after.openConnectorActivity(plan, { activityId: stop.activityId, startedAt: now - 10 }, now).status)
+      .toBe('ignored')
+    expect(after.openConnectorActivity(plan, latestEvent, now)).toEqual({ status: 'duplicate', episodeId: latest.episodeId })
+    expect(after.openConnectorActivity(plan, { activityId: 'late-start', startedAt: now - 30 }, now).status).toBe('ignored')
+    expect(after.closeConnectorActivity(plan, { activityId: 'older', endedAt: now - 40 }, now).status).toBe('closed')
+    expect(after.closeConnectorActivity(plan, { activityId: 'older', endedAt: now - 39 }, now).status).toBe('duplicate')
+    expect(after.captureTarget('home', camera.endpointId, now)?.episodeId).toBe(latest.episodeId)
+    after.tick(latestEvent.startedAt + plan.maxDurationMs)
+    expect(after.captureTarget('home', camera.endpointId, latestEvent.startedAt + plan.maxDurationMs)).toBeUndefined()
+    expect(after.openConnectorActivity(plan, latestEvent, now + plan.maxDurationMs).status).toBe('duplicate')
+    expect(reopened.db.prepare('SELECT ended_at FROM v2_episode_closure WHERE scope_id = ? AND episode_id = ?')
+      .get('home', latest.episodeId)?.ended_at).toBe(latestEvent.startedAt + plan.maxDurationMs)
+  } finally {
+    store?.close()
+    store = undefined
+    for (const file of ['memory.sqlite', 'memory.sqlite-journal', 'memory.sqlite-wal', 'memory.sqlite-shm']) {
+      rmSync(join(directory, file), { force: true })
+    }
+    rmdirSync(directory)
+  }
+})
+
+it('rejects destinations outside the enrolled plan and closes capture when a binding changes', () => {
+  const { ingress, now, plan, camera, common } = connectorLifecycleSetup(async () => ({ intents: [], facts: [] }))
+  ingress.bind({ ...common, scopeId: 'elsewhere', source: 'esp32-sense', endpointId: 'other-camera', sourceKey: 'other-camera' })
+  expect(() => ingress.resolveConnectorActivityPlan({ endpointId: 'phone', actorId: 'child', maxDurationMs: 1000,
+    endpoints: [{ source: 'esp32-sense', endpointId: 'other-camera' }] })).toThrow(/scope, purpose, and actor/)
+  expect(() => ingress.resolveConnectorActivityPlan({ endpointId: 'phone', actorId: 'other-member',
+    maxDurationMs: 1000, endpoints: [camera] })).toThrow(/scope, purpose, and actor/)
+  const open = ingress.openConnectorActivity(plan, { activityId: 'before-rebind', startedAt: now }, now)
+  expect(open.status).toBe('opened')
+  ingress.bind({ ...common, ...camera, sourceKey: 'replacement-camera' })
+  expect(ingress.captureTarget('home', camera.endpointId, now)).toBeUndefined()
+  expect(ingress.openConnectorActivity(plan, { activityId: 'after-rebind', startedAt: now + 1 }, now + 1).status)
+    .toBe('ignored')
+  expect(ingress.closeConnectorActivity(plan, { activityId: 'before-rebind', endedAt: now }, now).status)
+    .toBe('ignored')
+})

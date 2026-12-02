@@ -32,6 +32,31 @@ function bindings() {
 }
 
 describe('external source access', () => {
+  it('preserves only an explicitly enrolled activity permission when a source key rotates', () => {
+    const db = store = new MemoryStore(':memory:')
+    const timeZone = 'Asia/Hong_Kong'
+    db.putScope({ id: 'personal', kind: 'personal', timeZone })
+    db.putPerson({ id: 'self', scopeId: 'personal' })
+    const native = new NativeIngress(new MemoryRuntime(db, 'active'), async () => ({ facts: [], intents: [] }))
+    const binding = { scopeId: 'personal', timeZone, purpose: 'departure', source: 'connector' as const }
+    native.bind({ ...binding, ...connector, sourceKey: 'entryway' })
+    native.bind({ ...binding, endpointId: 'weather-feed', sourceKey: 'weather' })
+    const access = new SourceAccess(db, (source, endpointId) => native.credentialBinding(source, endpointId),
+      input => native.resolveConnectorActivityPlan(input))
+    const ordinary = access.issue(connector)
+    const approved = access.issue({ ...connector, activity: {
+      actorId: 'self', endpoints: [{ source: 'connector', endpointId: 'weather-feed' }], maxDurationMs: 30_000,
+    } })
+    expect(access.authorizeActivity(ordinary.token)).toBeUndefined()
+    const plan = access.authorizeActivity(approved.token)
+    expect(plan).toMatchObject({ scopeId: 'personal', actorId: 'self', maxDurationMs: 30_000 })
+    const replacement = access.rotate(approved.id)!
+    expect(access.authorizeActivity(approved.token)).toBeUndefined()
+    expect(access.withActivityCredential(replacement.token, current => current)).toEqual(plan)
+    expect(access.revoke(replacement.id)).toBe(true)
+    expect(access.authorizeActivity(replacement.token)).toBeUndefined()
+    expect(access.authorize(ordinary.token, 'connector')).toEqual(connector)
+  })
   it('requires enrolled endpoints and a fixed room pair and rejects neighboring privileges', () => {
     const db = store = new MemoryStore(':memory:')
     const access = new SourceAccess(db, bindings().resolve)

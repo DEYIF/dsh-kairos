@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
@@ -9,8 +12,8 @@ const now = 1_800_000_000_000
 let db: MemoryStore | undefined
 afterEach(() => db?.close())
 
-function setup(mode: 'active' | 'shadow' = 'active') {
-  db = new MemoryStore(':memory:')
+function setup(mode: 'active' | 'shadow' = 'active', path = ':memory:') {
+  db = new MemoryStore(path)
   const runtime = new MemoryRuntime(db, mode)
   db.putScope({ id: 'home', kind: 'household', timeZone: 'Asia/Hong_Kong' })
   db.putPerson({ scopeId: 'home', id: 'guardian' })
@@ -47,6 +50,21 @@ function installAmbientRule(runtime: MemoryRuntime) {
     valid_until: now + 10_000,
   }, basisEvidenceId: 'talk', recipientId: 'child', purpose: 'household-assistance', text: '先把作业做完。',
     channel: 'local-file', revision: 1, state: 'active' })
+}
+
+function installProspectiveIntent(runtime: MemoryRuntime, scopeId: string, id: string, episodeId: string, dueAt = now) {
+  runtime.putIntent({ rule: {
+    id, scope_id: scopeId, source: 'explicit_request', due_at: dueAt,
+    actor: { person_id: 'child' }, when: [{ key: 'destination.state', value: 'arrived' }],
+  }, episodeId, basisEvidenceId: 'talk', recipientId: 'child', purpose: 'household-assistance',
+  text: '记得归还借阅材料。', channel: 'local-file', revision: 1, state: 'active' })
+}
+
+function observeArrival(runtime: MemoryRuntime, scopeId: string, id: string) {
+  const context = { ...episode(id), scope_id: scopeId }
+  for (const source of ['entry-sensor', 'location-service']) {
+    observe(runtime, context, source, [{ key: 'destination.state', value: 'arrived' }])
+  }
 }
 
 describe('memory v2 persistent runtime', () => {
@@ -137,5 +155,79 @@ describe('memory v2 persistent runtime', () => {
       expect(runtime.validateDelivery(id, id, text, now + 22)).toBeUndefined()
       expect(runtime.listActions('home')[0]?.status).toBe('canceled')
     }
+  })
+
+  it('persists scoped episode closure across restart and keeps other occurrences and clock reminders live', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-episode-end-'))
+    const path = join(directory, 'memory.sqlite')
+    let runtime = setup('active', path)
+    try {
+      const sharedId = `clock:${now}`
+      runtime.store.putScope({ id: 'other', kind: 'personal', timeZone: 'Asia/Hong_Kong' })
+      runtime.store.putPerson({ scopeId: 'other', id: 'child' })
+      runtime.store.appendEvidence({ scopeId: 'other', id: 'talk', externalId: 'other-talk', sourceKey: 'inbox', kind: 'message', receivedAt: now })
+      runtime.store.putGrant({ scopeId: 'other', id: 'permission', grantedByPersonId: 'child', subjectPersonId: 'child',
+        granteeRef: 'kairos', purpose: 'household-assistance', operation: 'deliver', confirmationEvidenceId: 'talk',
+        validFrom: now, restrictions: { channels: ['local-file'] },
+      })
+      installProspectiveIntent(runtime, 'home', 'return-book', sharedId)
+      installProspectiveIntent(runtime, 'home', 'later-return', sharedId, now + 500)
+      installProspectiveIntent(runtime, 'other', 'return-book', sharedId)
+      runtime.putIntent({ rule: { id: 'clock', scope_id: 'home', source: 'explicit_request', due_at: now },
+        basisEvidenceId: 'talk', recipientId: 'child', purpose: 'household-assistance', text: '定时提醒',
+        channel: 'local-file', revision: 1, state: 'active',
+      })
+      observeArrival(runtime, 'home', sharedId)
+      observeArrival(runtime, 'other', sharedId)
+      runtime.evaluateDue(now)
+      expect(runtime.listActions('home').map(item => item.status)).toEqual(['queued', 'queued'])
+
+      const closed = runtime.closeEpisode('home', sharedId, now + 10, now + 20)
+      expect(closed).toEqual(Array.from({ length: 2 }, () => ({ kind: 'silent', reason: 'episode_outside_validity', evidence_ids: [] })))
+      expect(runtime.closeEpisode('home', sharedId, now + 10, now + 21)).toEqual([])
+      expect(() => runtime.closeEpisode('home', sharedId, now + 100, now + 99)).toThrow('Invalid episode end')
+      runtime.store.close()
+      db = new MemoryStore(path)
+      runtime = new MemoryRuntime(db, 'active')
+
+      expect(observe(runtime, episode(sharedId), 'late-camera', [{ key: 'destination.state', value: 'arrived' }])).toEqual([])
+      expect(runtime.evaluateEpisode(episode(sharedId), now + 100)).toEqual([])
+      runtime.evaluateDue(now + 600)
+      expect(runtime.listActions('home').map(({ action, status }) => [action.intentId, status]))
+        .toEqual([['return-book', 'canceled'], ['clock', 'queued']])
+      expect(runtime.listActions('other').map(item => item.status)).toEqual(['queued'])
+    } finally {
+      runtime.store.close()
+      db = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('cancels pre-terminal notices and preserves in-flight and uncertain terminal receipts', async () => {
+    const runtime = setup()
+    const session = 'library-visit'
+    for (let index = 0; index < 6; index++) installProspectiveIntent(runtime, 'home', `report-${index}`, session)
+    observeArrival(runtime, 'home', session)
+    const ids = runtime.listActions('home').map(({ action }) => action.id)
+    const [submitted, sent, sending, uncertain, dispatching] = ids as [string, string, string, string, string]
+    for (let index = 0; index < 4; index++) await runtime.dispatchNext(() => 'submitted', now)
+    runtime.markDelivered(sent)
+    expect(runtime.beginDelivery(sending)).toBe(true)
+    expect(runtime.beginDelivery(uncertain)).toBe(true)
+    runtime.markUnknown(uncertain)
+
+    let settle!: (status: 'submitted') => void
+    const handoff = new Promise<'submitted'>(resolve => { settle = resolve })
+    const pending = runtime.dispatchNext(() => handoff, now)
+    expect(runtime.listActions('home').map(item => item.status)).toEqual(['submitted', 'sent', 'sending', 'unknown', 'dispatching', 'queued'])
+    expect(runtime.closeEpisode('home', session, now + 3, now + 5)).toHaveLength(6)
+    settle('submitted')
+    await pending
+    expect(runtime.beginDelivery(dispatching)).toBe(false)
+    expect(runtime.validateDelivery(submitted, submitted, '记得归还借阅材料。', now + 6)).toBeUndefined()
+    expect(runtime.listActions('home').map(item => item.status)).toEqual(['canceled', 'sent', 'sending', 'unknown', 'canceled', 'canceled'])
+
+    runtime.markDelivered(sending)
+    expect(runtime.listActions('home').map(item => item.status)).toEqual(['canceled', 'sent', 'sent', 'unknown', 'canceled', 'canceled'])
   })
 })
