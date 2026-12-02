@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildMemberMemoryView } from '../src/memory-v2/member-view.ts'
+import { projectScopedEvidence } from '../src/memory-v2/projection.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import type { Claim, Scope } from '../src/memory-v2/types.ts'
@@ -72,7 +73,7 @@ describe('member memory view', () => {
   it('only previews structured scalars and avoids suggesting a different scope for an unknown selection', () => {
     const runtime = setup()
     expect(buildMemberMemoryView(runtime)).toEqual({
-      scopes: [], selectedScopeId: null, members: [], claims: [], actions: [], intents: [], work: [],
+      scopes: [], selectedScopeId: null, members: [], claims: [], actions: [], intents: [], proposals: [], work: [],
     })
     const home = seedScope(runtime, 'home', 'household')
     runtime.store.putClaim({ ...home, id: 'detail', predicate: 'routine', value: { note: raw } })
@@ -89,7 +90,7 @@ describe('member memory view', () => {
     expect(view.claims.find(claim => claim.id === 'completed')).toHaveProperty('value', false)
     expect(buildMemberMemoryView(runtime, 'unknown')).toEqual({
       scopes: [{ id: 'home', kind: 'household', timeZone: 'Asia/Hong_Kong' }],
-      selectedScopeId: null, members: [], claims: [], actions: [], intents: [], work: [],
+      selectedScopeId: null, members: [], claims: [], actions: [], intents: [], proposals: [], work: [],
     })
   })
 
@@ -104,5 +105,87 @@ describe('member memory view', () => {
     expect(result.claims.map(claim => claim.id)).toEqual(['later'])
     expect(result.actions[0]?.evidence).toEqual([{ id: 'basis', relations: ['intent_basis'], status: 'withdrawn' }])
     expect(result.intents[0]?.title).toBeUndefined()
+    expect(result.intents[0]?.evidence).toEqual({ id: 'basis', status: 'withdrawn' })
+    expect(result.intents[0]?.conditions).toBeUndefined()
+  })
+
+  it('summarizes active and paused rule conditions without exposing bindings or secret values', () => {
+    const runtime = setup()
+    seedScope(runtime, 'home', 'household')
+    const before = runtime.getIntent('home', 'notice')!
+    runtime.putIntent({ ...before, revision: 2, rule: { ...before.rule, actor: { person_id: 'member', role: 'child' },
+      when: [
+        { key: 'condition', value: '正在写作业' },
+        { key: 'condition', value: '玩手机', exclusive: true, connector: {
+          sourceKey: 'private-device-source', endpointId: 'private-provider-id', bindingRevision: 7,
+          key: 'app.category', value: 'recreation',
+        } },
+        { key: 'configuration', value: 'kairos-read-' + 'a'.repeat(43) },
+      ],
+      exceptions: [[{ key: 'condition', value: '查资料' }, { key: 'exception', value: true }],
+        [{ key: 'note', value: '/private/voice.wav' }], [{ key: 'auth_token', value: 'private raw secret' }]],
+    } })
+    const summarize = () => buildMemberMemoryView(runtime, 'home').intents[0]
+    expect(summarize()).toMatchObject({ id: 'notice', state: 'active', actor: { personId: 'member', role: 'child' },
+      conditions: [{ key: 'condition', value: '正在写作业' }, { key: 'condition', value: '玩手机', exclusive: true },
+        { key: 'configuration' }],
+      exceptions: [[{ key: 'condition', value: '查资料' }, { key: 'exception', value: true }], [{ key: 'note' }], [{}]],
+      evidence: { id: 'basis', status: 'available', kind: 'asr', occurredFrom: now - 10, occurredTo: now - 5 },
+    })
+    const encoded = JSON.stringify(summarize())
+    expect(encoded).not.toMatch(/app\.category|recreation|private-device-source|private-provider-id|kairos-read-|private raw|voice\.wav|auth_token/u)
+    runtime.setIntentState('home', 'notice', 2, 'paused')
+    expect(summarize()).toMatchObject({ state: 'paused', conditions: [{ value: '正在写作业' }, { value: '玩手机' }, { key: 'configuration' }] })
+  })
+
+  it('shows only stored nonactivated proposals in the selected scope and drops withdrawn originals', async () => {
+    const runtime = setup()
+    for (const scopeId of ['home', 'private']) {
+      seedScope(runtime, scopeId, scopeId === 'home' ? 'household' : 'personal')
+      runtime.store.putPerson({ scopeId, id: 'guardian' })
+      for (const subjectPersonId of ['guardian', 'member']) runtime.store.putGrant({
+        scopeId, id: 'remember-' + subjectPersonId, grantedByPersonId: subjectPersonId, subjectPersonId,
+        granteeRef: 'kairos', operation: 'remember', purpose: 'support', confirmationEvidenceId: 'basis',
+        validFrom: now - 100, restrictions: { sourceKeys: ['fixture-dialogue'], kinds: ['asr'] },
+      })
+      runtime.store.putGrant({
+        scopeId, id: 'deliver-dialogue', grantedByPersonId: 'member', subjectPersonId: 'member',
+        granteeRef: 'kairos', operation: 'deliver', purpose: 'support', confirmationEvidenceId: 'basis',
+        validFrom: now - 100, restrictions: { sourceKeys: ['fixture-dialogue'], channels: ['local-file'] },
+      })
+    }
+    async function project(scopeId: string, id: string, message: string, futureEpisodeWindowMs?: number) {
+      const sourceKey = 'fixture-dialogue'
+      const projected = await projectScopedEvidence(runtime, async () => ({ facts: [], intents: [{
+        evidenceIds: [id], actor: { personId: 'member' }, recipientPersonId: 'member', appliesTo: 'future_episodes',
+        when: [{ key: 'condition', value: '做功课' }, { key: 'condition', value: '看视频' }],
+        exceptions: [[{ key: 'condition', value: '课程视频' }]], time: null, message,
+      }] }), {
+        evidence: { scopeId, id, sourceKey, kind: 'asr', externalId: 'provider-' + id, receivedAt: now,
+          occurredFrom: now - 10, occurredTo: now - 5, payload: { transcript: raw },
+          participants: [{ ref: 'speaker', personId: 'guardian', relation: 'speaker' },
+            { ref: 'listener', personId: 'member', relation: 'addressee' }],
+        }, kind: 'asr', mode: 'ambient', subjectPersonIds: ['guardian', 'member'],
+        requesterPersonId: 'guardian', addresseePersonId: 'member', now,
+      }, { scopeId, purpose: 'support', timeZone: 'Asia/Hong_Kong', sourceKeys: [sourceKey], acceptFacts: false,
+        ambientReminders: { channelsBySpeakerAndRecipient: { guardian: { member: 'local-file' } } }, futureEpisodeWindowMs,
+      })
+      return projected.intents[0]!
+    }
+    const proposed = await project('home', 'proposal', '提醒继续做功课')
+    const privateProposal = await project('private', 'other-proposal', '其他作用域的提案')
+    const active = await project('home', 'already-active', '已启用的约定', 5000)
+    expect(active.state).toBe('active')
+    const result = buildMemberMemoryView(runtime, 'home')
+    expect(result.proposals).toEqual([{ id: proposed.id, state: 'proposed', reason: 'not_activated',
+      title: '提醒继续做功课', actor: { personId: 'member' }, recipientPersonId: 'member', appliesTo: 'future_episodes',
+      conditions: [{ key: 'condition', value: '做功课' }, { key: 'condition', value: '看视频' }],
+      exceptions: [[{ key: 'condition', value: '课程视频' }]],
+      evidence: { id: 'proposal', status: 'available', kind: 'asr', occurredFrom: now - 10, occurredTo: now - 5 },
+    }])
+    expect(JSON.stringify(result.proposals)).not.toMatch(new RegExp('provider-|fixture-dialogue|' + privateProposal.id))
+    expect(JSON.stringify(result.proposals)).not.toContain(raw)
+    runtime.store.withdrawEvidence('home', 'proposal', now + 1)
+    expect(buildMemberMemoryView(runtime, 'home').proposals).toEqual([])
   })
 })

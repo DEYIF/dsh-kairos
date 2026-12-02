@@ -137,7 +137,84 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
 
   const controls = await memberPanelControls({ base, scopeId, controlScope, member, devDir, command, query, panel,
     legitimate, waitFor })
+  const rulePurpose = 'member-panel-rules'
+  const activeRuleId = 'panel-standing-study'
+  const activeBasis = 'panel-standing-basis'
+  const condition = { key: 'activity', value: 'homework' }
+  const exception = { key: 'study.approved_reference', value: true }
+  const authoredAt = now - 1_000
+  await command('evidence', { input: {
+    scopeId, id: activeBasis, externalId: activeBasis, sourceKey: 'member-panel-fixture', kind: 'message',
+    occurredFrom: authoredAt, occurredTo: authoredAt + 1, receivedAt: now, payload: { text: rawContent },
+    participants: [{ ref: member, personId: member, relation: 'speaker' }],
+  } })
+  await command('intent', { input: {
+    rule: { id: activeRuleId, scope_id: scopeId, source: 'ambient_claim', actor: { person_id: member },
+      when: [condition], exceptions: [[exception]], valid_from: authoredAt, valid_until: Date.now() + 60_000 },
+    recipientId: member, basisEvidenceId: activeBasis, purpose: rulePurpose, channel: 'local-file',
+    revision: 1, state: 'active', text: '先完成作业再娱乐。',
+  } })
+
+  // The existing host fixture returns a timing candidate for this synthetic ambient message.
+  const proposer = 'fixture-member'
+  const proposalEvidenceId = 'panel-proposal-basis'
+  const proposalText = '我打算喝水，过会儿想起来就好。'
+  const sourceKey = 'panel-rule-fixture'
+  await command('person', { input: { scopeId, id: proposer } })
+  await command('grant', { input: {
+    scopeId, id: 'panel-proposal-remember', grantedByPersonId: proposer, subjectPersonId: proposer, granteeRef: 'kairos',
+    confirmationEvidenceId: activeBasis, purpose: rulePurpose, operation: 'remember', validFrom: authoredAt,
+    restrictions: { sourceKeys: [sourceKey], kinds: ['message'] },
+  } })
+  const { intents: [candidate], status: projectionStatus } = await command('project', {
+    input: {
+      evidence: { scopeId, id: proposalEvidenceId, externalId: proposalEvidenceId, sourceKey, kind: 'message',
+        occurredFrom: authoredAt, occurredTo: authoredAt + 1, receivedAt: now, payload: { text: proposalText },
+        participants: [{ ref: proposer, personId: proposer, relation: 'speaker' }] },
+      kind: 'message', mode: 'ambient', subjectPersonIds: [proposer], timeOrigin: { kind: 'message', id: proposalEvidenceId },
+    },
+    policy: { scopeId, timeZone: 'Asia/Hong_Kong', purpose: rulePurpose, sourceKeys: [sourceKey], acceptFacts: true },
+  })
+  assert.equal(projectionStatus, 'projected')
+  assert.equal(candidate?.state, 'proposed')
+
+  const view = await query({ command: 'overview', scopeId })
+  const activeRule = view.intents.find(item => item.id === activeRuleId)
+  assert.equal(activeRule.state, 'active')
+  assert.deepEqual(activeRule.actor, { personId: member })
+  assert.deepEqual(activeRule.conditions, [condition])
+  assert.deepEqual(activeRule.exceptions, [[exception]])
+  assert.deepEqual(activeRule.evidence, { id: activeBasis, status: 'available', kind: 'message',
+    occurredFrom: authoredAt, occurredTo: authoredAt + 1 })
+  const proposal = view.proposals.find(item => item.id === candidate.id)
+  assert.equal(proposal.state, 'proposed')
+  assert.equal(proposal.reason, 'not_activated')
+  assert.equal(proposal.recipientPersonId, proposer)
+  assert.deepEqual(proposal.evidence, { id: proposalEvidenceId, status: 'available', kind: 'message',
+    occurredFrom: authoredAt, occurredTo: authoredAt + 1 })
+  assert(!view.intents.some(item => item.id === proposal.id))
+  assert(!view.actions.some(item => item.action.intentId === proposal.id || item.action.intentId === activeRuleId))
+  assert(!JSON.stringify(view).includes(rawContent))
+  assert(!JSON.stringify(view).includes(proposalText))
+
+  const outside = await query({ command: 'overview', scopeId: controlScope })
+  assert(!outside.intents.some(item => item.id === activeRuleId))
+  assert.deepEqual(outside.proposals, [])
+  const { token: memberToken } = await command('member-query-issue', {
+    input: { scopeId, principalId: member, purpose: rulePurpose, validUntil: Date.now() + 60_000 },
+  })
+  const memberHeaders = { 'x-kairos-query-token': memberToken }
+  const memberQuery = await request('/kairos/api/memory-v2/query', {
+    method: 'POST', headers: { ...memberHeaders, 'content-type': 'application/json' }, body: '{}',
+  })
+  assert.equal(memberQuery.status, 200)
+  await memberQuery.text()
+  const memberOverview = await panel({ command: 'overview', scopeId }, { ...memberHeaders, origin: base, ...marker })
+  assert.equal(memberOverview.status, 401, 'A valid member credential must not open the DSH owner panel')
+  await memberOverview.text()
+
   console.log(JSON.stringify({ scopeId, actionId, browserAuthentication: 'session-cookie',
     legacyOverview: 'available', scopes: scopes.scopes.length, crossScopeExplanation: null,
-    rejectedMutations: 3, corrected: true, withdrawn: true, sentReceiptPreserved: true, controls }, null, 2))
+    rejectedMutations: 3, corrected: true, withdrawn: true, sentReceiptPreserved: true, controls,
+    ruleReview: { activeRuleId, proposalId: proposal.id, scopeIsolated: true, memberCredentialDenied: true } }, null, 2))
 }

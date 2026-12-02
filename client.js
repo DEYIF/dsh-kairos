@@ -611,6 +611,12 @@ window.__ModuleLoader__.load({
       personal: ['个人', 'Personal'], household: ['家庭', 'Household'], workspace: ['工作区', 'Workspace'],
       members: ['成员', 'Members'], claims: ['记忆条目', 'Memory entries'], actions: ['动作', 'Actions'],
       intents: ['未来提醒与约定', 'Future reminders and agreements'], work: ['工单', 'Work items'],
+      proposals: ['待确认约定', 'Agreements pending review'], ruleDetails: ['触发条件与来源', 'Conditions and source'],
+      conditionsAll: ['触发条件需全部满足', 'All conditions must match'],
+      exceptionAny: ['满足任一组例外时保持静默', 'Any matching exception group silences the reminder'],
+      ruleAnd: ['且', 'and'], ruleRedacted: ['部分内容已隐藏', 'Details hidden'],
+      ruleActor: ['行为涉及', 'Applies to'], not_activated: ['尚未激活', 'Pending review'],
+      current_episode: ['本次活动', 'Current activity'], future_episodes: ['未来同类活动', 'Future matching activities'],
       refresh: ['刷新', 'Refresh'], loading: ['正在读取记忆…', 'Loading memory…'], empty: ['暂无记录', 'No records yet'],
       noScopes: ['暂无可用的记忆作用域。', 'No memory scopes are available.'],
       unavailable: ['记忆 V2 当前不可用。', 'Memory V2 is unavailable.'],
@@ -750,6 +756,36 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function RuleDetails({ item, memberName, timeZone, t }) {
+      const conditions = item.conditions || []
+      const exceptions = item.exceptions || []
+      const actor = item.actor?.personId ? memberName(item.actor.personId) : item.actor?.role
+      if (!actor && !conditions.length && !exceptions.length && !item.evidence) return null
+      const describe = predicate => {
+        if (!predicate?.key || predicate.value == null) return t('ruleRedacted')
+        if (predicate.key === 'condition' && typeof predicate.value === 'string') return predicate.value
+        return `${predicate.key} = ${String(predicate.value)}`
+      }
+      return h('details', { style: { marginTop: '8px' } },
+        h('summary', { style: { cursor: 'pointer', color: COLORS.secondary } }, t('ruleDetails')),
+        actor ? h('p', { style: v2Meta }, `${t('ruleActor')} ${actor}`) : null,
+        conditions.length ? h('div', { style: { marginTop: '8px' } },
+          h('strong', { style: v2Meta }, t('conditionsAll')),
+          h('ul', { style: { ...v2Meta, margin: '3px 0', paddingInlineStart: '20px' } },
+            conditions.map((predicate, index) => h('li', { key: index }, describe(predicate))),
+          ),
+        ) : null,
+        exceptions.length ? h('div', { style: { marginTop: '8px' } },
+          h('strong', { style: v2Meta }, t('exceptionAny')),
+          h('ul', { style: { ...v2Meta, margin: '3px 0', paddingInlineStart: '20px' } },
+            exceptions.map((group, index) => h('li', { key: index },
+              group.length ? group.map(describe).join(` ${t('ruleAnd')} `) : t('ruleRedacted'))),
+          ),
+        ) : null,
+        item.evidence ? h(MemoryEvidence, { items: [{ ...item.evidence, relations: ['intent_basis'] }], timeZone, t }) : null,
+      )
+    }
+
     function IntentCard({ item, memberName, timeZone, onChange, t }) {
       const choices = item.state === 'active' ? ['paused', 'canceled'] : item.state === 'paused' ? ['active', 'canceled'] : []
       return h('article', { style: v2Card },
@@ -766,11 +802,24 @@ window.__ModuleLoader__.load({
           [v2Label(t, item.source), item.validFrom == null ? '' : `${t('validFrom')} ${memoryTime(item.validFrom, timeZone, t)}`,
             item.validUntil == null ? '' : `${t('expiresAt')} ${memoryTime(item.validUntil, timeZone, t)}`,
           ].filter(Boolean).join(' · ')),
+        h(RuleDetails, { item, memberName, timeZone, t }),
         onChange && choices.length ? h('div', { style: { ...v2Row, justifyContent: 'flex-start', marginTop: '8px' } },
           choices.map(state => h('button', { key: state, type: 'button', style: { ...v2Button, ...(state === 'canceled' ? { color: COLORS.danger } : {}) },
             onClick: () => onChange(item, state),
           }, t(intentChanges[state].button))),
         ) : null,
+      )
+    }
+
+    function ProposalCard({ item, memberName, timeZone, t }) {
+      return h('article', { style: v2Card },
+        h('div', { style: v2Row },
+          h('strong', { style: { overflowWrap: 'anywhere' } }, item.title || t('not_activated')),
+          item.title ? h('span', { style: { ...v2Meta, color: COLORS.warning } }, v2Label(t, item.reason)) : null,
+        ),
+        h('div', { style: v2Meta }, [item.recipientPersonId && memberName(item.recipientPersonId),
+          item.appliesTo && v2Label(t, item.appliesTo)].filter(Boolean).join(' · ')),
+        h(RuleDetails, { item, memberName, timeZone, t }),
       )
     }
 
@@ -906,9 +955,14 @@ window.__ModuleLoader__.load({
           h('strong', null, person.displayName || person.id), person.displayName ? h('code', { style: v2Meta }, person.id) : null,
         ) }),
         h('div', { style: v2Columns },
-          h(MemoryList, { t, title: t('intents'), items: data.intents || [], render: item => h(IntentCard, {
-            key: item.id, item, memberName, timeZone, t, onChange: writable ? onIntentChange : undefined,
-          }) }),
+          h('div', { style: { display: 'grid', gap: '16px', minWidth: 0 } },
+            h(MemoryList, { t, title: t('intents'), items: data.intents || [], render: item => h(IntentCard, {
+              key: item.id, item, memberName, timeZone, t, onChange: writable ? onIntentChange : undefined,
+            }) }),
+            h(MemoryList, { t, title: t('proposals'), items: data.proposals || [], render: item => h(ProposalCard, {
+              key: item.id, item, memberName, timeZone, t,
+            }) }),
+          ),
           h(MemoryList, { t, title: t('work'), items: data.work || [], render: item => h(WorkItemCard, {
             key: item.id, item, memberName, timeZone, t,
           }) }),
