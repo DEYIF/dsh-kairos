@@ -134,6 +134,54 @@ describe('memory v2 persistent runtime', () => {
     expect(runtime.listActions('home')).toHaveLength(1)
   })
 
+  it('offers a visual predicate only to the current camera and rechecks it before delivery', async () => {
+    const runtime = setup()
+    const purpose = 'household-assistance'
+    const context = episode('scoped-camera')
+    const camera = { source: 'esp32-sense', sourceKey: 'desk-camera', endpointId: 'desk', bindingRevision: 3 } as const
+    const other = { ...camera, sourceKey: 'other-camera', endpointId: 'other-desk' }
+    const writing = { key: 'visible.action', value: 'writing', observation: camera }
+    const phone = { key: 'phone.activity', value: 'entertainment' }
+    let revision = 3
+    runtime.setObservationBindingCurrent(binding => binding.scopeId === 'home' && binding.purpose === purpose
+      && binding.source === 'esp32-sense' && (binding.endpointId === camera.endpointId
+        ? binding.sourceKey === camera.sourceKey && binding.bindingRevision === revision
+        : binding.endpointId === other.endpointId && binding.sourceKey === other.sourceKey && binding.bindingRevision === 3))
+    runtime.store.putGrant({ scopeId: 'home', id: 'camera-memory', grantedByPersonId: 'child', subjectPersonId: 'child',
+      granteeRef: 'kairos', purpose, operation: 'remember', confirmationEvidenceId: 'talk', validFrom: now - 200,
+      restrictions: { sourceKeys: [camera.sourceKey, other.sourceKey], kinds: ['vlm'] },
+    })
+    runtime.putIntent({ rule: { id: 'camera-rule', scope_id: 'home', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [writing, phone],
+    }, basisEvidenceId: 'talk', recipientId: 'child', purpose, text: 'Stay focused', channel: 'local-file', revision: 1, state: 'active' })
+
+    expect(runtime.observationPredicateHints(context, purpose, now)).toEqual([phone])
+    expect(runtime.observationPredicateHints(context, purpose, now, undefined, other)).toEqual([phone])
+    expect(runtime.observationPredicateHints(context, purpose, now, undefined, { ...camera, bindingRevision: 2 })).toEqual([phone])
+    expect(runtime.observationPredicateHints(episode('sibling-camera', 'sibling'), purpose, now, undefined, camera)).toEqual([])
+    expect(runtime.observationPredicateHints(context, purpose, now, undefined, camera)).toEqual([writing, phone])
+
+    const frame = (id: string, { sourceKey, ...observationBinding }: typeof camera | typeof other) =>
+      runtime.recordObservation({ scopeId: 'home', id, sourceKey, externalId: id, kind: 'vlm', receivedAt: now,
+        occurredFrom: now - 1, occurredTo: now,
+      }, context, [{ key: writing.key, value: writing.value }], now, {
+        access: { kind: 'vlm', subjectIds: ['child'] }, purpose, observationBinding,
+      })
+    expect(observe(runtime, context, 'phone', [phone])[0]?.reason).toBe('evidence_missing')
+    expect(frame('other-frame', other)[0]?.reason).toBe('evidence_missing')
+    expect(runtime.listActions('home')).toEqual([])
+    expect(frame('desk-frame', camera)[0]).toMatchObject({
+      kind: 'deliver', reason: 'conditions_supported', evidence_ids: ['desk-frame', 'scoped-camera/phone/'],
+    })
+    const [queued] = runtime.listActions('home')
+    expect(queued?.status).toBe('queued')
+    await runtime.dispatchNext(() => 'submitted', now)
+    revision++
+    expect(runtime.observationPredicateHints(context, purpose, now, undefined, camera)).toEqual([phone])
+    expect(runtime.validateDelivery(queued!.action.id, queued!.action.id, queued!.action.text, now + 1)).toBeUndefined()
+    expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+  })
+
   it('records shadow decisions and honors grant withdrawal between submit and channel send', async () => {
     for (const mode of ['shadow', 'active'] as const) {
       const runtime = setup(mode)

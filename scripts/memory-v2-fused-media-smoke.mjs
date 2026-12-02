@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -11,16 +11,21 @@ import WebSocket from 'ws'
 const [fixturePath] = process.argv.slice(2)
 assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
-const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases } = fixture
+const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition } = fixture
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
 assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
+if (homeworkComposition) {
+  assert(typeof homeworkComposition.withoutWritingJpegPath === 'string' && homeworkComposition.withoutWritingJpegPath.length > 0)
+  assert(Array.isArray(homeworkComposition.aliases) && homeworkComposition.aliases.length > 0)
+}
 for (const model of ['MODEL', 'ASR', 'VLM']) {
   assert(process.env['KAIROS_DEV_' + model + '_NAME'], 'Missing dev model name for ' + model)
   const endpoint = new URL(process.env['KAIROS_DEV_' + model + '_URL'])
   assert.equal(endpoint.origin, 'http://127.0.0.1:' + endpoint.port, 'Use private local model endpoints.')
 }
 const [wav, jpeg] = await Promise.all([readFile(wavPath), readFile(jpegPath)])
+const withoutWritingJpeg = homeworkComposition && await readFile(homeworkComposition.withoutWritingJpegPath)
 const runtime = 'fused-media-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
 const port = 3184
@@ -38,6 +43,9 @@ const phone = { source: 'connector', endpointId: 'fused-phone' }
 const siblingPhone = { source: 'connector', endpointId: 'fused-sibling-phone' }
 const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: 'desk-presence', phone: 'phone-state' }
 const presence = { key: 'desk.session', value: true }
+const writing = { key: 'visible.action', value: 'writing' }
+const homework = { key: 'activity.purpose', value: 'homework' }
+const freeWriting = { ...homework, value: 'free_writing' }
 const entertainment = { key: 'phone.entertainment', value: true }
 const exception = { key: 'phone.research', value: true }
 const scopeId = runtime
@@ -61,6 +69,7 @@ let board
 let memory
 let observedError
 let captures = 0
+let currentJpeg = jpeg
 const playback = []
 const received = new Map()
 const at = epoch => new Date(epoch).toISOString()
@@ -101,7 +110,7 @@ try {
         const header = Buffer.alloc(5)
         header[0] = 3
         header.writeUInt32BE(event.id, 1)
-        board.send(Buffer.concat([header, jpeg]))
+        board.send(Buffer.concat([header, currentJpeg]))
         board.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
       }
       if (event.type === 'play.end') {
@@ -162,6 +171,16 @@ try {
     ...shared, ...endpoint, sourceKey, devicePersonId: actor, ...options,
   } })
   await bindMember(desk, sourceKeys.desk)
+  if (homeworkComposition) {
+    await bindMember(camera, sourceKeys.camera, {
+      observationPredicates: [writing],
+      observationCompositions: [{
+        aliases: homeworkComposition.aliases,
+        observation: writing,
+        context: { endpointId: desk.endpointId, ...homework },
+      }],
+    })
+  }
   await bindMember(phone, sourceKeys.phone, { predicateCatalog: [
     { ...entertainment, aliases: phoneAliases }, { ...exception, aliases: exceptionAliases },
   ] })
@@ -197,8 +216,17 @@ try {
   assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key), JSON.stringify(intent.rule))
   const visualConditions = intent.rule.when.filter(item => !item.connector)
   assert.equal(visualConditions.length, 1, JSON.stringify(intent.rule))
-  await bindMember(camera, sourceKeys.camera, { observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
-  const deskAuth = await command('source-credential-issue', { input: { ...desk, evidence: [{ key: presence.key, values: [true] }],
+  if (homeworkComposition) {
+    assert(intent.rule.when.some(item => item.connector?.endpointId === desk.endpointId
+      && item.connector.key === homework.key && item.connector.value === homework.value), JSON.stringify(intent.rule))
+    assert(visualConditions.some(item => item.observation?.endpointId === camera.endpointId
+      && item.key === writing.key && item.value === writing.value), JSON.stringify(intent.rule))
+  } else {
+    await bindMember(camera, sourceKeys.camera, { observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
+  }
+  const deskPermissions = [{ key: presence.key, values: [true] }]
+  if (homeworkComposition) deskPermissions.push({ key: homework.key, values: [homework.value, freeWriting.value] })
+  const deskAuth = await command('source-credential-issue', { input: { ...desk, evidence: deskPermissions,
     activity: { actorId: actor, endpoints: [camera, phone], maxDurationMs: 65_000, observed: presence,
       capture: { endpointId: deviceId, grantId: 'camera-capture', intervalMs: 30_000, maxWindowMs: 34_000 } } } })
   const phonePermissions = [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
@@ -213,12 +241,47 @@ try {
   const phoneEvent = (id, playing, researching) => event(id,
     [{ ...entertainment, truth: playing }, { ...exception, truth: researching }])
   assert.equal((await submit(phoneAuth.token, phoneEvent('phone-before-activity', true, false))).status, 'ignored')
-  assert.equal((await submit(deskAuth.token, event('study-start', [{ ...presence, truth: true }]))).status, 'recorded')
-  const activity = payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
-  const visual = await waitFor(() => memory.prepare(
+  const visualForEpisode = memory.prepare(
     'SELECT o.payload, e.payload_json FROM v2_semantic_observation o JOIN memory_evidence e '
     + 'ON e.scope_id=o.scope_id AND e.id=o.evidence_id WHERE o.scope_id=? AND o.episode_id=? AND e.source_key=?'
-  ).get(scopeId, activity.episodeId, sourceKeys.camera), 'grounded actual JPEG')
+  )
+  async function startEpisode(name, frame, contextFacts = []) {
+    currentJpeg = frame
+    const facts = [{ ...presence, truth: true }, ...contextFacts]
+    assert.equal((await submit(deskAuth.token, event(name + '-start', facts))).status, 'recorded')
+    const activity = payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
+    assert(activity?.episodeId, name)
+    const visual = await waitFor(() => visualForEpisode.get(scopeId, activity.episodeId, sourceKeys.camera),
+      'grounded actual JPEG for ' + name)
+    return { activity, visual }
+  }
+  async function endEpisode(name) {
+    assert.equal((await submit(deskAuth.token, event(name + '-end', [{ ...presence, truth: false }]))).status, 'recorded')
+  }
+  const controls = []
+  if (homeworkComposition) {
+    for (const control of [
+      { name: 'homework-without-writing', frame: withoutWritingJpeg, context: [{ ...homework, truth: true }], expectsWriting: false },
+      { name: 'free-writing', frame: jpeg, context: [{ ...homework, truth: false }, { ...freeWriting, truth: true }], expectsWriting: true },
+    ]) {
+      const { activity, visual } = await startEpisode(control.name, control.frame, control.context)
+      const { facts } = JSON.parse(visual.payload)
+      const caption = JSON.parse(visual.payload_json)
+      console.log(JSON.stringify({ scopeId, control: control.name, visual: caption, facts }))
+      const assertedWriting = facts.some(fact => fact.key === writing.key && fact.value === writing.value && fact.truth === true)
+      assert.equal(assertedWriting, control.expectsWriting, control.name)
+      assert.equal((await submit(phoneAuth.token, phoneEvent(control.name + '-phone', true, false))).status, 'recorded')
+      const result = getDecision(activity.episodeId)
+      assert(result && ['condition_refuted', 'evidence_missing'].includes(result.reason), JSON.stringify(result))
+      if (control.expectsWriting) assert.equal(result.reason, 'condition_refuted')
+      assert.deepEqual(await actions(), [], control.name)
+      assert.equal(playback.length, 0, control.name)
+      controls.push({ name: control.name, decision: result.reason, writing: assertedWriting })
+      await endEpisode(control.name)
+      await delay(15)
+    }
+  }
+  const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [])
   console.log(JSON.stringify({ scopeId, transcript, rule: intent.rule, visual: JSON.parse(visual.payload_json), facts: JSON.parse(visual.payload).facts }))
   assert(JSON.parse(visual.payload).facts.some(fact => fact.truth === true), 'VLM observation did not support the activity')
   assert.equal((await submit(otherPhoneAuth.token, phoneEvent('other-member', true, false))).status, 'ignored')
@@ -233,20 +296,34 @@ try {
   assert.equal(decision?.reason, 'conditions_supported')
   const sourceForEvidence = memory.prepare('SELECT source_key FROM memory_evidence WHERE scope_id=? AND id=?')
   const origins = new Map(decision.evidence_ids.map(id => [sourceForEvidence.get(scopeId, id)?.source_key, id]))
-  assert.equal(decision.evidence_ids.length, 2)
+  assert.equal(decision.evidence_ids.length, homeworkComposition ? 3 : 2)
   assert.equal(origins.get(sourceKeys.camera), JSON.parse(visual.payload).id)
   assert(origins.has(sourceKeys.phone))
+  if (homeworkComposition) {
+    const expectedDeskId = 'native:' + createHash('sha256').update(JSON.stringify(
+      [scopeId, desk.source, desk.endpointId, 'study-start', 'connector'])).digest('hex')
+    assert.equal(origins.get(sourceKeys.desk), expectedDeskId)
+    const deskBasis = memory.prepare('SELECT external_id,payload_json FROM memory_evidence WHERE scope_id=? AND id=?')
+      .get(scopeId, expectedDeskId)
+    assert.equal(deskBasis.external_id, expectedDeskId)
+    assert(JSON.parse(deskBasis.payload_json).facts.some(
+      fact => fact.key === homework.key && fact.value === homework.value && fact.truth === true))
+  }
   const delivery = await waitFor(async () => (await actions()).find(entry => entry.status === 'sent'), 'simulated board playback receipt')
   assert.equal(delivery.action.intentId, intent.rule.id)
   assert.equal(delivery.action.channel, 'esp32')
   assert.equal(delivery.action.recipientId, actor)
   const explanation = await command('action-explain', { scopeId, id: delivery.action.id })
   assert.equal(explanation.decision.reason, 'conditions_supported')
-  assert.deepEqual(explanation.evidence.map(item => [item.kind, item.relations, item.id]).sort(),
-    [['asr', ['intent_basis'], intent.basisEvidenceId], ['connector', ['approval'], origins.get(sourceKeys.phone)],
-      ['vlm', ['approval'], origins.get(sourceKeys.camera)]].sort())
+  const expectedEvidence = [
+    ['asr', ['intent_basis'], intent.basisEvidenceId],
+    ['connector', ['approval'], origins.get(sourceKeys.phone)],
+    ['vlm', ['approval'], origins.get(sourceKeys.camera)],
+  ]
+  if (homeworkComposition) expectedEvidence.push(['connector', ['approval'], origins.get(sourceKeys.desk)])
+  assert.deepEqual(explanation.evidence.map(item => [item.kind, item.relations, item.id]).sort(), expectedEvidence.sort())
   assert.equal((await submit(phoneAuth.token, recreation)).status, 'duplicate')
-  assert.equal((await submit(deskAuth.token, event('study-end', [{ ...presence, truth: false }]))).status, 'recorded')
+  await endEpisode('study')
   assert.equal((await submit(phoneAuth.token, phoneEvent('outside-activity', true, false))).status, 'ignored')
   assert.equal((await actions()).length, 1)
   assert.equal(playback.length, 1)
@@ -260,7 +337,8 @@ try {
   } finally { dsh.close() }
   console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
     basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
-    actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated' }, null, 2))
+    actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated',
+    ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }) }, null, 2))
 } finally {
   board?.terminate()
   memory?.close()

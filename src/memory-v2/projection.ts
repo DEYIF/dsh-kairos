@@ -3,7 +3,7 @@ import { resolveTime } from '../time.ts'
 import type { TimeOrigin } from '../time.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
 import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent, type ObservationBinding } from './runtime.ts'
-import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticValue } from './semantics.ts'
+import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
@@ -37,7 +37,8 @@ export interface ScopedEvidenceProjectionPolicy {
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
   futureEpisodeWindowMs?: number
-  bindStandingConditions?: (candidate: CandidateIntent, authorizedRecipient: string, now: number) => CandidateIntent | undefined
+  bindStandingConditions?: (candidate: CandidateIntent, authorizedRecipient: string, now: number) =>
+    { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } | undefined
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
   /** Clock used to recheck expiry after waiting for the extractor. */
   clock?: () => number
@@ -140,7 +141,9 @@ export async function projectScopedEvidence(
     || observationPredicates.some(predicate => predicate.key === key && predicate.value === value)
   const observedPersonId = observation ? episode?.actor?.person_id : undefined
   const predicateHints = observedPersonId && episode
-    ? runtime.observationPredicateHints(episode, policy.purpose, input.now, recognizes) : []
+    ? runtime.observationPredicateHints(episode, policy.purpose, input.now, recognizes,
+      policy.observationBinding && { ...policy.observationBinding, sourceKey: basis.evidence.sourceKey })
+      .map(({ key, value, exclusive }) => ({ key, value, exclusive })) : []
   const noScopedPredicates = observationPredicates !== undefined
     && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
   const result: SemanticExtractionResult = noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' }
@@ -444,7 +447,7 @@ function activeNotice(
   if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return
   if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return
 
-  let conditions = candidate
+  let conditions: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } = candidate
   if (compiledStanding && policy.bindStandingConditions) {
     if (recipient !== (ambient ? basis.addressee : basis.speaker) || candidate.actor?.personId !== recipient) return
     const bound = policy.bindStandingConditions(candidate, recipient, now)

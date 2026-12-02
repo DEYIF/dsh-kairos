@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto'
-import { compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticPredicate } from './semantics.ts'
+import {
+  compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, matchesObservationBinding,
+  type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticObservationBinding,
+  type SemanticPredicate,
+} from './semantics.ts'
 import { MemoryStore } from './store.ts'
 import type { Evidence, Grant } from './types.ts'
 import type { TerminalRef, TerminalRoutes } from './terminal-routes.ts'
@@ -42,11 +46,7 @@ export interface StructuredSourceIdentity {
   bindingRevision: number
 }
 
-export interface ObservationBinding {
-  source: 'esp32-sense' | 'connector'
-  endpointId: string
-  bindingRevision: number
-}
+export type ObservationBinding = Omit<SemanticObservationBinding, 'sourceKey'>
 
 type ObservationBindingIdentity = StructuredSourceIdentity & { source: ObservationBinding['source']; purpose: string }
 
@@ -58,7 +58,6 @@ type StructuredState = { validUntil?: number } & (
 type StoredSemanticEvidence = SemanticEvidence & {
   access?: EvidenceAccess
   purpose?: string
-  observationBinding?: ObservationBinding
 }
 
 export interface NoticeAction {
@@ -256,7 +255,7 @@ export class MemoryRuntime {
       if (this.episodeClosed(episode.scope_id, episode.id)) return []
       const { evidence } = this.store.appendEvidence(input)
       if (evidence.id !== input.id || this.store.isEvidenceWithdrawn(input.scopeId, evidence.id)) return []
-      const structured = authorization?.structuredState
+      const { structuredState: structured, observationBinding } = authorization ?? {}
       const observation: StoredSemanticEvidence = {
         id: evidence.id,
         scope_id: evidence.scopeId,
@@ -266,9 +265,8 @@ export class MemoryRuntime {
         roots: this.roots(evidence),
         facts: facts.filter(fact => fact.refutationOnly !== true
           || (authorization?.access.kind === 'connector' && fact.truth === false)),
-        ...(authorization && {
-          access: authorization.access, purpose: authorization.purpose, observationBinding: authorization.observationBinding,
-        }),
+        ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
+        ...(observationBinding && { observationBinding: { ...observationBinding, sourceKey: evidence.sourceKey } }),
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
         ...(structured?.endpointId !== undefined && {
           connector: { endpointId: structured.endpointId, bindingRevision: structured.bindingRevision },
@@ -297,8 +295,12 @@ export class MemoryRuntime {
 
   observationPredicateHints(
     episode: SemanticEpisode, purpose: string, now: number, accept?: (predicate: SemanticPredicate) => boolean,
+    binding?: SemanticObservationBinding,
   ): SemanticPredicate[] {
     if (this.episodeClosed(episode.scope_id, episode.id) || episode.event_at > now) return []
+    const currentBinding = binding && this.observationBindingCurrent?.({
+      ...binding, scopeId: episode.scope_id, purpose,
+    }) === true ? binding : undefined
     const hints = new Map<string, SemanticPredicate>()
     for (const intent of this.episodeIntents(episode)) {
       const { rule } = intent
@@ -308,6 +310,7 @@ export class MemoryRuntime {
         || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
         if (predicate.connector || (accept && !accept(predicate))) continue
+        if (predicate.observation && !matchesObservationBinding(predicate.observation, currentBinding)) continue
         const key = JSON.stringify([predicate.key, predicate.value])
         const previous = hints.get(key)
         if (!previous || predicate.exclusive) hints.set(key, predicate)
@@ -428,9 +431,11 @@ export class MemoryRuntime {
     }) !== true)) return false
     if (item.observationBinding) {
       const sourceKey = this.store.getEvidence(item.scope_id, item.id)?.sourceKey
-      if (!item.purpose || !sourceKey || this.observationBindingCurrent?.({
-        scopeId: item.scope_id, sourceKey, purpose: item.purpose, ...item.observationBinding,
-      }) !== true) return false
+      if (!item.purpose || !sourceKey
+        || (item.observationBinding.sourceKey !== undefined && item.observationBinding.sourceKey !== sourceKey)
+        || this.observationBindingCurrent?.({
+          ...item.observationBinding, scopeId: item.scope_id, sourceKey, purpose: item.purpose,
+        }) !== true) return false
     }
     return (!item.purpose || item.purpose === intent.purpose)
       && this.canRemember(intent, item.id, item.access, now)

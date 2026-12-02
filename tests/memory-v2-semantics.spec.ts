@@ -190,6 +190,30 @@ describe('proactive memory semantics', () => {
     })
   })
 
+  it('uses only the enrolled camera revision to prove a required visual observation', () => {
+    const observation = { source: 'esp32-sense', sourceKey: 'desk-camera', endpointId: 'desk', bindingRevision: 3 } as const
+    const writing = { key: 'visible.action', value: 'writing', observation }
+    const bound = { ...intent, when: [{ key: 'activity.kind', value: 'study' }, writing], exceptions: [] }
+    const fromCamera = evidence('right-camera', ['desk-camera'], [{ key: writing.key, value: writing.value }], {
+      observationBinding: observation,
+    })
+    const untrusted = [
+      { ...fromCamera, id: 'unstamped', observationBinding: undefined },
+      { ...fromCamera, id: 'wrong-endpoint', observationBinding: { ...observation, endpointId: 'other-desk' } },
+      { ...fromCamera, id: 'retired-revision', observationBinding: { ...observation, bindingRevision: 2 } },
+      { ...fromCamera, id: 'wrong-source-key', observationBinding: { ...observation, sourceKey: 'other-camera' } },
+      { ...fromCamera, id: 'text-connector', observationBinding: { ...observation, source: 'connector' as const } },
+      { ...fromCamera, id: 'typed-digital', state_source: 'desk-camera', connector: { endpointId: 'desk', bindingRevision: 3 } },
+      { ...fromCamera, id: 'sibling', person_id: 'child-b' },
+    ]
+    expect(decide({ intent: bound, evidence: [schoolApp, ...untrusted] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_missing', predicates: [writing],
+    })
+    expect(decide({ intent: bound, evidence: [schoolApp, ...untrusted, fromCamera] })).toEqual({
+      kind: 'deliver', reason: 'conditions_supported', evidence_ids: [fromCamera.id, schoolApp.id].sort(),
+    })
+  })
+
   it('requires membership attribution when a shared device could be used by a sibling', () => {
     const sibling: SemanticEpisode = {
       ...episode,

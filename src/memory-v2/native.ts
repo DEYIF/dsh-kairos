@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
-import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
+import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchesPredicateAlias, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
 import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
-import type { SemanticFact, SemanticValue } from './semantics.ts'
+import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics.ts'
 import { noticeChannel as channel } from './terminal-routes.ts'
 import { isTimeZone } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
@@ -13,13 +13,19 @@ import { sourceTimestamp } from '../source-time.ts'
 const key = z.string().min(1).max(200)
 const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector', 'room-dialogue'])
 const episodeSource = z.enum(['esp32-sense', 'connector'])
-const observationPredicatesSchema = z.array(z.strictObject({
+const observationPredicateSchema = z.strictObject({
   key: z.string().trim().min(1).max(120),
   value: z.union([z.string().trim().min(1).max(400), z.number(), z.boolean()]),
-})).max(24).refine(
+})
+const observationPredicatesSchema = z.array(observationPredicateSchema).max(24).refine(
   predicates => new Set(predicates.map(({ key, value }) => JSON.stringify([key, value]))).size === predicates.length,
   'Observation predicates must have distinct key and value pairs',
 )
+const observationCompositionsSchema = z.array(z.strictObject({
+  aliases: z.array(z.string().trim().min(1).max(450)).min(1).max(20),
+  observation: observationPredicateSchema,
+  context: observationPredicateSchema.extend({ endpointId: key }),
+})).min(1).max(24)
 export const nativeBindingSchema = z.strictObject({
   source,
   endpointId: key,
@@ -31,6 +37,7 @@ export const nativeBindingSchema = z.strictObject({
   devicePersonId: key.optional(),
   predicateCatalog: connectorPredicateCatalogSchema.optional(),
   observationPredicates: observationPredicatesSchema.optional(),
+  observationCompositions: observationCompositionsSchema.optional(),
   addressedReminders: z.record(key, channel).optional(),
   ambientReminders: z.record(key, z.record(key, channel)).optional(),
   futureEpisodeWindowMs: z.number().int().positive().optional(),
@@ -273,6 +280,11 @@ export class NativeIngress {
     }
     if (input.observationPredicates !== undefined && !isEpisodeSource(source)) {
       throw new Error('Observation predicates require a camera or connector binding')
+    }
+    if (input.observationCompositions && (source !== 'esp32-sense' || !input.devicePersonId
+      || input.observationCompositions.some(({ observation }) =>
+        !input.observationPredicates?.some(({ key, value }) => key === observation.key && value === observation.value)))) {
+      throw new Error('Observation compositions require an enrolled member and camera predicate')
     }
     if (input.devicePersonId) people.add(input.devicePersonId)
     for (const person of people) {
@@ -779,35 +791,53 @@ export class NativeIngress {
       addressedReminders: binding.addressedReminders && { channelsByRecipient: binding.addressedReminders },
       ambientReminders: binding.ambientReminders && { channelsBySpeakerAndRecipient: binding.ambientReminders },
       futureEpisodeWindowMs: binding.futureEpisodeWindowMs,
-      bindStandingConditions: (candidate, personId, now) => {
-        const grants = this.runtime.store.listGrants(binding.scopeId, now)
-        const targets: ConnectorPredicateTarget[] = []
-        const approvedSources = new Set<string>()
-        for (const row of this.runtime.store.db.prepare('SELECT payload,revision FROM v2_native_binding WHERE source=?')
-          .all('connector') as BindingRow[]) {
-          const source = JSON.parse(row.payload) as NativeBinding
-          if (source.scopeId !== binding.scopeId || source.purpose !== binding.purpose || source.devicePersonId !== personId
-            || !source.predicateCatalog?.length) continue
-          if (grants.some(grant => canRememberEvidence(grant, personId, binding.purpose, source.sourceKey, 'connector'))) {
-            approvedSources.add(source.sourceKey)
-          }
-          targets.push(...source.predicateCatalog.map(definition => ({ ...definition, sourceKey: source.sourceKey,
-            endpointId: source.endpointId, bindingRevision: row.revision })))
-        }
-        const predicates = [...candidate.when, ...candidate.exceptions.flat()]
-        const bound = new Map<typeof predicates[number], typeof predicates[number]>()
-        for (const predicate of predicates) {
-          const matches = matchingConnectorPredicates(predicate, targets)
-          if (!matches.length) continue
-          // A cataloged condition requires an authorized, unambiguous connector.
-          const typed = bindConnectorPredicate(predicate, matches.filter(match => approvedSources.has(match.sourceKey)))
-          if (!typed) return
-          bound.set(predicate, typed)
-        }
-        const bind = (predicate: typeof predicates[number]) => bound.get(predicate) ?? predicate
-        return { ...candidate, when: candidate.when.map(bind), exceptions: candidate.exceptions.map(group => group.map(bind)) }
-      },
+      bindStandingConditions: (candidate, personId, now) => this.bindStandingConditions(binding, candidate, personId, now),
     }
+  }
+
+  private bindStandingConditions(binding: NativeBinding,
+    candidate: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] }, personId: string, now: number) {
+    const grants = this.runtime.store.listGrants(binding.scopeId, now)
+    const rows = this.runtime.store.db.prepare("SELECT payload,revision FROM v2_native_binding WHERE source IN ('connector','esp32-sense')")
+      .all() as BindingRow[]
+    const sources = rows.map(row => ({ source: JSON.parse(row.payload) as NativeBinding, revision: row.revision }))
+      .filter(({ source }) => source.scopeId === binding.scopeId && source.purpose === binding.purpose
+        && source.devicePersonId === personId)
+    const allowed = (source: NativeBinding, kind: 'vlm' | 'connector') =>
+      grants.some(grant => canRememberEvidence(grant, personId, binding.purpose, source.sourceKey, kind))
+    const connectors = new Map(sources.filter(({ source }) => source.source === 'connector')
+      .map(entry => [entry.source.endpointId, entry]))
+    const targets: ConnectorPredicateTarget[] = [...connectors.values()].flatMap(({ source, revision }) =>
+      (source.predicateCatalog ?? []).map(definition => ({ ...definition, sourceKey: source.sourceKey,
+        endpointId: source.endpointId, bindingRevision: revision })))
+    const compositions = sources.filter(({ source }) => source.source === 'esp32-sense')
+      .flatMap(({ source, revision }) => (source.observationCompositions ?? []).map(definition => ({ definition, source, revision })))
+
+    const predicates = [...candidate.when, ...candidate.exceptions.flat()]
+    const bound = new Map<SemanticPredicate, SemanticPredicate[]>()
+    for (const predicate of predicates) {
+      const typedMatches = matchingConnectorPredicates(predicate, targets)
+      const composedMatches = compositions.filter(({ definition }) => matchesPredicateAlias(predicate, definition.aliases))
+      if (composedMatches.length) {
+        if (typedMatches.length || composedMatches.length !== 1) return
+        const { definition, source, revision } = composedMatches[0]!
+        const { endpointId, ...contextPredicate } = definition.context
+        const context = connectors.get(endpointId)
+        if (!context || context.source.sourceKey === source.sourceKey || !allowed(source, 'vlm') || !allowed(context.source, 'connector')) return
+        bound.set(predicate, [
+          { ...contextPredicate, connector: { ...contextPredicate, endpointId,
+            sourceKey: context.source.sourceKey, bindingRevision: context.revision } },
+          { ...definition.observation, observation: { source: 'esp32-sense', endpointId: source.endpointId,
+            sourceKey: source.sourceKey, bindingRevision: revision } },
+        ])
+      } else if (typedMatches.length) {
+        const typed = bindConnectorPredicate(predicate, typedMatches.filter(match => allowed(connectors.get(match.endpointId)!.source, 'connector')))
+        if (!typed) return
+        bound.set(predicate, [typed])
+      }
+    }
+    const bind = (predicate: SemanticPredicate) => bound.get(predicate) ?? [predicate]
+    return { when: candidate.when.flatMap(bind), exceptions: candidate.exceptions.map(group => group.flatMap(bind)) }
   }
 
   private normalize(binding: NativeBinding, signal: NativeSignal, now: number): ScopedEvidenceProjectionInput | undefined {

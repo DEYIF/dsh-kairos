@@ -22,15 +22,17 @@ function normalizePhrase(phrase: string): string {
   return phrase.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
 }
 
+export function matchesPredicateAlias(condition: SemanticPredicate, aliases: readonly string[]): boolean {
+  if (condition.key !== 'condition' || typeof condition.value !== 'string' || condition.connector || condition.observation) return false
+  const phrase = normalizePhrase(condition.value)
+  return Boolean(phrase) && aliases.some(alias => normalizePhrase(alias) === phrase)
+}
+
 export function matchingConnectorPredicates(
   condition: SemanticPredicate,
   targets: readonly ConnectorPredicateTarget[],
 ): ConnectorPredicateTarget[] {
-  if (condition.key !== 'condition' || typeof condition.value !== 'string'
-    || ('connector' in condition && condition.connector !== undefined)) return []
-  const phrase = normalizePhrase(condition.value)
-  if (!phrase) return []
-  return targets.filter(target => target.aliases.some(alias => normalizePhrase(alias) === phrase))
+  return targets.filter(target => matchesPredicateAlias(condition, target.aliases))
 }
 
 export function bindConnectorPredicate(

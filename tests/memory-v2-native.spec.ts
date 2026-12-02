@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
 import { NativeIngress, nativeRoomUtteranceSchema, type NativeRoomUtterance, type NativeSignal } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import { compileStandingIntent, standingIntentInput } from '../src/memory-v2/standing-extractor.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { ObservationStore } from '../src/observations.ts'
 import { PerceptionSessionStore } from '../src/perception-sessions.ts'
@@ -299,6 +300,94 @@ it.each([
   }
 })
 
+it.each([
+  'authorized',
+  'foreign scope',
+  'foreign purpose',
+  'another member',
+  'expired camera grant',
+  'expired connector grant',
+  'competing direct catalog',
+  'competing camera composition',
+] as const)('checks composed camera and connector catalog authority with %s', async scenario => {
+  const activityPhrase = '做作業的時候'
+  const cameraFact = { key: 'desk.writing', value: true }
+  const contextFact = { key: 'desk.session', value: true }
+  const { db, runtime, ingress, now } = setup(async input => {
+    const standing = standingIntentInput(input)
+    expect(standing?.wire.listenerName).toBe('小雨')
+    const candidate = compileStandingIntent(standing!, JSON.stringify({ rule: {
+      targetQuote: '小雨', standingQuote: '做作業的時候不要玩手機', conditions: [activityPhrase],
+      exceptionGroups: [['可以查資料']], actionQuote: '不要玩手機',
+    } }))
+    expect(candidate?.when).toContainEqual({ key: 'condition', value: activityPhrase })
+    return { compiledStanding: true, facts: [], intents: [candidate!] }
+  })
+  const shared = { scopeId: 'home', timeZone: 'Asia/Hong_Kong', purpose: 'assist' }
+  db.putScope({ id: 'other-home', kind: 'household', timeZone: shared.timeZone })
+  db.putPerson({ scopeId: 'home', id: 'child', displayName: '小雨' })
+  db.putPerson({ scopeId: 'home', id: 'guardian' })
+  db.putPerson({ scopeId: 'home', id: 'sibling' })
+  db.putPerson({ scopeId: 'other-home', id: 'child' })
+  ingress.bind({ ...shared, source: 'room-dialogue', endpointId: 'room', sourceKey: 'room-audio',
+    peopleBySender: { parent: 'guardian', listener: 'child' },
+    ambientReminders: { guardian: { child: 'local-file' } }, futureEpisodeWindowMs: 60_000 })
+  const camera = { ...shared, source: 'esp32-sense' as const, endpointId: 'child-camera', sourceKey: 'camera',
+    devicePersonId: 'child', observationPredicates: [cameraFact], observationCompositions: [{
+      aliases: [activityPhrase], observation: cameraFact, context: { ...contextFact, endpointId: 'desk' },
+    }] }
+  ingress.bind(camera)
+  if (scenario === 'competing camera composition') {
+    ingress.bind({ ...camera, endpointId: 'other-camera', sourceKey: 'second-camera' })
+  }
+  ingress.bind({
+    ...shared, source: 'connector', endpointId: 'desk', sourceKey: 'desk-state', devicePersonId: 'child',
+    ...(scenario === 'foreign scope' && { scopeId: 'other-home' }),
+    ...(scenario === 'foreign purpose' && { purpose: 'other-use' }),
+    ...(scenario === 'another member' && { devicePersonId: 'sibling' }),
+    ...(scenario === 'competing direct catalog' && { predicateCatalog: [{ ...contextFact, aliases: [activityPhrase] }] }),
+  })
+
+  const grant = { scopeId: shared.scopeId, purpose: shared.purpose, granteeRef: 'kairos',
+    confirmationEvidenceId: 'permission', validFrom: now - 2_000 }
+  for (const person of ['child', 'guardian']) db.putGrant({
+    ...grant, id: 'room-' + person, operation: 'remember', grantedByPersonId: person, subjectPersonId: person,
+    restrictions: { sourceKeys: ['room-audio'], kinds: ['asr'] },
+  })
+  const asChild = { ...grant, grantedByPersonId: 'child', subjectPersonId: 'child' }
+  db.putGrant({ ...asChild, id: 'deliver', operation: 'deliver',
+    restrictions: { sourceKeys: ['room-audio'], channels: ['local-file'] } })
+  db.putGrant({ ...asChild, id: 'remember-camera', operation: 'remember',
+    restrictions: { sourceKeys: ['camera', 'second-camera'], kinds: ['vlm'] },
+    validTo: scenario === 'expired camera grant' ? now - 1 : undefined })
+  db.putGrant({ ...asChild, id: 'remember-desk', operation: 'remember',
+    restrictions: { sourceKeys: ['desk-state'], kinds: ['connector'] },
+    validTo: scenario === 'expired connector grant' ? now - 1 : undefined })
+
+  expect(ingress.enqueueRoomUtterance({
+    endpointId: 'room', externalId: 'composed-standing', speakerKey: 'parent', addresseeKey: 'listener',
+    capturedFrom: new Date(now - 1_000).toISOString(), capturedTo: new Date(now - 750).toISOString(),
+    text: '小雨,做作業的時候不要玩手機,可以查資料。',
+  }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+
+  const projection = db.db.prepare("SELECT intents_json FROM v2_evidence_projection WHERE scope_id='home'").get()
+  const candidates = JSON.parse(String(projection?.intents_json))
+  expect(candidates).toHaveLength(1)
+  const [intent] = candidates
+  if (scenario === 'authorized') {
+    expect(intent.state).toBe('active')
+    expect(runtime.getIntent('home', intent.id)?.rule.when).toEqual([
+      { ...contextFact, connector: { ...contextFact, sourceKey: 'desk-state', endpointId: 'desk', bindingRevision: 1 } },
+      { ...cameraFact, observation: { source: 'esp32-sense', endpointId: 'child-camera', sourceKey: 'camera', bindingRevision: 1 } },
+      { key: 'condition', value: '玩手機' },
+    ])
+  } else {
+    expect(intent.state).toBe('proposed')
+    expect(runtime.getIntent('home', intent.id)).toBeUndefined()
+  }
+})
 
 it('keeps a group atomic when endpoints belong to different scopes or repeat the same evidence source', () => {
   const { db, ingress, now, binding } = setup(async () => ({ facts: [], intents: [] }))

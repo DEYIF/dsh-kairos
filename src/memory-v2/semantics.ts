@@ -5,6 +5,11 @@ interface SemanticConnectorEndpoint {
   bindingRevision: number
 }
 
+export interface SemanticObservationBinding extends SemanticConnectorEndpoint {
+  source: 'esp32-sense' | 'connector'
+  sourceKey: string
+}
+
 export interface SemanticPredicate {
   key: string
   value: SemanticValue
@@ -12,6 +17,8 @@ export interface SemanticPredicate {
   exclusive?: boolean
   /** Canonical structured fact accepted from this binding for the displayed predicate. */
   connector?: SemanticConnectorEndpoint & { sourceKey: string; key: string; value: SemanticValue }
+  /** Observation of this fact must come from this enrolled camera binding. */
+  observation?: SemanticObservationBinding & { source: 'esp32-sense' }
 }
 
 export interface SemanticFact {
@@ -32,6 +39,7 @@ export interface SemanticEvidence {
   valid_until?: number
   state_source?: string
   connector?: SemanticConnectorEndpoint
+  observationBinding?: SemanticObservationBinding
   /** Acquisition roots, shared by all derivatives of the same original observation. */
   roots: readonly string[]
   facts: readonly SemanticFact[]
@@ -248,6 +256,14 @@ export function compareActor(
   return 'match'
 }
 
+export function matchesObservationBinding(
+  expected: NonNullable<SemanticPredicate['observation']>,
+  actual: SemanticObservationBinding | undefined,
+): boolean {
+  return actual !== undefined && actual.source === expected.source && actual.sourceKey === expected.sourceKey
+    && actual.endpointId === expected.endpointId && actual.bindingRevision === expected.bindingRevision
+}
+
 function evaluatePredicate(
   predicate: SemanticPredicate,
   evidence: readonly SemanticEvidence[],
@@ -261,6 +277,8 @@ function evaluatePredicate(
   for (const item of evidence) {
     if (binding && (item.state_source !== binding.sourceKey || item.connector?.endpointId !== binding.endpointId
       || item.connector.bindingRevision !== binding.bindingRevision)) continue
+    if (predicate.observation && (item.state_source !== undefined || item.connector !== undefined
+      || !matchesObservationBinding(predicate.observation, item.observationBinding))) continue
     for (const fact of item.facts) {
       if (fact.key !== key) continue
       if (fact.refutationOnly === true) {
