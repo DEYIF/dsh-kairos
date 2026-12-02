@@ -94,6 +94,7 @@ export type SemanticExtractionInput = z.input<typeof extractionInput>
 export type SemanticExtractionResult = z.output<typeof extractionResult> & {
   observationGrounding?: 'judged' | 'no_conditions'
   standingReviewRequired?: true
+  compiledStanding?: true
 }
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
 
@@ -162,7 +163,7 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (standing) {
       const raw = await complete(standingIntentPrompt, standing.wire, 'kairos_standing_intent', standingIntentJsonSchema)
       const compiled = compileStandingIntent(standing, raw)
-      if (compiled) return { intents: [compiled], facts: [] }
+      if (compiled) return { intents: [compiled], facts: [], compiledStanding: true }
     }
 
     const observation = evidence.length === 1 ? evidence[0] : undefined

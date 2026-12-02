@@ -132,14 +132,34 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 `truth:false` 表示来源明确反驳这个键值对。缺测时连接器跳过该事实。Kairos 依据凭据和活动窗口解析来源与成员，校验当时及当前的记忆授权，再将带时间和来源的结构化证据交给同一个决策层。同一活动里，同一来源对同一键值对的更新取最新观测时间，同一时刻相互冲突的断言继续保留为冲突。有效期和既有证据时效取更早的截止点。历史记录继续保留关联来源。响应的 `status` 为 `recorded`、`duplicate` 或 `ignored`。普通文本事件继续通过 `/ingress` 提交。
 
+管理员可在 `native-bind` 的 `connector` 配置中指定 `devicePersonId` 和原话目录 `predicateCatalog`，并给该成员批准相同用途的来源。以下是预报来源的目录片段。
+
+~~~json
+{
+  "devicePersonId": "traveler",
+  "predicateCatalog": [
+    {
+      "key": "weather.rain_soon",
+      "value": true,
+      "aliases": ["公司附近接下来一小时会下雨"]
+    }
+  ]
+}
+~~~
+
+启用紧凑抽取后，Kairos 对本人发起且发给本人的约定核对模型从原话引出的条件和例外。条件经过 Unicode、空白和大小写规范化后与目录短语完整匹配，仍保留原句。唯一匹配时，约定同时记录键值、来源、端点和绑定版本。多重匹配时保留为提案。没有匹配时沿用文本观察。已绑定条件只由同一版本的端点提交的结构化证据判断。普通文本以及其他端点提交的同名字段无法满足该条件。重新登记来源会使旧绑定失效，待发动作会在送达前重新核对。家庭成员之间的约定继续由既有观察判断。
+
 开发用 `scripts/room-realtime-weather.mjs` 将 Open-Meteo 的公开城市网格预报写入这条入口。适配器读取下一个完整 UTC 小时的降雨与阵雨总量，以 0.1 毫米为阈值，证据最长十分钟。它需要已登记的天气来源正在参与一个活动，以及进程环境里配置的 `KAIROS_WEATHER_SOURCE_TOKEN`。经纬度参数使用试验城市网格。 [Open-Meteo 参数说明](https://open-meteo.com/en/docs)
 
 ~~~powershell
 node scripts/room-realtime-weather.mjs --base-url http://127.0.0.1:3183 --latitude 22.3 --longitude 114.2
 node scripts/memory-v2-native-smoke.mjs --structured-connector
+node scripts/memory-v2-native-smoke.mjs --bound-connector
 ~~~
 
 `node scripts/memory-v2-native-smoke.mjs --holdout` 复验个人出门带伞的条件提醒。玄关和天气使用同一套记忆与判断接口。回放覆盖活动前静默、补齐独立证据、结束后撤回，以及另一个作用域继续送达。
+
+`--bound-connector` 在独立 DSH 中经私聊 Inbox 提交原话，使用模型替身和合成数据。回放核对约定中的目录绑定、普通文本与其他端点保持静默、无雨状态构成反证、有雨且玄关观察独立时只投递一次，以及待发动作因预报过期而取消。
 
 书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。
 
@@ -189,7 +209,7 @@ Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合�
 node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --compact-standing
 ~~~
 
-用同一个 Qwen3-4B 权重重跑固定文字回放得到 7/9。家庭与个人两条长期约定均从原话激活，带伞正例产生一次排队，晴天未产生误提醒但缺乏明确反证，陪学正例因模型给出冲突证据保持静默。当前原文引文用于核对文本描述。已登记数字字段与原文条件的语义绑定，以及实际房间音视频中的触发仍需验收。
+用同一个 Qwen3-4B 权重重跑固定文字回放得到 7/9。家庭与个人两条长期约定均从原话激活，带伞正例产生一次排队，晴天缺乏明确反证，陪学正例因模型给出冲突证据保持静默。另外用真实 Qwen3-4B、本地 SQLite 和合成玄关描述复验已登记天气字段。模型从原话抽取出预报条件，结构化无雨状态得到 `condition_refuted`，后续有雨状态得到 `conditions_supported` 并排队一次。实际房间音视频和终端送达仍按各自的实地验收记录确认。
 
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --real-model --voice

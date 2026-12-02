@@ -34,6 +34,7 @@ export interface ScopedEvidenceProjectionPolicy {
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
   futureEpisodeWindowMs?: number
+  bindStandingConditions?: (candidate: CandidateIntent, now: number) => CandidateIntent | undefined
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
   /** Clock used to recheck expiry after waiting for the extractor. */
   clock?: () => number
@@ -196,7 +197,9 @@ export async function projectScopedEvidence(
       const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
       const needsReview = result.standingReviewRequired && (candidate.when.length > 0 || candidate.appliesTo === 'future_episodes')
-      const notice = needsReview ? undefined : activeNotice(runtime, input, policy, basis, basisAccess, candidate, origin, episode, id, now)
+      const bound = result.compiledStanding && policy.bindStandingConditions
+        ? policy.bindStandingConditions(candidate, now) : candidate
+      const notice = needsReview || !bound ? undefined : activeNotice(runtime, input, policy, basis, basisAccess, bound, origin, episode, id, now)
       if (notice) runtime.putIntent(notice)
       intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
     }

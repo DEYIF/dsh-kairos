@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
+import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
 import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
@@ -21,6 +22,7 @@ export const nativeBindingSchema = z.strictObject({
   purpose: key,
   peopleBySender: z.record(key, key).optional(),
   devicePersonId: key.optional(),
+  predicateCatalog: connectorPredicateCatalogSchema.optional(),
   addressedReminders: z.record(key, channel).optional(),
   ambientReminders: z.record(key, z.record(key, channel)).optional(),
   futureEpisodeWindowMs: z.number().int().positive().optional(),
@@ -196,6 +198,12 @@ export class NativeIngress {
 
   constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor) {
     runtime.store.db.exec(schema)
+    runtime.setStructuredSourceCurrent(({ scopeId, sourceKey, endpointId, bindingRevision }) => {
+      const row = this.binding('connector', endpointId)
+      if (row?.revision !== bindingRevision) return false
+      const binding = JSON.parse(row.payload) as NativeBinding
+      return binding.scopeId === scopeId && binding.sourceKey === sourceKey
+    })
   }
 
   credentialBinding(source: 'connector' | 'room-dialogue', endpointId: string): {
@@ -212,6 +220,9 @@ export class NativeIngress {
     const { source, endpointId, scopeId } = input
     const people = new Set(Object.values(input.peopleBySender ?? {}))
     if (source === 'room-dialogue' && input.devicePersonId) throw new Error('Room dialogue requires enrolled participant principals')
+    if (input.predicateCatalog?.length && (source !== 'connector' || !input.devicePersonId)) {
+      throw new Error('Connector conditions require an enrolled member')
+    }
     if (input.devicePersonId) people.add(input.devicePersonId)
     for (const person of people) {
       if (!this.runtime.store.getPerson(scopeId, person)) throw new Error('Native binding names an unknown person')
@@ -459,7 +470,7 @@ export class NativeIngress {
       } }
       const access = { kind: 'connector', subjectIds: [...normalized.subjectPersonIds] }
       this.runtime.recordObservation(evidence, episode, input.facts, now, {
-        access, purpose: binding.purpose, structuredState: { validUntil },
+        access, purpose: binding.purpose, structuredState: { validUntil, endpointId: input.endpointId, bindingRevision: row.revision },
       })
       if (!store.getEvidence(binding.scopeId, id)) return 'ignored'
       for (const { key, value, truth } of input.facts) {
@@ -601,6 +612,25 @@ export class NativeIngress {
       addressedReminders: binding.addressedReminders && { channelsByRecipient: binding.addressedReminders },
       ambientReminders: binding.ambientReminders && { channelsBySpeakerAndRecipient: binding.ambientReminders },
       futureEpisodeWindowMs: binding.futureEpisodeWindowMs,
+      bindStandingConditions: (candidate, now) => {
+        const personId = candidate.actor?.personId
+        if (!personId || personId !== candidate.recipientPersonId) return candidate
+        const grants = this.runtime.store.listGrants(binding.scopeId, now)
+        const targets: ConnectorPredicateTarget[] = []
+        for (const row of this.runtime.store.db.prepare('SELECT payload,revision FROM v2_native_binding WHERE source=?')
+          .all('connector') as BindingRow[]) {
+          const source = JSON.parse(row.payload) as NativeBinding
+          if (source.scopeId !== binding.scopeId || source.purpose !== binding.purpose || source.devicePersonId !== personId
+            || !source.predicateCatalog?.length || !grants.some(grant =>
+              canRememberEvidence(grant, personId, binding.purpose, source.sourceKey, 'connector'))) continue
+          targets.push(...source.predicateCatalog.map(definition => ({ ...definition, sourceKey: source.sourceKey,
+            endpointId: source.endpointId, bindingRevision: row.revision })))
+        }
+        const predicates = [...candidate.when, ...candidate.exceptions.flat()]
+        if (predicates.some(predicate => matchingConnectorPredicates(predicate, targets).length > 1)) return
+        const bind = (predicate: typeof predicates[number]) => bindConnectorPredicate(predicate, targets) ?? predicate
+        return { ...candidate, when: candidate.when.map(bind), exceptions: candidate.exceptions.map(group => group.map(bind)) }
+      },
     }
   }
 

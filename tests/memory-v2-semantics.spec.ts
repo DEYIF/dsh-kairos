@@ -127,6 +127,38 @@ describe('proactive memory semantics', () => {
     })
   })
 
+  it('matches a bound phrase against typed evidence from its exact connector revision', () => {
+    const binding = { sourceKey: 'office-weather', endpointId: 'weather-registered', bindingRevision: 3,
+      key: 'weather.rain_soon', value: true }
+    const bound = { ...intent, when: [
+      { key: 'activity.kind', value: 'study' },
+      { key: 'condition', value: '公司附近接下来一小时会下雨', connector: binding },
+    ], exceptions: [] }
+    const structured = (id: string, truth: boolean, connector = binding, stateSource = binding.sourceKey) => evidence(
+      id, [stateSource], [{ key: binding.key, value: binding.value, truth }],
+      { connector: { endpointId: connector.endpointId, bindingRevision: connector.bindingRevision }, state_source: stateSource },
+    )
+    const imitation = evidence('text-weather', ['office-weather'], [
+      { key: 'condition', value: '公司附近接下来一小时会下雨' },
+      { key: binding.key, value: binding.value },
+    ])
+    const wrongEndpoint = structured('wrong-endpoint', true, { ...binding, endpointId: 'different' })
+    const olderRevision = structured('older-revision', true, { ...binding, bindingRevision: 2 })
+    const wrongSource = structured('wrong-source', true, binding, 'other-weather')
+    const untrusted = [imitation, wrongEndpoint, olderRevision, wrongSource]
+    expect(decide({ intent: bound, evidence: [schoolApp, ...untrusted] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_missing',
+    })
+    const dry = structured('registered-dry', false)
+    expect(decide({ intent: bound, evidence: [schoolApp, ...untrusted, dry] })).toEqual({
+      kind: 'silent', reason: 'condition_refuted', evidence_ids: [dry.id],
+    })
+    const wet = structured('registered-wet', true)
+    expect(decide({ intent: bound, evidence: [schoolApp, ...untrusted, wet] })).toEqual({
+      kind: 'deliver', reason: 'conditions_supported', evidence_ids: [wet.id, schoolApp.id].sort(),
+    })
+  })
+
   it('requires membership attribution when a shared device could be used by a sibling', () => {
     const sibling: SemanticEpisode = {
       ...episode,

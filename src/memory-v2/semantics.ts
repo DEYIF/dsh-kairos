@@ -1,10 +1,17 @@
 export type SemanticValue = string | number | boolean
 
+interface SemanticConnectorEndpoint {
+  endpointId: string
+  bindingRevision: number
+}
+
 export interface SemanticPredicate {
   key: string
   value: SemanticValue
   /** An observed different value refutes this predicate only for a single-valued state. */
   exclusive?: boolean
+  /** Canonical structured fact accepted from this binding for the displayed predicate. */
+  connector?: SemanticConnectorEndpoint & { sourceKey: string; key: string; value: SemanticValue }
 }
 
 export interface SemanticFact {
@@ -22,6 +29,7 @@ export interface SemanticEvidence {
   event_at: number
   valid_until?: number
   state_source?: string
+  connector?: SemanticConnectorEndpoint
   /** Acquisition roots, shared by all derivatives of the same original observation. */
   roots: readonly string[]
   facts: readonly SemanticFact[]
@@ -160,7 +168,9 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     && (item.episode_id === episode.id || item.person_id !== undefined),
   )
   const latestStates = new Map<string, number>()
-  const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([item.state_source, fact.key, fact.value])
+  const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([
+    item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, fact.key, fact.value,
+  ])
   for (const item of episodeEvidence) {
     if (!item.state_source) continue
     for (const fact of item.facts) {
@@ -242,10 +252,14 @@ function evaluatePredicate(
 ): PredicateEvaluation {
   const support: SemanticEvidence[] = []
   const refutation: SemanticEvidence[] = []
+  const binding = predicate.connector
+  const { key, value } = binding ?? predicate
   for (const item of evidence) {
+    if (binding && (item.state_source !== binding.sourceKey || item.connector?.endpointId !== binding.endpointId
+      || item.connector.bindingRevision !== binding.bindingRevision)) continue
     for (const fact of item.facts) {
-      if (fact.key !== predicate.key) continue
-      if (fact.value === predicate.value) {
+      if (fact.key !== key) continue
+      if (fact.value === value) {
         if (fact.truth === false) refutation.push(item)
         else support.push(item)
       } else if (predicate.exclusive && fact.truth !== false) {

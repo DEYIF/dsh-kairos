@@ -205,7 +205,8 @@ function Initialize-DevProfile {
     $modelName = $memoryModel.Name | ConvertTo-Json -Compress
     "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName`n    memoryV2ModelResponseFormat: '$($memoryModel.ResponseFormat)'`n    memoryV2ModelTimeoutMs: $($memoryModel.TimeoutMs)`n    memoryV2GroundObservations: $($memoryModel.GroundObservations)`n    memoryV2CompactStanding: $($memoryModel.CompactStanding)"
   } elseif ($MemoryFixturePort) {
-    "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
+    $fixtureCompactStanding = if ($env:KAIROS_DEV_COMPACT_STANDING -eq '1') { 'true' } else { 'false' }
+    "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'`n    memoryV2CompactStanding: $fixtureCompactStanding"
   } else { '' }
   $perceptionPatch = @(
     if ($vlmModel) {

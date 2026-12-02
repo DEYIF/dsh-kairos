@@ -35,6 +35,18 @@ export interface EvidenceAccess {
   subjectIds: string[]
 }
 
+export interface StructuredSourceIdentity {
+  scopeId: string
+  sourceKey: string
+  endpointId: string
+  bindingRevision: number
+}
+
+type StructuredState = { validUntil?: number } & (
+  | NonNullable<SemanticEvidence['connector']>
+  | { endpointId?: never; bindingRevision?: never }
+)
+
 type StoredSemanticEvidence = SemanticEvidence & { access?: EvidenceAccess; purpose?: string }
 
 export interface NoticeAction {
@@ -92,6 +104,8 @@ type PayloadRow = { payload: string }
 function payload<T>(row: PayloadRow): T { return JSON.parse(row.payload) as T }
 
 export class MemoryRuntime {
+  private structuredSourceCurrent?: (source: StructuredSourceIdentity) => boolean
+
   constructor(
     readonly store: MemoryStore,
     readonly mode: 'shadow' | 'active',
@@ -106,6 +120,10 @@ export class MemoryRuntime {
     if (!columns.some(column => column.name === 'terminal_uncertain')) {
       store.db.exec('ALTER TABLE v2_notice_action ADD COLUMN terminal_uncertain INTEGER NOT NULL DEFAULT 0')
     }
+  }
+
+  setStructuredSourceCurrent(check: (source: StructuredSourceIdentity) => boolean): void {
+    this.structuredSourceCurrent = check
   }
 
   terminalFor(scopeId: string, recipientId: string, channel: string): TerminalRef | undefined {
@@ -211,7 +229,7 @@ export class MemoryRuntime {
   /** The observation already belongs to a checked connector scope. Derive provenance from the evidence graph. */
   recordObservation(
     input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
-    authorization?: { access: EvidenceAccess; purpose: string; structuredState?: { validUntil?: number } },
+    authorization?: { access: EvidenceAccess; purpose: string; structuredState?: StructuredState },
   ): SemanticDecision[] {
     if (input.scopeId !== episode.scope_id) throw new Error('Evidence and episode scopes differ')
     if (episode.actor?.person_id && !this.store.getPerson(input.scopeId, episode.actor.person_id)) {
@@ -232,6 +250,9 @@ export class MemoryRuntime {
         facts,
         ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
+        ...(structured?.endpointId !== undefined && {
+          connector: { endpointId: structured.endpointId, bindingRevision: structured.bindingRevision },
+        }),
       }
       const stored = this.store.db.prepare(`
         INSERT INTO v2_semantic_observation VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING
@@ -264,6 +285,7 @@ export class MemoryRuntime {
         || (rule.valid_from !== undefined && episode.event_at < rule.valid_from)
         || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
+        if (predicate.connector) continue
         const key = JSON.stringify([predicate.key, predicate.value])
         const previous = hints.get(key)
         if (!previous || predicate.exclusive) hints.set(key, predicate)
@@ -379,6 +401,9 @@ export class MemoryRuntime {
   }
 
   private canUseObservation(intent: NoticeIntent, item: StoredSemanticEvidence, now: number): boolean {
+    if (item.connector && (!item.state_source || this.structuredSourceCurrent?.({
+      scopeId: item.scope_id, sourceKey: item.state_source, ...item.connector,
+    }) !== true)) return false
     return (!item.purpose || item.purpose === intent.purpose)
       && this.canRemember(intent, item.id, item.access, now)
   }
@@ -511,7 +536,7 @@ export class MemoryRuntime {
         .get() as (PayloadRow & { occurrence_id: string }) | undefined
       if (!row) return
       const action = payload<NoticeAction>(row)
-      const eligible = this.isEligible(action, row.occurrence_id, now)
+      const eligible = this.isEligible(action, row.occurrence_id, now) && this.decisionStillAllows(action, row.occurrence_id, now)
       this.store.db.prepare(`UPDATE v2_notice_action SET status=?, attempted=? WHERE id=? AND status='queued'`)
         .run(eligible ? 'dispatching' : 'canceled', eligible ? 1 : 0, action.id)
       return { action, eligible }
