@@ -14,21 +14,23 @@ import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
 import { boundStandingFixture, holdoutCandidates, holdoutSmoke } from './memory-v2-holdout-smoke.mjs'
 import { familyBoundCandidates, familyBoundSmoke, familyStandingFixture } from './memory-v2-family-bound-smoke.mjs'
-import { createRoomAudioFixture, createRoomSpeakerFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomAudioFixture, createRoomDialogueTurnsFixture, createRoomSpeakerFixture, roomAcknowledgementCandidates,
+  roomAudioModel, roomDialogueTurnsSmoke } from './memory-v2-room-audio-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
   '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
-  '--room-audio', '--room-speaker']
+  '--room-audio', '--room-speaker', '--room-dialogue-turns']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
 const withRoomSpeaker = args.includes('--room-speaker')
-const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker
+const withRoomDialogueTurns = args.includes('--room-dialogue-turns')
+const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker || withRoomDialogueTurns
 const withHousehold = args.includes('--household') || withIngress || withRoomAudio
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
@@ -66,7 +68,8 @@ const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
 const roomSpeaker = withRoomSpeaker ? await createRoomSpeakerFixture(householdContinuation, repo) : undefined
-const roomAudioFixture = roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
+const roomAudioFixture = withRoomDialogueTurns ? createRoomDialogueTurnsFixture(householdContinuation)
+  : roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
 
 async function readJson(req) {
   const chunks = []
@@ -137,8 +140,9 @@ const fixture = createServer(async (req, res) => {
     assert.equal(request.evidence.length, 1)
     const excerpt = request.evidence[0]
     if (!withHousehold && !withHoldout && !withFamilyBoundConnector) assert.deepEqual(request.people.map(person => person.id), [speaker])
+    const acknowledgement = withRoomDialogueTurns ? roomAcknowledgementCandidates(excerpt) : undefined
     const candidates = withFamilyBoundConnector ? familyBoundCandidates(excerpt, request.people)
-      : withHousehold ? householdCandidates(excerpt, request.people)
+      : withHousehold ? acknowledgement ?? householdCandidates(excerpt, request.people)
       : withHoldout ? holdoutCandidates(excerpt, request.people, { boundConnector: withBoundConnector }) : candidatesFor(excerpt)
     observedRequests.push(excerpt)
     res.writeHead(200, { 'content-type': 'application/json' })
@@ -234,13 +238,13 @@ function intentDueAt(scopeId, intentId) {
   }
 }
 
-async function verifyDelivery(id, scopeId, expectedText) {
+async function verifyDelivery(id, scopeId, expectedText, recipientId = speaker) {
   const dir = join(devDir, 'data', 'memory-v2', 'deliveries')
   const filenames = (await readdir(dir)).filter(file => file.endsWith('.json'))
   assert.equal(filenames.length, 1)
   const deliveryPath = join(dir, filenames[0])
   const delivery = JSON.parse(await readFile(deliveryPath, 'utf8'))
-  assert.deepEqual(delivery, { id, scopeId, recipientId: speaker, text: expectedText })
+  assert.deepEqual(delivery, { id, scopeId, recipientId, text: expectedText })
   return deliveryPath
 }
 
@@ -299,6 +303,9 @@ async function smoke() {
     return body.result
   }
 
+  if (withRoomDialogueTurns) return roomDialogueTurnsSmoke({
+    base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture: roomAudioFixture, continuation: householdContinuation,
+  })
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined,
     roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture, speaker: roomSpeaker } : undefined })

@@ -507,27 +507,28 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           if (admission === 'denied') return 'denied'
           if (admission === 'duplicate') return { queued: false }
           const recall = transcript && parseSpokenMemoryRecall(transcript)
-          if (recall) {
-            const credentialId = roomRecall && access.roomRecallCredential(token)
-            const queued = Boolean(credentialId && roomRecall?.({ endpointId: current.endpointId, speakerKey: current.speakerKey,
-              externalId, capturedFrom: startsAt, credentialId, query: recall.query }))
-            return { queued, turn: undefined, evidenceId: undefined }
-          }
           const aliases = current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases }))
-          const attribution = classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)
+          const attribution = recall ? { kind: 'ambiguous' as const }
+            : classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)
           const revision = conversationId && native.credentialBinding('room-dialogue', current.endpointId)?.revision
           const now = Date.now()
           const turn: RoomConversationTurn | undefined = revision ? {
             key: JSON.stringify([current.endpointId, revision, conversationId]), speakerKey: current.speakerKey,
-            credentialKey: digest(token).toString('hex'), externalId, previousExternalId,
-            capturedFrom: startsAt, capturedTo: endsAt, attribution, now,
+            allowedAddresseeKeys: aliases.map(alias => alias.personId), credentialKey: digest(token).toString('hex'),
+            externalId, previousExternalId, capturedFrom: startsAt, capturedTo: endsAt, attribution, now,
           } : undefined
-          const contextual = turn && attribution.kind === 'follow_up' ? conversations.resolve(turn) : undefined
-          const addresseeKey = attribution.kind === 'explicit' ? attribution.addresseeKey : contextual?.addresseeKey
+          if (recall) {
+            const credentialId = roomRecall && access.roomRecallCredential(token)
+            const queued = Boolean(credentialId && roomRecall?.({ endpointId: current.endpointId, speakerKey: current.speakerKey,
+              externalId, capturedFrom: startsAt, credentialId, query: recall.query }))
+            return { queued, turn, evidenceId: undefined }
+          }
+          const resolution = turn ? conversations.resolve(turn) : undefined
+          const addresseeKey = attribution.kind === 'explicit' ? attribution.addresseeKey : resolution?.addresseeKey
           const queued = Boolean(transcript && addresseeKey && native.enqueueRoomUtterance({
             endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript,
             speakerKey: current.speakerKey, addresseeKey,
-          }, now, contextual?.evidenceId))
+          }, now, resolution?.evidenceId))
           const evidenceId = queued && turn ? native.roomAudioEvidenceId(current.endpointId, externalId) : undefined
           return { queued, turn, evidenceId }
         })

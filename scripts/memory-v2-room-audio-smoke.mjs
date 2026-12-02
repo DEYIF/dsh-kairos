@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { access, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 export const roomAudioModel = 'kairos-room-audio-fixture'
 export const roomAudioAnchor = '苗苗，我想跟你说一件事。'
+const roomAcknowledgement = '我知道了。'
+const dialogueDeskText = '书桌观察记录。参与者在写作业。'
+const dialoguePhoneText = '手机状态记录。娱乐短视频正在播放。课程查阅状态为关闭。'
 
 function syntheticAudio(frequency) {
   const sampleRate = 16_000
@@ -32,7 +36,8 @@ export function createRoomAudioFixture(transcript, clips) {
   const wav = clips?.wav ?? syntheticAudio(440)
   const unclearWav = clips?.unclearWav ?? syntheticAudio(660)
   const anchorWav = clips?.anchorWav ?? syntheticAudio(330)
-  const maxWavBytes = Math.max(wav.length, unclearWav.length, anchorWav.length)
+  const acknowledgementWav = clips?.acknowledgementWav
+  const maxWavBytes = Math.max(wav.length, unclearWav.length, anchorWav.length, acknowledgementWav?.length ?? 0)
   let asrRequests = 0
 
   return {
@@ -40,6 +45,7 @@ export function createRoomAudioFixture(transcript, clips) {
     wav,
     unclearWav,
     anchorWav,
+    acknowledgementWav,
     async handle(request, response) {
       if (request.url !== '/v1/audio/transcriptions') return false
       assert.equal(request.method, 'POST')
@@ -61,7 +67,8 @@ export function createRoomAudioFixture(transcript, clips) {
       assert.equal(file.type, 'audio/wav')
       const bytes = Buffer.from(await file.arrayBuffer())
       const text = bytes.equals(wav) ? transcript : bytes.equals(anchorWav) ? roomAudioAnchor
-        : bytes.equals(unclearWav) ? '苗苗、小宇，大家先停一停。' : undefined
+        : bytes.equals(unclearWav) ? '苗苗、小宇，大家先停一停。'
+          : acknowledgementWav && bytes.equals(acknowledgementWav) ? roomAcknowledgement : undefined
       assert(text, 'The room upload changed before reaching ASR.')
       asrRequests++
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -101,6 +108,22 @@ export async function createRoomSpeakerFixture(transcript, repo, captureWave = w
   }
 }
 
+function postRoomAudio(base, { externalId, wav, token, capturedFrom, capturedTo, conversationId, previousId }) {
+  return fetch(base + '/kairos/api/memory-v2/room-audio', {
+    method: 'POST', signal: AbortSignal.timeout(10_000), redirect: 'manual', body: wav,
+    headers: { 'content-type': 'audio/wav', 'x-kairos-source-event-id': externalId,
+      'x-kairos-captured-from': capturedFrom, 'x-kairos-captured-to': capturedTo,
+      ...(token ? { 'x-kairos-source-token': token } : {}),
+      ...(conversationId ? { 'x-kairos-conversation-id': conversationId } : {}),
+      ...(previousId ? { 'x-kairos-previous-event-id': previousId } : {}) },
+  })
+}
+
+async function accepted(response, label) {
+  assert.equal(response.status, 202, label)
+  return response.json()
+}
+
 export async function createRoomAudioSmoke({ base, fixture, speaker, command, roomInput }) {
   const { endpointId, speakerKey, addresseeKey } = roomInput
   const credential = await command('source-credential-issue', { input: {
@@ -130,20 +153,10 @@ export async function createRoomAudioSmoke({ base, fixture, speaker, command, ro
   }
 
   function send(externalId, wav, token, options = {}) {
-    return fetch(base + '/kairos/api/memory-v2/room-audio', {
-      method: 'POST', signal: AbortSignal.timeout(10_000), redirect: 'manual', body: wav,
-      headers: { 'content-type': 'audio/wav', 'x-kairos-source-event-id': externalId,
-        'x-kairos-captured-from': options.capturedFrom ?? roomInput.capturedFrom,
-        'x-kairos-captured-to': options.capturedTo ?? roomInput.capturedTo,
-        ...(token ? { 'x-kairos-source-token': token } : {}),
-        ...(options.conversationId ? { 'x-kairos-conversation-id': options.conversationId } : {}),
-        ...(options.previousId ? { 'x-kairos-previous-event-id': options.previousId } : {}) },
+    return postRoomAudio(base, {
+      externalId, wav, token, conversationId: options.conversationId, previousId: options.previousId,
+      capturedFrom: options.capturedFrom ?? roomInput.capturedFrom, capturedTo: options.capturedTo ?? roomInput.capturedTo,
     })
-  }
-
-  async function accepted(response, label) {
-    assert.equal(response.status, 202, label)
-    return response.json()
   }
 
   async function assertUnauthorized(response) {
@@ -204,5 +217,153 @@ export async function createRoomAudioSmoke({ base, fixture, speaker, command, ro
       await assertUnauthorized(await send('revoked-room-audio', fixture.wav, credential.token))
       assert.equal(fixture.requests, calls)
     },
+  }
+}
+
+export function createRoomDialogueTurnsFixture(continuation) {
+  return createRoomAudioFixture(continuation, { acknowledgementWav: syntheticAudio(550) })
+}
+
+export function roomAcknowledgementCandidates(excerpt) {
+  if (excerpt.text !== roomAcknowledgement) return undefined
+  assert.equal(excerpt.kind, 'asr')
+  assert.equal(excerpt.speakerPersonId, 'child')
+  assert.equal(excerpt.addresseePersonId, 'guardian')
+  return { facts: [], intents: [] }
+}
+
+export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture, continuation }) {
+  const scopeId = 'household-dialogue-turns-' + runId
+  const timeZone = 'Asia/Hong_Kong'
+  const purpose = 'room-dialogue-turns'
+  const endpointId = 'paired-room'
+  const roomSource = 'dialogue-room'
+  const conversationId = 'study-agreement'
+  const guardian = 'guardian'
+  const child = 'child'
+  const bystander = 'bystander'
+  const participants = [[guardian, '妈妈'], [child, '苗苗'], [bystander, '小宇']]
+  const sources = [
+    { source: 'connector', endpointId: 'study-desk', text: dialogueDeskText },
+    { source: 'connector', endpointId: 'study-phone', text: dialoguePhoneText },
+  ]
+  const shared = { scopeId, timeZone, purpose }
+  const referenceTime = Date.now() - 60_000
+  const confirmationEvidenceId = 'room-test-confirmation'
+
+  await command('scope', { input: { id: scopeId, kind: 'household', timeZone } })
+  await command('evidence', { input: { scopeId, id: confirmationEvidenceId, externalId: confirmationEvidenceId,
+    sourceKey: 'fixture-control', kind: 'confirmation', receivedAt: referenceTime } })
+  const grant = (personId, operation, restrictions) => command('grant', { input: {
+    scopeId, id: personId + '-' + operation, subjectPersonId: personId, grantedByPersonId: personId, granteeRef: 'kairos',
+    purpose, operation, confirmationEvidenceId, validFrom: referenceTime, restrictions,
+  } })
+  for (const [personId] of participants) {
+    await command('person', { input: { scopeId, id: personId } })
+    await grant(personId, 'capture', { sourceKeys: [roomSource], kinds: ['asr'] })
+    await grant(personId, 'remember', { sourceKeys: [roomSource, ...sources.map(item => item.endpointId)] })
+  }
+  await grant(child, 'deliver', { sourceKeys: [roomSource], channels: ['local-file'] })
+  await command('native-bind', { input: { ...shared, source: 'room-dialogue', endpointId, sourceKey: roomSource,
+    peopleBySender: Object.fromEntries(participants.map(([personId]) => [personId, personId])),
+    ambientReminders: { [guardian]: { [child]: 'local-file' } }, futureEpisodeWindowMs: 86_400_000,
+  } })
+  async function roomCredential(speakerKey, addresseeKey) {
+    const addressees = participants.filter(([personId]) => personId !== speakerKey)
+      .map(([key, alias]) => ({ key, aliases: [alias] }))
+    const { token } = await command('source-credential-issue', { input: {
+      source: 'room-dialogue', endpointId, speakerKey, addresseeKey, audio: { addressees },
+    } })
+    return token
+  }
+  const guardianToken = await roomCredential(guardian, child)
+  const childToken = await roomCredential(child, guardian)
+  const bystanderToken = await roomCredential(bystander, guardian)
+  const stamp = value => new Date(value).toISOString()
+  const startsAt = Date.now() - 24_000
+  const turn = (externalId, wav, token, offset, previousId, thread = conversationId) => {
+    const from = startsAt + offset
+    return postRoomAudio(base, { externalId, wav, token, previousId, conversationId: thread,
+      capturedFrom: stamp(from), capturedTo: stamp(from + 5_000) }).then(response => accepted(response, externalId))
+  }
+  const db = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  try {
+    assert.deepEqual(await turn('unanchored-reply', fixture.acknowledgementWav, childToken, 6_000, undefined, 'unanchored-thread'),
+      { queued: false })
+    assert.deepEqual(await turn('named-anchor', fixture.anchorWav, guardianToken, 0), { queued: true })
+    const projectionTable = db.prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = 'v2_evidence_projection'")
+    await waitFor(() => projectionTable.get(), 'native projection storage')
+    const projected = db.prepare(`
+      SELECT evidence.id, projection.intents_json AS intentsJson
+      FROM memory_evidence AS evidence JOIN v2_evidence_projection AS projection
+        ON projection.scope_id = evidence.scope_id AND projection.evidence_id = evidence.id
+      WHERE evidence.scope_id = ? AND projection.purpose = ? AND evidence.source_key = ?
+        AND json_extract(evidence.payload_json, ?) = ? AND projection.intents_json IS NOT NULL
+    `)
+    const roomProjection = text => projected.get(scopeId, purpose, roomSource, '$.transcript', text)
+    const getParents = db.prepare('SELECT parent_id AS id FROM memory_evidence_parent WHERE scope_id = ? AND evidence_id = ?')
+    const getParticipants = db.prepare(`
+      SELECT relation, person_id AS personId FROM memory_evidence_participant
+      WHERE scope_id = ? AND evidence_id = ? AND relation IN ('speaker', 'addressee')
+    `)
+    const assertRoles = (id, speaker, addressee) => assert.deepEqual(
+      Object.fromEntries(getParticipants.all(scopeId, id).map(row => [row.relation, row.personId])), { speaker, addressee },
+    )
+    const assertParent = (id, parent) => assert.deepEqual(getParents.all(scopeId, id).map(row => row.id), [parent])
+
+    const anchor = await waitFor(() => roomProjection(roomAudioAnchor), 'guardian’s explicit room turn')
+    assertRoles(anchor.id, guardian, child)
+    assert.deepEqual(await turn('wrong-room-reply', fixture.acknowledgementWav, childToken, 6_000, 'named-anchor', 'separate-thread'),
+      { queued: false })
+    assert.deepEqual(await turn('child-acknowledged', fixture.acknowledgementWav, childToken, 6_000, 'named-anchor'), { queued: true })
+    const acknowledgement = await waitFor(() => roomProjection(roomAcknowledgement), 'child’s reciprocal room turn')
+    assertRoles(acknowledgement.id, child, guardian)
+    assertParent(acknowledgement.id, anchor.id)
+    assert.deepEqual(JSON.parse(acknowledgement.intentsJson), [])
+    assert.deepEqual(await turn('guardian-continued', fixture.wav, guardianToken, 12_000, 'child-acknowledged'), { queued: true })
+    const agreement = await waitFor(() => roomProjection(continuation), 'guardian’s continued room agreement')
+    assertRoles(agreement.id, guardian, child)
+    assertParent(agreement.id, acknowledgement.id)
+    const [intent] = JSON.parse(agreement.intentsJson)
+    assert.equal(intent.state, 'active')
+    assert.deepEqual(await turn('bystander-reply', fixture.acknowledgementWav, bystanderToken, 18_000, 'guardian-continued'),
+      { queued: false })
+    assert.deepEqual(await command('actions', { scopeId }), [])
+
+    for (const { source, endpointId } of sources) {
+      await command('native-bind', { input: { ...shared, source, endpointId, sourceKey: endpointId } })
+    }
+    const activityAt = Date.now()
+    const episodeId = 'dialogue-confirmed-study'
+    assert.deepEqual(await command('native-activity-group', { input: { episodeId, actorId: child,
+      startsAt: activityAt - 1000, endsAt: activityAt + 60_000, endpoints: sources.map(({ source, endpointId }) => ({ source, endpointId })),
+    } }), { attached: true })
+    async function publishObservation({ source, endpointId, text }) {
+      const { token } = await command('source-credential-issue', { input: { source, endpointId } })
+      const response = await fetch(base + '/kairos/api/memory-v2/ingress', {
+        method: 'POST', headers: { 'x-kairos-source-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify({ source, externalId: endpointId + '-1', text, capturedFrom: stamp(Date.now()) }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      assert.deepEqual(await accepted(response, endpointId), { queued: true })
+      return waitFor(() => projected.get(scopeId, purpose, endpointId, '$.text', text), endpointId + ' projection')
+    }
+    const desk = await publishObservation(sources[0])
+    assert.deepEqual(await command('actions', { scopeId }), [])
+    const phone = await publishObservation(sources[1])
+    const dispatched = await waitFor(async () => (await command('actions', { scopeId })).find(action => action.status === 'sent'),
+      'one DSH local-file reminder')
+    assert.equal(dispatched.action.intentId, intent.id)
+    assert.equal(dispatched.action.recipientId, child)
+    assert.equal(dispatched.action.channel, 'local-file')
+    verifyOutbox(dispatched.action.id)
+    const delivered = await verifyDelivery(dispatched.action.id, scopeId, '先把作业写完。', child)
+    assert.deepEqual(await command('actions', { scopeId }), [dispatched])
+    assert.equal(db.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id = ? AND source_key = ?').get(scopeId, roomSource).count, 3)
+    console.log(JSON.stringify({ scopeId, roomTurns: [anchor.id, acknowledgement.id, agreement.id],
+      evidence: [desk.id, phone.id], recipient: child, actionId: dispatched.action.id, outbox: 'sent', delivered,
+      silent: ['missing_context', 'different_conversation', 'unrelated_speaker'] }, null, 2))
+  } finally {
+    db.close()
   }
 }

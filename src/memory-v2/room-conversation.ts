@@ -1,16 +1,19 @@
 const continuationWindowMs = 30_000
+const maxTurns = 6
 const retentionMs = continuationWindowMs * 2
 const maxRooms = 128
 
 export type RoomAttribution =
   | { kind: 'explicit'; addresseeKey: string }
   | { kind: 'follow_up' }
+  | { kind: 'acknowledgement' }
   | { kind: 'ambiguous' }
 
 export interface RoomConversationTurn {
-  /** Stable room source key; all speakers and credentials for that source share it. */
+  /** Room, binding revision and capture stream. */
   key: string
   speakerKey: string
+  allowedAddresseeKeys: readonly string[]
   /** Stable credential identity, without the bearer secret. */
   credentialKey: string
   externalId: string
@@ -26,9 +29,12 @@ export interface RoomConversationResolution {
   evidenceId?: string
 }
 
-interface RoomAnchor {
+interface DirectedTurn {
   addresseeKey: string
   evidenceId: string
+  anchorEndedAt: number
+  turnCount: number
+  credentials: ReadonlyMap<string, string>
 }
 
 interface RoomState {
@@ -37,10 +43,10 @@ interface RoomState {
   externalId: string
   capturedFrom: number
   capturedTo: number
-  anchor?: RoomAnchor
+  directed?: DirectedTurn
 }
 
-/** Keeps one short-lived, durably admitted explicit anchor per enrolled room source. */
+/** Keeps a bounded chain of durably admitted turns anchored on an explicit address. */
 export class RoomConversation {
   private readonly rooms = new Map<string, RoomState>()
 
@@ -50,13 +56,23 @@ export class RoomConversation {
     if (previous?.externalId === turn.externalId) return
     const attribution = turn.attribution
     if (attribution.kind === 'explicit') {
-      if (attribution.addresseeKey && attribution.addresseeKey !== turn.speakerKey) return { addresseeKey: attribution.addresseeKey }
+      if (attribution.addresseeKey !== turn.speakerKey && turn.allowedAddresseeKeys.includes(attribution.addresseeKey)) {
+        return { addresseeKey: attribution.addresseeKey }
+      }
       return
     }
-    if (attribution.kind !== 'follow_up' || !recentTurn(turn) || !previous?.anchor || turn.previousExternalId !== previous.externalId
-      || turn.speakerKey !== previous.speakerKey || turn.credentialKey !== previous.credentialKey
-      || turn.capturedFrom < previous.capturedTo || turn.capturedFrom - previous.capturedTo > continuationWindowMs) return
-    return { ...previous.anchor }
+    const directed = previous?.directed
+    if (attribution.kind === 'ambiguous' || !recentTurn(turn) || !previous || !directed
+      || turn.previousExternalId !== previous.externalId || turn.capturedFrom < previous.capturedTo
+      || turn.capturedTo - directed.anchorEndedAt > continuationWindowMs || directed.turnCount >= maxTurns) return
+    const priorCredential = directed.credentials.get(turn.speakerKey)
+    if (priorCredential && priorCredential !== turn.credentialKey) return
+    const sameSpeaker = turn.speakerKey === previous.speakerKey
+    const isReply = turn.speakerKey === directed.addresseeKey
+    const addresseeKey = isReply ? previous.speakerKey
+      : sameSpeaker && attribution.kind === 'follow_up' ? directed.addresseeKey : undefined
+    if (!addresseeKey || !turn.allowedAddresseeKeys.includes(addresseeKey)) return
+    return { addresseeKey, evidenceId: directed.evidenceId }
   }
 
   /** Records the observed turn after admission is settled. An evidence ID is supplied only for a durable admission. */
@@ -66,17 +82,22 @@ export class RoomConversation {
 
     if (!validTurn(turn) || !recentTurn(turn)
       || (previous && (previous.externalId === turn.externalId || turn.capturedFrom < previous.capturedTo))) {
-      if (previous) delete previous.anchor
+      if (previous) delete previous.directed
       return
     }
 
     const resolution = this.resolve(turn)
-    const anchor = turn.attribution.kind === 'explicit' && resolution && evidenceId
-      ? { addresseeKey: resolution.addresseeKey, evidenceId }
-      : undefined
+    let directed: DirectedTurn | undefined
+    if (resolution && evidenceId) {
+      const parent = resolution.evidenceId ? previous?.directed : undefined
+      const credentials = new Map(parent?.credentials)
+      credentials.set(turn.speakerKey, turn.credentialKey)
+      directed = { addresseeKey: resolution.addresseeKey, evidenceId, credentials,
+        anchorEndedAt: parent?.anchorEndedAt ?? turn.capturedTo, turnCount: (parent?.turnCount ?? 0) + 1 }
+    }
     this.rooms.delete(turn.key)
     this.rooms.set(turn.key, { speakerKey: turn.speakerKey, credentialKey: turn.credentialKey, externalId: turn.externalId,
-      capturedFrom: turn.capturedFrom, capturedTo: turn.capturedTo, anchor })
+      capturedFrom: turn.capturedFrom, capturedTo: turn.capturedTo, directed })
     for (const [key, state] of this.rooms) {
       if (turn.now - state.capturedTo > retentionMs || this.rooms.size > maxRooms) this.rooms.delete(key)
     }

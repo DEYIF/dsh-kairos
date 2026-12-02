@@ -23,6 +23,7 @@ const endpointId = 'room-mic'
 const roomRoute = { source: 'room-dialogue', endpointId, speakerKey, addresseeKey } as const
 const transcript = '苗苗，以后在这个房间做功课时，先做完再开视频。'
 const followUp = '还有，你做作业的时候别看娱乐视频。'
+const acknowledgement = '我知道了。'
 const speaker = 'guardian'
 const first = 'first-child'
 const second = 'second-child'
@@ -110,6 +111,19 @@ function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enr
   }
   const drain = async () => { native.tick(Date.now()); await native.idle() }
   return { db, runtime, access, native, extractor, transcribe, grant, grantAll, post, drain, capturedFrom, now }
+}
+
+function issueAudioSpeaker(access: SourceAccess, from: string, to: string, alias: string) {
+  return access.issue({ ...roomRoute, speakerKey: from, addresseeKey: to,
+    audio: { addressees: [{ key: to, aliases: [alias] }] },
+  }).token
+}
+
+function postConversationTurn(h: ReturnType<typeof setup>, anchorAt: number) {
+  return (id: string, offset: number, previous?: string, token?: string) => h.post({
+    id, token, startsAt: anchorAt + offset, endsAt: anchorAt + offset + 100,
+    headers: conversation('room-thread', previous),
+  })
 }
 
 describe('room audio intake', () => {
@@ -201,6 +215,115 @@ describe('room audio intake', () => {
       expect.objectContaining({ text: followUp, speakerPersonId: speaker, addresseePersonId: first, occurredAt: followsAt }),
     ])
     expect(h.db.getEvidence(scopeId, seen[1]!.id)?.parentIds).toEqual([seen[0]!.id])
+  })
+
+  it('attributes a reciprocating acknowledgement and a return to the original direction with exact evidence parents', async () => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript })
+      .mockResolvedValueOnce({ transcript: acknowledgement }).mockResolvedValueOnce({ transcript: followUp })
+    const h = setup(asr)
+    h.grantAll()
+    const childToken = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const startedAt = h.now - 15_000
+    const post = postConversationTurn(h, startedAt)
+    expect(await post('named', 0)).toEqual({ status: 202, body: { queued: true } })
+    expect(await post('ack', 1000, 'named', childToken)).toEqual({ status: 202, body: { queued: true } })
+    expect(await post('follow', 2000, 'ack')).toEqual({ status: 202, body: { queued: true } })
+    expect(h.extractor).not.toHaveBeenCalled()
+    for (let turn = 0; turn < 3; turn++) await h.drain()
+
+    const seen = h.extractor.mock.calls.map(([input]) => input.evidence[0]!)
+    expect(seen).toEqual([
+      expect.objectContaining({ text: transcript, speakerPersonId: speaker, addresseePersonId: first, occurredAt: startedAt }),
+      expect.objectContaining({ text: acknowledgement, speakerPersonId: first, addresseePersonId: speaker, occurredAt: startedAt + 1000 }),
+      expect.objectContaining({ text: followUp, speakerPersonId: speaker, addresseePersonId: first, occurredAt: startedAt + 2000 }),
+    ])
+    const [anchor, reply, continuation] = seen
+    expect(h.db.getEvidence(scopeId, reply!.id)?.parentIds).toEqual([anchor!.id])
+    expect(h.db.getEvidence(scopeId, continuation!.id)?.parentIds).toEqual([reply!.id])
+
+    expect(withdrawMemoryEvidence(h.runtime, scopeId, anchor!.id).evidenceIds)
+      .toEqual(expect.arrayContaining([anchor!.id, reply!.id, continuation!.id]))
+    expect(h.db.isEvidenceWithdrawn(scopeId, continuation!.id)).toBe(true)
+  })
+
+  it.each([
+    { name: 'an enrolled child credential without the original speaker as an approved addressee', from: addresseeKey, to: secondKey, alias: '森森', reply: acknowledgement },
+    { name: 'a credential from an unrelated enrolled participant', from: secondKey, to: speakerKey, alias: '妈妈', reply: acknowledgement },
+    { name: 'an acknowledgement with additional ambiguous content', from: addresseeKey, to: speakerKey, alias: '妈妈', reply: '我知道了。你们都来看看。' },
+  ])('does not continue through $name', async ({ from, to, alias, reply }) => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript })
+      .mockResolvedValueOnce({ transcript: reply }).mockResolvedValueOnce({ transcript: followUp })
+    const h = setup(asr)
+    h.grantAll()
+    const token = issueAudioSpeaker(h.access, from, to, alias)
+    const post = postConversationTurn(h, h.now - 15_000)
+    expect(await post('named', 0)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await post('interrupt', 1000, 'named', token)).toEqual({ status: 202, body: { queued: false } })
+    expect(await post('follow', 2000, 'named')).toEqual({ status: 202, body: { queued: false } })
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not extend the original conversation time bound after a reciprocal acknowledgement', async () => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript })
+      .mockResolvedValueOnce({ transcript: acknowledgement }).mockResolvedValueOnce({ transcript: followUp })
+    const h = setup(asr)
+    h.grantAll()
+    const token = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const post = postConversationTurn(h, h.now - 15_000)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(h.now)
+    try {
+      expect(await post('named', 0)).toEqual({ status: 202, body: { queued: true } })
+      await h.drain()
+      clock.mockReturnValue(h.now + 14_000)
+      expect(await post('ack', 28_000, 'named', token)).toEqual({ status: 202, body: { queued: true } })
+      await h.drain()
+      clock.mockReturnValue(h.now + 17_000)
+      expect(await post('late', 31_000, 'ack')).toEqual({ status: 202, body: { queued: false } })
+      await h.drain()
+      expect(h.extractor).toHaveBeenCalledTimes(2)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('limits a verified dialogue to six attributed turns including the vocative anchor', async () => {
+    const asr = vi.fn<Transcribe>(async () => ({ transcript: followUp }))
+      .mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: acknowledgement })
+    const h = setup(asr)
+    h.grantAll()
+    const childToken = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const post = postConversationTurn(h, h.now - 15_000)
+    expect(await post('turn-0', 0)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    for (let turn = 1; turn < 6; turn++) {
+      expect(await post(`turn-${turn}`, turn * 1000, `turn-${turn - 1}`, turn % 2 === 1 ? childToken : undefined))
+        .toEqual({ status: 202, body: { queued: true } })
+      await h.drain()
+    }
+    expect(await post('turn-6', 6000, 'turn-5')).toEqual({ status: 202, body: { queued: false } })
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledTimes(6)
+  })
+
+  it('does not switch the credential for an attributed participant mid-dialogue', async () => {
+    const asr = vi.fn<Transcribe>(async () => ({ transcript: followUp }))
+      .mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: acknowledgement })
+    const h = setup(asr)
+    h.grantAll()
+    const childToken = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const parallelChildToken = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const post = postConversationTurn(h, h.now - 15_000)
+    expect(await post('named', 0)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await post('ack', 1000, 'named', childToken)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await post('follow', 2000, 'ack')).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await post('switch', 3000, 'follow', parallelChildToken)).toEqual({ status: 202, body: { queued: false } })
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledTimes(3)
   })
 
   it.each(['new conversation', 'different speaker', 'stale capture', 'wrong predecessor', 'missing predecessor'] as const)(
