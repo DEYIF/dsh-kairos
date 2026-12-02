@@ -44,7 +44,38 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 房间来源可为同一段对话提供 `x-kairos-conversation-id`，并在续话中用 `x-kairos-previous-event-id` 指向紧邻的上一条来源事件。已接收的明确点名可以为同一房间、同一凭据、同一说话人的下一句明确单数第二人称续话提供一次归因。采集间隔上限和续话接收时限均为 30 秒。转场、换人、歧义、重叠或乱序都会阻断这种归因。续话证据引用提供成员归属的前一条证据，前一条被撤回时，其派生内容也进入现有的撤回流程。会话中的短时归因保存在运行内存中，重启后从下一次明确点名开始。
 
-`node scripts/memory-v2-native-smoke.mjs --room-audio` 在独立 DSH profile 中，验证 WAV 原始字节提交给 ASR、两名受话人歧义保持静默、令牌撤销、稳定事件去重，以及未再次点名的续话经两路后续观察产生一条真实 DSH 本地投递。此用例使用可控转写和语义响应。跨多轮自然对话的归因，以及房间采集端的自动说话人识别，仍待实地验收。
+`node scripts/memory-v2-native-smoke.mjs --room-audio` 在独立 DSH profile 中，验证 WAV 原始字节提交给 ASR、两名受话人歧义保持静默、令牌撤销、稳定事件去重，以及未再次点名的续话经两路后续观察产生一条真实 DSH 本地投递。此用例使用可控转写和语义响应。
+
+### 本机说话人识别连接器
+
+`scripts/room-speaker-source.mjs` 接收房间采集端已分段的 16 kHz 单声道 PCM16 WAV，并在本地调用 Sherpa-ONNX。每位已登记成员至少提供两段可用样本，系统以样本嵌入的中心作比较。录音太短、近似静音、最高相似度不足或前两名分差不足时，连接器只输出 `unattributed`。成功匹配后，连接器从对应成员的环境变量读取房间凭据，再把原始 WAV 和采集区间送入房间音频入口。原始录音的分段由采集端负责，嵌入在连接器进程启动时计算并保留于内存。
+
+在开发 worktree 外置或忽略目录中保存 `room-source.json`。先用房间音频入口的流程登记成员和授权，分别签发绑定于说话人的凭据。`speakerId` 使用同一组 `speakerKey`，`tokenEnv` 只填写环境变量名。配置中的相对路径以配置文件目录为起点。
+
+~~~json
+{
+  "version": 1,
+  "baseUrl": "http://127.0.0.1:3183",
+  "runtimePath": "runtime/node_modules/sherpa-onnx-node",
+  "modelPath": "campplus.onnx",
+  "minScore": 0.60,
+  "minMargin": 0.10,
+  "people": [
+    {"speakerId":"voice-adult","tokenEnv":"KAIROS_ROOM_ADULT_TOKEN","samples":["enrollment/adult-a.wav","enrollment/adult-b.wav"]},
+    {"speakerId":"voice-child","tokenEnv":"KAIROS_ROOM_CHILD_TOKEN","samples":["enrollment/child-a.wav","enrollment/child-b.wav"]}
+  ]
+}
+~~~
+
+在当前 PowerShell 进程提供开发房间凭据。`runtimePath` 指向本机安装的 Sherpa-ONNX Node 包，`modelPath` 指向兼容的说话人嵌入模型。可填 `modelSha256` 固定权重版本。源进程按行读取 NDJSON，复用同一模型。每行包含 `wavPath`、`externalId`、`capturedFrom`、`capturedTo`，可加 `conversationId` 和 `previousExternalId`。`previousExternalId` 使用采集端实际上一轮的事件 ID，即使那一轮未能归因。响应通过标准输出返回，`queued` 表示 Kairos 已入队，`quiet` 表示端点保持静默或识别出重复，`error` 表示该行需处理后重试。
+
+~~~powershell
+$kairosRoomSourceConfig = 'C:/path/to/room-source.json'
+Get-Content -LiteralPath 'C:/path/to/room-turns.ndjson' | node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig
+node scripts/memory-v2-native-smoke.mjs --room-speaker
+~~~
+
+`--room-speaker` 在隔离 DSH profile 中使用真实 CAM++ 权重和留出的合成声音。本地夹具默认位于 `.tmp-dsh/speaker-probe`，可以通过 `KAIROS_SPEAKER_FIXTURE_DIR` 指向同结构的目录。它需要 `campplus-pinned.onnx`、`npm/node_modules/sherpa-onnx-node`，以及 `english-slt-0.wav` 到 `english-slt-5.wav`、`english-rms-0.wav` 到 `english-rms-2.wav` 和 `english-awb-3.wav`。验证覆盖已知声音选择正确凭据、未知声音在上传前拒识，以及约定由后续观测触发一次 DSH 本地送达。转写、语义抽取和观测使用测试替身。家庭远场收音、重叠讲话和实际 ESP32 采集仍待验证。
 
 ### 家庭场景回放
 

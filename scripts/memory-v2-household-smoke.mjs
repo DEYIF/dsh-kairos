@@ -271,7 +271,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       silentCases: ['actor_mismatch', 'exception_applies', 'independent_sources_missing', 'evidence_missing'],
       ingressRejections: sourceIngress?.checks,
       roomAudio: roomAudio && { asrCalls: roomAudio.fixture.requests, ambiguous: 'silent', revoked: 'rejected',
-        otherConversation: 'silent', priorEvidence: anchorEvidence?.id },
+        otherConversation: 'silent', priorEvidence: anchorEvidence?.id, speaker: audioIngress?.speakerProof?.() },
     }, null, 2))
   } finally {
     memory.close()

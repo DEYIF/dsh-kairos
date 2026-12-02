@@ -13,18 +13,19 @@ import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke
 import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
 import { holdoutCandidates, holdoutSmoke } from './memory-v2-holdout-smoke.mjs'
-import { createRoomAudioFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomAudioFixture, createRoomSpeakerFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout', '--room-audio']
+const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout', '--room-audio', '--room-speaker']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
-const withRoomAudio = args.includes('--room-audio')
+const withRoomSpeaker = args.includes('--room-speaker')
+const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker
 const withHousehold = args.includes('--household') || withIngress || withRoomAudio
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
@@ -57,7 +58,8 @@ const deviceId = `fixture-esp32-${runId}`
 const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
-const roomAudioFixture = withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined
+const roomSpeaker = withRoomSpeaker ? await createRoomSpeakerFixture(householdContinuation, repo) : undefined
+const roomAudioFixture = roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
 
 async function readJson(req) {
   const chunks = []
@@ -280,7 +282,7 @@ async function smoke() {
 
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined,
-    roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture } : undefined })
+    roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture, speaker: roomSpeaker } : undefined })
   if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withMemberPanel) return memberPanelSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests })

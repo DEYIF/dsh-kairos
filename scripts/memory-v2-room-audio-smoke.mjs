@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { access, readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 
 export const roomAudioModel = 'kairos-room-audio-fixture'
 export const roomAudioAnchor = '苗苗，我想跟你说一件事。'
@@ -26,10 +28,11 @@ function syntheticAudio(frequency) {
 }
 
 /** Local provider-shaped ASR fixture for a generated PCM room capture. */
-export function createRoomAudioFixture(transcript) {
-  const wav = syntheticAudio(440)
-  const unclearWav = syntheticAudio(660)
-  const anchorWav = syntheticAudio(330)
+export function createRoomAudioFixture(transcript, clips) {
+  const wav = clips?.wav ?? syntheticAudio(440)
+  const unclearWav = clips?.unclearWav ?? syntheticAudio(660)
+  const anchorWav = clips?.anchorWav ?? syntheticAudio(330)
+  const maxWavBytes = Math.max(wav.length, unclearWav.length, anchorWav.length)
   let asrRequests = 0
 
   return {
@@ -45,7 +48,7 @@ export function createRoomAudioFixture(transcript) {
       let total = 0
       for await (const chunk of request) {
         total += chunk.length
-        assert(total <= wav.length + 4096, 'Unexpected amount of fixture ASR data.')
+        assert(total <= maxWavBytes + 4096, 'Unexpected amount of fixture ASR data.')
         chunks.push(chunk)
       }
       const form = await new Request('http://127.0.0.1/v1/audio/transcriptions', {
@@ -68,7 +71,36 @@ export function createRoomAudioFixture(transcript) {
   }
 }
 
-export async function createRoomAudioSmoke({ base, fixture, command, roomInput }) {
+export async function createRoomSpeakerFixture(transcript, repo) {
+  const [{ createRoomSpeakerMatcher }, { createRoomSpeakerSource }] = await Promise.all([
+    import('./room-speaker-embedding.mjs'), import('./room-speaker-source.mjs'),
+  ])
+  const cached = resolve(process.env.KAIROS_SPEAKER_FIXTURE_DIR?.trim() || join(repo, '.tmp-dsh', 'speaker-probe'))
+  const runtimePath = join(cached, 'npm', 'node_modules', 'sherpa-onnx-node')
+  const modelPath = join(cached, 'campplus-pinned.onnx')
+  const loadClip = (voice, index) => readFile(join(cached, 'english-' + voice + '-' + index + '.wav'))
+  const [wav, anchorWav, unclearWav, unknown, enrolled, otherEnrollment] = await Promise.all([
+    loadClip('slt', 3), loadClip('slt', 4), loadClip('slt', 5), loadClip('awb', 3),
+    Promise.all([0, 1, 2].map(index => loadClip('slt', index))),
+    Promise.all([0, 1, 2].map(index => loadClip('rms', index))),
+    access(modelPath), access(join(runtimePath, 'package.json')),
+  ]).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    throw new Error('Missing speaker fixtures in ' + cached
+      + '. Set KAIROS_SPEAKER_FIXTURE_DIR to the cache with campplus-pinned.onnx, the Sherpa-ONNX runtime, and the synthetic WAV files.')
+  })
+  return {
+    fixture: createRoomAudioFixture(transcript, { wav, anchorWav, unclearWav }),
+    unknown,
+    createRoomSpeakerSource,
+    createMatcher: speakerKey => createRoomSpeakerMatcher({
+      runtimePath, modelPath,
+      enrollments: [{ speakerId: speakerKey, clips: enrolled }, { speakerId: 'other-fixture-speaker', clips: otherEnrollment }],
+    }),
+  }
+}
+
+export async function createRoomAudioSmoke({ base, fixture, speaker, command, roomInput }) {
   const { endpointId, speakerKey, addresseeKey } = roomInput
   const credential = await command('source-credential-issue', { input: {
     source: 'room-dialogue', endpointId, speakerKey, addresseeKey, audio: { addressees: [
@@ -78,6 +110,23 @@ export async function createRoomAudioSmoke({ base, fixture, command, roomInput }
   assert(typeof credential.token === 'string' && credential.token.length > 0)
   const conversationId = 'homework-conversation'
   const anchorId = 'named-room-audio'
+  let source
+  let forwarded = 0
+  let tokenSelected = 0
+  if (speaker) {
+    const matchSpeaker = await speaker.createMatcher(speakerKey)
+    source = speaker.createRoomSpeakerSource({
+      baseUrl: base, matchSpeaker,
+      tokenFor(id) {
+        tokenSelected++
+        return id === speakerKey ? credential.token : undefined
+      },
+      fetchImpl(url, init) {
+        forwarded++
+        return fetch(url, init)
+      },
+    })
+  }
 
   function send(externalId, wav, token, options = {}) {
     return fetch(base + '/kairos/api/memory-v2/room-audio', {
@@ -101,29 +150,53 @@ export async function createRoomAudioSmoke({ base, fixture, command, roomInput }
     await response.text()
   }
 
+  async function matched(externalId, wav, label, options = {}) {
+    if (!source) return accepted(await send(externalId, wav, credential.token, options), label)
+    const result = await source.submit({
+      wav, externalId,
+      capturedFrom: options.capturedFrom ?? roomInput.capturedFrom,
+      capturedTo: options.capturedTo ?? roomInput.capturedTo,
+      conversationId: options.conversationId, previousExternalId: options.previousId,
+    })
+    assert.equal(result.speakerId, speakerKey, label)
+    assert(['queued', 'quiet'].includes(result.status), label)
+    return { queued: result.status === 'queued' }
+  }
+
   await assertUnauthorized(await send('anonymous-room-audio', fixture.wav))
   assert.equal(fixture.requests, 0)
-  const unclear = await accepted(await send('unclear-room-audio', fixture.unclearWav, credential.token), 'Ambiguous audio response')
+  if (source) {
+    const unknown = await source.submit({
+      wav: speaker.unknown, externalId: 'unknown-synthetic-speaker',
+      capturedFrom: roomInput.capturedFrom, capturedTo: roomInput.capturedTo,
+    })
+    assert.equal(unknown.status, 'unattributed')
+    assert.equal(tokenSelected, 0)
+    assert.equal(forwarded, 0)
+    assert.equal(fixture.requests, 0)
+  }
+  const unclear = await matched('unclear-room-audio', fixture.unclearWav, 'Ambiguous audio response')
   assert.equal(unclear.queued, false)
   assert.equal(fixture.requests, 1)
 
   return {
+    speakerProof: speaker && (() => ({ engine: 'CAM++ CPU', unknown: 'held-local', forwarded })),
     async anchor() {
       const endsAt = Date.parse(roomInput.capturedFrom) - 1_000
-      const anchor = await accepted(await send(anchorId, fixture.anchorWav, credential.token, {
+      const anchor = await matched(anchorId, fixture.anchorWav, 'Explicitly addressed room audio response', {
         conversationId, capturedFrom: new Date(endsAt - 5_000).toISOString(), capturedTo: new Date(endsAt).toISOString(),
-      }), 'Explicitly addressed room audio response')
+      })
       assert.equal(anchor.queued, true)
     },
     async assertDifferentConversationSilent() {
-      const unclear = await accepted(await send('another-conversation-audio', fixture.wav, credential.token, {
+      const unclear = await matched('another-conversation-audio', fixture.wav, 'Different conversation follow-up response', {
         conversationId: 'separate-homework-conversation', previousId: anchorId,
-      }), 'Different conversation follow-up response')
+      })
       assert.equal(unclear.queued, false)
     },
-    submit: async input => accepted(await send(input.externalId, fixture.wav, credential.token, {
+    submit: async input => matched(input.externalId, fixture.wav, 'Attributed room audio response', {
       conversationId, previousId: anchorId,
-    }), 'Attributed room audio response'),
+    }),
     async revoke() {
       assert.deepEqual(await command('source-credential-revoke', { id: credential.id }), { revoked: true })
       const calls = fixture.requests

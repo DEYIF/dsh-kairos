@@ -1,0 +1,107 @@
+import { expect, it, vi } from 'vitest'
+import { createRoomSpeakerSource } from '../scripts/room-speaker-source.mjs'
+
+const baseUrl = 'http://127.0.0.1:3183'
+const token = `kairos-src-${'a'.repeat(43)}`
+const capturedFrom = '2026-12-02T08:00:00.000Z'
+const capturedTo = '2026-12-02T08:00:02.000Z'
+const matched = { speakerId: 'guardian', score: 0.98, margin: 0.24 }
+
+function wave() {
+  const audioBytes = 16_000 * 2 * 2
+  const bytes = Buffer.alloc(44 + audioBytes)
+  bytes.write('RIFF', 0)
+  bytes.writeUInt32LE(bytes.length - 8, 4)
+  bytes.write('WAVEfmt ', 8)
+  bytes.writeUInt32LE(16, 16)
+  bytes.writeUInt16LE(1, 20)
+  bytes.writeUInt16LE(1, 22)
+  bytes.writeUInt32LE(16_000, 24)
+  bytes.writeUInt32LE(32_000, 28)
+  bytes.writeUInt16LE(2, 32)
+  bytes.writeUInt16LE(16, 34)
+  bytes.write('data', 36)
+  bytes.writeUInt32LE(audioBytes, 40)
+  bytes.writeInt16LE(120, 60)
+  return bytes
+}
+
+const clip = { wav: wave(), externalId: 'mic-turn-1', capturedFrom, capturedTo }
+const accepted = (queued: boolean) => Response.json({ queued }, { status: 202 })
+
+it('keeps unattributed audio local without looking up any speaker credential', async () => {
+  const matchSpeaker = vi.fn(() => undefined)
+  const tokenFor = vi.fn(() => token)
+  const fetchImpl = vi.fn<typeof fetch>(async () => accepted(true))
+  const source = createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetchImpl })
+
+  expect(await source.submit(clip)).toEqual({ status: 'unattributed' })
+  expect(matchSpeaker).toHaveBeenCalledOnce()
+  expect(tokenFor).not.toHaveBeenCalled()
+  expect(fetchImpl).not.toHaveBeenCalled()
+})
+
+it('uses only the matched speaker credential and sends the exact WAV and capture metadata', async () => {
+  const matchSpeaker = vi.fn((wav: Uint8Array) => Buffer.from(wav).equals(clip.wav) ? matched : undefined)
+  const tokenFor = vi.fn((speakerId: string) => speakerId === matched.speakerId ? token : undefined)
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const request = new Request(input, init)
+    expect(request.url).toBe(`${baseUrl}/kairos/api/memory-v2/room-audio`)
+    expect(request.method).toBe('POST')
+    expect(request.redirect).toBe('error')
+    expect(request.headers.get('content-type')).toBe('audio/wav')
+    expect(request.headers.get('x-kairos-source-token')).toBe(token)
+    expect(request.headers.get('x-kairos-source-event-id')).toBe(clip.externalId)
+    expect(request.headers.get('x-kairos-captured-from')).toBe(capturedFrom)
+    expect(request.headers.get('x-kairos-captured-to')).toBe(capturedTo)
+    expect(request.headers.get('x-kairos-conversation-id')).toBe('room-visit')
+    expect(request.headers.get('x-kairos-previous-event-id')).toBe('mic-turn-0')
+    expect(Buffer.from(await request.arrayBuffer())).toEqual(clip.wav)
+    return accepted(true)
+  })
+  const source = createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetchImpl })
+
+  expect(await source.submit({ ...clip, conversationId: 'room-visit', previousExternalId: 'mic-turn-0' }))
+    .toEqual({ status: 'queued', speakerId: matched.speakerId })
+  expect(tokenFor).toHaveBeenCalledExactlyOnceWith(matched.speakerId)
+  expect(fetchImpl).toHaveBeenCalledOnce()
+})
+
+it('sends nothing when capture metadata is invalid or the matched speaker has no registered credential', async () => {
+  const matchSpeaker = vi.fn(() => matched)
+  const tokenFor = vi.fn(() => undefined)
+  const fetchImpl = vi.fn<typeof fetch>(async () => accepted(true))
+  const source = createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetchImpl })
+
+  for (const invalid of [
+    { ...clip, capturedFrom: 'invalid date' },
+    { ...clip, capturedTo: capturedFrom },
+    { ...clip, previousExternalId: 'unbound-turn' },
+  ]) await expect(source.submit(invalid)).rejects.toThrow()
+  expect(tokenFor).not.toHaveBeenCalled()
+
+  await expect(source.submit(clip)).rejects.toThrow()
+  expect(tokenFor).toHaveBeenCalledExactlyOnceWith(matched.speakerId)
+  expect(fetchImpl).not.toHaveBeenCalled()
+  expect(() => createRoomSpeakerSource({ baseUrl: 'http://example.com', matchSpeaker, tokenFor, fetchImpl })).toThrow()
+})
+
+it('redacts remote failures, enforces redirect refusal, and exposes only the expected response fields', async () => {
+  const leaked = 'private-transcript-from-bridge'
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(leaked, { status: 302, headers: { location: 'https://other.invalid/' } }))
+    .mockResolvedValueOnce(Response.json({ queued: 'true', text: leaked }, { status: 202 }))
+    .mockRejectedValueOnce(new Error(`${token} ${leaked}`))
+    .mockResolvedValueOnce(Response.json({ queued: false, text: leaked, token }, { status: 202 }))
+  const source = createRoomSpeakerSource({ baseUrl: 'https://kairos.invalid', matchSpeaker: () => matched, tokenFor: () => token, fetchImpl })
+
+  for (let index = 0; index < 3; index++) {
+    const outcome = await source.submit(clip).catch(error => error as Error)
+    expect(outcome).toBeInstanceOf(Error)
+    expect(String(outcome)).not.toContain(leaked)
+    expect(String(outcome)).not.toContain(token)
+  }
+  expect(await source.submit(clip)).toEqual({ status: 'quiet', speakerId: matched.speakerId })
+  expect(fetchImpl).toHaveBeenCalledTimes(4)
+  expect(fetchImpl.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true)
+})
