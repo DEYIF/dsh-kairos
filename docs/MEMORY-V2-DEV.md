@@ -97,8 +97,9 @@ node scripts/memory-v2-native-smoke.mjs --room-speaker
   "deviceId": "dev-room-esp32",
   "tokenEnv": "KAIROS_ROOM_GATEWAY_TOKEN",
   "captureSpeakerId": "voice-adult",
-  "seconds": 4,
-  "intervalMs": 7000
+  "seconds": 8,
+  "intervalMs": 9000,
+  "segmentTurns": true
 }
 ~~~
 
@@ -106,11 +107,14 @@ node scripts/memory-v2-native-smoke.mjs --room-speaker
 $kairosRoomEnds = [DateTimeOffset]::Now.AddMinutes(5).ToString('o')
 node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig --capture --until $kairosRoomEnds
 node scripts/memory-v2-esp32-room-smoke.mjs
+node scripts/memory-v2-esp32-room-smoke.mjs --turns
 ~~~
 
-连接器在每次采音前后检查授权。网关按设备会话采集 2–8 秒的音频，只返回完整 WAV 和采集区间，原始采样留在内存。设备关闭自主模式、断开或当前采集不完整时，本次请求结束。开启房间模式时，房间语音通过已归因的采样入口进入记忆，设备正在播放时仍可打断播放。固定长度的采样独立判断，源自连续对话的 `conversationId` 和 `previousExternalId` 继续由具备话轮分段能力的采集端提供。
+连接器在每次采音前后检查授权。网关按设备会话采集 2–8 秒的音频，只返回完整 WAV 和采集区间，原始采样留在内存。设备关闭自主模式、断开或当前采集不完整时，本次请求结束。采样客户端断开时，网关取消仍在进行的采集。开启房间模式时，房间语音通过已归因的采样入口进入记忆，设备正在播放时仍可打断播放。
 
-ESP32 回归使用模拟板、真实 TLS 网关、真实 CAM++ 和隔离 DSH。它验证普通房间语音不会进入旧语音队列，已登记声音可以建立约定并产生一次本地送达，未知声音以及采音后撤权都不会进入 ASR。家庭远场、重叠讲话、实际 ESP32 麦克风仍待实地验证。
+`segmentTurns` 默认为关闭。启用后，连接器在单份授权录音中根据低音量间隔切出完整话轮，逐轮使用本地 CAM++ 匹配说话人，再次检查授权后依次提交。至少 2.4 秒的话轮还会在重叠窗口内复核声纹一致性。对话标识和上一轮标识由连接器生成。身份不明、无法确认受话人、被丢弃的声音片段或较长停顿都会中断关联。单段采样之间存在间隙，各份录音重新建立对话。
+
+ESP32 回归使用模拟板、真实 TLS 网关、真实 CAM++ 和隔离 DSH。普通模式验证房间语音入口、未知声音拒识、采音后撤权以及本地送达。`--turns` 验证单段音频切分、两名已登记说话人的独立匹配和连续话轮。分段当前使用 PCM 能量和静音边界，家庭远场、重叠讲话及实际 ESP32 麦克风需实地验收。
 
 ### 家庭场景回放
 

@@ -7,6 +7,7 @@ const sourceToken = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const deviceName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const eventId = /^[!-~]{1,200}$/u
 const instant = z.iso.datetime({ offset: true })
+const maxTurnGapMs = 2_500
 
 function endpoint(url, path) {
   let origin
@@ -67,13 +68,15 @@ function isGatewayWave(bytes, pcmBytes) {
 
 /** Samples one authorized room clip and gives it directly to the local speaker source. */
 export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken, deviceId,
-  seconds, source, fetchImpl = fetch }) {
+  seconds, source, segmenter, fetchImpl = fetch }) {
   const approvalUrl = endpoint(baseUrl, '/kairos/api/memory-v2/room-audio')
   const captureUrl = endpoint(gatewayUrl, '/sense/room-audio')
   if (typeof deviceId !== 'string' || !deviceName.test(deviceId) || !Number.isInteger(seconds) || seconds < 2 || seconds > 8
     || typeof captureToken !== 'string' || !sourceToken.test(captureToken)
     || typeof gatewayToken !== 'string' || !/^[!-~]{1,512}$/u.test(gatewayToken)
-    || typeof source?.submit !== 'function') throw new Error('Invalid room capture configuration')
+    || typeof source?.submit !== 'function' || (segmenter && typeof segmenter.push !== 'function')) {
+    throw new Error('Invalid room capture configuration')
+  }
   let pending = false
 
   async function authorize(signal) {
@@ -116,6 +119,30 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
     }
   }
 
+  async function submitTurns(clip, signal) {
+    let predecessor
+    const turns = []
+    for (const { breakBefore, precedingSilenceMs, ...turn } of segmenter.push(clip)) {
+      if (signal?.aborted) throw new Error('Room audio capture was canceled')
+      await authorize(signal)
+      if (signal?.aborted) throw new Error('Room audio capture was canceled')
+      const gapMs = predecessor && Date.parse(turn.capturedFrom) - predecessor.capturedTo
+      const linked = predecessor && !breakBefore && gapMs >= 0 && (precedingSilenceMs ?? gapMs) <= maxTurnGapMs
+      const conversationId = linked ? predecessor.conversationId : turn.externalId
+      let result
+      try {
+        result = await source.submit({ ...turn, conversationId,
+          ...(linked && { previousExternalId: predecessor.externalId }) }, { signal, verifySubclips: true })
+      } catch {
+        throw new Error('Room audio submission failed')
+      }
+      turns.push({ externalId: turn.externalId, ...result })
+      predecessor = result.status === 'queued'
+        ? { conversationId, externalId: turn.externalId, capturedTo: Date.parse(turn.capturedTo) } : undefined
+    }
+    return { status: 'segmented', turns }
+  }
+
   return {
     async sample({ signal } = {}) {
       if (pending) throw new Error('Room audio capture is already in progress')
@@ -128,6 +155,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         await authorize(signal)
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        if (segmenter) return await submitTurns(clip, signal)
         try { return await source.submit(clip, { signal }) } catch { throw new Error('Room audio submission failed') }
       } finally {
         pending = false

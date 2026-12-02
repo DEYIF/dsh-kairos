@@ -581,7 +581,7 @@ export async function createDeviceGateway({
     return { ...capture, ...(error ? { error } : {}) }
   }
 
-  async function captureRoomAudio(body) {
+  async function captureRoomAudio(body, signal) {
     const { deviceId, seconds } = body ?? {}
     if (!body || Object.keys(body).length !== 2 || !name(deviceId)
       || !Number.isInteger(seconds) || seconds < 2 || seconds > MAX_SENSE_SECONDS) {
@@ -593,7 +593,7 @@ export async function createDeviceGateway({
     }
     if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
 
-    const { entry, result, sessionId, startedAt } = await captureSense(session, 0, seconds, true)
+    const { entry, result, sessionId, startedAt } = await captureSense(session, 0, seconds, true, { signal })
     const endedAt = new Date().toISOString()
     if (closing || board !== session || session.socket.readyState !== WebSocket.OPEN || result.status === 'offline') {
       throw new GatewayError('ESP32 disconnected during room audio capture', 503, 'offline')
@@ -855,19 +855,26 @@ export async function createDeviceGateway({
           req.resume()
           throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
         }
-        const body = await requestBody(req)
-        const capture = await captureRoomAudio(body)
-        if (res.destroyed) return
-        res.writeHead(200, {
-          'content-type': 'audio/wav',
-          'content-length': capture.wav.length,
-          'cache-control': 'no-store',
-          'x-kairos-source-event-id': capture.sessionId,
-          'x-kairos-captured-from': capture.startedAt,
-          'x-kairos-captured-to': capture.endedAt,
-          'x-kairos-device-id': body.deviceId,
-        })
-        res.end(capture.wav)
+        const abort = new AbortController()
+        const cancel = () => abort.abort()
+        res.once('close', cancel)
+        try {
+          const body = await requestBody(req)
+          const capture = await captureRoomAudio(body, abort.signal)
+          if (res.destroyed) return
+          res.writeHead(200, {
+            'content-type': 'audio/wav',
+            'content-length': capture.wav.length,
+            'cache-control': 'no-store',
+            'x-kairos-source-event-id': capture.sessionId,
+            'x-kairos-captured-from': capture.startedAt,
+            'x-kairos-captured-to': capture.endedAt,
+            'x-kairos-device-id': body.deviceId,
+          })
+          res.end(capture.wav)
+        } finally {
+          res.off('close', cancel)
+        }
         return
       }
       if (req.method === 'POST' && req.url === '/sense/vision-frame') {

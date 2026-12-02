@@ -5,16 +5,22 @@ import { once } from 'node:events'
 import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createServer as createListener } from 'node:net'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import WebSocket from 'ws'
 import { householdCandidates, householdDialogue } from './memory-v2-household-smoke.mjs'
-import { createRoomSpeakerFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomSpeakerFixture, roomAcknowledgementCandidates, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
 import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
+import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
+const args = process.argv.slice(2)
+assert(args.length === 0 || (args.length === 1 && args[0] === '--turns'),
+  'Usage: node scripts/memory-v2-esp32-room-smoke.mjs [--turns]')
+const withTurns = args.length === 1
 const runtime = 'esp32-room-' + randomUUID().slice(0, 8)
 const devDir = join(repo, '.tmp-dsh', runtime)
 const devPort = 3184
@@ -33,14 +39,13 @@ const caregiver = 'guardian'
 const child = 'child'
 const speakerKey = 'fixture-guardian'
 const addresseeKey = 'fixture-child'
-const seconds = 4
+const seconds = withTurns ? 8 : 4
 const bytesPerSecond = 32_000
+const acknowledgement = '我知道了。'
 
-/** Match the gateway's canonical WAV container and retain each clip's original PCM samples. */
-function captureWave(wav) {
+function pcmFromWave(wav) {
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
   assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
-  const canonical = Buffer.alloc(44 + seconds * bytesPerSecond)
   let pcm
   for (let start = 12; start + 8 <= wav.length;) {
     const name = wav.toString('ascii', start, start + 4)
@@ -56,7 +61,14 @@ function captureWave(wav) {
     if (name === 'data') pcm = wav.subarray(start + 8, end)
     start = end + (size % 2)
   }
-  assert(pcm && pcm.length <= canonical.length - 44 && pcm.length > bytesPerSecond * 2)
+  assert(pcm?.length && pcm.length % 2 === 0, 'Expected PCM16 samples.')
+  return pcm
+}
+
+/** Match the gateway's canonical WAV container and retain each clip's original PCM samples. */
+function captureWaveFromPcm(pcm) {
+  const canonical = Buffer.alloc(44 + seconds * bytesPerSecond)
+  assert(pcm.length <= canonical.length - 44 && pcm.length > bytesPerSecond * 2)
   canonical.write('RIFF', 0)
   canonical.writeUInt32LE(canonical.length - 8, 4)
   canonical.write('WAVEfmt ', 8)
@@ -73,8 +85,62 @@ function captureWave(wav) {
   return canonical
 }
 
-const speaker = await createRoomSpeakerFixture(householdDialogue, repo, captureWave)
-const matchSpeaker = await speaker.createMatcher(speakerKey)
+async function createTwoTurnFixture() {
+  const cache = resolve(process.env.KAIROS_SPEAKER_FIXTURE_DIR?.trim() || join(repo, '.tmp-dsh', 'speaker-probe'))
+  const profiles = [[speakerKey, 'slt'], [addresseeKey, 'rms']]
+  const readClip = (voice, index) => readFile(join(cache, `english-${voice}-${index}.wav`))
+  const { enrollments, heldOut } = await Promise.all([
+    Promise.all(profiles.map(async ([speakerId, voice]) => ({
+      speakerId, clips: await Promise.all([0, 1, 2].map(index => readClip(voice, index))),
+    }))),
+    Promise.all(profiles.map(([, voice]) => readClip(voice, 5))),
+  ]).then(([enrollments, heldOut]) => ({ enrollments, heldOut })).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    throw new Error('Missing held-out speech in ' + cache + '. Set KAIROS_SPEAKER_FIXTURE_DIR to the CAM++ fixture cache.')
+  })
+  const matchSpeaker = createRoomSpeakerMatcher({ enrollments,
+    runtimePath: join(cache, 'npm', 'node_modules', 'sherpa-onnx-node'),
+    modelPath: join(cache, 'campplus-pinned.onnx'),
+  })
+  const [guardianPcm, childPcm] = heldOut.map(pcmFromWave)
+  // Send one eight-second capture with real padding before, between, and after the two held-out clips.
+  const silence = ms => Buffer.alloc(ms * bytesPerSecond / 1000)
+  const wav = captureWaveFromPcm(Buffer.concat([silence(350), guardianPcm, silence(800), childPcm]))
+  const transcripts = [[guardianPcm, householdDialogue], [childPcm, acknowledgement]].map(([pcm, text]) => {
+    const middle = Math.floor(pcm.length / 4) * 2
+    return { sample: pcm.subarray(middle, middle + 3200), text }
+  })
+  let requests = 0
+  return {
+    matchSpeaker,
+    createRoomSpeakerSource,
+    fixture: {
+      wav,
+      get requests() { return requests },
+      async handle(request, response) {
+        if (request.url !== '/v1/audio/transcriptions') return false
+        assert.equal(request.method, 'POST')
+        const form = await new Response(Buffer.concat(await Array.fromAsync(request)), {
+          headers: { 'content-type': request.headers['content-type'] },
+        }).formData()
+        assert.equal(form.get('model'), roomAudioModel)
+        const pcm = pcmFromWave(Buffer.from(await form.get('file').arrayBuffer()))
+        assert(pcm.length < guardianPcm.length + childPcm.length, 'The complete two-speaker clip reached ASR.')
+        const matches = transcripts.filter(({ sample }) => pcm.includes(sample))
+        assert.equal(matches.length, 1, 'Each ASR upload must be an unmodified fragment of one fixture speaker.')
+        requests++
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ text: matches[0].text }))
+        return true
+      },
+    },
+  }
+}
+
+const speaker = withTurns ? await createTwoTurnFixture()
+  : await createRoomSpeakerFixture(householdDialogue, repo, wav => captureWaveFromPcm(pcmFromWave(wav)))
+const matchSpeaker = withTurns ? speaker.matchSpeaker : await speaker.createMatcher(speakerKey)
+const segmenter = withTurns ? (await import('./room-audio-turns.mjs')).createRoomTurnSegmenter() : undefined
 let providerError
 let boardError
 let boardRequests = 0
@@ -82,6 +148,8 @@ let sidecarRequests = 0
 let tokenLookups = 0
 let nextWave
 let spoken
+let childReply
+const forwardedTurns = []
 const model = createServer(async (request, response) => {
   try {
     if (await speaker.fixture.handle(request, response)) return
@@ -90,8 +158,10 @@ const model = createServer(async (request, response) => {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)))
     assert.equal(body.model, 'kairos-memory-fixture')
     const { evidence: [evidence], people } = JSON.parse(body.messages.find(entry => entry.role === 'user').content)
-    if (evidence.kind === 'asr') spoken = evidence
-    const content = householdCandidates(evidence, people)
+    const reciprocal = withTurns ? roomAcknowledgementCandidates(evidence) : undefined
+    if (reciprocal) childReply = evidence
+    else if (evidence.kind === 'asr') spoken = evidence
+    const content = reciprocal ?? householdCandidates(evidence, people)
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }))
   } catch (error) {
@@ -144,7 +214,7 @@ try {
   board = new WebSocket('wss://127.0.0.1:' + gatewayWssPort + '/device', {
     ca, headers: { authorization: 'Bearer ' + gatewayToken },
   })
-  board.on('message', (bytes, binary) => {
+  board.on('message', async (bytes, binary) => {
     if (binary) return
     const message = JSON.parse(bytes.toString())
     if (message.type !== 'sense') return
@@ -158,8 +228,13 @@ try {
       const header = Buffer.alloc(5)
       header[0] = 2
       header.writeUInt32BE(message.id, 1)
+      const started = performance.now()
       for (let cursor = 0; cursor < pcm.length; cursor += 640) {
         board.send(Buffer.concat([header, pcm.subarray(cursor, cursor + 640)]))
+        if (withTurns) {
+          const remaining = (cursor + 640) * 1000 / bytesPerSecond - (performance.now() - started)
+          await delay(Math.max(0, Math.ceil(remaining)))
+        }
       }
       board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
     } catch (error) {
@@ -214,27 +289,38 @@ try {
   for (const sourceKey of ['fixture-desk', 'fixture-phone']) {
     await command('native-bind', { input: { ...shared, source: 'connector', endpointId: sourceKey, sourceKey } })
   }
-  async function roomCredential() {
+  async function roomCredential(talkerKey = speakerKey, listenerKey = addresseeKey, alias = '苗苗') {
     return command('source-credential-issue', { input: {
-      source: 'room-dialogue', endpointId: deviceId, speakerKey, addresseeKey,
-      audio: { addressees: [{ key: addresseeKey, aliases: ['苗苗'] }] },
+      source: 'room-dialogue', endpointId: deviceId, speakerKey: talkerKey, addresseeKey: listenerKey,
+      audio: { addressees: [{ key: listenerKey, aliases: [alias] }] },
     } })
   }
   const capture = await roomCredential()
   const talker = await roomCredential()
+  const childTalker = withTurns ? await roomCredential(addresseeKey, speakerKey, '妈妈') : undefined
   const source = speaker.createRoomSpeakerSource({ baseUrl, matchSpeaker,
     tokenFor(id) {
       tokenLookups++
-      return id === speakerKey ? talker.token : undefined
+      return id === speakerKey ? talker.token : id === addresseeKey ? childTalker?.token : undefined
     },
     fetchImpl(url, init) {
       sidecarRequests++
+      if (withTurns) {
+        const headers = new Headers(init.headers)
+        forwardedTurns.push({
+          externalId: headers.get('x-kairos-source-event-id'),
+          conversationId: headers.get('x-kairos-conversation-id'),
+          previousId: headers.get('x-kairos-previous-event-id'),
+          capturedFrom: Date.parse(headers.get('x-kairos-captured-from')),
+          capturedTo: Date.parse(headers.get('x-kairos-captured-to')),
+        })
+      }
       return fetch(url, init)
     },
   })
   let revokeAfterCapture = false
   const captureBound = createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken: capture.token,
-    deviceId, seconds, source,
+    deviceId, seconds, source, segmenter,
     async fetchImpl(url, options) {
       const response = await fetch(url, options)
       if (revokeAfterCapture && new URL(url).pathname === '/sense/room-audio' && response.ok) {
@@ -245,15 +331,35 @@ try {
     },
   })
 
-  nextWave = speaker.unknown
-  assert.deepEqual(await captureBound.sample(), { status: 'unattributed' })
-  assert.equal(speaker.fixture.requests, 0)
-  assert.equal(sidecarRequests, 0)
-  assert.equal(tokenLookups, 0)
-  assert.equal(boardRequests, 1)
+  if (!withTurns) {
+    nextWave = speaker.unknown
+    assert.deepEqual(await captureBound.sample(), { status: 'unattributed' })
+    assert.equal(speaker.fixture.requests, 0)
+    assert.equal(sidecarRequests, 0)
+    assert.equal(tokenLookups, 0)
+    assert.equal(boardRequests, 1)
+  }
 
   nextWave = speaker.fixture.wav
-  assert.deepEqual(await captureBound.sample(), { status: 'queued', speakerId: speakerKey })
+  const sample = await captureBound.sample()
+  const expectedUploads = withTurns ? 2 : 1
+  if (withTurns) {
+    if (providerError || boardError) throw providerError ?? boardError
+    assert.equal(boardRequests, 1, 'A single simulated board capture must contain both turns.')
+    assert.equal(sample.status, 'segmented')
+    assert.deepEqual(sample.turns.map(({ status, speakerId }) => ({ status, speakerId })), [
+      { status: 'queued', speakerId: speakerKey }, { status: 'queued', speakerId: addresseeKey },
+    ])
+    const [first, second] = forwardedTurns
+    assert(first.externalId && second.externalId && first.externalId !== second.externalId)
+    assert.deepEqual(sample.turns.map(turn => turn.externalId), [first.externalId, second.externalId])
+    assert.equal(first.previousId, null)
+    assert.equal(first.conversationId, first.externalId)
+    assert.equal(second.previousId, first.externalId)
+    assert.equal(second.conversationId, first.conversationId)
+    assert(first.capturedFrom >= now && first.capturedFrom < first.capturedTo && first.capturedTo <= second.capturedFrom
+      && second.capturedFrom < second.capturedTo && second.capturedTo <= Date.now())
+  } else assert.deepEqual(sample, { status: 'queued', speakerId: speakerKey })
   const memory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   const dsh = new DatabaseSync(join(devDir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
   try {
@@ -261,10 +367,19 @@ try {
       "SELECT id, payload FROM v2_notice_intent WHERE scope_id=? AND state='active'").get(scopeId), 'active recorded agreement')
     assert.equal(JSON.parse(notice.payload).basisEvidenceId, spoken.id)
     assert(spoken.occurredAt >= now && spoken.occurredAt <= Date.now())
-    assert.equal(speaker.fixture.requests, 1)
-    assert.equal(sidecarRequests, 1)
-    assert.equal(tokenLookups, 1)
-    assert.equal(boardRequests, 2)
+    if (withTurns) {
+      const parent = memory.prepare(`
+        SELECT parent_id AS parentId FROM memory_evidence_parent WHERE scope_id = ? AND evidence_id = ?
+      `)
+      const stored = await waitFor(() => childReply && parent.get(scopeId, childReply.id), 'durable linkage of reciprocal room turn')
+      assert.equal(stored.parentId, spoken.id)
+      assert.equal(spoken.occurredAt, forwardedTurns[0].capturedFrom)
+      assert.equal(childReply.occurredAt, forwardedTurns[1].capturedFrom)
+    }
+    assert.equal(speaker.fixture.requests, expectedUploads)
+    assert.equal(sidecarRequests, expectedUploads)
+    assert.equal(tokenLookups, expectedUploads)
+    assert.equal(boardRequests, withTurns ? 1 : 2)
     assert.deepEqual(await command('actions', { scopeId }), [])
 
     const studyAt = Date.now()
@@ -289,10 +404,10 @@ try {
     nextWave = speaker.fixture.wav
     revokeAfterCapture = true
     await assert.rejects(captureBound.sample(), /Room audio capture is not authorized/)
-    assert.equal(boardRequests, 3)
-    assert.equal(speaker.fixture.requests, 1)
-    assert.equal(sidecarRequests, 1)
-    assert.equal(tokenLookups, 1)
+    assert.equal(boardRequests, withTurns ? 2 : 3)
+    assert.equal(speaker.fixture.requests, expectedUploads)
+    assert.equal(sidecarRequests, expectedUploads)
+    assert.equal(tokenLookups, expectedUploads)
     assert.deepEqual(await command('actions', { scopeId }), [delivery])
     assert.deepEqual(await readdir(join(devDir, 'data', 'voice', 'esp32')), [])
     const delivered = join(devDir, 'data', 'memory-v2', 'deliveries')
@@ -300,7 +415,9 @@ try {
     assert.equal(files.length, 1)
     assert.deepEqual(JSON.parse(await readFile(join(delivered, files[0]), 'utf8')),
       { id: delivery.action.id, scopeId, recipientId: child, text: '先把作业写完。' })
-    console.log(JSON.stringify({ scopeId, captures: boardRequests, verifiedSpeaker: speakerKey, unknown: 'local only',
+    console.log(JSON.stringify({ scopeId, captures: boardRequests, verifiedSpeaker: speakerKey,
+      ...(withTurns ? { turnsFromFirstCapture: sample.turns.length, verifiedReplySpeaker: addresseeKey,
+        firstEvidenceId: spoken.id, replyEvidenceId: childReply.id, priorEvidenceLinked: true } : { unknown: 'local only' }),
       revokedAfterCapture: 'blocked before ASR', asrCalls: speaker.fixture.requests, outbox: 'sent', actionId: delivery.action.id }, null, 2))
   } finally {
     dsh.close()

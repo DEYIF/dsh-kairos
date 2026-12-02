@@ -6,6 +6,9 @@ const maxWaveBytes = 2 * 1024 * 1024
 const minSamples = 24_000
 const minAudibleSamples = 10_400
 const minWindowMeanSquare = 0.003 ** 2
+const minVerifiedTurnSamples = 2.4 * sampleRate
+const verificationClipSamples = 1.8 * sampleRate
+const maxVerificationStepSamples = 1.4 * sampleRate
 const pcmSubFormat = Buffer.from('0100000000001000800000aa00389b71', 'hex')
 const require = createRequire(import.meta.url)
 
@@ -47,6 +50,12 @@ function readSamples(wav) {
   }
   if (!audio || offset !== bytes.length || audio.length < minSamples * 2) return
   const samples = new Float32Array(audio.length / 2)
+  for (let i = 0; i < samples.length; i++) samples[i] = audio.readInt16LE(i * 2) / 32_768
+  return samples
+}
+
+function hasAudibleSpeech(samples) {
+  if (!samples || samples.length < minSamples) return false
   let audible = 0
   const windowSize = 320
   for (let start = 0; start < samples.length; start += windowSize) {
@@ -54,8 +63,7 @@ function readSamples(wav) {
     let energy = 0
     let total = 0
     for (let i = start; i < end; i++) {
-      const sample = audio.readInt16LE(i * 2) / 32_768
-      samples[i] = sample
+      const sample = samples[i]
       total += sample
       energy += sample * sample
     }
@@ -63,7 +71,7 @@ function readSamples(wav) {
     // Remove DC offset so a stuck sample or silence does not pass the level gate.
     if (energy / length - (total / length) ** 2 >= minWindowMeanSquare) audible += length
   }
-  return audible >= minAudibleSamples ? samples : undefined
+  return audible >= minAudibleSamples
 }
 
 function normalized(values) {
@@ -101,9 +109,8 @@ export function createRoomSpeakerMatcher({
   if (typeof SpeakerEmbeddingExtractor !== 'function') throw new TypeError('Sherpa-ONNX Node speaker embedding API is unavailable')
   const extractor = new SpeakerEmbeddingExtractor({ model: modelPath, provider: 'cpu', numThreads, debug: false })
 
-  function embed(wav) {
-    const samples = readSamples(wav)
-    if (!samples) return
+  function embed(samples) {
+    if (!hasAudibleSpeech(samples)) return
     const stream = extractor.createStream()
     stream.acceptWaveform({ samples, sampleRate })
     stream.inputFinished()
@@ -119,7 +126,7 @@ export function createRoomSpeakerMatcher({
     ids.add(speakerId)
     const sum = new Float64Array(extractor.dim)
     for (const [index, clip] of clips.entries()) {
-      const embedding = embed(clip)
+      const embedding = embed(readSamples(clip))
       if (!embedding) throw new Error(`Unusable speaker enrollment clip at index ${index}`)
       for (let i = 0; i < sum.length; i++) sum[i] += embedding[i]
     }
@@ -128,14 +135,32 @@ export function createRoomSpeakerMatcher({
     return { speakerId, centroid }
   })
 
-  return wav => {
-    let embedding
-    try { embedding = embed(wav) } catch { return }
+  function match(samples) {
+    const embedding = embed(samples)
     if (!embedding) return
     const ranked = profiles.map(({ speakerId, centroid }) => ({ speakerId, score: dot(centroid, embedding) }))
       .sort((a, b) => b.score - a.score)
     const first = ranked[0]
     const margin = ranked.length > 1 ? first.score - ranked[1].score : null
     if (first.score >= minScore && (margin === null || (margin > 0 && margin >= minMargin))) return { ...first, margin }
+  }
+
+  return (wav, { verifySubclips = false } = {}) => {
+    try {
+      const samples = readSamples(wav)
+      const full = match(samples)
+      if (!full || !verifySubclips || samples.length < minVerifiedTurnSamples) return full
+      const lastStart = samples.length - verificationClipSamples
+      const steps = Math.ceil(lastStart / maxVerificationStepSamples)
+      // Check both ends and keep windows overlapping even for longer turns.
+      for (let index = 0; index <= steps; index++) {
+        const start = Math.round(index * lastStart / steps)
+        const part = match(samples.subarray(start, start + verificationClipSamples))
+        if (part?.speakerId !== full.speakerId) return
+      }
+      return full
+    } catch {
+      return
+    }
   }
 }

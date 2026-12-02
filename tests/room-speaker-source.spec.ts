@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest'
+import { createRoomSpeakerCapture } from '../scripts/room-speaker-capture.mjs'
 import { createRoomSpeakerSource } from '../scripts/room-speaker-source.mjs'
 
 const baseUrl = 'http://127.0.0.1:3183'
@@ -104,4 +105,42 @@ it('redacts remote failures, enforces redirect refusal, and exposes only the exp
   expect(await source.submit(clip)).toEqual({ status: 'quiet', speakerId: matched.speakerId })
   expect(fetchImpl).toHaveBeenCalledTimes(4)
   expect(fetchImpl.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true)
+})
+
+it('links accepted turns only within an authorized capture and breaks after unknown or dropped speech', async () => {
+  const time = (offset: number) => new Date(Date.parse(capturedFrom) + offset).toISOString()
+  const planned = [
+    [0, 'first', true], [200, 'next', false], [400, 'unknown', false], [600, 'after-unknown', false],
+    [800, 'after-noise', true],
+  ] as const
+  const push = vi.fn(() => planned.map(([offset, externalId, breakBefore]) => ({
+    ...clip, externalId, breakBefore, capturedFrom: time(offset), capturedTo: time(offset + 150),
+  })))
+  const submit = vi.fn(async (input: { externalId: string; conversationId?: string; previousExternalId?: string }) =>
+    input.externalId === 'unknown' ? { status: 'unattributed' } : { status: 'queued', speakerId: 'room-member' })
+  let approvals = 0
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input))
+    if (init?.method === 'GET') {
+      expect(url.origin).toBe(baseUrl)
+      approvals++
+      return Response.json({ endpointId: 'board' })
+    }
+    expect(url.pathname).toBe('/sense/room-audio')
+    return new Response(new Uint8Array(clip.wav), { headers: {
+      'content-type': 'audio/wav', 'x-kairos-device-id': 'board', 'x-kairos-source-event-id': clip.externalId,
+      'x-kairos-captured-from': clip.capturedFrom, 'x-kairos-captured-to': clip.capturedTo,
+    } })
+  })
+  const capture = createRoomSpeakerCapture({ baseUrl, gatewayUrl: 'http://127.0.0.1:19101', gatewayToken: 'gateway-proof',
+    captureToken: token, deviceId: 'board', seconds: 2, source: { submit }, segmenter: { push }, fetchImpl })
+  const result = await capture.sample()
+  expect(result).toMatchObject({ status: 'segmented', turns: planned.map(([, externalId]) => ({ externalId })) })
+  expect(approvals).toBe(2 + planned.length)
+  expect(push).toHaveBeenCalledExactlyOnceWith(clip)
+  expect(submit.mock.calls.map(([{ externalId, conversationId, previousExternalId }]) =>
+    [externalId, conversationId, previousExternalId])).toEqual([
+    ['first', 'first', undefined], ['next', 'first', 'first'], ['unknown', 'first', 'next'],
+    ['after-unknown', 'after-unknown', undefined], ['after-noise', 'after-noise', undefined],
+  ])
 })

@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
 import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
+import { createRoomTurnSegmenter } from './room-audio-turns.mjs'
 
 const maxWavBytes = 2 * 1024 * 1024
 const tokenFormat = /^kairos-src-[A-Za-z0-9_-]{43}$/u
@@ -48,6 +49,7 @@ const speakerConfig = z.strictObject({
     captureSpeakerId: key,
     seconds: z.number().int().min(2).max(8).default(4),
     intervalMs: z.number().int().min(2000).max(120_000).default(7000),
+    segmentTurns: z.boolean().default(false),
   }).optional(),
 }).refine(config => new Set(config.people.map(person => person.speakerId)).size === config.people.length
   && new Set(config.people.map(person => person.tokenEnv.toUpperCase())).size === config.people.length)
@@ -68,7 +70,7 @@ export function createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetch
   const endpoint = roomAudioUrl(baseUrl)
   if (typeof matchSpeaker !== 'function' || typeof tokenFor !== 'function') throw new Error('Configure speaker matching and credential lookup')
   return {
-    async submit({ wav, ...metadata }, { signal } = {}) {
+    async submit({ wav, ...metadata }, { signal, verifySubclips = false } = {}) {
       const parsed = eventMetadata.safeParse(metadata)
       if (!parsed.success) throw new Error('Invalid room audio event metadata')
       if (!(wav instanceof Uint8Array) || wav.byteLength < 44 || wav.byteLength > maxWavBytes) {
@@ -76,7 +78,7 @@ export function createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetch
       }
       const bytes = Buffer.from(wav)
       let match
-      try { match = matchSpeaker(bytes) } catch { throw new Error('Local speaker matching failed') }
+      try { match = matchSpeaker(bytes, { verifySubclips }) } catch { throw new Error('Local speaker matching failed') }
       if (!match) return { status: 'unattributed' }
       let token
       try { token = tokenFor(match.speakerId) } catch { throw new Error('Room source credential is unavailable') }
@@ -141,7 +143,8 @@ async function runCapture(config, source, tokenFor, until) {
   const gateway = config.gateway
   if (!gateway || !(endsAt > Date.now())) throw new Error('Device sampling needs gateway configuration and a future --until timestamp')
   const capture = createRoomSpeakerCapture({ baseUrl: config.baseUrl, gatewayUrl: gateway.url, deviceId: gateway.deviceId,
-    gatewayToken: process.env[gateway.tokenEnv], captureToken: tokenFor(gateway.captureSpeakerId), seconds: gateway.seconds, source })
+    gatewayToken: process.env[gateway.tokenEnv], captureToken: tokenFor(gateway.captureSpeakerId), seconds: gateway.seconds, source,
+    segmenter: gateway.segmentTurns ? createRoomTurnSegmenter() : undefined })
   const controller = new AbortController()
   const cancel = () => controller.abort()
   process.once('SIGINT', cancel)
