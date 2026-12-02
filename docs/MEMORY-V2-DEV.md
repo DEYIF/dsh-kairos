@@ -21,6 +21,16 @@ node scripts/memory-v2-rollback-smoke.mjs --native-shadow
 
 回放用临时开发实例和模拟私聊端点，校验切换模式后的历史记忆、待发回执和发件去重。在旧模式中，普通旧提醒照常送达，已由 V2 接管且撤权的提醒拒绝投递。原生 V2 的待发消息在 `legacy` 和 `shadow` 中等待，返回 `active` 后再次校验授权并投递。
 
+### 旧状态离线迁移演练
+
+~~~powershell
+node --experimental-transform-types scripts/memory-v2-migration-rehearsal.mjs 'D:/path/state.json'
+~~~
+
+脚本用只读文件句柄读取一份完整的旧状态，再在内存 SQLite 中导入两次。它校验证据与主张的对应关系、来源时间、撤销状态、重复导入和旧版查询读回，只输出统计。事实的原提醒文案、受众、投递结果和时间策略作为历史记录保留。已撤回证据及其派生事件和事实会跳过，后续无关记录仍可导入。
+
+离线演练覆盖 `Observation`、`Event` 和 `Fact`。报告文件、工作区附件、原始媒体和 DSH Outbox 使用独立验收路径。演练结束时三张 V2 提醒表须为空，SQLite 完整性和外键检查须通过。
+
 Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，默认由 `127.0.0.1:3185` 管理 `3183` 上的开发实例。状态页可以在 DSH 停止时启动。使用命名实例时，运行 `pwsh -File scripts/kairos-dev-status.ps1 -Port 3194 -StatusPort 3196 -RuntimeName demo -Open`。状态页只控制指定开发实例。用相同的端口和名称加 `-Action Stop` 可单独关闭状态页。
 
 现有 DSH 安装的启动检查要求 GitHub 仓库身份。脚本为开发 profile 在 `.tmp-dsh/superagent-bundle` 生成可离线运行的上游构建副本。该副本使用原 Engine 和 Outbox，使用离线部署身份，禁用 GitHub、飞书和设备桥。开发实例的投递目标是 `.tmp-dsh/data/memory-v2/deliveries` 中按动作 ID 幂等写入的文件。

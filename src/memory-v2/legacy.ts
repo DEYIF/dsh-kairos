@@ -24,6 +24,7 @@ export interface LegacyImportResult {
 
 type LegacyKind = 'observation' | 'event' | 'fact'
 type LegacyMemoryValue = { [key: string]: JsonValue }
+type ClaimImportStatus = 'inserted' | 'unchanged' | 'blocked'
 
 export function legacyMemoryId(kind: LegacyKind, originalId: string): string {
   return `legacy:${kind}:${originalId}`
@@ -86,15 +87,19 @@ export function importLegacyMemory(
   for (const observation of sources.observations.list(Number.MAX_SAFE_INTEGER)) {
     if (importObservation(store, scope.id, observation, now)) result.observationsInserted++
   }
+  const blockedEvents = new Set<string>()
   for (const event of sources.events.list()) {
     const parents = (event.facts ?? []).flatMap(fact => fact.observationIds ?? []).map(id => legacyMemoryId('observation', id))
-    if (importClaim(store, scope.id, 'event', event.id, eventValue(event), parents, now)) result.eventRevisions++
+    const status = importClaim(store, scope.id, 'event', event.id, eventValue(event), parents, now)
+    if (status === 'inserted') result.eventRevisions++
+    if (status === 'blocked') blockedEvents.add(event.id)
   }
   for (const fact of sources.facts.list()) {
+    if (fact.eventId && blockedEvents.has(fact.eventId)) continue
     const parents = (fact.observationIds ?? []).map(id => legacyMemoryId('observation', id))
     const eventEvidence = eventEvidenceForFact(store, scope.id, fact)
     if (eventEvidence) parents.push(eventEvidence)
-    if (importClaim(store, scope.id, 'fact', fact.id, factValue(fact), parents, now)) result.factRevisions++
+    if (importClaim(store, scope.id, 'fact', fact.id, factValue(fact), parents, now) === 'inserted') result.factRevisions++
   }
   return result
 }
@@ -102,14 +107,15 @@ export function importLegacyMemory(
 function eventEvidenceForFact(store: MemoryStore, scopeId: string, fact: Fact): string | undefined {
   const factTime = epoch(fact.updatedAt) ?? epoch(fact.createdAt)
   if (!fact.eventId || factTime === undefined) return
-  const id = legacyMemoryId('event', fact.eventId)
-  let event = store.getClaim(scopeId, id)
-  while (event) {
-    const evidenceId = event.evidence[0]?.evidenceId
-    const sourceTime = evidenceId && store.getEvidence(scopeId, evidenceId)?.occurredFrom
-    if (typeof sourceTime === 'number' && sourceTime <= factTime) return evidenceId
-    event = event.revision > 1 ? store.getClaim(scopeId, id, event.revision - 1) : undefined
-  }
+  // The historical parent is relevant even when getClaim hides its withdrawn contents.
+  const row = store.db.prepare(`
+    SELECT evidence.id FROM memory_claim_evidence AS link
+    JOIN memory_evidence AS evidence ON evidence.scope_id=link.scope_id AND evidence.id=link.evidence_id
+    WHERE link.scope_id=? AND link.claim_id=? AND evidence.source_key='legacy:event' AND evidence.occurred_from<=?
+    ORDER BY link.claim_revision DESC
+    LIMIT 1
+  `).get(scopeId, legacyMemoryId('event', fact.eventId), factTime)
+  return row?.id as string | undefined
 }
 
 function importObservation(store: MemoryStore, scopeId: string, observation: Observation, now: number): boolean {
@@ -150,14 +156,19 @@ function importClaim(
   value: LegacyMemoryValue,
   candidates: string[],
   now: number,
-): boolean {
+): ClaimImportStatus {
   return store.transaction(() => {
     if (isLegacyDeleted(store, kind, originalId)
-      || (kind === 'fact' && typeof value.eventId === 'string' && isLegacyDeleted(store, 'event', value.eventId))) return false
+      || (kind === 'fact' && typeof value.eventId === 'string' && isLegacyDeleted(store, 'event', value.eventId))) return 'blocked'
     const id = legacyMemoryId(kind, originalId)
     const previous = store.getClaim(scopeId, id)
     const updatedAt = epoch(value.updatedAt) ?? epoch(value.createdAt)
-    if (isOlderSnapshot(kind, value, updatedAt, previous)) return false
+    if (isOlderSnapshot(kind, value, updatedAt, previous)) return 'unchanged'
+    if (candidates.some(candidate => store.isEvidenceWithdrawn(scopeId, candidate))) return 'blocked'
+    if (!previous && store.db.prepare('SELECT 1 FROM memory_claim WHERE scope_id=? AND id=?').get(scopeId, id)) {
+      // A legacy update cannot replace a redacted record after its parent links have changed.
+      return 'blocked'
+    }
 
     const parentIds = [...new Set(candidates)].filter(candidate => store.getEvidence(scopeId, candidate)).sort()
     const part = createHash('sha256').update(JSON.stringify(canonical({ value, parentIds }))).digest('hex')
@@ -174,14 +185,14 @@ function importClaim(
       payload: value,
       parentIds,
     })
-    if (record.status === 'duplicate') return false
+    if (record.status === 'duplicate') return 'unchanged'
     store.putClaim({
       scopeId, id, revision: (previous?.revision ?? 0) + 1, predicate: `legacy.${kind}`, value, origin: 'imported',
       state: kind === 'fact' && value.status === 'cancelled' ? 'retracted' : 'asserted',
       recordedAt: Math.max(updatedAt ?? now, previous?.recordedAt ?? -Infinity),
       evidence: [{ evidenceId: record.evidence.id, stance: 'supports' }],
     })
-    return true
+    return 'inserted'
   })
 }
 
@@ -210,11 +221,14 @@ function eventValue(event: EventMemory): LegacyMemoryValue {
 
 function factValue(fact: Fact): LegacyMemoryValue {
   return jsonObject({
-    originalId: fact.id, kind: fact.kind, subject: fact.subject, text: fact.text, evidence: fact.evidence,
-    status: fact.status, dueAt: fact.dueAt, dueDetails: fact.dueDetails, eventTime: fact.eventTime,
+    originalId: fact.id, kind: fact.kind, subject: fact.subject, text: fact.text, speech: fact.speech, evidence: fact.evidence,
+    status: fact.status, delivery: fact.delivery, audience: fact.audience,
+    interruptionPolicy: fact.interruptionPolicy, channelSource: fact.channelSource, channelReason: fact.channelReason,
+    speechMode: fact.speechMode, timing: fact.timing,
+    dueAt: fact.dueAt, dueDetails: fact.dueDetails, availableAt: fact.availableAt, deferredFrom: fact.deferredFrom, eventTime: fact.eventTime,
     observationIds: fact.observationIds, eventId: fact.eventId, unitId: fact.unitId, serviceKey: fact.serviceKey,
     generation: fact.generation, reportId: fact.reportId, importance: fact.importance, deliveryVersion: fact.deliveryVersion,
-    attempts: fact.attempts, emissions: fact.emissions, lastEmittedAt: fact.lastEmittedAt,
+    attempts: fact.attempts, emissions: fact.emissions, lastAttemptAt: fact.lastAttemptAt, lastEmittedAt: fact.lastEmittedAt,
     createdAt: fact.createdAt, updatedAt: fact.updatedAt,
   })
 }

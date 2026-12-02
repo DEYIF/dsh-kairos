@@ -6,6 +6,7 @@ import { JsonState } from '../src/data.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
 import { ObservationStore } from '../src/observations.ts'
+import { withdrawMemoryEvidence } from '../src/memory-v2/correction.ts'
 import { importLegacyMemory, legacyMemoryId, reconcileLegacyMemoryDeletions } from '../src/memory-v2/legacy.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
@@ -121,6 +122,59 @@ it('imports observations past the legacy recent limit without passing storage ti
     const unknown = store.getEvidence(scope.id, legacyMemoryId('observation', observations[0]!.id))!
     expect(unknown).toMatchObject({ receivedAt: started.getTime(), timeQuality: 'unknown' })
     expect(unknown.occurredFrom).toBeUndefined()
+  } finally {
+    store.close()
+    f.cleanup()
+  }
+})
+
+it('continues importing unrelated records without restoring material derived from a withdrawn observation', () => {
+  const f = fixture()
+  let store = new MemoryStore(f.newPath)
+  try {
+    importLegacyMemory(store, scope, f.sources, importAt)
+    const observationId = legacyMemoryId('observation', f.observation.id)
+    withdrawMemoryEvidence(new MemoryRuntime(store, 'active'), scope.id, observationId, importAt + 1)
+
+    f.sources.events.update(f.event.id, { title: '调整后的评审' }, revisionTime)
+    f.sources.facts.update(f.pending.id, { text: '更新评审材料' }, revisionTime)
+    const newBlockedEvent = f.sources.events.upsert({ eventKey: 'review-reopened', title: '重新整理评审',
+      facts: [{ kind: 'note', text: '引用原始白板内容', observationIds: [f.observation.id] }] }, revisionTime)
+    const blockedByNewEvent = f.sources.facts.record({ subject: '整理会议',
+      text: '跟进新事件', eventId: newBlockedEvent.id }, revisionTime)
+    const blockedByHistoricalEvent = f.sources.facts.record({ subject: '补充旧评审',
+      text: '跟进旧事件', eventId: f.event.id }, revisionTime)
+    const blockedDirectly = f.sources.facts.record({ subject: '旧观察',
+      text: '整理白板观察', observationIds: [f.observation.id] }, revisionTime)
+    const independentEvent = f.sources.events.upsert({ eventKey: 'independent', title: '其他会议' }, revisionTime)
+    const independentFact = f.sources.facts.record({ subject: '其他会议准备',
+      text: '另发会议材料', eventId: independentEvent.id }, revisionTime)
+    const originalState = readFileSync(f.oldPath, 'utf8')
+
+    store.close()
+    store = new MemoryStore(f.newPath)
+    expect(importLegacyMemory(store, scope, f.sources, importAt + 2)).toEqual({
+      observationsInserted: 0, eventRevisions: 1, factRevisions: 1,
+    })
+    expect(importLegacyMemory(store, scope, f.sources, importAt + 3)).toEqual({
+      observationsInserted: 0, eventRevisions: 0, factRevisions: 0,
+    })
+    expect(store.isEvidenceWithdrawn(scope.id, observationId)).toBe(true)
+    expect(store.listClaims(scope.id).map(claim => claim.id).sort()).toEqual([
+      legacyMemoryId('event', independentEvent.id), legacyMemoryId('fact', independentFact.id),
+    ].sort())
+    expect(store.db.prepare('SELECT MAX(revision) AS current FROM memory_claim WHERE scope_id=? AND id=?')
+      .get(scope.id, legacyMemoryId('event', f.event.id))?.current).toBe(1)
+    for (const fact of [blockedByNewEvent, blockedByHistoricalEvent, blockedDirectly]) {
+      expect(store.getClaim(scope.id, legacyMemoryId('fact', fact.id))).toBeUndefined()
+    }
+
+    // A resumed fact-only scan still sees the tombstoned parent by source time.
+    expect(importLegacyMemory(store, scope, {
+      ...f.sources, events: { list: () => [] }, facts: { list: () => [blockedByHistoricalEvent] },
+    }, importAt + 4).factRevisions).toBe(0)
+    expect(store.getClaim(scope.id, legacyMemoryId('fact', blockedByHistoricalEvent.id))).toBeUndefined()
+    expect(readFileSync(f.oldPath, 'utf8')).toBe(originalState)
   } finally {
     store.close()
     f.cleanup()
