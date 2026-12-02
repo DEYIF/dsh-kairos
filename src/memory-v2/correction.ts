@@ -83,6 +83,14 @@ export function correctMemoryEvidence(runtime: MemoryRuntime, scopeId: string, i
     if (evidence.id !== replacement.id || runtime.store.isEvidenceWithdrawn(scopeId, evidence.id)) {
       throw new Error('Correction must use new source evidence unrelated to the withdrawn lineage')
     }
+    runtime.store.db.exec(`CREATE TABLE IF NOT EXISTS v2_evidence_correction (
+      scope_id TEXT NOT NULL, evidence_id TEXT NOT NULL, replacement_id TEXT NOT NULL, corrected_at INTEGER NOT NULL,
+      PRIMARY KEY(scope_id, evidence_id, replacement_id),
+      FOREIGN KEY(scope_id, evidence_id) REFERENCES memory_evidence(scope_id,id),
+      FOREIGN KEY(scope_id, replacement_id) REFERENCES memory_evidence(scope_id,id)
+    ) STRICT`)
+    runtime.store.db.prepare('INSERT INTO v2_evidence_correction VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
+      .run(scopeId, id, replacement.id, now)
     return { ...result, replacementId: replacement.id }
   })
 }

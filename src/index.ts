@@ -31,13 +31,14 @@ import { watchUnits } from './unit-watch.ts'
 import { migrateMemoryInvariants } from './memory.ts'
 import { startMemoryHost } from './memory-v2/host.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
+import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { Principal } from './audience.ts'
 
 export const name = 'dsh-kairos'
-export const inject = ['orchestrator', 'agents', 'webServer']
+export const inject = ['orchestrator', 'agents', 'webServer', 'connection']
 
 /** Settings exposed by DSH's plugin config editor. An empty path means the OS per-user data directory. */
 export const Config = z.object({
@@ -64,6 +65,7 @@ export const Config = z.object({
 export type KairosConfig = z.infer<typeof Config>
 
 interface PluginContext {
+  connection?: MemberPanelConnection
   effect(work: () => (() => void) | void, label?: string): void
   on(event: 'agent/created', listener: (payload: { agent: { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } }) => void): (() => void) | void
   agents: { get(id: string): { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } | undefined }
@@ -138,6 +140,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       extractor, legacy: { events, facts, observations },
       workSource: source,
       reports, facts,
+      connection: ctx.connection,
       feishu: options.memoryV2FeishuBridgeUrl ? {
         url: options.memoryV2FeishuBridgeUrl, token: process.env.KAIROS_MEMORY_V2_FEISHU_TOKEN,
       } : undefined,

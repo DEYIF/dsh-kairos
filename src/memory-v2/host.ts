@@ -20,6 +20,7 @@ import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp
 import { SourceAccess } from './source-access.ts'
 import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
+import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -31,6 +32,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   feishu?: { url: string; token?: string }
   esp32?: { url: string; token?: string }
   captureVision?: CaptureVision
+  connection?: MemberPanelConnection
 }
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
@@ -92,6 +94,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
+  const unregisterPanel = options.connection && registerMemberPanel(web, options.connection, runtime,
+    id => host.outbox?.withdraw(id))
   const controller = new AbortController()
   let checkingWork: Promise<void> | undefined
   let running = true
@@ -134,6 +138,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       running = false
       unregisterControl?.()
       unregisterIngress?.()
+      unregisterPanel?.()
       unregisterWork?.()
       unregisterSource()
       controller.abort()

@@ -124,7 +124,7 @@ const commands = z.discriminatedUnion('command', [
 
 function digest(value: string): Buffer { return createHash('sha256').update(value).digest() }
 
-async function boundedJson(request: IncomingMessage): Promise<unknown> {
+export async function boundedJson(request: IncomingMessage): Promise<unknown> {
   const decoder = new TextDecoder('utf-8', { fatal: true })
   let total = 0
   let text = ''
@@ -319,7 +319,7 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
 }
 
 /** The development profile's administrative API. Connector identities use separate credentials. */
-function send(response: ServerResponse, body: unknown, status = 200): void {
+export function send(response: ServerResponse, body: unknown, status = 200): void {
   response.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8' })
   response.end(JSON.stringify(body))
 }
