@@ -161,6 +161,56 @@ describe('chat inbox', () => {
     }
   })
 
+  it('admits private recall independently and keeps it out of both fresh and recent Router context', async () => {
+    const root = temp()
+    const envelope = { conversation: 'oc_fixture', sender: 'ou_member', capturedAt: '2026-12-02T08:00:00Z' }
+    const records = [
+      { id: 'om_dm', text: '/recall DM_SECRET', chat_type: 'p2p' },
+      { id: 'om_group', text: '/recall GROUP_SECRET', chat_type: 'group' },
+      { id: 'om_old', text: '/recall HISTORY_SECRET', chat_type: 'p2p' },
+      { id: 'om_normal', text: 'Ordinary reminder', chat_type: 'p2p' },
+      { id: 'om_context', text: 'Ordinary prior context', chat_type: 'group' },
+    ]
+    for (const record of records) await writeInboxMessage(root, 'feishu', { ...envelope, ...record })
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    ctx.values.set('kairos-inbox:seen:feishu:om_old', true)
+    ctx.values.set('kairos-inbox:seen:feishu:om_context', true)
+    const prompt = vi.fn(async (_agent: string, _id: string, _text: string) => {})
+    const accept = vi.fn()
+    const host = { masterId: 'master', sessions: { prompt } } as never
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx: ctx as never, host, signal: controller.signal, intervalMs: 5,
+      isPrivateRecall: message => message.text.startsWith('/recall '), onAdmittedMessage: accept,
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(prompt).toHaveBeenCalledTimes(1)
+        expect(accept).toHaveBeenCalledTimes(records.length)
+      })
+      expect(accept).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_dm', addressed: 'direct', text: '/recall DM_SECRET' }))
+      expect(accept).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_group', text: '/recall GROUP_SECRET' }))
+      const context = prompt.mock.calls[0]?.[2]
+      expect(context).toContain('Ordinary reminder')
+      expect(context).toContain('Ordinary prior context')
+      expect(context).not.toMatch(/DM_SECRET|GROUP_SECRET|HISTORY_SECRET/)
+    } finally {
+      controller.abort()
+      await watching
+    }
+
+    await writeInboxMessage(root, 'feishu', { ...envelope, id: 'om_next', text: 'Ordinary second reminder' })
+    const restarted = new AbortController()
+    const again = watchInbox({ ctx: ctx as never, host, signal: restarted.signal, intervalMs: 5 })
+    try {
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(2))
+      expect(prompt.mock.calls[1]?.[2]).toContain('Ordinary second reminder')
+      expect(prompt.mock.calls[1]?.[2]).not.toMatch(/DM_SECRET|GROUP_SECRET|HISTORY_SECRET/)
+    } finally {
+      restarted.abort()
+      await again
+    }
+  })
+
   it('retries rejected connector intake and preserves an independent receipt across watcher restarts', async () => {
     const root = temp()
     await writeInboxMessage(root, 'feishu', { id: 'om_retry', conversation: 'oc_room', sender: 'ou_member', text: '周五评审' })

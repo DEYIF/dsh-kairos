@@ -1,0 +1,62 @@
+import type { MemoryQueryHit } from './query.ts'
+
+const shortRequest = /^(?:查记忆|查記憶|查一下我的记忆|查一下我的記憶)([ :].*)?$/u
+const naturalRequest = /^(?:帮我查一下关于(.+)的记忆|幫我查一下關於(.+)的記憶)$/u
+const requestControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+const emptyReply = '当前没有可显示的相关记忆。'
+const maximumItems = 5
+
+export function parseMemoryRecall(text: string): { query: string } | undefined {
+  if (text.length > 256 || requestControls.test(text)) return
+  const line = text.normalize('NFKC').replace(/\p{Zs}+/gu, ' ').trim().replace(/[。!?]$/u, '').trimEnd()
+  const command = shortRequest.exec(line)
+  if (command && command[1] === undefined) return { query: '' }
+  const natural = command ? undefined : naturalRequest.exec(line)
+  const query = (command?.[1]?.trimStart().replace(/^: */u, '') ?? natural?.[1] ?? natural?.[2])?.trim()
+  if (!query || /[。!?]/u.test(query) || Array.from(query).length > 80) return
+  return { query }
+}
+
+export function renderMemoryRecall(hits: MemoryQueryHit[]): string {
+  const lines: string[] = []
+  for (const hit of hits) {
+    if (hit.state === 'retracted') continue
+    const predicate = displayText(hit.predicate, 80)
+    const value = displayText(String(hit.value), 160)
+    if (!predicate || !value) continue
+    lines.push(evidenceLabel(hit) + '｜' + predicate + '＝' + value)
+    if (lines.length === maximumItems) break
+  }
+  return lines.length ? lines.join('\n') : emptyReply
+}
+
+function evidenceLabel(hit: MemoryQueryHit): string {
+  const supports = hit.evidence.some(item => item.stance === 'supports')
+  const refutes = hit.evidence.some(item => item.stance === 'contradicts')
+  if (supports && refutes) return '证据有分歧'
+  let label = '证据不足'
+  if (refutes) label = '证据反驳'
+  else if (supports && hit.origin === 'observed') label = '观察记录'
+  else if (supports && hit.origin === 'reported') label = '转述记录'
+  return hit.state === 'disputed' ? '有争议 · ' + label : label
+}
+
+function displayText(text: string, maxLength: number): string {
+  // Plain chat text can still be interpreted as a mention, link or markup.
+  const cleaned = text
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/<[^<>]*>/gu, '')
+    .replace(/\b(?:https?:\/\/|ftp:\/\/|mailto:)\S+/giu, '［链接］')
+    .replaceAll('<', '‹')
+    .replaceAll('>', '›')
+    .replaceAll('&', '＆')
+    .replaceAll('@', '＠')
+    .replaceAll('[', '［')
+    .replaceAll(']', '］')
+    .replaceAll('\u0060', '｀')
+    .replaceAll('*', '＊')
+    .replaceAll('~', '～')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  return Array.from(cleaned).slice(0, maxLength).join('')
+}

@@ -27,6 +27,7 @@ import { explainAction } from './explain.ts'
 import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, transcribeRoomAudio } from './room-audio.ts'
 import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
 import type { MemberQueryAccess } from './member-query-api.ts'
+import { feishuRecallBindingSchema, recallConversation, type FeishuMemoryRecall } from './feishu-recall.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -69,6 +70,8 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('revoke'), scopeId: id, id }),
   z.strictObject({ command: z.literal('member-query-issue'), input: memberQueryCredentialSchema }),
   z.strictObject({ command: z.literal('member-query-revoke'), id: z.uuid() }),
+  z.strictObject({ command: z.literal('member-query-feishu-bind'), input: feishuRecallBindingSchema }),
+  z.strictObject({ command: z.literal('member-query-feishu-unbind'), conversation: recallConversation }),
   z.object({ command: z.literal('claim'), purpose: id.optional(), input: z.object({
     scopeId: id, id, revision: z.number().int().positive(), subjectPersonId: id.optional(), perspectivePersonId: id.optional(),
     predicate: id, value: z.json(), origin: z.enum(['observed', 'reported', 'inferred', 'imported']),
@@ -162,6 +165,7 @@ export interface MemoryControlOptions {
   legacyWork?: { index: LegacyWorkIndex; facts: Pick<FactStore, 'get'> }
   routes?: TerminalRoutes
   memberQueryAccess?: MemberQueryAccess
+  feishuRecall?: FeishuMemoryRecall
   sourceAccess?: SourceAccess
   automaticWork?: AutomaticWorkReports
   captureSchedules?: CaptureSchedules
@@ -196,6 +200,11 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return options.memberQueryAccess.issue(input.input)
     }
     case 'member-query-revoke': return { revoked: options.memberQueryAccess?.revoke(input.id) ?? false }
+    case 'member-query-feishu-bind': {
+      if (!options.feishuRecall) throw new Error('Feishu memory recall is unavailable')
+      return options.feishuRecall.bind(input.input)
+    }
+    case 'member-query-feishu-unbind': return { unbound: options.feishuRecall?.unbind(input.conversation) ?? false }
     case 'claim': return runtime.store.putClaim(input.input, input.purpose ? { purpose: input.purpose } : undefined)
     case 'intent': runtime.putIntent(input.input); return { id: input.input.rule.id }
     case 'observe': return runtime.recordObservation(input.input, input.episode, input.facts, Date.now())

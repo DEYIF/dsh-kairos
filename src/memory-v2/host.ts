@@ -25,6 +25,8 @@ import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
 import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
+import { FeishuMemoryRecall, type FeishuRecallDelivery } from './feishu-recall.ts'
+import type { AdmittedInboxMessage } from '../inbox.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -42,6 +44,8 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
+  feishuRecallEnabled: boolean
+  recallFeishu(message: AdmittedInboxMessage, query: string): void
   handoffReminder(attempt: LegacyReminderAttempt): boolean
   reconcileLegacyDeletions(): void
   dispose(): void
@@ -106,10 +110,18 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   }
   const memberQueryAccess = new MemberQueryAccess(store)
   const unregisterMemberQuery = registerMemberQuery(web, memberQueryAccess, store)
+  const feishuRecall = options.mode === 'active' && options.feishu && new FeishuMemoryRecall(store, routes,
+    createFeishuNoticeTransport<FeishuRecallDelivery>({
+      workDir: join(options.dataDir, 'work'), endpoint: options.feishu.url, token: options.feishu.token,
+      resolveUserId: action => action.userId,
+    }))
+  const recallChannel = feishuRecall ? feishuRecall.channel() : undefined
+  const unregisterRecall = recallChannel && host.sources.register(recallChannel)
+  const recallSource = recallChannel && host.context(recallChannel)
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
       ...options, native, work, legacyNotices, legacyWork, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
-      memberQueryAccess,
+      memberQueryAccess, feishuRecall: feishuRecall || undefined,
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
@@ -136,6 +148,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
             .finally(() => { checkingWork = undefined })
         }
         handoff?.reconcile()
+        if (feishuRecall) feishuRecall.prune()
         runtime.evaluateDue(Date.now())
         for (let count = 0; count < 20 && running; count++) {
           const didWork = await runtime.dispatchNext(action => submitNotice(source, action), Date.now())
@@ -156,6 +169,10 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     ingest(signal) {
       if (running) native?.enqueue(signal)
     },
+    feishuRecallEnabled: Boolean(feishuRecall),
+    recallFeishu(message, query) {
+      if (running && feishuRecall && recallSource) feishuRecall.enqueue(message, query, recallSource)
+    },
     handoffReminder(attempt) {
       return running && (handoff?.handle(attempt) ?? false)
     },
@@ -173,6 +190,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterActivity?.()
       unregisterPanel?.()
       unregisterMemberQuery()
+      unregisterRecall?.()
       unregisterWork?.()
       unregisterSource()
       controller.abort()

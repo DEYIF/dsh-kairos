@@ -49,12 +49,15 @@ export interface InboxWatchOptions {
   principal?: Principal
   timeZone?: string
   intervalMs?: number
+  /** Identifies messages reserved for private lookup before building any shared Router context. */
+  isPrivateRecall?: (message: InboxMessage) => boolean
   /** Accepts a connector record for durable processing without waiting for the legacy Router. */
   onAdmittedMessage?: (message: AdmittedInboxMessage) => void | Promise<void>
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
 const ADMITTED_PREFIX = 'kairos-inbox:admitted:'
+const PRIVATE_RECALL_PREFIX = 'kairos-inbox:private-recall:'
 export const MEMORY_RULES_FILE = 'kairos-memory-rules.md'
 
 export function memoryRulesPath(stateDir: string): string {
@@ -366,7 +369,9 @@ async function watchAdmittedInbox(
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-async function watchLegacyInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone }: InboxWatchOptions): Promise<void> {
+async function watchLegacyInbox({
+  ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateRecall,
+}: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {
@@ -381,7 +386,14 @@ async function watchLegacyInbox({ ctx, host, events: providedEvents, observation
         } else {
           const root = inboxDir(ctx.deployment.stateDir, config)
           const scan = await scanInbox(root)
-          const fresh = scan.messages.filter(message => !ctx.state.get<boolean>(seenKey(message)))
+          const legacyMessages = scan.messages.filter(message => {
+            const key = PRIVATE_RECALL_PREFIX + inboxMessageKey(message)
+            if (ctx.state.get<boolean>(key)) return false
+            if (!isPrivateRecall?.(message)) return true
+            ctx.state.set(key, true)
+            return false
+          })
+          const fresh = legacyMessages.filter(message => !ctx.state.get<boolean>(seenKey(message)))
           if (fresh.length === 0) {
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
@@ -397,7 +409,7 @@ async function watchLegacyInbox({ ctx, host, events: providedEvents, observation
             const rules = await readMemoryRules(ctx.deployment.configDir ?? ctx.deployment.stateDir)
             const extra = [config.prompt?.trim(), rules?.trim()].filter((text): text is string => Boolean(text)).join('\n\n')
             const batchIds = new Set(batch.map(inboxMessageKey))
-            const recent = scan.messages
+            const recent = legacyMessages
               .filter(message => !batchIds.has(inboxMessageKey(message)) && ctx.state.get<boolean>(seenKey(message)))
               .slice(-20)
               .map(message => ({

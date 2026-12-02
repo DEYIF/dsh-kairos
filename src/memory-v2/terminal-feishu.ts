@@ -7,22 +7,26 @@ import type { NoticeAction } from './runtime.ts'
 
 export const FEISHU_NOTICE_CHANNEL = 'feishu-private'
 
-export interface FeishuNoticeOptions {
+export type FeishuDeliveryMessage = Pick<NoticeAction, 'id' | 'scopeId' | 'recipientId' | 'text' | 'channel' | 'report'>
+
+export interface FeishuNoticeOptions<Action extends FeishuDeliveryMessage = NoticeAction> {
   /** The local bridge's configured files root. */
   workDir: string
-  resolveUserId(action: NoticeAction): string | undefined
-  readAttachment?: (action: NoticeAction) => ReportAttachment | undefined
+  resolveUserId(action: Action): string | undefined
+  readAttachment?: (action: Action) => ReportAttachment | undefined
   token?: string
   endpoint?: string
   fetchImpl?: typeof fetch
 }
 
-type FeishuResult = 'sent' | 'gone' | { status: 'unknown'; detail?: string }
+export type FeishuResult = 'sent' | 'gone' | { status: 'unknown'; detail?: string }
 const maxAttachmentBytes = 20 * 1024 * 1024
 const extensions = new Set(['.md', '.txt', '.csv', '.html', '.doc', '.docx', '.pdf', '.ppt', '.pptx', '.xls', '.xlsx', '.json', '.png', '.jpg', '.jpeg', '.webp', '.gif'])
 
 /** Sends a bound private notice at most once through the configured local bridge. */
-export function createFeishuNoticeTransport(options: FeishuNoticeOptions): (action: NoticeAction) => Promise<FeishuResult> {
+export function createFeishuNoticeTransport<Action extends FeishuDeliveryMessage = NoticeAction>(
+  options: FeishuNoticeOptions<Action>,
+): (action: Action) => Promise<FeishuResult> {
   const endpoint = new URL(options.endpoint ?? INBOX_SEND_URL)
   if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.pathname !== '/send'
     || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error('Invalid local Feishu bridge endpoint')

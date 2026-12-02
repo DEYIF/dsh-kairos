@@ -406,6 +406,14 @@ V2 核对 DSH 保存的唯一发起 Trigger、原 Thread 与 Ticket 关联，记
 
 新投影与原生结构化观察在写入主张修订时同时保留用途。受控 `claim` 命令也可在创建修订时提供顶层 `purpose`。缺少这一来源记录的历史数据可在现有管理面板查看。使用 `node scripts/memory-v2-member-query-smoke.mjs` 验证隔离 DSH 的成员、作用域、用途、证据撤回及凭据撤销。
 
+### 从飞书私聊查询自己的记忆
+
+在使用开发飞书桥的 active profile 中，先用 `terminal-bind` 将成员的 `feishu-private` 终端绑定到飞书 `ou_…`，再用受控 `member-query-feishu-bind` 登记 `{conversation,sender,scopeId,principalId,purpose}`。其中 `conversation` 为飞书私聊的 `oc_…`，`sender` 须与该成员的终端地址相同。`member-query-feishu-unbind` 按 `conversation` 撤销该绑定。
+
+支持「查记忆」「查记忆：台灯」和「帮我查一下关于台灯的记忆」，以及对应繁体写法。可选主题按字面关键词检索，结果至多五条。飞书私聊查询沿用上述成员与用途授权，回复用「观察记录」「转述记录」「证据反驳」等标签区分证据方向。
+
+Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求有效期为消息发出后五分钟。符合查询句式的消息由私有查询路径接管，共享 Router 只处理其余消息。DSH Outbox 记录稳定的请求引用，发送时核对绑定和读取授权，在飞书桥收到确认回执后记为已发送。使用 `node scripts/memory-v2-feishu-recall-smoke.mjs` 复验隔离 DSH 和模拟飞书发送端。
+
 ### 终端投递
 
 - 飞书使用开发 profile 的 `memoryV2FeishuBridgeUrl` 和 `KAIROS_MEMORY_V2_FEISHU_TOKEN`。桥可读取该 profile 的工作目录以发送附件。飞书回执包含文字及全部附件的消息 ID 时，Kairos 标记送达。
