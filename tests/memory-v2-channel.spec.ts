@@ -10,7 +10,9 @@ import { Commands } from '@upstream/infra/commands.ts'
 import { HealthBoard } from '@upstream/infra/health.ts'
 import { SourceRegistry } from '@upstream/sources/registry.ts'
 import { createLocalNoticeTransport, createNoticeChannel, LOCAL_NOTICE_CHANNEL, NOTICE_KIND, submitNotice } from '../src/memory-v2/channel.ts'
-import type { NoticeAction } from '../src/memory-v2/runtime.ts'
+import { MemoryRuntime, type NoticeAction } from '../src/memory-v2/runtime.ts'
+import { MemoryStore } from '../src/memory-v2/store.ts'
+import { TerminalRoutes } from '../src/memory-v2/terminal-routes.ts'
 
 const idFor = (digit: string) => `kairos-v2:${digit.repeat(64)}`
 const local: NoticeAction = {
@@ -99,6 +101,69 @@ it('treats a replay after a local sink restart as the same delivery', async () =
     expect(await createLocalNoticeTransport(dir)({ ...local, recipientId: 'another-recipient' })).toBe('gone')
     expect(readdirSync(dir)).toHaveLength(1)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('pins the original external route and keeps ambiguous transport responses from being retried', async () => {
+  const db = new MemoryStore(':memory:')
+  const dir = mkdtempSync(join(tmpdir(), 'kairos-external-outbox-'))
+  const dsh = new Store(join(dir, 'dsh.sqlite'))
+  const board = new HealthBoard()
+  const sources = new SourceRegistry(() => dsh.settings(), board)
+  const at = Date.parse('2026-12-02T08:00:00Z')
+  const effects = new Effects(dsh, board, () => at)
+  const deployment = { stateDir: dir } as SourceContextDeps['deployment']
+  const commands = new Commands(() => deployment, {}, new AbortController().signal)
+  const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: () => false })
+  try {
+    const scopeId = local.scopeId
+    const recipientId = local.recipientId
+    const purpose = 'office-reminders'
+    const channel = 'feishu-private' as const
+    db.putScope({ id: scopeId, kind: 'household', timeZone: 'Asia/Hong_Kong' })
+    db.putPerson({ scopeId, id: recipientId })
+    db.appendEvidence({ id: 'basis', scopeId, sourceKey: 'message', externalId: 'm1',
+      kind: 'message', receivedAt: at })
+    const routes = new TerminalRoutes(db, [channel])
+    const original = routes.bind({ scopeId, recipientId, channel, destination: 'ou_first' })
+    const runtime = new MemoryRuntime(db, 'active', undefined, routes)
+    const transport = vi.fn(async () => ({ status: 'unknown' as const, detail: 'partial reply' }))
+    const kind = createNoticeChannel(runtime, transport, () => at)
+    sources.register(kind as never)
+    const addGrant = (routeId: string, id: string) => db.putGrant({
+      id, scopeId, operation: 'deliver', granteeRef: 'kairos', purpose,
+      grantedByPersonId: recipientId, subjectPersonId: recipientId, confirmationEvidenceId: 'basis', validFrom: at,
+      restrictions: { channels: [channel], routeIds: [routeId] },
+    })
+    const addIntent = (id: string) => runtime.putIntent({
+      rule: { id, scope_id: scopeId, source: 'explicit_request', due_at: at },
+      basisEvidenceId: 'basis', recipientId, purpose, text: local.text, channel, revision: 1, state: 'active',
+    })
+    addGrant(original.id, 'g1')
+    addIntent('first')
+    runtime.evaluateDue(at)
+    await runtime.dispatchNext(action => submitNotice({ notify: message => outbox.send(message) }, action), at)
+    const replacement = routes.bind({ scopeId, recipientId, channel, destination: 'ou_second' })
+    addGrant(replacement.id, 'g2')
+    addIntent('second')
+    runtime.evaluateDue(at)
+    await runtime.dispatchNext(action => submitNotice({ notify: message => outbox.send(message) }, action), at)
+    effects.start()
+    await outbox.sent()
+    const [first, second] = runtime.listActions(scopeId)
+    expect(first?.status).toBe('canceled')
+    expect(second?.status).toBe('unknown')
+    expect(transport).toHaveBeenCalledTimes(1)
+    expect(transport).toHaveBeenCalledWith(expect.objectContaining({ terminal: { id: replacement.id, revision: replacement.revision } }))
+    expect(dsh.receipts.get(second!.action.id)?.status).toBe('dropped')
+    const { action } = second!
+    expect(runtime.validateDelivery(action.id, action.id, action.text, at)).toBeUndefined()
+    expect(runtime.listActions(scopeId)[1]?.status).toBe('unknown')
+  } finally {
+    await effects.drain()
+    dsh.close()
+    db.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

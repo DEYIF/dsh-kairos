@@ -42,7 +42,8 @@ export class ScopedReportDelivery {
     return work
   }
 
-  queue(runtime: MemoryRuntime, scopeId: string, id: string, grantId: string, now = Date.now()): NoticeIntent {
+  queue(runtime: MemoryRuntime, scopeId: string, id: string, grantId: string, now = Date.now(),
+    channel: 'local-file' | 'feishu-private' = 'local-file'): NoticeIntent {
     const work = this.refresh(scopeId, id)
     const pointer = work?.report
     if (!work || !pointer || !this.tracker.canReadResult(work, now)) throw new Error('Report is not available in this work scope')
@@ -50,7 +51,9 @@ export class ScopedReportDelivery {
     const output = report && this.read(work, report, pointer.version)
     if (!report || !output) throw new Error('The report artifact is unavailable')
     const workRequest = work.request
-    const intentId = 'report:' + createHash('sha256').update(JSON.stringify([work.id, pointer.id, pointer.version])).digest('hex')
+    const intentId = 'report:' + createHash('sha256').update(JSON.stringify([
+      work.id, pointer.id, pointer.version, ...(channel === 'local-file' ? [] : [channel]),
+    ])).digest('hex')
     const existing = runtime.getIntent(scopeId, intentId)
     const intent: NoticeIntent = existing ?? {
       rule: { id: intentId, scope_id: scopeId, source: 'explicit_request', due_at: now },
@@ -58,7 +61,8 @@ export class ScopedReportDelivery {
       recipientId: workRequest.requesterId,
       purpose: workRequest.purpose,
       text: '《' + report.title + '》已完成，版本 ' + pointer.version + '。',
-      channel: 'local-file',
+      channel,
+      terminal: runtime.terminalFor(scopeId, workRequest.requesterId, channel),
       revision: 1,
       state: 'active',
       report: { workId: id, id: pointer.id, version: pointer.version, digest: digest(output.content), grantId },
@@ -72,7 +76,7 @@ export class ScopedReportDelivery {
 
   allowed(store: MemoryRuntime['store'], intent: NoticeIntent, now: number): boolean {
     const pointer = intent.report
-    if (!pointer || intent.channel !== 'local-file') return false
+    if (!pointer || !['local-file', 'feishu-private'].includes(intent.channel)) return false
     const work = this.tracker.get(intent.rule.scope_id, pointer.workId)
     if (!work || work.state !== 'reported' || work.request.requesterId !== intent.recipientId
       || work.request.purpose !== intent.purpose || work.request.basisEvidenceId !== intent.basisEvidenceId
@@ -84,7 +88,8 @@ export class ScopedReportDelivery {
     return Boolean(limits && typeof limits === 'object' && !Array.isArray(limits)
       && Array.isArray(limits.actions) && limits.actions.includes(deliveryPurpose)
       && Array.isArray(limits.channels) && limits.channels.includes(intent.channel)
-      && Array.isArray(limits.workIds) && limits.workIds.includes(pointer.workId))
+      && Array.isArray(limits.workIds) && limits.workIds.includes(pointer.workId)
+      && (intent.channel === 'local-file' || (intent.terminal && Array.isArray(limits.routeIds) && limits.routeIds.includes(intent.terminal.id))))
   }
 
   attachment(action: NoticeAction): ReportAttachment | undefined {

@@ -28,6 +28,16 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 飞书的独立 V2 游标允许收件箱在旧 Router 无法响应时继续接收有稳定来源标识的记录。已写入脚本的先行验证可由 `node scripts/memory-v2-native-smoke.mjs --voice` 重跑。该命令会在独立的临时 profile 中启动本地模型替身，送入飞书文件与 ESP32 合成转写，检查真实 DSH Outbox 和本地投递结果。
 
+### 家庭场景回放
+
+~~~powershell
+node scripts/memory-v2-native-smoke.mjs --household
+~~~
+
+回放使用独立的临时 profile 与本地模型替身。先通过已登记的房间对话入口提交一条长期家庭约定，再配置书桌观察和手机状态两个独立连接器，将它们关联到同一成员的活动。读回 SQLite，核对约定和有效期使用原始对话时间，并验证成员不匹配、课程视频例外、单源观察、过期书桌观察以及当前仅有书桌观察都保持静默。两路当前证据到齐后，检查投递决定引用的证据、DSH Outbox `sent` 回执和本地投递文件。重放相同来源事件后仍是一次投递。
+
+书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。
+
 ### 使用专用模型复验
 
 在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。
@@ -38,9 +48,17 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 
 该模式在 `127.0.0.1:3184` 启动临时 profile，通过专用端点提取合成飞书消息和合成转写，并验证原消息追加一分钟的绝对到期时间、群聊静默、转写归因和唯一的本地投递。语音输入经受控 ESP32 HTTP 入口提交转写。运行产物在 `.tmp-dsh/native-smoke-*`，脚本结束时停止临时实例。配置专用模型后，也可以用 `pwsh -File scripts/kairos-dev.ps1 -Action Start -RealModel` 启动常规开发 profile。
 
-`work-request` 记录具备作用域许可的 DSH 工单请求。`work-status` 查阅已接收的 Trigger、匹配的 Ticket 和报告版本，或登记 Worker 工作目录中的唯一成果。`work-deliver` 需要同一个人的报告投递授权，其中 `actions` 包含 `report_result`，`workIds` 包含工单 ID，`channels` 包含 `local-file`。投递文件带报告版本及附件摘要。工单的原生回执进入内部通道。已受理后的宿主撤回和外部终端交付仍须接入。
+`work-request` 记录具备作用域许可的 DSH 工单请求。`work-status` 查阅已接收的 Trigger、匹配的 Ticket 和报告版本，或登记 Worker 工作目录中的唯一成果。`work-deliver` 需要同一个人的报告投递授权，其中 `actions` 包含 `report_result`，`workIds` 包含工单 ID，`channels` 包含本次选用的渠道。默认写入带报告版本及附件摘要的本地投递文件，配置了飞书桥与本人私聊绑定时也可提交附件。工单的原生回执进入内部通道。
 
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
+
+### 终端投递
+
+- 飞书使用开发 profile 的 `memoryV2FeishuBridgeUrl` 和 `KAIROS_MEMORY_V2_FEISHU_TOKEN`。桥可读取该 profile 的工作目录以发送附件。飞书回执包含文字及全部附件的消息 ID 时，Kairos 标记送达。
+- ESP32 使用开发 profile 的 `memoryV2Esp32BridgeUrl` 和 `KAIROS_MEMORY_V2_ESP32_TOKEN`。绑定使用网关报告的实际板端 ID。设备返回完整播放回执时，Kairos 标记送达。
+- `terminal-bind` 将收件人、渠道和终端登记于同一作用域。外部投递授权的 `routeIds` 必须含返回的绑定 ID。已排队动作固定了绑定版本。换绑、撤回原路由或撤权会在发送前重新校验。桥接结果不确定时，Kairos 动作保留 `unknown`，Outbox 终止该次尝试。
+
+`node scripts/memory-v2-native-smoke.mjs --terminals` 在临时开发实例中启动飞书与 ESP32 桥接替身，同时读取 Kairos 和 DSH 的投递状态。测试覆盖正常确认、回执不全以及不重复发送。
 
 ## 当前验收
 
@@ -49,4 +67,4 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 - DSH Outbox 集成用受控 Channel 校验动作 ID、内容、当前判断与授权。开发环境可以用 `actions` 查询本地投递状态。
 - `import-legacy` 可以将独立实例的 Event、Fact、Observation 写入指定的 V2 scope。历史动作状态用于追溯。
 - 飞书收件箱和 ESP32 转写通过独立 DSH 实例复验。家庭约定跨活动生效、相机与数字状态合用、成员识别例外和撤权均有回归用例。
-- 接下来验证用真机和真实模型的多模态归因、在途工单迁移与报告交付、正式投递通道和整套场景对照回放。
+- 真机和真实模型的多模态归因、在途工单迁移以及实体终端送达仍待现场验收。

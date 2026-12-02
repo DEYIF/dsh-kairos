@@ -14,10 +14,13 @@ export interface NoticeController {
   validateDelivery(id: string, routeId: string, text: string, now: number): NoticeAction | undefined
   markDelivered(id: string): void
   markUnavailable?(id: string): void
+  markUnknown?(id: string): void
 }
 
 /** A transport must treat a repeated approved action ID as the same delivery. */
-export type NoticeTransport = (action: NoticeAction) => Promise<'sent' | 'gone'>
+export type NoticeTransport = (action: NoticeAction) => Promise<
+  'sent' | 'gone' | 'unknown' | { status: 'unknown'; detail?: string }
+>
 
 function routeFrom(address: Record<string, string>): string | undefined {
   const { routeId } = address
@@ -45,9 +48,13 @@ export function createNoticeChannel(controller: NoticeController, transport: Not
         const action = controller.validateDelivery(message.id, routeId, message.text, now())
         if (!action) return 'gone'
         const result = await transport(action)
-        if (result === 'sent') controller.markDelivered(action.id)
-        else controller.markUnavailable?.(action.id)
-        return result
+        if (result === 'sent') {
+          controller.markDelivered(action.id)
+          return 'sent'
+        }
+        if (result === 'gone') controller.markUnavailable?.(action.id)
+        else controller.markUnknown?.(action.id)
+        return 'gone'
       },
       link() { return { url: '', label: title } },
     },

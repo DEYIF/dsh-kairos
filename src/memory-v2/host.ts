@@ -14,6 +14,9 @@ import { LegacyNoticeHandoff } from './legacy-notices.ts'
 import type { FactStore } from '../facts.ts'
 import type { LegacyReminderAttempt } from '../source.ts'
 import type { ReportStore } from '../reports.ts'
+import { TerminalRoutes, type ExternalChannel } from './terminal-routes.ts'
+import { createFeishuNoticeTransport, FEISHU_NOTICE_CHANNEL } from './terminal-feishu.ts'
+import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp32.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -22,6 +25,8 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   workSource?: SourceContextLike
   reports?: Pick<ReportStore, 'get' | 'byThread' | 'record'>
   facts?: Pick<FactStore, 'get'>
+  feishu?: { url: string; token?: string }
+  esp32?: { url: string; token?: string }
 }
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
@@ -32,24 +37,44 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const dir = join(options.dataDir, 'memory-v2')
   mkdirSync(dir, { recursive: true })
   const store = new MemoryStore(join(dir, 'kairos.sqlite'))
+  const supported: ExternalChannel[] = []
+  if (options.feishu) supported.push(FEISHU_NOTICE_CHANNEL)
+  if (options.esp32) supported.push(ESP32_NOTICE_CHANNEL)
+  const routes = new TerminalRoutes(store, supported)
   const workSource = options.workSource
   const tracker = workSource && new ScopedWorkTracker(store)
   const reportDelivery = tracker && workSource && options.reports && new ScopedReportDelivery(tracker, workSource, options.reports)
   const runtime = new MemoryRuntime(store, options.mode,
-    (intent, now) => reportDelivery?.allowed(store, intent, now) === true)
+    (intent, now) => reportDelivery?.allowed(store, intent, now) === true, routes)
   const handoff = options.mode === 'active' && host.outbox?.status && options.facts
     ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
   const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
   if (options.mode === 'active') runtime.recover()
-  const channel = createNoticeChannel(runtime, createLocalNoticeTransport(join(dir, 'deliveries'),
-    action => reportDelivery?.attachment(action)))
+  const local = createLocalNoticeTransport(join(dir, 'deliveries'), action => reportDelivery?.attachment(action))
+  const feishu = options.feishu && createFeishuNoticeTransport({
+    workDir: join(options.dataDir, 'work'), endpoint: options.feishu.url, token: options.feishu.token,
+    resolveUserId: action => routes.resolve(action.scopeId, action.recipientId, action.channel, action.terminal)?.destination,
+    readAttachment: action => reportDelivery?.attachment(action),
+  })
+  const esp32Options = options.esp32
+  const esp32 = esp32Options && createEsp32NoticeTransport({
+    resolveRoute(action) {
+      const binding = routes.resolve(action.scopeId, action.recipientId, action.channel, action.terminal)
+      if (binding) return { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token }
+    },
+  })
+  const channel = createNoticeChannel(runtime, async action => {
+    if (action.channel === FEISHU_NOTICE_CHANNEL && feishu) return feishu(action)
+    if (action.channel === ESP32_NOTICE_CHANNEL && esp32) return esp32(action)
+    return local(action)
+  })
   const unregisterSource = host.sources.register(channel)
   const source = host.context(channel)
   const unregisterWork = workSource && host.sources.register(createWorkReplyKind())
   const work = tracker && workSource && { tracker, source: workSource, delivery: reportDelivery }
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
   const unregisterControl = options.controlToken
-    ? registerMemoryControl(web, runtime, options.controlToken, { ...options, native, work, legacyNotices }) : undefined
+    ? registerMemoryControl(web, runtime, options.controlToken, { ...options, native, work, legacyNotices, routes }) : undefined
   const controller = new AbortController()
   let running = true
   void (async () => {

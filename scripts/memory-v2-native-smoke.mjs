@@ -8,13 +8,20 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { householdCandidates, householdSmoke } from './memory-v2-household-smoke.mjs'
+import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-assert(args.every(arg => ['--voice', '--real-model'].includes(arg)), 'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model]')
+assert(args.every(arg => ['--voice', '--real-model', '--household', '--terminals'].includes(arg)),
+  'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], --household, or --terminals')
 const withVoice = args.includes('--voice')
 const realModel = args.includes('--real-model')
+const withHousehold = args.includes('--household')
+const withTerminals = args.includes('--terminals')
+assert(!(withHousehold || withTerminals) || args.length === 1,
+  'Run --household and --terminals as separate local-fixture scenarios.')
 if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
   throw new Error('Real-model smoke needs KAIROS_DEV_MODEL_URL and KAIROS_DEV_MODEL_NAME from the dedicated test configuration.')
 }
@@ -39,6 +46,7 @@ const voicePredicate = 'fixture.hydration_with_sleep'
 const deviceId = `fixture-esp32-${runId}`
 const observedRequests = []
 let deviceHealthRequests = 0
+const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
 
 async function readJson(req) {
   const chunks = []
@@ -81,12 +89,14 @@ function candidatesFor(excerpt) {
 
 const fixture = createServer(async (req, res) => {
   try {
-    if (withVoice && req.method === 'GET' && req.url === '/health') {
+    if ((withVoice || withTerminals) && req.method === 'GET' && req.url === '/health') {
       deviceHealthRequests++
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ connected: true, autonomous: false, deviceId }))
       return
     }
+    if (terminalFixture && await terminalFixture.handle(req, res, readJson)) return
+    assert(!withTerminals, 'Terminal transport verification does not need the model fixture.')
     assert.equal(req.method, 'POST')
     assert.equal(req.url, '/v1/chat/completions')
     assert.equal(req.headers.authorization, undefined, 'The dev launcher must discard ambient model credentials.')
@@ -95,9 +105,9 @@ const fixture = createServer(async (req, res) => {
     assert.equal(body.response_format.type, 'json_object')
     const request = JSON.parse(body.messages.find(message => message.role === 'user').content)
     assert.equal(request.evidence.length, 1)
-    assert.deepEqual(request.people.map(person => person.id), [speaker])
     const excerpt = request.evidence[0]
-    const candidates = candidatesFor(excerpt)
+    if (!withHousehold) assert.deepEqual(request.people.map(person => person.id), [speaker])
+    const candidates = withHousehold ? householdCandidates(excerpt, request.people) : candidatesFor(excerpt)
     observedRequests.push(excerpt)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: JSON.stringify(candidates) } }] }))
@@ -110,7 +120,8 @@ const fixture = createServer(async (req, res) => {
 async function runLauncher(action, modelPort) {
   const args = ['-NoProfile', '-File', launch, '-Action', action, '-Port', String(port), '-RuntimeName', runtimeName]
   if (modelPort) args.push('-MemoryFixturePort', String(modelPort))
-  if (withVoice && modelPort) args.push('-DeviceFixture')
+  if ((withVoice || withTerminals) && modelPort) args.push('-DeviceFixture')
+  if (withTerminals && modelPort) args.push('-TerminalFixture')
   if (realModel && action === 'Start') args.push('-RealModel')
   const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit' })
   const [exitCode] = await once(child, 'exit')
@@ -124,7 +135,7 @@ async function verifySources() {
   assert.equal(sources.find(source => source.id === 'kairos-inbox')?.value.enabled, true)
   assert.equal(sources.find(source => source.id === 'kairos-action')?.value.enabled, true)
   assert(sources.every(source => !['feishu', 'github'].includes(source.id)))
-  assert.equal(sources.some(source => source.id === 'kairos-esp32'), withVoice)
+  assert.equal(sources.some(source => source.id === 'kairos-esp32'), withVoice || withTerminals)
 }
 
 async function writeInbox({ id, senderId = sender, chatType, text, occurredAt }) {
@@ -247,6 +258,9 @@ async function smoke() {
     if (!response.ok) throw new Error(`${command} returned HTTP ${response.status}: ${body.error}`)
     return body.result
   }
+
+  if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests })
+  if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })
 
   const scopeId = `native-office-${runId}`
   const timeZone = 'Asia/Hong_Kong'

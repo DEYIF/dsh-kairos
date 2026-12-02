@@ -46,6 +46,8 @@ export const Config = z.object({
   memoryV2Mode: z.enum(['legacy', 'shadow', 'active']).default('legacy').describe('SQLite 记忆与主动服务模式'),
   memoryV2ModelUrl: z.string().trim().default('').describe('语义提取模型地址'),
   memoryV2ModelName: z.string().trim().default('').describe('语义提取模型名'),
+  memoryV2FeishuBridgeUrl: z.string().trim().default('').describe('V2 飞书桥 /send 地址'),
+  memoryV2Esp32BridgeUrl: z.string().trim().default('').describe('V2 ESP32 网关 /say 地址'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
   workspaceDir: z.string().trim().default('').describe('只读工作区根目录；留空则不启用工作区检索'),
   vlmUrl: z.string().trim().default('').describe('视觉模型地址（OpenAI-compatible chat completions，或 /v1 基址）'),
@@ -126,6 +128,12 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       extractor, legacy: { events, facts, observations },
       workSource: source,
       reports, facts,
+      feishu: options.memoryV2FeishuBridgeUrl ? {
+        url: options.memoryV2FeishuBridgeUrl, token: process.env.KAIROS_MEMORY_V2_FEISHU_TOKEN,
+      } : undefined,
+      esp32: options.memoryV2Esp32BridgeUrl && options.deviceEnabled ? {
+        url: options.memoryV2Esp32BridgeUrl, token: process.env.KAIROS_MEMORY_V2_ESP32_TOKEN,
+      } : undefined,
     })
     return () => {
       memoryHost?.dispose()

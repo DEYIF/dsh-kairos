@@ -309,12 +309,14 @@ function restrictions(grant: Grant) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
 }
 
-function matchesDelivery(grant: Grant, recipient: string, channel: string, purpose: string, sourceKey: string, ambient: boolean): boolean {
+function matchesDelivery(grant: Grant, recipient: string, channel: string, purpose: string, sourceKey: string,
+  ambient: boolean, routeId?: string): boolean {
   if (grant.subjectPersonId !== recipient || grant.granteeRef !== 'kairos' || grant.purpose !== purpose
     || grant.operation !== 'deliver' || grant.revokedAt !== undefined) return false
   const limits = restrictions(grant)
   if (!limits || !Array.isArray(limits.channels) || !limits.channels.includes(channel)) return false
-  if (Object.keys(limits).some(key => key !== 'channels' && key !== 'sourceKeys')) return false
+  if (Object.keys(limits).some(key => !['channels', 'sourceKeys', 'routeIds'].includes(key))) return false
+  if (channel !== 'local-file' && (!routeId || !Array.isArray(limits.routeIds) || !limits.routeIds.includes(routeId))) return false
   return limits.sourceKeys === undefined ? !ambient : Array.isArray(limits.sourceKeys) && limits.sourceKeys.includes(sourceKey)
 }
 
@@ -385,8 +387,9 @@ function activeNotice(
     : policy.addressedReminders?.channelsByRecipient
   const channel = ownValue(recipientChannels, recipient)
   if (typeof channel !== 'string' || !channel.trim()) return
+  const terminal = runtime.terminalFor(policy.scopeId, recipient, channel)
   if (!runtime.store.listGrants(policy.scopeId, now).some(grant =>
-    matchesDelivery(grant, recipient, channel, policy.purpose, basis.evidence.sourceKey, ambient),
+    matchesDelivery(grant, recipient, channel, policy.purpose, basis.evidence.sourceKey, ambient, terminal?.id),
   )) return
 
   let dueAt: number | undefined
@@ -428,6 +431,7 @@ function activeNotice(
     purpose: policy.purpose,
     text: candidate.message,
     channel,
+    terminal,
     revision: 1,
     state: 'active',
   }

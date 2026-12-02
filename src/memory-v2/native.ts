@@ -4,11 +4,11 @@ import type { SemanticExtractor } from './extractor.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
 import type { MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
+import { noticeChannel as channel } from './terminal-routes.ts'
 import { isTimeZone } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
 
 const key = z.string().min(1).max(200)
-const channel = z.literal('local-file')
 const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector', 'room-dialogue'])
 const episodeSource = z.enum(['esp32-sense', 'connector'])
 export const nativeBindingSchema = z.strictObject({

@@ -18,6 +18,8 @@ import { ReportStore } from '../src/reports.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from '../src/memory-v2/channel.ts'
 import { ScopedReportDelivery } from '../src/memory-v2/report-delivery.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import { TerminalRoutes } from '../src/memory-v2/terminal-routes.ts'
+import { createFeishuNoticeTransport } from '../src/memory-v2/terminal-feishu.ts'
 
 const now = Date.parse('2026-12-02T08:00:00Z')
 const request: StructuredWork = {
@@ -116,7 +118,7 @@ it('reconciles real DSH intake, acceptance, result and report without publishing
   } finally { await h.close() }
 })
 
-it('delivers one versioned Worker report through DSH and rechecks permission and content', async () => {
+it.each(['local-file', 'feishu-private'] as const)('delivers one scoped report through DSH to %s and rechecks access', async channel => {
   const h = setup()
   try {
     const work = new ScopedWorkTracker(h.memory)
@@ -135,18 +137,41 @@ it('delivers one versioned Worker report through DSH and rechecks permission and
     h.engine.report(ticketId, { state: 'ready', summary: 'Review ready' })
     const reports = new ReportStore(h.ctx.state)
     const delivery = new ScopedReportDelivery(work, h.ctx, reports)
-    const runtime = new MemoryRuntime(h.memory, 'active', (intent, at) => delivery.allowed(h.memory, intent, at))
+    const routes = new TerminalRoutes(h.memory, ['feishu-private'])
+    const target = channel === 'feishu-private'
+      ? routes.bind({ scopeId, recipientId: requesterId, channel, destination: 'ou_office_test' }) : undefined
+    const runtime = new MemoryRuntime(h.memory, 'active', (intent, at) => delivery.allowed(h.memory, intent, at), routes)
     const sink = join(h.dir, 'out')
-    h.sources.register(createNoticeChannel(runtime, createLocalNoticeTransport(sink, action => delivery.attachment(action)), () => now) as never)
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body))
+      expect(body.userId).toBe('ou_office_test')
+      expect(body.chatId).toBeUndefined()
+      expect(body.id).toMatch(/^kairos-v2:/)
+      expect(body.files).toHaveLength(1)
+      expect(readFileSync(body.files[0], 'utf8')).toBe('Review accepted.')
+      return Response.json({ ok: true, messageId: 'om_notice', files: [{ messageId: 'om_file' }] })
+    })
+    const transport = channel === 'local-file'
+      ? createLocalNoticeTransport(sink, action => delivery.attachment(action))
+      : createFeishuNoticeTransport({
+        workDir: join(h.dir, 'staging'),
+        resolveUserId: action => routes.resolve(action.scopeId, action.recipientId, action.channel, action.terminal)?.destination,
+        readAttachment: action => delivery.attachment(action),
+        fetchImpl,
+      })
+    h.sources.register(createNoticeChannel(runtime, transport, () => now) as never)
     const grant = 'deliver-report'
     expect(delivery.refresh(scopeId, item.id, ticketId)).toMatchObject({ state: 'reported', report: { version: 1 } })
     expect(() => delivery.queue(runtime, 'other', item.id, grant, now)).toThrow('not available')
-    expect(() => delivery.queue(runtime, scopeId, item.id, grant, now)).toThrow('not authorized')
+    expect(() => delivery.queue(runtime, scopeId, item.id, grant, now, channel)).toThrow('not authorized')
     h.memory.putGrant({ scopeId, id: grant, purpose, granteeRef: 'kairos', operation: 'deliver', grantedByPersonId: requesterId,
       subjectPersonId: requesterId, confirmationEvidenceId: request.basisEvidenceId, validFrom: now,
-      restrictions: { actions: ['report_result'], channels: ['local-file'], workIds: [item.id] },
+      restrictions: { actions: ['report_result'], channels: [channel], workIds: [item.id],
+        ...(target ? { routeIds: [target.id] } : {}),
+      },
     })
-    expect(delivery.queue(runtime, scopeId, item.id, grant, now)).toEqual(delivery.queue(runtime, scopeId, item.id, grant, now + 1))
+    expect(delivery.queue(runtime, scopeId, item.id, grant, now, channel))
+      .toEqual(delivery.queue(runtime, scopeId, item.id, grant, now + 1, channel))
     runtime.evaluateDue(now)
     const [queued] = runtime.listActions(scopeId)
     expect(queued?.status).toBe('queued')
@@ -154,19 +179,24 @@ it('delivers one versioned Worker report through DSH and rechecks permission and
     h.effects.start()
     await h.outbox.sent()
     expect(h.dsh.receipts.get(queued!.action.id)).toMatchObject({ status: 'sent' })
-    const [file] = readdirSync(sink)
-    const delivered = JSON.parse(readFileSync(join(sink, file!), 'utf8'))
-    expect(delivered.report).toMatchObject({ version: 1, fileName: 'summary.md' })
-    expect(Buffer.from(delivered.report.base64, 'base64').toString()).toBe('Review accepted.')
+    if (channel === 'local-file') {
+      const [file] = readdirSync(sink)
+      const delivered = JSON.parse(readFileSync(join(sink, file!), 'utf8'))
+      expect(delivered.report).toMatchObject({ version: 1, fileName: 'summary.md' })
+      expect(Buffer.from(delivered.report.base64, 'base64').toString()).toBe('Review accepted.')
+    } else {
+      expect(fetchImpl).toHaveBeenCalledOnce()
+    }
 
     writeFileSync(output, 'Amended review.')
     expect(delivery.refresh(scopeId, item.id)).toMatchObject({ report: { version: 2 } })
-    delivery.queue(runtime, scopeId, item.id, grant, now)
+    delivery.queue(runtime, scopeId, item.id, grant, now, channel)
     runtime.evaluateDue(now)
     h.memory.revokeGrant(scopeId, grant, now)
     await runtime.dispatchNext(action => submitNotice(h.ctx, action), now)
     expect(runtime.listActions(scopeId).map(value => value.status)).toEqual(['sent', 'canceled'])
-    expect(readdirSync(sink)).toHaveLength(1)
+    if (channel === 'local-file') expect(readdirSync(sink)).toHaveLength(1)
+    else expect(fetchImpl).toHaveBeenCalledOnce()
   } finally { await h.close() }
 })
 

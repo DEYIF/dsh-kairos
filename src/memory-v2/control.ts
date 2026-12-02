@@ -13,6 +13,7 @@ import type { SourceContextLike } from '../contracts.ts'
 import type { ScopedReportDelivery } from './report-delivery.ts'
 import type { LegacyNoticeHandoff } from './legacy-notices.ts'
 import type { FactStore } from '../facts.ts'
+import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './terminal-routes.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -27,7 +28,7 @@ const episode = z.object({
     certainty: z.enum(['confirmed', 'ambiguous']).optional(),
   }).optional(),
 })
-const channelMap = z.record(id, z.literal('local-file'))
+const channelMap = z.record(id, noticeChannel)
 const evidence = z.object({
   scopeId: id, id, sourceKey: id, externalId: id, kind: id,
   receivedAt: instant, occurredFrom: instant.optional(), occurredTo: instant.optional(),
@@ -92,7 +93,10 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('claims'), scopeId: id }),
   z.object({ command: z.literal('work-request'), input: structuredWork }),
   z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
-  z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id }),
+  z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id,
+    channel: z.enum(['local-file', 'feishu-private']).optional() }),
+  z.object({ command: z.literal('terminal-bind'), input: terminalBindingSchema }),
+  z.object({ command: z.literal('terminal-disable'), scopeId: id, id }),
   z.object({ command: z.literal('legacy-enroll-reminder'), factId: id, input: z.object({
     scopeId: id, recipientId: id, grantId: id, purpose: id,
     channel: z.object({ source: id, thread: id, address: z.record(id, id) }),
@@ -120,6 +124,7 @@ export interface MemoryControlOptions {
   native?: NativeIngress
   work?: { tracker: ScopedWorkTracker; source: SourceContextLike; delivery?: ScopedReportDelivery }
   legacyNotices?: { tracker: LegacyNoticeHandoff; facts: Pick<FactStore, 'get'> }
+  routes?: TerminalRoutes
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -189,9 +194,14 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     }
     case 'work-deliver': {
       if (runtime.mode !== 'active' || !options.work?.delivery) throw new Error('Work report delivery is unavailable')
-      const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId)
+      const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId, Date.now(), input.channel)
       return { intentId: intent.rule.id }
     }
+    case 'terminal-bind': {
+      if (!options.routes) throw new Error('Terminal configuration is unavailable')
+      return options.routes.bind(input.input)
+    }
+    case 'terminal-disable': return { disabled: options.routes?.disable(input.scopeId, input.id) ?? false }
     case 'legacy-enroll-reminder': {
       const notices = options.legacyNotices
       if (!notices) throw new Error('Legacy reminder handoff is unavailable')

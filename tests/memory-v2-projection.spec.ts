@@ -41,7 +41,7 @@ function grantChannel(runtime: MemoryRuntime, policy: ScopedEvidenceProjectionPo
   runtime.store.putGrant({
     scopeId: policy.scopeId, id: 'delivery', grantedByPersonId: recipient, subjectPersonId: recipient,
     granteeRef: 'kairos', operation: 'deliver', purpose: policy.purpose, confirmationEvidenceId: 'confirmation',
-    validFrom: now - 1, restrictions: { channels: ['private'], sourceKeys: [source] },
+    validFrom: now - 1, restrictions: { channels: ['local-file'], sourceKeys: [source] },
   })
 }
 
@@ -102,7 +102,7 @@ const standingAgreement: SemanticExtractionResult = {
 function standingPolicy(futureEpisodeWindowMs?: number): ScopedEvidenceProjectionPolicy {
   return {
     ...homePolicy,
-    ambientReminders: { channelsBySpeakerAndRecipient: { adult: { child: 'private' } } },
+    ambientReminders: { channelsBySpeakerAndRecipient: { adult: { child: 'local-file' } } },
     futureEpisodeWindowMs,
   }
 }
@@ -129,7 +129,7 @@ describe('evidence projection', () => {
     grantChannel(runtime, homePolicy, 'child', 'room-audio')
     const configured: ScopedEvidenceProjectionPolicy = {
       ...homePolicy,
-      ambientReminders: enabled ? { channelsBySpeakerAndRecipient: { adult: { child: 'private' } } } : undefined,
+      ambientReminders: enabled ? { channelsBySpeakerAndRecipient: { adult: { child: 'local-file' } } } : undefined,
     }
     const output = model(ambientIntent)
     const result = await projectScopedEvidence(runtime, output.extract, ambientBasis, configured)
@@ -236,7 +236,7 @@ describe('evidence projection', () => {
     const runtime = setup('office', 'workspace', ['operator'], 'operations')
     const policy: ScopedEvidenceProjectionPolicy = {
       scopeId: 'office', timeZone: 'Asia/Hong_Kong', purpose: 'operations', sourceKeys: ['work-chat'], acceptFacts: true,
-      addressedReminders: { channelsByRecipient: { operator: 'private' } },
+      addressedReminders: { channelsByRecipient: { operator: 'local-file' } },
     }
     grantChannel(runtime, policy, 'operator', 'work-chat')
     const eventAt = now - 60_000

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent } from './semantics.ts'
 import { MemoryStore } from './store.ts'
 import type { Evidence, Grant } from './types.ts'
+import type { TerminalRef, TerminalRoutes } from './terminal-routes.ts'
 
 export interface NoticeIntent {
   rule: SemanticIntent
@@ -15,6 +16,7 @@ export interface NoticeIntent {
   revision: number
   state: 'active' | 'paused' | 'canceled'
   report?: ReportActionRef
+  terminal?: TerminalRef
 }
 
 export interface ReportActionRef {
@@ -42,6 +44,7 @@ export interface NoticeAction {
   text: string
   expiresAt?: number
   report?: ReportActionRef
+  terminal?: TerminalRef
 }
 
 export type ActionStatus = 'queued' | 'dispatching' | 'submitted' | 'sent' | 'unknown' | 'canceled'
@@ -70,7 +73,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS v2_notice_action (
     id TEXT PRIMARY KEY NOT NULL, scope_id TEXT NOT NULL, intent_id TEXT NOT NULL,
     occurrence_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
-    attempted INTEGER NOT NULL DEFAULT 0
+    attempted INTEGER NOT NULL DEFAULT 0, terminal_uncertain INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS v2_notice_queue ON v2_notice_action(status, scope_id);
 `
@@ -83,16 +86,29 @@ export class MemoryRuntime {
     readonly store: MemoryStore,
     readonly mode: 'shadow' | 'active',
     private readonly reportAllowed?: (intent: NoticeIntent, now: number) => boolean,
+    private readonly routes?: TerminalRoutes,
   ) {
     store.db.exec(SCHEMA)
     const columns = store.db.prepare('PRAGMA table_info(v2_notice_action)').all()
     if (!columns.some(column => column.name === 'attempted')) {
       store.db.exec("ALTER TABLE v2_notice_action ADD COLUMN attempted INTEGER NOT NULL DEFAULT 1")
     }
+    if (!columns.some(column => column.name === 'terminal_uncertain')) {
+      store.db.exec('ALTER TABLE v2_notice_action ADD COLUMN terminal_uncertain INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
-  putIntent(intent: NoticeIntent): void {
-    const { scope_id: scopeId, id, due_at: dueAt } = intent.rule
+  terminalFor(scopeId: string, recipientId: string, channel: string): TerminalRef | undefined {
+    const route = this.routes?.find(scopeId, recipientId, channel)
+    if (route) return { id: route.id, revision: route.revision }
+  }
+
+  putIntent(input: NoticeIntent): void {
+    const { scope_id: scopeId } = input.rule
+    const terminal = input.terminal ?? this.terminalFor(scopeId, input.recipientId, input.channel)
+    if (input.channel !== 'local-file' && !terminal) throw new Error('No approved terminal binding for notice')
+    const intent = terminal ? { ...input, terminal } : input
+    const { id, due_at: dueAt } = intent.rule
     this.store.transaction(() => {
       if (!this.store.getEvidence(scopeId, intent.basisEvidenceId)) throw new Error('Unknown intent basis evidence')
       if (!this.store.getPerson(scopeId, intent.recipientId)) throw new Error('Unknown intent recipient')
@@ -227,6 +243,7 @@ export class MemoryRuntime {
     const id = `kairos-v2:` + createHash('sha256').update(JSON.stringify(key)).digest('hex')
     const action: NoticeAction = { id, scopeId, intentId, revision, recipientId, channel, text,
       ...(intent.report ? { report: intent.report } : {}),
+      ...(intent.terminal ? { terminal: intent.terminal } : {}),
       ...(Number.isFinite(expiry) ? { expiresAt: expiry } : {}) }
     this.store.db.prepare(`
       INSERT INTO v2_notice_action (id, scope_id, intent_id, occurrence_id, status, payload) VALUES (?, ?, ?, ?, 'queued', ?)
@@ -236,6 +253,8 @@ export class MemoryRuntime {
   }
 
   private allowed(intent: NoticeIntent, now: number): boolean {
+    if (intent.channel !== 'local-file'
+      && !this.routes?.resolve(intent.rule.scope_id, intent.recipientId, intent.channel, intent.terminal)) return false
     if (intent.report) return this.reportAllowed?.(intent, now) === true
     const grants = this.store.listGrants(intent.rule.scope_id, now)
     return this.canRemember(intent, intent.basisEvidenceId, intent.basisAccess, now)
@@ -266,7 +285,9 @@ export class MemoryRuntime {
     const restrictions = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : undefined
     const channels = restrictions?.channels
     if (!Array.isArray(channels) || !channels.includes(intent.channel)) return false
-    if (restrictions && Object.keys(restrictions).some(key => key !== 'channels' && key !== 'sourceKeys')) return false
+    if (restrictions && Object.keys(restrictions).some(key => !['channels', 'sourceKeys', 'routeIds'].includes(key))) return false
+    if (intent.channel !== 'local-file' && (!Array.isArray(restrictions?.routeIds)
+      || !intent.terminal || !restrictions.routeIds.includes(intent.terminal.id))) return false
     if (!restrictions || !('sourceKeys' in restrictions)) return true
     const source = this.store.getEvidence(intent.rule.scope_id, intent.basisEvidenceId)?.sourceKey
     return Array.isArray(restrictions.sourceKeys) && source !== undefined && restrictions.sourceKeys.includes(source)
@@ -302,10 +323,10 @@ export class MemoryRuntime {
   validateDelivery(id: string, routeId: string, text: string, now: number): NoticeAction | undefined {
     if (this.mode !== 'active' || id !== routeId) return
     return this.store.transaction(() => {
-      const row = this.store.db.prepare(`SELECT payload, status, occurrence_id FROM v2_notice_action
+      const row = this.store.db.prepare(`SELECT payload, status, occurrence_id, terminal_uncertain FROM v2_notice_action
         WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown', 'sent')`)
-        .get(id) as (PayloadRow & { status: ActionStatus; occurrence_id: string }) | undefined
-      if (!row) return
+        .get(id) as (PayloadRow & { status: ActionStatus; occurrence_id: string; terminal_uncertain: number }) | undefined
+      if (!row || row.terminal_uncertain) return
       const action = payload<NoticeAction>(row)
       if (action.text !== text) return
       if (row.status === 'sent') return action // Channel transport must use the same idempotency key.
@@ -321,6 +342,11 @@ export class MemoryRuntime {
 
   markUnavailable(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
+  }
+
+  markUnknown(id: string): void {
+    this.store.db.prepare(`UPDATE v2_notice_action SET status='unknown', terminal_uncertain=1
       WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
   }
 
