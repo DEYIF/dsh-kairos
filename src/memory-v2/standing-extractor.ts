@@ -82,6 +82,10 @@ const ellipticalPermission = /^(?:你|您)\s*([^，,]+?)\s*(?:(?:就|也|才)\s*
 const englishPermissionCondition = /^(?:if|when|while|provided that)\s+([^,]+),\s*you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+)$/iu
 const englishPermissionSuffix = /^you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+?)\s+(?:if|when|while|provided that)\s+(.+)$/iu
 const alternativeCondition = /或者|或是|除非|\b(?:or|unless|except)\b/iu
+const chineseSelfContext = /^((?:我|本人)[^,，]{1,160})[,，]\s*(?:如果|假如|若(?:是)?|要是)\s*(.+)$/u
+const chineseConditionStart = /^(?:如果|假如|若(?:是)?|要是)\s*/u
+const chineseConditionJoin = /\s*[,，]?\s*(?:而且|并且|並且)\s*/u
+const englishConditionJoin = /\s*,\s*and\s+/iu
 
 function unquotedText(text: string): string {
   return text.replace(quotedSpeech, ' ')
@@ -286,6 +290,41 @@ function explicitAmbientConditions(speech: string, rule: z.infer<typeof ruleSche
   return positive.some(condition => citesText(condition, activity)) ? positive : [activity, ...positive]
 }
 
+function explicitSelfConditions(speech: string, rule: z.infer<typeof ruleSchema>): string[] | undefined {
+  const clauses = speechClauses(speech).filter(clause =>
+    explicitRecurringClause(clause) && citesText(clause, rule.standingQuote) && citesText(clause, rule.actionQuote),
+  )
+  if (clauses.length !== 1) return rule.conditions
+  const clause = clauses[0]!
+  const prefix = clause.slice(0, clause.indexOf(rule.actionQuote))
+  const recurring = recurrence.exec(prefix)
+  if (!recurring) return rule.conditions
+  const source = prefix.slice(recurring.index + recurring[0].length).replace(/^[\s,，]+/u, '')
+    .replace(/(?:[,，]\s*)?(?:\bthen\b|(?:那)?就|则|則)\s*$/iu, '').replace(/[\s,，]+$/u, '')
+  const temporal = chineseAntecedent.exec(source) ?? englishAntecedent.exec(source)
+  const informal = temporal ? undefined : chineseSelfContext.exec(source)
+  const conditionStart = chineseConditionStart.exec(source) ?? /^if\s+/iu.exec(source)
+  const tail = temporal ? source.slice(temporal[0].length) : informal?.[2]
+    ?? (conditionStart ? source.slice(conditionStart[0].length) : undefined)
+  if (!tail) return rule.conditions
+  if (alternativeCondition.test(source)) return
+  const context = temporal?.[1] ?? informal?.[1]
+  const spans = (context ? [context, ...tail.split(chineseConditionJoin)] : tail
+    .split(chineseConditionJoin).flatMap(part => part.split(englishConditionJoin)))
+    .map(condition => condition.trim())
+  if (spans.length === 1) return rule.conditions
+  // This is the conjunction in the speaker's own sentence. A model quote may
+  // identify part of it, but the complete source spans determine the trigger.
+  if (spans.length > 8 || spans.some(condition => !condition || condition.length > 450 || /[,，]/u.test(condition)
+    || chineseConditionStart.test(condition) || /\bif\b/iu.test(condition)
+    || calendar.test(condition) || wallClock.test(condition) || !citesText(clause, condition))
+    || !rule.conditions.every(quote => spans.some(span => citesText(span, quote)))) return
+  return [...new Set(spans.map(span => {
+    const withoutSpeaker = span.replace(/^(?:我|本人)\s*|^i\s+/iu, '')
+    return rule.conditions.includes(withoutSpeaker) ? withoutSpeaker : span
+  }))]
+}
+
 /** Converts cited propositions to a candidate. Projection applies the existing activation and grant checks. */
 export function compileStandingIntent(input: StandingIntentInput, content: string): CandidateIntent | undefined {
   let response: unknown
@@ -307,11 +346,10 @@ export function compileStandingIntent(input: StandingIntentInput, content: strin
   if (input.scope === 'explicit') {
     if (!recurrence.test(standingQuote)
       || !speechClauses(directSpeech).some(clause => explicitRecurringClause(clause) && citesText(clause, standingQuote))) return
-    if (input.wire.interaction === 'ambient_addressee') {
-      const grounded = explicitAmbientConditions(directSpeech, decoded.data.rule)
-      if (!grounded) return
-      predicates = new Set(grounded)
-    }
+    const grounded = input.wire.interaction === 'ambient_addressee' ? explicitAmbientConditions(directSpeech, decoded.data.rule)
+      : explicitSelfConditions(directSpeech, decoded.data.rule)
+    if (!grounded) return
+    predicates = new Set(grounded)
   } else {
     if (!hasImplicitScope(directSpeech, { ...decoded.data.rule, targetQuote })) return
     const action = directiveText(actionQuote)

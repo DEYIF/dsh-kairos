@@ -215,7 +215,9 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 
 为房间来源登记本人的 `addressedReminders` 投递渠道后，可用带 `audio.addressedRequests: true` 的已登记说话人凭据，通过 `room-audio` 建立同类个人约定。仅用于本人请求的凭据省略 `addresseeKey`，并设置 `audio: { "addressees": [], "addressedRequests": true }`。同一凭据同时用于环境对话时，仍须登记受话人并为他们提供采音、记忆授权。音频需先明确称呼 Kairos。说话人身份沿用已登记采集端的凭据。语音转写只以请求本人为记忆主体。
 
-`node scripts/memory-v2-personal-proactive-smoke.mjs --audio <wav>` 从同一路径回放实际转写。在本机 Whisper base 和 Qwen3-4B 上，测试音频说「凯罗斯，以后如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我拿雨伞」。可用 Windows Huihui 合成 16 kHz 单声道 PCM16 WAV。当前模型在更省略的说法「以后我准备出门去公司，如果公司附近接下来一小时会下雨，提醒我带伞」中曾漏提取出门条件。验证脚本要求两项条件都被绑定。
+`node scripts/memory-v2-personal-proactive-smoke.mjs --audio <wav>` 从同一路径回放实际转写。在本机 Whisper base 和 Qwen3-4B 上，测试音频说「凯罗斯，以后如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我拿雨伞」。可用 Windows Huihui 合成 16 kHz 单声道 PCM16 WAV。
+
+`node scripts/memory-v2-personal-proactive-smoke.mjs --colloquial` 回放「以后我准备出门去公司，如果公司附近接下来一小时会下雨，提醒我带伞」。遇到可从同一句原话完整核对的并列或承接条件时，编译器会补齐模型遗漏的前提。缺少其中任何一项观察时，规则继续等待证据。回放检查即使活动已经开启，单独收到降雨报告也不会生成投递。
 
 `--bound-connector` 在独立 DSH 中经私聊 Inbox 提交原话，使用模型替身和合成数据。回放核对约定中的目录绑定、普通文本与其他端点保持静默、无雨状态构成反证、有雨且玄关观察独立时只投递一次，以及待发动作因预报过期而取消。
 

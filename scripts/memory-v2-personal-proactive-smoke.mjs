@@ -13,9 +13,11 @@ const modelName = process.env.KAIROS_DEV_MODEL_NAME ?? 'qwen3-4b-instruct-2507-q
 assert(modelUrl.protocol === 'http:' && modelUrl.hostname === '127.0.0.1' && modelUrl.port
   && !modelUrl.username && !modelUrl.password && modelName.trim(), 'Use a dedicated loopback semantic model.')
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 2 && args[0] === '--audio'),
-  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--audio <synthetic-wav>]')
-const wav = args.length ? await readFile(args[1]) : undefined
+const colloquial = args.length === 1 && args[0] === '--colloquial'
+const withAudio = args.length === 2 && args[0] === '--audio'
+assert(args.length === 0 || colloquial || withAudio,
+  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--colloquial | --audio <synthetic-wav>]')
+const wav = withAudio ? await readFile(args[1]) : undefined
 const asrUrl = wav && new URL(process.env.KAIROS_DEV_ASR_URL ?? 'http://127.0.0.1:19097/v1')
 const asrName = process.env.KAIROS_DEV_ASR_NAME ?? 'whisper-base'
 if (wav) {
@@ -34,7 +36,8 @@ const person = 'test-traveler'
 const requestSourceKey = wav ? 'room-self-request' : 'private-self-request'
 const departure = { key: 'travel.preparing_to_leave', value: true }
 const rain = { key: 'weather.rain_soon', value: true }
-const requestText = '以后，如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我带伞。'
+const requestText = colloquial ? '以后我准备出门去公司，如果公司附近接下来一小时会下雨，提醒我带伞。'
+  : '以后，如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我带伞。'
 const umbrella = /(?:带|帶|拿)(?:雨)?(?:伞|傘)/u
 const iso = value => new Date(value).toISOString()
 
@@ -218,6 +221,23 @@ try {
     return row && JSON.parse(row.payload).result
   }
   assert.deepEqual(await publish(primary.weatherToken, 'outside-episode', rain, true), { status: 'ignored' })
+
+  const rainOnlyActivity = 'rain-before-entryway'
+  const rainOnly = await start(primary, rainOnlyActivity)
+  assert.deepEqual(await publish(primary.weatherToken, 'owner-rain-without-entryway', rain, true), { status: 'recorded' })
+  const beforeEntryway = decision(primary, rainOnly)
+  assert.equal(beforeEntryway?.reason, 'evidence_missing')
+  assert.deepEqual(beforeEntryway.evidence_ids.map(id => origins.get(primary.scopeId, id).sourceKey), [primary.weatherKey])
+  assert.deepEqual(beforeEntryway.predicates.map(predicate => predicate.connector?.endpointId), [primary.entryway.endpointId])
+  await silence(primary)
+  assert.equal(dsh.prepare(`
+    SELECT count(*) AS total FROM outbox WHERE json_extract(value, '$.channel.source') = 'kairos-action'
+  `).get().total, 0)
+  const closed = await sourcePost('activity', primary.entryToken, {
+    operation: 'end', activityId: rainOnlyActivity, endedAt: Date.now(),
+  })
+  assert.deepEqual(closed, { status: 'closed', episodeId: rainOnly })
+
   const current = await start(primary, 'morning-commute')
   await start(other, 'other-commute')
   assert.deepEqual(await publish(other.weatherToken, 'same-member-different-scope-rain', rain, true), { status: 'recorded' })
@@ -253,7 +273,7 @@ try {
   console.log(JSON.stringify({ scopeId: primary.scopeId, otherScopeId: other.scopeId, model: modelName,
     request: transcript ?? requestText, input: wav ? 'room-audio' : 'private-inbox', ...(wav && { asr: asrName }),
     intentId: intent.rule.id, actionId: action.action.id, inputs, outbox: 'sent',
-    controls: { otherScope: 'quiet', missingEvidence: 'evidence_missing', dry: 'condition_refuted' } }, null, 2))
+    controls: { rainOnly: beforeEntryway.reason, otherScope: 'quiet', missingEvidence: 'evidence_missing', dry: 'condition_refuted' } }, null, 2))
 } finally {
   dsh?.close()
   memory?.close()

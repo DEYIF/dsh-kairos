@@ -500,6 +500,78 @@ describe('semantic extraction', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
+  const addressedRequest = (text: string): SemanticExtractionInput => ({
+    scopeId: 'private-personal', timeZone: 'Asia/Hong_Kong', interactionMode: 'addressed_to_agent',
+    evidence: [{ id: 'self-request', kind: 'message', speakerPersonId: 'owner', text }],
+    people: [{ id: 'owner' }],
+  })
+
+  it.each([
+    {
+      text: '以后我准备刻新印章，如果工作台空出来，提醒我拿手套。',
+      targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我拿手套',
+      cited: '工作台空出来', expected: ['我准备刻新印章', '工作台空出来'],
+    },
+    {
+      text: '以后，如果我在门口，而且钥匙还在桌上，就提醒我。',
+      targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我',
+      cited: '钥匙还在桌上', expected: ['我在门口', '钥匙还在桌上'],
+    },
+    {
+      text: 'From now on, if I am packing, and the meeting is offsite, then remind me to take a charger.',
+      targetQuote: 'I', standingQuote: 'From now on', actionQuote: 'remind me to take a charger',
+      cited: 'the meeting is offsite', expected: ['I am packing', 'the meeting is offsite'],
+    },
+    {
+      text: '以后，如果生面团发起来，提醒我开烤箱。',
+      targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我开烤箱',
+      cited: '生面团发起来', expected: ['生面团发起来'],
+    },
+  ])('preserves the complete condition set for the personal request $text', async ({
+    text, targetQuote, standingQuote, actionQuote, cited, expected,
+  }) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({
+      rule: { targetQuote, standingQuote, actionQuote, conditions: [cited], exceptionGroups: [] },
+    }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract(addressedRequest(text))
+    expect(result).toMatchObject({ compiledStanding: true, intents: [{
+      evidenceIds: ['self-request'], actor: { personId: 'owner' }, recipientPersonId: 'owner',
+      when: expected.map(value => ({ key: 'condition', value })), exceptions: [], message: actionQuote,
+    }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    {
+      text: '以后，如果我在门口，或者钥匙还在桌上，就提醒我。',
+      targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我', cited: '钥匙还在桌上',
+    },
+    {
+      text: 'From now on, if I am packing, or the meeting is offsite, then remind me to take a charger.',
+      targetQuote: 'I', standingQuote: 'From now on', actionQuote: 'remind me to take a charger', cited: 'the meeting is offsite',
+    },
+  ])('keeps disjunctive personal triggers for review in $text', async ({
+    text, targetQuote, standingQuote, actionQuote, cited,
+  }) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({
+        rule: { targetQuote, standingQuote, actionQuote, conditions: [cited], exceptionGroups: [] },
+      }))
+      .mockResolvedValueOnce(completion({ intents: [{
+        evidenceIds: ['self-request'], actor: { personId: 'owner' }, recipientPersonId: 'owner',
+        appliesTo: 'future_episodes', when: [{ key: 'condition', value: cited }], exceptions: [], time: null, message: actionQuote,
+      }], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract(addressedRequest(text))
+    expect(result.standingReviewRequired).toBe('conditional')
+    expect(result.compiledStanding).toBeUndefined()
+    expect(result.intents).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
   it('rejects fabricated compact spans and falls back to the advisory generic result', async () => {
     const generic: SemanticExtractionResult = {
       facts: [], intents: [{ evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',
