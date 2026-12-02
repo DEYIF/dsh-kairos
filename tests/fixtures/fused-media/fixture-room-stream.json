@@ -1,0 +1,34 @@
+{
+  "jpegPath": "tests/fixtures/fused-media/desk.jpg",
+  "listenerAlias": "小雨",
+  "phoneAliases": ["玩手機"],
+  "exceptionAliases": ["可以查資料", "查資料"],
+  "homeworkComposition": {
+    "aliases": ["做作業的時候", "做作業"],
+    "withoutWritingJpegPath": "tests/fixtures/fused-media/desk-without-writing.jpg"
+  },
+  "roomStream": {
+    "seconds": 12,
+    "guardianAlias": "媽媽",
+    "runtimePath": ".tmp-dsh/speaker-probe/npm/node_modules/sherpa-onnx-node",
+    "modelPath": ".tmp-dsh/speaker-probe/campplus-pinned.onnx",
+    "guardian": {
+      "clipPath": ".tmp-dsh/two-voice-real-stream/guardian-test-tight.wav",
+      "offsetMs": 350,
+      "enrollmentPaths": [
+        ".tmp-dsh/two-voice-real-stream/guardian-1.wav",
+        ".tmp-dsh/two-voice-real-stream/guardian-2.wav",
+        ".tmp-dsh/two-voice-real-stream/guardian-3.wav"
+      ]
+    },
+    "child": {
+      "clipPath": ".tmp-dsh/two-voice-real-stream/child-test.wav",
+      "offsetMs": 7200,
+      "enrollmentPaths": [
+        ".tmp-dsh/two-voice-real-stream/child-1.wav",
+        ".tmp-dsh/two-voice-real-stream/child-2.wav",
+        ".tmp-dsh/two-voice-real-stream/child-3.wav"
+      ]
+    }
+  }
+}

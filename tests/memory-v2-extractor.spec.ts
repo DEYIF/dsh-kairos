@@ -241,6 +241,11 @@ describe('semantic extraction', () => {
       text: '你如果要查资料而且老师同意，可以用手机。', exceptions: ['查资料', '老师同意'],
     },
     {
+      originalText: '苗苗，每次写作业的时候不要用手机。',
+      action: '不要用手机', conditions: ['写作业', '用手机'],
+      text: '你如果要查资料就可以用手机', exceptions: ['查资料'],
+    },
+    {
       originalText: 'Lin, when recording, do not speak.',
       action: 'do not speak', conditions: [],
       text: 'You may speak if someone needs help.', exceptions: ['someone needs help'],
@@ -271,6 +276,8 @@ describe('semantic extraction', () => {
     { text: '你查资料，可以用手机。', permissionQuote: '可以用手机。', condition: '查资料' },
     { text: '你今天如果要查资料，可以用手机。', permissionQuote: '你今天如果要查资料，可以用手机。', condition: '查资料' },
     { text: '你如果要查资料，可以使用手机。', permissionQuote: '你如果要查资料，可以使用手机。', condition: '查资料' },
+    { text: '你今天如果要查资料就可以用手机', permissionQuote: '你今天如果要查资料就可以用手机', condition: '查资料' },
+    { text: '你如果听说可以用手机', permissionQuote: '你如果听说可以用手机', condition: '听说' },
   ])('falls back to ordinary extraction for an unsupported amendment in $text',
     async ({ text, permissionQuote, condition }) => {
       const fetchImpl = vi.fn<typeof fetch>()

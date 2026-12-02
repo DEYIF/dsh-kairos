@@ -7,12 +7,16 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
+import { createRoomTurnSegmenter } from './room-audio-turns.mjs'
+import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
+import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
+import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
 const [fixturePath] = process.argv.slice(2)
 assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
-  frameCount = 1, androidForeground = false } = fixture
+  frameCount = 1, androidForeground = false, roomStream } = fixture
 assert(frameCount === 1 || (calendarActivity && frameCount === 3), 'Only the calendar replay has a three-frame variant')
 assert(typeof androidForeground === 'boolean' && (!androidForeground || (calendarActivity && frameCount === 1)))
 const burst = frameCount > 1
@@ -29,7 +33,7 @@ for (const model of ['MODEL', 'ASR', 'VLM']) {
   const endpoint = new URL(process.env['KAIROS_DEV_' + model + '_URL'])
   assert.equal(endpoint.origin, 'http://127.0.0.1:' + endpoint.port, 'Use private local model endpoints.')
 }
-const [wav, jpeg] = await Promise.all([readFile(wavPath), readFile(jpegPath)])
+const [wav, jpeg] = await Promise.all([roomStream ? undefined : readFile(wavPath), readFile(jpegPath)])
 const withoutWritingJpeg = homeworkComposition && await readFile(homeworkComposition.withoutWritingJpegPath)
 const runtime = 'fused-media-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
@@ -45,7 +49,7 @@ const deviceId = 'kairos-fused-test'
 const actor = 'child'
 const speaker = 'guardian'
 const sibling = 'sibling'
-const room = { source: 'room-dialogue', endpointId: 'fused-room' }
+const room = { source: 'room-dialogue', endpointId: roomStream ? deviceId : 'fused-room' }
 const camera = { source: 'esp32-sense', endpointId: deviceId }
 const desk = { source: 'connector', endpointId: calendarActivity ? 'fused-calendar' : 'fused-desk' }
 const phone = { source: 'connector', endpointId: 'fused-phone' }
@@ -64,11 +68,64 @@ const scopeId = runtime
 const timeZone = 'Asia/Hong_Kong'
 const purpose = 'assist'
 const shared = { scopeId, timeZone, purpose }
+const roomPcmBytesPerSecond = 32_000
+
+function pcm16Mono(wav) {
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
+  let formatChecked = false
+  for (let offset = 12; offset + 8 <= wav.length;) {
+    const size = wav.readUInt32LE(offset + 4)
+    const type = wav.toString('ascii', offset, offset + 4)
+    const start = offset + 8
+    assert(start + size <= wav.length, 'Incomplete synthetic WAV.')
+    if (type === 'fmt ') {
+      assert(size >= 16)
+      assert.equal(wav.readUInt16LE(start), 1)
+      assert.equal(wav.readUInt16LE(start + 2), 1)
+      assert.equal(wav.readUInt32LE(start + 4), 16_000)
+      assert.equal(wav.readUInt16LE(start + 14), 16)
+      formatChecked = true
+    }
+    if (type === 'data') {
+      assert(formatChecked && size > 0 && size % 2 === 0)
+      return wav.subarray(start, start + size)
+    }
+    offset = start + size + size % 2
+  }
+  throw new Error('Missing PCM data in synthetic room WAV.')
+}
+
+async function loadRoomFixture(config) {
+  assert(Number.isSafeInteger(config.seconds) && config.seconds >= 4 && config.seconds <= 24)
+  assert(typeof config.guardianAlias === 'string' && config.guardianAlias.length > 0)
+  const pcm = Buffer.alloc(config.seconds * roomPcmBytesPerSecond)
+  const [guardian, child] = await Promise.all([speaker, actor].map(async speakerId => {
+    const { clipPath, offsetMs, enrollmentPaths } = config[speakerId]
+    assert(Number.isSafeInteger(offsetMs) && offsetMs >= 200)
+    assert(Array.isArray(enrollmentPaths) && enrollmentPaths.length >= 2)
+    const [wav, clips] = await Promise.all([readFile(clipPath), Promise.all(enrollmentPaths.map(path => readFile(path)))])
+    return { speakerId, start: offsetMs * roomPcmBytesPerSecond / 1_000, audio: pcm16Mono(wav), clips }
+  }))
+  assert(guardian.start + guardian.audio.length + 400 * roomPcmBytesPerSecond / 1_000 <= child.start,
+    'Fixture speakers must be separated by quiet PCM.')
+  assert(child.start + child.audio.length + 400 * roomPcmBytesPerSecond / 1_000 <= pcm.length,
+    'The streamed fixture needs a quiet tail.')
+  for (const voice of [guardian, child]) voice.audio.copy(pcm, voice.start)
+  const matchSpeaker = createRoomSpeakerMatcher({
+    runtimePath: resolve(config.runtimePath), modelPath: resolve(config.modelPath),
+    enrollments: [guardian, child].map(({ speakerId, clips }) => ({ speakerId, clips })),
+  })
+  return { pcm, matchSpeaker }
+}
+
+const roomFixture = roomStream && await loadRoomFixture(roomStream)
 
 async function launch(action) {
   const args = ['-NoProfile', '-File', 'scripts/kairos-dev.ps1', '-Action', action, '-RuntimeName', runtime, '-Port', String(port)]
   if (action === 'Start') args.push('-DeviceGateway', '-DevicePerception', '-RealModel',
     '-GatewayHttpPort', String(gatewayPort), '-GatewayWssPort', String(gatewayPort + 1))
+  if (action === 'Start' && roomStream) args.push('-RoomAudioGateway')
   const child = spawn('pwsh.exe', args, {
     windowsHide: true, stdio: 'inherit', env: { ...process.env, KAIROS_DEV_MODEL_RESPONSE_FORMAT: 'json_schema',
       KAIROS_DEV_GROUND_OBSERVATIONS: '1', KAIROS_DEV_COMPACT_STANDING: '1', KAIROS_DEV_MODEL_TIMEOUT_MS: '30000',
@@ -85,9 +142,36 @@ let captures = 0
 const captureRequests = []
 let currentJpeg = jpeg
 let omitLastFrame = false
+let roomCapture
 const playback = []
 const received = new Map()
 const at = epoch => new Date(epoch).toISOString()
+
+async function sendRoomCapture(event, socket) {
+  assert(!roomCapture, 'Expected one authorized room sound capture.')
+  assert.equal(event.frames, 0)
+  assert.equal(event.seconds, roomStream.seconds)
+  assert.equal(event.roomPcmClock, true)
+  const capture = { id: event.id, startedAt: Date.now() }
+  roomCapture = capture
+  const frameDurationMs = 20
+  const frameBytes = frameDurationMs * roomPcmBytesPerSecond / 1_000
+  const header = Buffer.alloc(17)
+  header[0] = 7
+  header.writeUInt32BE(event.id, 1)
+  header.writeUInt32BE(1, 5)
+  const began = performance.now()
+  for (let offset = 0; offset < roomFixture.pcm.length; offset += frameBytes) {
+    if (capture.canceled) return
+    header.writeBigUInt64BE(160_000n + BigInt(offset / 2), 9)
+    socket.send(Buffer.concat([header, roomFixture.pcm.subarray(offset, offset + frameBytes)]))
+    const remaining = (offset + frameBytes) * 1_000 / roomPcmBytesPerSecond - (performance.now() - began)
+    await delay(Math.max(0, Math.ceil(remaining)))
+  }
+  if (capture.canceled) return
+  socket.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
+  capture.endedAt = Date.now()
+}
 
 function replayFrame(image, index) {
   // Distinct valid JPEG samples of the same synthetic scene for a transport check.
@@ -144,7 +228,9 @@ try {
         return
       }
       const event = JSON.parse(bytes.toString())
+      if (roomStream && event.type === 'cancel' && event.id === roomCapture?.id) roomCapture.canceled = true
       if (event.type === 'sense') {
+        if (roomStream && event.seconds > 0) return await sendRoomCapture(event, board)
         assert.equal(event.frames, frameCount)
         assert.equal(event.seconds, 0)
         captures++
@@ -173,7 +259,8 @@ try {
   })
   await once(board, 'open')
   const hello = once(board, 'message')
-  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true, opus: false }))
+  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true, opus: false,
+    ...(roomStream && { roomPcmClock: true }) }))
   assert.equal(JSON.parse((await hello)[0].toString()).type, 'hello.ack')
 
   async function command(command, body) {
@@ -239,14 +326,45 @@ try {
   await command('native-bind', { input: { ...shared, ...room, sourceKey: sourceKeys.room,
     peopleBySender: { [speaker]: speaker, [actor]: actor }, ambientReminders: { [speaker]: { [actor]: 'esp32' } },
     futureEpisodeWindowMs: 600_000 } })
-  const credentials = await command('source-credential-issue', { input: { ...room, speakerKey: speaker, addresseeKey: actor,
-    audio: { addressees: [{ key: actor, aliases: [listenerAlias] }] } } })
+  function issueRoomCredential(speakerKey, addresseeKey, alias) {
+    return command('source-credential-issue', { input: { ...room, speakerKey, addresseeKey,
+      audio: { addressees: [{ key: addresseeKey, aliases: [alias] }] } } })
+  }
+  const credentials = await issueRoomCredential(speaker, actor, listenerAlias)
   const from = now - 15_000
-  const basisExternalId = 'approved-synthetic-wav'
-  assert.deepEqual(await sourcePost('room-audio', credentials.token, wav, { 'content-type': 'audio/wav',
-    'x-kairos-source-event-id': basisExternalId, 'x-kairos-captured-from': at(from), 'x-kairos-captured-to': at(from + 8_000) }), { queued: true })
-
   memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  let streamedRoom
+  if (roomStream) {
+    const childCredentials = await issueRoomCredential(actor, speaker, roomStream.guardianAlias)
+    const tokens = new Map([[speaker, credentials.token], [actor, childCredentials.token]])
+    const source = createRoomSpeakerSource({ baseUrl: base, matchSpeaker: roomFixture.matchSpeaker, tokenFor: id => tokens.get(id) })
+    const capture = createRoomSpeakerCapture({ baseUrl: base, gatewayUrl: 'http://127.0.0.1:' + gatewayPort,
+      gatewayToken: deviceToken, captureToken: credentials.token, deviceId, seconds: roomStream.seconds,
+      continuousAudio: true, streamAudio: true, source, segmenter: createRoomTurnSegmenter(),
+    })
+    const result = await capture.sample()
+    assert.equal(result.status, 'segmented')
+    assert.deepEqual(result.turns.map(({ status, speakerId }) => ({ status, speakerId })), [
+      { status: 'queued', speakerId: speaker }, { status: 'queued', speakerId: actor },
+    ])
+    assert(roomCapture.endedAt, 'The streaming board must finish the authorized capture.')
+    const evidenceFor = externalId => 'native:' + createHash('sha256').update(JSON.stringify(
+      [scopeId, room.source, room.endpointId, externalId, 'asr'])).digest('hex')
+    const [guardianEvidenceId, replyEvidenceId] = result.turns.map(turn => evidenceFor(turn.externalId))
+    const linked = memory.prepare('SELECT parent_id AS parentId FROM memory_evidence_parent WHERE scope_id = ? AND evidence_id = ?')
+    const parent = await waitFor(() => linked.get(scopeId, replyEvidenceId), 'durable child conversation reply')
+    assert.equal(parent.parentId, guardianEvidenceId)
+    const reply = memory.prepare(`SELECT evidence.payload_json AS payload, participants.person_id AS speaker
+      FROM memory_evidence AS evidence JOIN memory_evidence_participant AS participants
+        ON evidence.scope_id = participants.scope_id AND evidence.id = participants.evidence_id
+      WHERE evidence.scope_id = ? AND evidence.id = ? AND participants.relation = 'speaker'`).get(scopeId, replyEvidenceId)
+    assert.equal(reply.speaker, actor)
+    streamedRoom = { guardianEvidenceId, replyEvidenceId, reply: JSON.parse(reply.payload).transcript, seconds: roomStream.seconds }
+  } else {
+    assert.deepEqual(await sourcePost('room-audio', credentials.token, wav, { 'content-type': 'audio/wav',
+      'x-kairos-source-event-id': 'approved-synthetic-wav', 'x-kairos-captured-from': at(from),
+      'x-kairos-captured-to': at(from + 8_000) }), { queued: true })
+  }
   const payload = (sql, ...values) => {
     const row = memory.prepare(sql).get(...values)
     return row && JSON.parse(row.payload)
@@ -257,7 +375,10 @@ try {
     .get(scopeId, intent.basisEvidenceId)
   assert.equal(basis.source_key, sourceKeys.room)
   assert.equal(basis.kind, 'asr')
-  assert.equal(basis.occurred_from, from)
+  if (streamedRoom) {
+    assert.equal(intent.basisEvidenceId, streamedRoom.guardianEvidenceId)
+    assert(basis.occurred_from >= now && basis.occurred_from < roomCapture.endedAt)
+  } else assert.equal(basis.occurred_from, from)
   const { transcript } = JSON.parse(basis.payload_json)
   assert(transcript.includes(listenerAlias))
   assert.equal(intent.rule.source, 'ambient_claim')
@@ -328,7 +449,7 @@ try {
       }
       return { status: result.receiptStatus ?? result.status, event: result.event }
     }
-    const evidence = event(id, [{ ...entertainment, truth: true }, { ...exception, truth: category === 'research' }])
+    const evidence = event(id, [{ ...entertainment, truth: category !== 'neutral' }, { ...exception, truth: category === 'research' }])
     return { ...await submit(token, evidence), event: evidence }
   }
   assert.equal((await publishPhone(phoneAuth.token, 'phone-before-activity')).status, 'ignored')
@@ -468,6 +589,14 @@ try {
   }
   assert.equal((await publishPhone(otherPhoneAuth.token, 'other-member')).status, 'ignored')
   assert.deepEqual(await actions(), [])
+  let neutralDecision
+  if (roomStream) {
+    assert.equal((await publishPhone(phoneAuth.token, 'no-entertainment', 'neutral')).status, 'recorded')
+    neutralDecision = getDecision(activity.episodeId)?.reason
+    assert.equal(neutralDecision, 'condition_refuted')
+    assert.deepEqual(await actions(), [])
+    await delay(15)
+  }
   assert.equal((await publishPhone(phoneAuth.token, 'research-permitted', 'research')).status, 'recorded')
   const researchDecision = getDecision(activity.episodeId)?.reason
   assert.equal(researchDecision, androidForeground ? 'condition_refuted' : 'exception_applies')
@@ -572,6 +701,7 @@ try {
     ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }),
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
+    ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
     ...(androidForeground && { androidForeground: { observation: 'synthetic dumpsys via the Android adapter',
       fieldKey: androidField, researchDecision, unknown: androidUnknown } }),
     ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),

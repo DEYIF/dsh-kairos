@@ -77,6 +77,7 @@ const neutralContinuation = /^(?:还有|還有|另外|[对對]了|also|and)[\s�
 const permissionTail = /^(?:(?:你|您)\s*)?(?:(?:就|也|才)\s*)?(?:可以|[允准準][许許])\s*(?:[继繼][续續]\s*)?(.+)$/u
 const chinesePermissionCondition = /^(?:你|您)?\s*([^，,]+?)\s*[,，]\s*(.+)$/u
 const chineseConditionalConnector = /^(?:如果|只要|若(?:是)?|要是|[当當])/u
+const chineseUnpunctuatedPermission = /^(?:你|您)?\s*((?:如果|只要|若(?:是)?|要是|[当當])[^，,]+?)\s*((?:就|也|才)?\s*(?:可以|[允准準][许許]).+)$/u
 const ellipticalPermission = /^(?:你|您)\s*([^，,]+?)\s*(?:(?:就|也|才)\s*)?可以(?:的)?$/u
 const englishPermissionCondition = /^(?:if|when|while|provided that)\s+([^,]+),\s*you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+)$/iu
 const englishPermissionSuffix = /^you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+?)\s+(?:if|when|while|provided that)\s+(.+)$/iu
@@ -173,6 +174,8 @@ function permissionPrerequisites(clause: string, restrictedBehavior: string, exp
   const explicit = chinesePermissionCondition.exec(text)
   if (explicit?.[1] && permissionTail.exec(explicit[2]!)?.[1] === restrictedBehavior
     && (!explicitOnly || chineseConditionalConnector.test(explicit[1]))) return explicit[1]
+  const unpunctuated = chineseUnpunctuatedPermission.exec(text)
+  if (unpunctuated?.[1] && permissionTail.exec(unpunctuated[2]!)?.[1] === restrictedBehavior) return unpunctuated[1]
   const english = englishPermissionCondition.exec(text)
   if (english?.[2] === restrictedBehavior) return english[1]
   const suffix = englishPermissionSuffix.exec(text)

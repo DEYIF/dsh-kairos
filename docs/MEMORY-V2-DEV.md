@@ -350,6 +350,15 @@ node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-
 
 作业联测使用另一段合成原话。活动标为作业但画面只有孩子坐在桌前时保持静默。相同写字画面出现在自由写作时也保持静默。作业上下文、写字动作和手机娱乐齐备时，动作解释分别引用三路证据。活动语义和手机状态由登记的测试连接器提供。现场采音、实拍、手机上报和可听播放按真机验收。
 
+也可以让两名成员的声音都经过流式采音入口。运行方式与上面的联测相同，再准备 CAM++ 模型和 Sherpa-ONNX 运行库，路径与 `fixture-room-stream.json` 中的设置一致。音频生成脚本使用 Windows OneCore 的 Huihui 和 Kangkang 普通话语音，在默认目录 `.tmp-dsh/two-voice-real-stream` 保存测试录音和登记样本。两个音色均为合成成人声，其中一位在回放里扮演孩子。原始合成语音的较长停顿经过压缩，手机与作业活动使用合成状态。
+
+~~~powershell
+powershell -NoProfile -File tests/fixtures/fused-media/generate-room-stream-voices.ps1
+node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json
+~~~
+
+该用例检查真实 CAM++ 分别归属两轮、Whisper 转写原话和回应、证据链接进入 SQLite，以及 Qwen 根据监护人的原话提取作业条件和查资料例外。实际 SmolVLM 处理合成书桌画面。系统分别验证坐着但没写字、自由写作、手机空闲和查资料，最终只在作业、写字和手机娱乐齐备时向目标成员投递一次。模拟板校验播报的 PCM 样本数。
+
 房间称呼允许逗号或冒号。长期约定编译接受简繁体时间标记和指令，同时保留原始转写字形作为引文。手机目录中的简体和繁体别名按各自原词登记。
 
 ### 使用专用模型复验
