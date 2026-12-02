@@ -18,7 +18,7 @@ import type { ScopedReportDelivery } from './report-delivery.ts'
 import type { LegacyNoticeHandoff } from './legacy-notices.ts'
 import type { FactStore } from '../facts.ts'
 import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './terminal-routes.ts'
-import { sourceCredentialIdSchema, sourceCredentialIssueSchema, type SourceAccess } from './source-access.ts'
+import { sourceCredentialIdSchema, sourceCredentialIssueSchema, typedConnectorFacts, type SourceAccess } from './source-access.ts'
 import type { AutomaticWorkReports } from './auto-work.ts'
 import { captureScheduleSchema, type CaptureSchedules } from './capture-schedule.ts'
 import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
@@ -320,6 +320,49 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
       }
       if (queued === undefined) return send(response, { error: 'Unauthorized' }, 401)
       return send(response, { queued }, 202)
+    },
+  })
+}
+
+const structuredConnectorEvent = z.strictObject({
+  externalId: id,
+  capturedFrom: z.iso.datetime({ offset: true }),
+  capturedTo: z.iso.datetime({ offset: true }).optional(),
+  validUntil: z.iso.datetime({ offset: true }).optional(),
+  facts: typedConnectorFacts,
+}).refine(input => {
+  const from = Date.parse(input.capturedFrom)
+  const to = input.capturedTo === undefined ? from : Date.parse(input.capturedTo)
+  return Number.isSafeInteger(from) && from >= 0 && Number.isSafeInteger(to) && to <= Date.now()
+    && (input.capturedTo === undefined || to > from)
+    && (input.validUntil === undefined || Date.parse(input.validUntil) > to)
+})
+
+export function registerStructuredConnector(web: DeviceApiHost, native: NativeIngress, access: SourceAccess): () => void {
+  return web.register({
+    kind: 'exact', path: '/kairos/api/memory-v2/connector-evidence',
+    async handler(request, response) {
+      const token = request.headers['x-kairos-source-token']
+      if (typeof token !== 'string' || !access.authorize(token, 'connector')?.evidence) {
+        return send(response, { error: 'Unauthorized' }, 401)
+      }
+      if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
+      let event: z.output<typeof structuredConnectorEvent>
+      try { event = structuredConnectorEvent.parse(await boundedJson(request)) }
+      catch { return send(response, { error: 'Invalid structured connector evidence' }, 400) }
+      try {
+        const status = access.withCredential(token, 'connector', route => {
+          const allowed = route.evidence
+          if (!allowed) return
+          if (!event.facts.every(fact => allowed.some(field => field.key === fact.key && field.values.includes(fact.value)))) {
+            return 'unsupported'
+          }
+          return native.recordStructuredConnector({ ...event, endpointId: route.endpointId })
+        })
+        if (!status) return send(response, { error: 'Unauthorized' }, 401)
+        if (status === 'unsupported') return send(response, { error: 'Structured connector value is not enrolled' }, 400)
+        return send(response, { status }, 202)
+      } catch { return send(response, { error: 'Structured connector storage unavailable' }, 503) }
     },
   })
 }

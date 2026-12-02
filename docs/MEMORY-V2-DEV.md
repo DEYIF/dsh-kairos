@@ -117,6 +117,28 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 管理员可为已登记的连接器签发带 `activity` 能力的来源凭据，绑定成员、参与活动的其他来源和最长活动时长。连接器使用该凭据向 `POST /kairos/api/memory-v2/activity` 发送 `start` 或 `end`，提交稳定的 `activityId` 和原始事件时刻。批准范围中的来源自动归入这次活动。结束或超时会关闭活动，系统会撤回依赖它的待发提醒。
 
+### 结构化数字证据
+
+能直接给出类型和值的连接器可以通过 `POST /kairos/api/memory-v2/connector-evidence` 提交事实。签发连接器凭据时，在 `source-credential-issue` 的 `input` 里提供 `evidence`，列出允许的键和具体值。例如天气连接器用 `[{"key":"weather.rain_soon","values":[true]}]`。提交时用 `x-kairos-source-token`，请求体形状如下。
+
+~~~json
+{
+  "externalId": "weather-grid-sample-1",
+  "capturedFrom": "2026-12-02T09:00:00+08:00",
+  "validUntil": "2026-12-02T09:10:00+08:00",
+  "facts": [{ "key": "weather.rain_soon", "value": true, "truth": false }]
+}
+~~~
+
+`truth:false` 表示来源明确反驳这个键值对。缺测时连接器跳过该事实。Kairos 依据凭据和活动窗口解析来源与成员，校验当时及当前的记忆授权，再将带时间和来源的结构化证据交给同一个决策层。同一活动里，同一来源对同一键值对的更新取最新观测时间，同一时刻相互冲突的断言继续保留为冲突。有效期和既有证据时效取更早的截止点。历史记录继续保留关联来源。响应的 `status` 为 `recorded`、`duplicate` 或 `ignored`。普通文本事件继续通过 `/ingress` 提交。
+
+开发用 `scripts/room-realtime-weather.mjs` 将 Open-Meteo 的公开城市网格预报写入这条入口。适配器读取下一个完整 UTC 小时的降雨与阵雨总量，以 0.1 毫米为阈值，证据最长十分钟。它需要已登记的天气来源正在参与一个活动，以及进程环境里配置的 `KAIROS_WEATHER_SOURCE_TOKEN`。经纬度参数使用试验城市网格。 [Open-Meteo 参数说明](https://open-meteo.com/en/docs)
+
+~~~powershell
+node scripts/room-realtime-weather.mjs --base-url http://127.0.0.1:3183 --latitude 22.3 --longitude 114.2
+node scripts/memory-v2-native-smoke.mjs --structured-connector
+~~~
+
 `node scripts/memory-v2-native-smoke.mjs --holdout` 复验个人出门带伞的条件提醒。玄关和天气使用同一套记忆与判断接口。回放覆盖活动前静默、补齐独立证据、结束后撤回，以及另一个作用域继续送达。
 
 书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。

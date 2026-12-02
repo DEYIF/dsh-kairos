@@ -30,7 +30,8 @@ export function holdoutCandidates(evidence, people) {
     evidenceIds: [id], personId, origin: 'observed', truth: true }] }
 }
 
-export async function holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests }) {
+export async function holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests, structured = false }) {
+  const deliveries = join(devDir, 'data', 'memory-v2', 'deliveries')
   const memory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   const dsh = new DatabaseSync(join(devDir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
   const receipt = id => dsh.prepare("SELECT json_extract(value, '$.status') AS status FROM outbox WHERE id = ?").get(id)?.status
@@ -79,6 +80,9 @@ export async function holdoutSmoke({ base, command, devDir, runId, waitFor, veri
     const activity = { actorId: personId, endpoints: [weather], maxDurationMs: 120_000 }
     const owner = await command('source-credential-issue', { input: { ...entryway, activity } })
     const other = await command('source-credential-issue', { input: weather })
+    const typedWeather = structured ? await command('source-credential-issue', {
+      input: { ...weather, evidence: [{ key: rain.key, values: [rain.value] }] },
+    }) : undefined
     const basis = 'standing-personal-request'
     await command('project', { input: { mode: 'addressed_to_agent', kind: 'message', subjectPersonIds: [personId],
       requesterPersonId: personId, evidence: { scopeId, id: basis, externalId: basis, sourceKey: sourceKeys[0],
@@ -91,7 +95,7 @@ export async function holdoutSmoke({ base, command, devDir, runId, waitFor, veri
     const intent = JSON.parse(stored[0].payload)
     assert.equal(intent.basisEvidenceId, basis)
     assert.equal(intent.episodeId, undefined)
-    return { scopeId, owner: owner.token, weather: other.token, intentId: intent.rule.id }
+    return { scopeId, owner: owner.token, weather: other.token, intentId: intent.rule.id, typedWeather }
   }
 
   const sourceHeaders = token => ({ 'x-kairos-source-token': token })
@@ -135,9 +139,107 @@ export async function holdoutSmoke({ base, command, devDir, runId, waitFor, veri
     return { episodeId: activity.episodeId, pending }
   }
 
+  async function verifyStructuredWeather(scope) {
+    const { scopeId, typedWeather } = scope
+    const connectorPath = '/kairos/api/memory-v2/connector-evidence'
+
+    function reading(externalId, truth) {
+      const capturedAt = Date.now()
+      return { externalId, capturedFrom: iso(capturedAt - 1), capturedTo: iso(capturedAt),
+        validUntil: iso(capturedAt + 60_000), facts: [{ ...rain, truth }] }
+    }
+
+    async function record(input, { status = 202, outcome, token = typedWeather.token } = {}) {
+      const before = observedRequests.length
+      const response = await request(connectorPath, input, token ? sourceHeaders(token) : {})
+      assert.equal(response.status, status, input.externalId)
+      if (status === 202) assert.equal((await response.json()).status, outcome, input.externalId)
+      else await response.text()
+      assert.equal(observedRequests.length, before, 'Structured evidence must bypass model extraction.')
+    }
+
+    const beforeEpisode = reading('unattached-report', true)
+    await record(beforeEpisode, { outcome: 'ignored' })
+    await record({ ...beforeEpisode, externalId: 'anonymous-report' }, { status: 401, token: null })
+    await record({ ...beforeEpisode, externalId: 'text-capability-report' }, { status: 401, token: scope.weather })
+    await record({ ...beforeEpisode, externalId: 'unknown-field-report', scopeId }, { status: 400 })
+    await record({ ...beforeEpisode, externalId: 'unknown-value-report', facts: [{ ...rain, value: false, truth: true }] },
+      { status: 400 })
+
+    async function start(id) {
+      const { episodeId } = await transition(scope.owner, { operation: 'start', activityId: id, startedAt: Date.now() })
+      const entryway = await emit(scope, scope.owner, 'entry-' + id, seenHeadingOut)
+      assert.equal(decision(scopeId, episodeId)?.reason, 'evidence_missing')
+      return { id, episodeId, entryway }
+    }
+
+    async function close(activity) {
+      await transition(scope.owner, { operation: 'end', activityId: activity.id, endedAt: Date.now() })
+    }
+
+    const dry = await start('dry-departure')
+    await record(reading('initial-dry', false), { outcome: 'recorded' })
+    assert.equal(decision(scopeId, dry.episodeId)?.reason, 'condition_refuted')
+    assert.deepEqual(await actions(scopeId), [])
+    await close(dry)
+
+    const canceled = await start('changed-forecast-departure')
+    await pause(true)
+    paused = true
+    const firstRain = reading('initial-rain', true)
+    await record(firstRain, { outcome: 'recorded' })
+    const pending = await waitFor(async () => (await actions(scopeId)).find(item =>
+      item.status === 'submitted' && receipt(item.action.id) === 'pending'), 'structured-rain candidate pending delivery')
+    await record(firstRain, { outcome: 'duplicate' })
+    const revisedDry = reading('revised-dry', false)
+    assert(Date.parse(revisedDry.capturedFrom) > Date.parse(firstRain.capturedFrom))
+    await record(revisedDry, { outcome: 'recorded' })
+    assert.equal(decision(scopeId, canceled.episodeId)?.reason, 'condition_refuted')
+    const canceledId = pending.action.id
+    await waitFor(async () => (await actions(scopeId)).find(item =>
+      item.action.id === canceledId && item.status === 'canceled'), 'latest dry report cancels pending rain reminder')
+    await close(canceled)
+
+    const rainy = await start('rainy-departure')
+    await record(reading('confirmed-rain', true), { outcome: 'recorded' })
+    const approved = decision(scopeId, rainy.episodeId)
+    assert.equal(approved?.reason, 'conditions_supported')
+    assert.equal(approved?.evidence_ids.length, 2)
+    assert(approved.evidence_ids.includes(rainy.entryway))
+    await pause(false)
+    paused = false
+    const delivered = await waitFor(async () => (await actions(scopeId)).find(item => item.status === 'sent'),
+      'structured rain reminder in DSH Outbox')
+    assert.equal(delivered.action.intentId, scope.intentId)
+    assert.equal(delivered.action.recipientId, personId)
+    assert.equal(delivered.action.text, notice)
+    verifyOutbox(delivered.action.id)
+    await waitFor(() => [undefined, 'dropped'].includes(receipt(canceledId)) || undefined, 'obsolete DSH receipt discarded')
+    await close(rainy)
+
+    const { episodeId: legacyEpisode } = await transition(scope.owner, {
+      operation: 'start', activityId: 'legacy-text-departure', startedAt: Date.now(),
+    })
+    await emit(scope, scope.weather, 'legacy-text-rain', seenRain)
+    assert.equal(decision(scopeId, legacyEpisode)?.reason, 'evidence_missing')
+    assert.deepEqual(await command('source-credential-revoke', { id: typedWeather.id }), { revoked: true })
+    await record(reading('revoked-report', false), { status: 401 })
+    assert.equal(observedRequests.length, 5)
+    const recordedActions = await actions(scopeId)
+    assert.equal(recordedActions.length, 2)
+    assert.equal(recordedActions.filter(item => item.status === 'sent').length, 1)
+    const deliveryFiles = (await readdir(deliveries)).filter(name => name.endsWith('.json'))
+    assert.equal(deliveryFiles.length, 1)
+    assert.deepEqual(JSON.parse(await readFile(join(deliveries, deliveryFiles[0]), 'utf8')),
+      { id: delivered.action.id, scopeId, recipientId: personId, text: notice })
+    console.log(JSON.stringify({ scenario: 'structured-connector', scopeId, dry: 'condition_refuted', actionId: delivered.action.id,
+      revisedRainAction: 'canceled', outbox: 'sent', structuredModelCalls: 0, legacyTextModelCalls: 5 }, null, 2))
+  }
+
   let paused = false
   try {
     const primary = await enroll('heading-out')
+    if (structured) return await verifyStructuredWeather(primary)
     const parallel = await enroll('another-personal-scope')
     await emit(primary, primary.weather, 'unattached-weather', seenRain, false)
     assert.deepEqual(await actions(primary.scopeId), [])
@@ -163,7 +265,6 @@ export async function holdoutSmoke({ base, command, devDir, runId, waitFor, veri
     verifyOutbox(delivered.action.id)
     await waitFor(() => [undefined, 'dropped'].includes(receipt(canceledId)) || undefined, 'canceled DSH receipt settlement')
     assert.deepEqual(await actions(primary.scopeId), [canceled])
-    const deliveries = join(devDir, 'data', 'memory-v2', 'deliveries')
     const files = (await readdir(deliveries)).filter(name => name.endsWith('.json'))
     assert.equal(files.length, 1)
     assert.deepEqual(JSON.parse(await readFile(join(deliveries, files[0]), 'utf8')),

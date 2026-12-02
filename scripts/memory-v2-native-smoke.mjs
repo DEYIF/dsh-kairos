@@ -18,7 +18,8 @@ import { createRoomAudioFixture, createRoomSpeakerFixture, roomAudioModel } from
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout', '--room-audio', '--room-speaker']
+const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
+  '--structured-connector', '--room-audio', '--room-speaker']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -30,7 +31,8 @@ const withHousehold = args.includes('--household') || withIngress || withRoomAud
 const withTerminals = args.includes('--terminals')
 const withCorrection = args.includes('--correction')
 const withMemberPanel = args.includes('--member-panel')
-const withHoldout = args.includes('--holdout')
+const withStructuredConnector = args.includes('--structured-connector')
+const withHoldout = args.includes('--holdout') || withStructuredConnector
 assert(!args.some(arg => standaloneModes.includes(arg)) || args.length === 1,
   'Run each standalone mode as its own local-fixture scenario.')
 if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
@@ -285,7 +287,8 @@ async function smoke() {
     roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture, speaker: roomSpeaker } : undefined })
   if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withMemberPanel) return memberPanelSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
-  if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests })
+  if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests,
+    structured: withStructuredConnector })
   if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })
 
   const scopeId = `native-office-${runId}`

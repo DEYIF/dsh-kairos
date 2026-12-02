@@ -5,7 +5,7 @@ import type { RuntimeLike, SourceContextLike } from '../contracts.ts'
 import type { DeviceApiHost } from '../device-api.ts'
 import type { PerceptionProvider } from '../perception.ts'
 import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from './channel.ts'
-import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, registerMemoryRoomAudio, type MemoryControlOptions } from './control.ts'
+import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, registerMemoryRoomAudio, registerStructuredConnector, type MemoryControlOptions } from './control.ts'
 import { NativeIngress, type NativeSignal } from './native.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
@@ -98,6 +98,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
+  const unregisterStructured = sourceAccess && native && registerStructuredConnector(web, native, sourceAccess)
   const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
     ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio) : undefined
   const unregisterActivity = sourceAccess && native && registerMemoryActivity(web, native, sourceAccess,
@@ -146,6 +147,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       running = false
       unregisterControl?.()
       unregisterIngress?.()
+      unregisterStructured?.()
       unregisterRoomAudio?.()
       unregisterActivity?.()
       unregisterPanel?.()

@@ -108,6 +108,25 @@ describe('proactive memory semantics', () => {
     })
   })
 
+  it('keeps simultaneous connector states in conflict and never revives a superseded state after expiry', () => {
+    const structured = (id: string, truth: boolean, eventAt: number, validUntil?: number) => evidence(
+      id, ['phone-activity'], [{ key: 'handheld.in_use', value: true, truth }],
+      { event_at: eventAt, state_source: 'phone-activity', valid_until: validUntil },
+    )
+    const wet = structured('first-on', true, now - 1_000)
+    const simultaneous = structured('same-time-off', false, now - 1_000)
+    const revised = structured('fresh-off', false, now - 500, now + 100)
+    expect(decide({ evidence: [wet, simultaneous, schoolApp, useEntertainment] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_conflicting',
+    })
+    expect(decide({ evidence: [wet, simultaneous, revised, schoolApp, useEntertainment] })).toEqual({
+      kind: 'silent', reason: 'condition_refuted', evidence_ids: [revised.id],
+    })
+    expect(decide({ now: now + 100, evidence: [wet, simultaneous, revised, schoolApp, useEntertainment] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_missing',
+    })
+  })
+
   it('requires membership attribution when a shared device could be used by a sibling', () => {
     const sibling: SemanticEpisode = {
       ...episode,

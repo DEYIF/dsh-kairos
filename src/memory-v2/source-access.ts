@@ -5,6 +5,13 @@ import { connectorActivitySetupSchema, type ConnectorActivityPlan } from './nati
 
 const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+const typedFactKey = z.string().trim().min(1).max(120)
+const typedFactValue = z.union([z.boolean(), z.number(), z.string().trim().min(1).max(400)])
+const typedEvidencePermission = z.array(z.strictObject({ key: typedFactKey,
+  values: z.array(typedFactValue).min(1).max(20) })).min(1).max(24)
+  .refine(items => new Set(items.map(item => item.key)).size === items.length)
+export const typedConnectorFacts = z.array(z.strictObject({ key: typedFactKey, value: typedFactValue, truth: z.boolean() }))
+  .min(1).max(24).refine(items => new Set(items.map(item => JSON.stringify([item.key, item.value]))).size === items.length)
 const roomAudio = z.strictObject({
   addressees: z.array(z.strictObject({
     key, aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
@@ -13,7 +20,7 @@ const roomAudio = z.strictObject({
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,
-    activity: connectorActivitySetupSchema.omit({ endpointId: true }).optional() }),
+    activity: connectorActivitySetupSchema.omit({ endpointId: true }).optional(), evidence: typedEvidencePermission.optional() }),
   z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key,
     audio: roomAudio.optional() }),
 ])
@@ -43,6 +50,7 @@ interface StoredCredential {
   speaker_key: string | null
   addressee_key: string | null
   audio_plan_json: string | null
+  evidence_plan_json: string | null
 }
 
 const schema = `
@@ -69,11 +77,16 @@ const schema = `
     credential_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_source_credential(id),
     plan_json TEXT NOT NULL CHECK(json_valid(plan_json))
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_source_typed_evidence_permission (
+    credential_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_source_credential(id),
+    plan_json TEXT NOT NULL CHECK(json_valid(plan_json))
+  ) STRICT;
 `
 
 const credentialSelection = `SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key,
-  audio.plan_json AS audio_plan_json FROM v2_source_credential AS credential
-  LEFT JOIN v2_source_room_audio_permission AS audio ON audio.credential_id=credential.id`
+  audio.plan_json AS audio_plan_json, typed.plan_json AS evidence_plan_json FROM v2_source_credential AS credential
+  LEFT JOIN v2_source_room_audio_permission AS audio ON audio.credential_id=credential.id
+  LEFT JOIN v2_source_typed_evidence_permission AS typed ON typed.credential_id=credential.id`
 
 function digest(token: string): Buffer {
   return createHash('sha256').update(token, 'ascii').digest()
@@ -196,6 +209,9 @@ export class SourceAccess {
     )
     if (activity) this.store.db.prepare('INSERT INTO v2_source_activity_permission VALUES (?, ?)')
       .run(id, JSON.stringify(activity))
+    if (route.source === 'connector' && route.evidence) {
+      this.store.db.prepare('INSERT INTO v2_source_typed_evidence_permission VALUES (?, ?)').run(id, JSON.stringify(route.evidence))
+    }
     if (route.source === 'room-dialogue' && route.audio) {
       this.store.db.prepare('INSERT INTO v2_source_room_audio_permission VALUES (?, ?)').run(id, JSON.stringify(route.audio))
     }
@@ -205,7 +221,10 @@ export class SourceAccess {
   private currentRoute(current: StoredCredential): SourceCredentialRoute | undefined {
     const binding = this.resolveBinding(current.source, current.endpoint_id)
     if (!binding || binding.revision !== current.binding_revision) return
-    if (current.source === 'connector') return { source: current.source, endpointId: current.endpoint_id }
+    if (current.source === 'connector') {
+      const evidence = current.evidence_plan_json ? typedEvidencePermission.parse(JSON.parse(current.evidence_plan_json)) : undefined
+      return { source: current.source, endpointId: current.endpoint_id, ...(evidence && { evidence }) }
+    }
     if (!current.speaker_key || !current.addressee_key) return
     const audio = current.audio_plan_json ? roomAudio.parse(JSON.parse(current.audio_plan_json)) : undefined
     const route = {

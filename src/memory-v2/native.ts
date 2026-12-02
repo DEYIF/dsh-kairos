@@ -4,6 +4,7 @@ import type { SemanticExtractor } from './extractor.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
 import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
+import type { SemanticFact } from './semantics.ts'
 import { noticeChannel as channel } from './terminal-routes.ts'
 import { isTimeZone } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
@@ -428,6 +429,46 @@ export class NativeIngress {
       const result = db.prepare('INSERT INTO v2_native_job VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT DO NOTHING')
         .run(id, signal.source, signal.endpointId, row.revision, JSON.stringify(normalized), now, now + 86_400_000)
       return result.changes === 1
+    })
+  }
+
+  recordStructuredConnector(input: { endpointId: string; externalId: string; capturedFrom: string; capturedTo?: string;
+    validUntil?: string; facts: readonly (SemanticFact & { truth: boolean })[] }, now = Date.now()): 'recorded' | 'duplicate' | 'ignored' {
+    return this.runtime.store.transaction(() => {
+      const row = this.binding('connector', input.endpointId)
+      if (!row) return 'ignored'
+      const capturedAt = millis(input.capturedFrom)
+      const captureEnd = millis(input.capturedTo)
+      const validUntil = millis(input.validUntil)
+      if (capturedAt === undefined || capturedAt > now || (input.capturedTo !== undefined &&
+        (captureEnd === undefined || captureEnd <= capturedAt || captureEnd > now)) || (input.validUntil !== undefined &&
+        (validUntil === undefined || validUntil <= (captureEnd ?? capturedAt)))) return 'ignored'
+      const binding = JSON.parse(row.payload) as NativeBinding
+      const normalized = this.normalize(binding, { ...input, text: '', source: 'connector', kind: 'connector', mode: 'ambient' }, now)
+      const episode = normalized?.episode
+      const personId = episode?.actor?.person_id
+      if (!normalized || !episode || !personId || !canProjectEvidence(this.runtime, normalized, this.policy(binding))) return 'ignored'
+      const store = this.runtime.store
+      if (!store.listGrants(binding.scopeId, now).some(grant => grant.validFrom <= capturedAt
+        && canRememberEvidence(grant, personId, binding.purpose, binding.sourceKey, 'connector'))) return 'ignored'
+      const { id } = normalized.evidence
+      if (store.getEvidence(binding.scopeId, id) || store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(id)) return 'duplicate'
+      const evidence = { ...normalized.evidence, payload: {
+        facts: input.facts.map(({ key, value, truth }) => ({ key, value, truth })),
+        ...(input.validUntil && { validUntil: input.validUntil }),
+      } }
+      const access = { kind: 'connector', subjectIds: [...normalized.subjectPersonIds] }
+      this.runtime.recordObservation(evidence, episode, input.facts, now, {
+        access, purpose: binding.purpose, structuredState: { validUntil },
+      })
+      if (!store.getEvidence(binding.scopeId, id)) return 'ignored'
+      for (const { key, value, truth } of input.facts) {
+        const claimId = 'claim:' + createHash('sha256').update(JSON.stringify([id, key, value, truth])).digest('hex')
+        store.putClaim({ id: claimId, scopeId: binding.scopeId, revision: 1, subjectPersonId: personId,
+          predicate: key, value, origin: 'observed', state: 'asserted', recordedAt: now, validFrom: capturedAt,
+          validTo: validUntil, evidence: [{ evidenceId: id, stance: truth ? 'supports' : 'contradicts' }] })
+      }
+      return 'recorded'
     })
   }
 

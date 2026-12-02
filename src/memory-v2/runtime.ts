@@ -211,7 +211,7 @@ export class MemoryRuntime {
   /** The observation already belongs to a checked connector scope. Derive provenance from the evidence graph. */
   recordObservation(
     input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
-    authorization?: { access: EvidenceAccess; purpose: string },
+    authorization?: { access: EvidenceAccess; purpose: string; structuredState?: { validUntil?: number } },
   ): SemanticDecision[] {
     if (input.scopeId !== episode.scope_id) throw new Error('Evidence and episode scopes differ')
     if (episode.actor?.person_id && !this.store.getPerson(input.scopeId, episode.actor.person_id)) {
@@ -221,6 +221,7 @@ export class MemoryRuntime {
       if (this.episodeClosed(episode.scope_id, episode.id)) return []
       const { evidence } = this.store.appendEvidence(input)
       if (evidence.id !== input.id || this.store.isEvidenceWithdrawn(input.scopeId, evidence.id)) return []
+      const structured = authorization?.structuredState
       const observation: StoredSemanticEvidence = {
         id: evidence.id,
         scope_id: evidence.scopeId,
@@ -229,7 +230,8 @@ export class MemoryRuntime {
         event_at: evidence.occurredFrom ?? episode.event_at,
         roots: this.roots(evidence),
         facts,
-        ...authorization,
+        ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
+        ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
       }
       const stored = this.store.db.prepare(`
         INSERT INTO v2_semantic_observation VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING
@@ -325,7 +327,8 @@ export class MemoryRuntime {
       if (result.kind === 'deliver' && this.mode === 'active') {
         const matches = new Set(result.evidence_ids)
         const agesOutAt = evidence.filter(item => matches.has(item.id))
-          .map(item => item.event_at + (intent.rule.max_evidence_age_ms ?? DEFAULT_MAX_EVIDENCE_AGE_MS))
+          .map(item => Math.min(item.valid_until ?? Infinity,
+            item.event_at + (intent.rule.max_evidence_age_ms ?? DEFAULT_MAX_EVIDENCE_AGE_MS)))
         this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, ...agesOutAt), sequence)
       } else if (this.mode === 'active') {
         this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'

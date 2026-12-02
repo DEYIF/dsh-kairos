@@ -20,6 +20,8 @@ export interface SemanticEvidence {
   episode_id?: string
   person_id?: string
   event_at: number
+  valid_until?: number
+  state_source?: string
   /** Acquisition roots, shared by all derivatives of the same original observation. */
   roots: readonly string[]
   facts: readonly SemanticFact[]
@@ -149,7 +151,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     return { kind: 'observe', reason: 'actor_uncertain', evidence_ids: [], predicates: [] }
   }
 
-  const evidence = input.evidence.filter(item =>
+  const episodeEvidence = input.evidence.filter(item =>
     item.scope_id === intent.scope_id
     && Number.isFinite(item.event_at)
     && item.event_at <= now && item.event_at >= now - maxAge
@@ -157,6 +159,19 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     && (item.person_id === undefined || item.person_id === episode.actor?.person_id)
     && (item.episode_id === episode.id || item.person_id !== undefined),
   )
+  const latestStates = new Map<string, number>()
+  const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([item.state_source, fact.key, fact.value])
+  for (const item of episodeEvidence) {
+    if (!item.state_source) continue
+    for (const fact of item.facts) {
+      const key = stateKey(item, fact)
+      latestStates.set(key, Math.max(item.event_at, latestStates.get(key) ?? -Infinity))
+    }
+  }
+  const evidence = episodeEvidence.filter(item => item.valid_until === undefined || now < item.valid_until)
+    .map(item => item.state_source ? {
+      ...item, facts: item.facts.filter(fact => latestStates.get(stateKey(item, fact)) === item.event_at),
+    } : item)
   const required = conditions.map(predicate => evaluatePredicate(predicate, evidence))
   const provenFalse = required.filter(result => result.state === 'refuted')
   if (provenFalse.length) {
