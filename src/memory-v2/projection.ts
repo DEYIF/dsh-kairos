@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { resolveTime } from '../time.ts'
 import type { TimeOrigin } from '../time.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
-import type { MemoryRuntime, NoticeIntent } from './runtime.ts'
+import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 
@@ -32,9 +32,12 @@ export interface ScopedEvidenceProjectionPolicy {
   acceptFacts: boolean
   addressedReminders?: { channelsByRecipient: Readonly<Record<string, string>> }
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
+  /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
+  futureEpisodeWindowMs?: number
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
   /** Clock used to recheck expiry after waiting for the extractor. */
   clock?: () => number
+  active?: () => boolean
 }
 
 export interface ProjectedIntent {
@@ -65,6 +68,14 @@ interface Basis {
 }
 
 const excerptLimit = 4000
+
+export function canProjectEvidence(
+  runtime: MemoryRuntime,
+  input: ScopedEvidenceProjectionInput,
+  policy: ScopedEvidenceProjectionPolicy,
+): boolean {
+  return Boolean(authorize(runtime, input, policy, input.evidence, input.now))
+}
 const schema = `
   CREATE TABLE IF NOT EXISTS v2_evidence_projection (
     scope_id TEXT NOT NULL,
@@ -173,12 +184,13 @@ export async function projectScopedEvidence(
       }
     }
 
+    const basisAccess: EvidenceAccess = { kind: input.kind, subjectIds: [...knownPeople] }
     const intents = new Map<string, ProjectedIntent>()
     for (const candidate of result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
       const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
-      const notice = activeNotice(runtime, input, policy, basis, candidate, origin, episode, id, now)
+      const notice = activeNotice(runtime, input, policy, basis, basisAccess, candidate, origin, episode, id, now)
       if (notice) runtime.putIntent(notice)
       intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
     }
@@ -189,8 +201,9 @@ export async function projectScopedEvidence(
       ).map(({ key, value, truth }) => ({ key, value, truth }))
       : []
     let decisions: SemanticDecision[] = []
-    if (episode && facts.length) decisions = runtime.recordObservation(basis.evidence, episode, facts, now)
-    else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
+    if (episode && facts.length) {
+      decisions = runtime.recordObservation(basis.evidence, episode, facts, now, { access: basisAccess, purpose: policy.purpose })
+    } else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
       decisions = runtime.evaluateEpisode(episode, now)
     }
     const committed: ScopedEvidenceProjectionResult = { status: 'projected', claims, intents: [...intents.values()], decisions }
@@ -244,7 +257,7 @@ function priorPredicateKeys(
     const context = JSON.parse(row.context_json) as PredicateContext
     if (!policy.sourceKeys.includes(context.sourceKey) || !context.subjectIds.some(id => subjects.has(id))) continue
     if (!context.subjectIds.every(id => active.some(grant =>
-      matchesRemember(grant, id, policy.purpose, context.sourceKey, context.kind),
+      canRememberEvidence(grant, id, policy.purpose, context.sourceKey, context.kind),
     ))) continue
     for (const key of context.keys) keys.add(key)
   }
@@ -264,7 +277,7 @@ function authorize(
   evidence: Evidence,
   now: number,
 ): Basis | undefined {
-  if (evidence.scopeId !== policy.scopeId || !policy.sourceKeys.includes(evidence.sourceKey)
+  if (policy.active?.() === false || evidence.scopeId !== policy.scopeId || !policy.sourceKeys.includes(evidence.sourceKey)
     || new Set(input.subjectPersonIds).size !== input.subjectPersonIds.length
     || !input.subjectPersonIds.length || input.subjectPersonIds.length > 40) return
 
@@ -281,7 +294,7 @@ function authorize(
   const people: Person[] = []
   for (const id of [...subjectIds].sort()) {
     const person = runtime.store.getPerson(policy.scopeId, id)
-    if (!person || !active.some(grant => matchesRemember(grant, id, policy.purpose, evidence.sourceKey, input.kind))) return
+    if (!person || !active.some(grant => canRememberEvidence(grant, id, policy.purpose, evidence.sourceKey, input.kind))) return
     people.push(person)
   }
   return { evidence, people, speaker, addressee }
@@ -294,19 +307,6 @@ function ownValue<T>(map: Readonly<Record<string, T>> | undefined, key: string):
 function restrictions(grant: Grant) {
   const value = grant.restrictions
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
-}
-
-function matchesRemember(grant: Grant, subject: string, purpose: string, sourceKey: string, kind: string): boolean {
-  if (grant.subjectPersonId !== subject || grant.granteeRef !== 'kairos' || grant.purpose !== purpose
-    || grant.operation !== 'remember' || grant.revokedAt !== undefined) return false
-  const limits = restrictions(grant)
-  if (grant.restrictions !== undefined && !limits) return false
-  return Object.entries(limits ?? {}).every(([key, value]) => {
-    if (!Array.isArray(value)) return false
-    if (key === 'sourceKeys') return value.includes(sourceKey)
-    if (key === 'kinds') return value.includes(kind)
-    return false
-  })
 }
 
 function matchesDelivery(grant: Grant, recipient: string, channel: string, purpose: string, sourceKey: string, ambient: boolean): boolean {
@@ -355,6 +355,7 @@ function activeNotice(
   input: ScopedEvidenceProjectionInput,
   policy: ScopedEvidenceProjectionPolicy,
   basis: Basis,
+  basisAccess: EvidenceAccess,
   candidate: CandidateIntent,
   origin: TimeOrigin,
   episode: SemanticEpisode | undefined,
@@ -369,7 +370,16 @@ function activeNotice(
   const targetsRecipient = candidate.actor?.personId
     ? candidate.actor.personId === recipient && (!role || participantRoles.includes(role))
     : role !== undefined && participantRoles.includes(role)
-  if (ambient && (episode?.actor?.person_id !== recipient || basis.addressee !== recipient || !targetsRecipient || !candidate.when.length)) return
+  if (ambient && (basis.addressee !== recipient || !targetsRecipient || !candidate.when.length)) return
+  const acrossEpisodes = ambient && candidate.appliesTo === 'future_episodes'
+  let validUntil: number | undefined
+  if (acrossEpisodes) {
+    const start = basis.evidence.occurredFrom
+    const window = policy.futureEpisodeWindowMs
+    if (start === undefined || start > now || window === undefined || !Number.isSafeInteger(window) || window <= 0) return
+    validUntil = start + window
+    if (!Number.isSafeInteger(validUntil) || validUntil <= now) return
+  } else if (ambient && episode?.actor?.person_id !== recipient) return
   const recipientChannels = ambient
     ? ownValue(policy.ambientReminders?.channelsBySpeakerAndRecipient, basis.speaker)
     : policy.addressedReminders?.channelsByRecipient
@@ -395,6 +405,7 @@ function activeNotice(
     }
   }
   if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return
+  if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return
 
   return {
     rule: {
@@ -408,9 +419,11 @@ function activeNotice(
       exceptions: candidate.exceptions,
       due_at: dueAt,
       valid_from: ambient ? basis.evidence.occurredFrom : undefined,
+      valid_until: validUntil,
     },
     basisEvidenceId: basis.evidence.id,
-    episodeId: ambient ? episode?.id : undefined,
+    basisAccess,
+    episodeId: ambient && !acrossEpisodes ? episode?.id : undefined,
     recipientId: recipient,
     purpose: policy.purpose,
     text: candidate.message,

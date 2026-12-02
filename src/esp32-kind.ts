@@ -6,8 +6,12 @@ export const ESP32_HEALTH = 'kairos-esp32'
 /** Local command endpoint used by Kairos. */
 export const ESP32_SEND_URL = 'http://127.0.0.1:8790/say'
 
+function configuredBridgeUrl(): string {
+  return process.env.KAIROS_ESP32_BRIDGE_URL?.trim() || ESP32_SEND_URL
+}
+
 const esp32Schema = z.object({
-  bridgeUrl: z.string().url().default(ESP32_SEND_URL).describe('ESP32 bridge 的 /say 地址'),
+  bridgeUrl: z.string().url().default(configuredBridgeUrl).describe('ESP32 bridge 的 /say 地址'),
   device: z.string().default('kairos-szpi').describe('默认设备名；保存在事实 channel 里可覆盖'),
 }).strict()
 
@@ -73,7 +77,7 @@ export interface Esp32Sense {
   error?: string
 }
 
-function bridgeEndpoint(path: string, bridgeUrl = ESP32_SEND_URL): string {
+function bridgeEndpoint(path: string, bridgeUrl = configuredBridgeUrl()): string {
   return bridgeUrl.replace(/\/say$/, path)
 }
 
@@ -144,7 +148,7 @@ export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): 
 export async function snapshotOnEsp32(
   options: { bridgeUrl?: string; token?: string } = {},
 ): Promise<Esp32Snapshot | 'gone'> {
-  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const base = options.bridgeUrl ?? configuredBridgeUrl()
   const url = base.replace(/\/say$/, '/camera/snapshot')
   const response = await fetch(url, {
     method: 'POST',
@@ -174,7 +178,7 @@ export async function snapshotOnEsp32(
 export async function listenOnEsp32(
   options: { bridgeUrl?: string; token?: string } = {},
 ): Promise<Esp32Listen | 'gone'> {
-  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const base = options.bridgeUrl ?? configuredBridgeUrl()
   const url = base.replace(/\/say$/, '/listen')
   const response = await fetch(url, {
     method: 'POST',

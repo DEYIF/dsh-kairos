@@ -1,13 +1,71 @@
-import type { Esp32Sense, Esp32SenseFrame } from './esp32-kind.ts'
+import type { Esp32Listen, Esp32Sense } from './esp32-kind.ts'
 import type { Observation, ObservationFrame, ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
 import type { PerceptionSession, PerceptionSessionStore, PerceptionTrigger } from './perception-sessions.ts'
-import type { Esp32Listen } from './esp32-kind.ts'
+import { observationSourceTime, sourceTimestamp } from './source-time.ts'
+
+export interface NativeObservationEvidence {
+  observationId: string
+  source: 'duet' | 'esp32-voice' | 'esp32-sense'
+  deviceId: string
+  externalId: string
+  sessionId?: string
+  kind: 'asr' | 'vlm'
+  mode: 'addressed_to_agent' | 'ambient'
+  text: string
+  /** Original capture timestamp. An approximate session start can bound a multi-second capture. */
+  capturedFrom?: string
+  /** End of the available capture interval, when the source provides a usable bound. */
+  capturedTo?: string
+  recordedAt: string
+}
+
+export type NativeObservationObserver = (evidence: NativeObservationEvidence) => void | Promise<void>
+
+interface NativeObservationRoute {
+  source: NativeObservationEvidence['source']
+  deviceId?: string
+  externalId: string
+  mode: NativeObservationEvidence['mode']
+  capturedTo?: string
+}
+
+/** Emit just the bounded text and source metadata after the legacy observation is durable. */
+export function emitNativeObservation(
+  observe: NativeObservationObserver | undefined,
+  observation: Observation,
+  route: NativeObservationRoute,
+): void {
+  const { source, deviceId, externalId, mode } = route
+  if (observe === undefined || deviceId === undefined || !/^[A-Za-z0-9_.:-]{1,80}$/.test(deviceId)) return
+  const kind = observation.modality === 'audio' ? 'asr' : 'vlm'
+  const text = (kind === 'asr' ? observation.transcript : observation.summary)?.slice(0, 4000).trim()
+  if (!text) return
+  const capturedFrom = observationSourceTime(observation)
+  const capturedTo = sourceTimestamp(route.capturedTo)
+  const evidence: NativeObservationEvidence = {
+    observationId: observation.id,
+    source,
+    deviceId,
+    externalId,
+    ...(observation.sessionId === undefined ? {} : { sessionId: observation.sessionId }),
+    kind,
+    mode,
+    text,
+    ...(capturedFrom === undefined ? {} : { capturedFrom }),
+    ...(capturedFrom && capturedTo && capturedTo > capturedFrom ? { capturedTo } : {}),
+    recordedAt: observation.createdAt,
+  }
+  void Promise.resolve().then(() => observe(evidence)).catch(() => {
+    // Secondary ingestion must not block a voice reply or change the capture result.
+  })
+}
 
 export interface SenseDependencies {
   observations: ObservationStore
   sessions: PerceptionSessionStore
   perception?: PerceptionProvider
+  onObservation?: NativeObservationObserver
 }
 
 export interface SenseOutcome {
@@ -52,9 +110,11 @@ export async function runSense(
   const hasAudio = usableAudio(audio)
   const observations: Observation[] = []
   const errors = sense.error === undefined ? [] : [sense.error]
+  let visualEnd: string | undefined
 
   if (hasVisibleFrame && deps.perception !== undefined) {
     try {
+      const analyzedTogether = deps.perception.describeImages !== undefined
       const analysis = deps.perception.describeImages !== undefined
         ? await deps.perception.describeImages({ frames: visibleFrames.map(frame => ({
           path: frame.path,
@@ -67,6 +127,10 @@ export async function runSense(
         })
       if (analysis !== undefined) {
         const first = visibleFrames[0]!
+        if (analyzedTogether) {
+          visualEnd = visibleFrames.map(frame => sourceTimestamp(frame.capturedAt))
+            .filter(at => at !== undefined).sort().at(-1)
+        }
         observations.push(deps.observations.record({
           modality: 'image',
           capturedAt: first.capturedAt,
@@ -147,6 +211,16 @@ export async function runSense(
     observationIds: observations.map(observation => observation.id),
     ...(errors.length === 0 ? {} : { error: errors.join('; ') }),
   })
+
+  for (const observation of observations) {
+    emitNativeObservation(deps.onObservation, observation, {
+      source: 'esp32-sense',
+      deviceId: sense.device,
+      externalId: sense.sessionId + ':' + observation.modality,
+      mode: 'ambient',
+      capturedTo: observation.modality === 'image' ? visualEnd : sense.endedAt,
+    })
+  }
 
   const message = observations.length === 0
     ? `这次 Sense 的状态为 ${status}，没有产生可用的语义观察，也没有编造记忆。`

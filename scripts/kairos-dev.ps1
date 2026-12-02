@@ -5,6 +5,11 @@ param(
   [string] $Action = 'Start',
   [ValidateRange(1024, 65535)]
   [int] $Port = 3183,
+  [ValidatePattern('^[a-z][a-z0-9-]*$')]
+  [string] $RuntimeName,
+  [ValidateRange(1, 65535)]
+  [int] $MemoryFixturePort,
+  [switch] $DeviceFixture,
   [string] $DshInstallDir = 'D:\deepseekharness',
   [string] $SuperagentDir = 'E:\dsh-superagent-prototype'
 )
@@ -12,6 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $devDir = Join-Path $repoDir '.tmp-dsh'
+if ($RuntimeName) { $devDir = Join-Path $devDir $RuntimeName }
 $dshHome = Join-Path $devDir 'home'
 $profile = 'kairos-dev'
 $profileDir = Join-Path $dshHome "profiles/$profile"
@@ -25,6 +31,7 @@ $hostFixtureDir = Join-Path $devDir 'superagent-bundle'
 $runtimeFile = Join-Path $runDir 'server.json'
 $patchPath = Join-Path $runDir 'profile.patch.yml'
 $controlTokenPath = Join-Path $runDir 'memory-v2-control.token'
+$deviceTokenPath = Join-Path $runDir 'esp32-fixture.token'
 $electron = Join-Path $DshInstallDir 'DeepSeek Harness.exe'
 $cli = Join-Path $DshInstallDir 'resources/runtime/cli/bin/dsh.cmd'
 $cliEntry = Join-Path $DshInstallDir 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
@@ -44,6 +51,13 @@ function Invoke-DevCli([string[]] $CliArgs) {
     if ($LASTEXITCODE -ne 0) { throw "DSH CLI exited with code $LASTEXITCODE." }
   } finally {
     $env:DSH_HOME = $oldDshHome
+  }
+}
+
+function Initialize-Token([string] $TokenPath) {
+  if (-not (Test-Path -LiteralPath $TokenPath)) {
+    $token = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+    [System.IO.File]::WriteAllText($TokenPath, $token)
   }
 }
 
@@ -93,10 +107,8 @@ function Initialize-DevProfile {
   }
   $null = New-Item -ItemType Directory -Force -Path $dshHome, $dataDir, $configDir, $runDir, $workDir, $hostStateDir
   Initialize-OfflineHost $upstream
-  if (-not (Test-Path -LiteralPath $controlTokenPath)) {
-    $token = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
-    [System.IO.File]::WriteAllText($controlTokenPath, $token)
-  }
+  Initialize-Token $controlTokenPath
+  if ($DeviceFixture) { Initialize-Token $deviceTokenPath }
 
   if (-not (Test-Path -LiteralPath (Join-Path $profileDir 'package.json'))) {
     Invoke-DevCli @('--profile', $profile, '--from-default-profile', 'web', '--dump-config')
@@ -118,6 +130,10 @@ function Initialize-DevProfile {
   $dataPath = $dataDir.Replace('\', '/') | ConvertTo-Json -Compress
   $workPath = $workDir.Replace('\', '/') | ConvertTo-Json -Compress
   $hostPath = ('//?/' + $hostStateDir.Replace('\', '/')) | ConvertTo-Json -Compress
+  $modelPatch = if ($MemoryFixturePort) {
+    "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
+  } else { '' }
+  $deviceEnabled = $DeviceFixture.IsPresent.ToString().ToLowerInvariant()
   @"
 - id: webserver
   config:
@@ -135,8 +151,9 @@ function Initialize-DevProfile {
     dataDir: $dataPath
     configDir: $configPath
     workspaceDir: $workPath
-    deviceEnabled: false
+    deviceEnabled: $deviceEnabled
     memoryV2Mode: active
+$modelPatch
 "@ | Set-Content -LiteralPath $patchPath -Encoding utf8
 }
 
@@ -162,6 +179,9 @@ if ($Action -eq 'Status' -or $running) {
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
   throw "Port $Port is already in use."
 }
+if ($DeviceFixture -and -not $MemoryFixturePort) {
+  throw 'Supply the local -MemoryFixturePort when enabling the ESP32 fixture.'
+}
 
 Initialize-DevProfile
 # A forced Windows stop leaves the host's lock directory until it becomes stale.
@@ -183,8 +203,10 @@ $processParams = @{
   Environment = @{
     ELECTRON_RUN_AS_NODE = '1'
     DSH_HOME = $dshHome
-    KAIROS_DEVICE_GATEWAY_TOKEN = $null
+    KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $null }
+    KAIROS_ESP32_BRIDGE_URL = if ($DeviceFixture) { "http://127.0.0.1:$MemoryFixturePort/say" } else { $null }
     KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
+    KAIROS_MEMORY_V2_MODEL_API_KEY = $null
     GH_TOKEN = $null
     GITHUB_TOKEN = $null
     GH_ENTERPRISE_TOKEN = $null

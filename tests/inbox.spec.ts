@@ -119,6 +119,79 @@ describe('chat inbox', () => {
     await watching
   })
 
+  it('admits connector IDs and source time while the legacy Router is blocked', async () => {
+    const root = temp()
+    const first = { id: 'om_first', conversation: 'oc_room', sender: 'ou_member', text: '请记下明天的安排',
+      chat_type: 'p2p', capturedAt: '2026-12-02T08:00:00+08:00' }
+    await writeInboxMessage(root, 'feishu', first)
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    let finishPrompt!: () => void
+    const blocker = new Promise<void>(resolve => { finishPrompt = resolve })
+    const prompt = vi.fn(() => blocker)
+    const accept = vi.fn()
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx: ctx as never, host: { masterId: 'master', sessions: { prompt } } as never,
+      signal: controller.signal, intervalMs: 5, onAdmittedMessage: accept,
+    })
+
+    try {
+      await vi.waitFor(() => {
+        expect(prompt).toHaveBeenCalledTimes(1)
+        expect(accept).toHaveBeenCalledWith({ source: 'feishu', id: first.id, conversation: first.conversation,
+          sender: first.sender, text: first.text, capturedAt: '2026-12-02T00:00:00.000Z', addressed: 'direct' })
+      })
+      const second = { id: 'om_second', conversation: 'oc_room', sender: 'ou_member', text: '大家周五有空吗？',
+        chat_type: 'group', addressed: 'mention', at: '2026-12-02T02:00:00Z' }
+      await writeInboxMessage(root, 'feishu', second)
+      await writeInboxMessage(root, 'feishu', { ...second, id: 'om_bad_sender', sender: '张三' })
+      await writeInboxMessage(root, 'wechat', { ...second, id: 'om_wrong_provider' })
+      writeFileSync(join(root, 'om_unrouted.json'), JSON.stringify({ ...second, id: 'om_unrouted', source: 'feishu' }))
+      writeFileSync(join(root, 'feishu', 'different-name.json'), JSON.stringify({ ...second, id: 'om_wrong_file', source: 'feishu' }))
+
+      await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(2))
+      expect(accept.mock.calls[1]?.[0]).toEqual({ source: 'feishu', id: second.id, conversation: second.conversation,
+        sender: second.sender, text: second.text, capturedAt: undefined })
+      expect(ctx.values.get('kairos-inbox:seen:feishu:om_first')).toBeUndefined()
+      expect(ctx.values.get('kairos-inbox:admitted:feishu:om_first')).toBe(true)
+      expect(ctx.values.get('kairos-inbox:admitted:feishu:om_second')).toBe(true)
+    } finally {
+      controller.abort()
+      finishPrompt()
+      await watching
+    }
+  })
+
+  it('retries rejected connector intake and preserves an independent receipt across watcher restarts', async () => {
+    const root = temp()
+    await writeInboxMessage(root, 'feishu', { id: 'om_retry', conversation: 'oc_room', sender: 'ou_member', text: '周五评审' })
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    const prompt = vi.fn(async () => {})
+    const host = { masterId: 'master', sessions: { prompt } } as never
+    const controller = new AbortController()
+    const accept = vi.fn().mockRejectedValueOnce(new Error('queue unavailable')).mockResolvedValue(undefined)
+    const watching = watchInbox({ ctx: ctx as never, host, signal: controller.signal, intervalMs: 5, onAdmittedMessage: accept })
+    try {
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:admitted:feishu:om_retry')).toBe(true))
+      expect(accept).toHaveBeenCalledTimes(2)
+      expect(prompt).toHaveBeenCalledTimes(1)
+      expect(ctx.values.get('kairos-inbox:seen:feishu:om_retry')).toBe(true)
+    } finally {
+      controller.abort()
+      await watching
+    }
+
+    const restarted = new AbortController()
+    await writeInboxMessage(root, 'feishu', { id: 'om_next', conversation: 'oc_room', sender: 'ou_member', text: '下午三点' })
+    const again = watchInbox({ ctx: ctx as never, host, signal: restarted.signal, intervalMs: 5, onAdmittedMessage: accept })
+    try {
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:admitted:feishu:om_next')).toBe(true))
+      expect(accept.mock.calls.map(([message]) => message.id)).toEqual(['om_retry', 'om_retry', 'om_next'])
+    } finally {
+      restarted.abort()
+      await again
+    }
+  })
+
   it('preserves per-message source times across delayed batches and queue retries', async () => {
     const root = temp()
     await writeInboxMessage(root, 'feishu', { id: 'm1', text: '五分钟后开会', capturedAt: isoTime(Date.parse('2026-12-01T09:04:20Z')) })

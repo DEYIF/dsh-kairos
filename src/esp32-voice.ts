@@ -7,6 +7,7 @@ import type { KeyValueState } from './data.ts'
 import { esp32Channel } from './delivery.ts'
 import type { Observation, ObservationStore } from './observations.ts'
 import { EmptyTranscriptError, type PerceptionProvider } from './perception.ts'
+import { emitNativeObservation, type NativeObservationObserver } from './sense-service.ts'
 import { observationSourceTime, sourceTimeInstruction, sourceTimestamp } from './source-time.ts'
 
 const identity = /^[A-Za-z0-9_.:-]+$/
@@ -38,6 +39,7 @@ interface VoiceDependencies {
   state: KeyValueState
   timeZone?: string
   perception?: PerceptionProvider
+  onObservation?: NativeObservationObserver
   notify(message: OutboundMessage): void
 }
 
@@ -118,6 +120,9 @@ export function createEsp32Voice(deps: VoiceDependencies) {
       })
       seen = { observationId: observation.id, queued: false }
       deps.state.set(key, seen)
+      emitNativeObservation(deps.onObservation, observation, {
+        source: 'esp32-voice', deviceId: input.deviceId, externalId: input.requestId, mode: 'ambient',
+      })
     }
     const promptId = `esp32-utterance-${key.slice(-64)}`
     await deps.host.sessions.prompt(deps.host.masterId, promptId, routerPrompt(input, observation, deps.timeZone), 'queue')

@@ -20,7 +20,7 @@ import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
 import { PerceptionSessionStore } from './perception-sessions.ts'
-import { runSense } from './sense-service.ts'
+import { runSense, type NativeObservationObserver } from './sense-service.ts'
 import { watchMemory, withdrawFactReminders } from './source.ts'
 import { findSourceTime } from './source-time.ts'
 import { DEFAULT_TIME_ZONE, isTimeZone } from './time.ts'
@@ -116,15 +116,30 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
   const memoryV2Mode = options.memoryV2Mode
+  let memoryHost: ReturnType<typeof startMemoryHost> | undefined
   if (memoryV2Mode !== 'legacy') ctx.effect(() => {
     const extractor = options.memoryV2ModelUrl && options.memoryV2ModelName
       ? createSemanticExtractor({ endpoint: options.memoryV2ModelUrl, model: options.memoryV2ModelName,
         apiKey: process.env.KAIROS_MEMORY_V2_MODEL_API_KEY }) : undefined
-    return startMemoryHost(host, ctx.webServer, {
+    memoryHost = startMemoryHost(host, ctx.webServer, {
       dataDir, mode: memoryV2Mode, controlToken: process.env.KAIROS_MEMORY_V2_CONTROL_TOKEN,
       extractor, legacy: { events, facts, observations },
+      workSource: source,
+      reports: thread => reports.byThread(thread).map(report => ({
+        id: report.id, version: report.currentVersion, thread,
+      })),
     })
+    return () => {
+      memoryHost?.dispose()
+      memoryHost = undefined
+    }
   }, 'dsh-kairos: memory v2')
+  const onObservation: NativeObservationObserver = observation => {
+    memoryHost?.ingest({
+      ...observation,
+      endpointId: observation.deviceId,
+    })
+  }
   const timeContext = {
     timeZone: options.timeZone,
     findOrigin: (origin: Parameters<typeof findSourceTime>[2]) => findSourceTime(state, observations, origin),
@@ -138,6 +153,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   })
   const esp32Voice = createEsp32Voice({
     host, observations, dataDir, state, timeZone: options.timeZone,
+    onObservation,
     ...(perception === undefined ? {} : { perception }),
     notify: message => esp32?.notify(message),
   })
@@ -162,6 +178,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     dataDir,
     state,
     timeZone: options.timeZone,
+    onObservation,
     notify: message => duetChannel()?.notify(message),
   })
   ctx.effect(() => {
@@ -214,7 +231,17 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchInbox({ ctx: inbox, host, events, observations, facts, availability, principal, timeZone: options.timeZone, signal: controller.signal })
+    void watchInbox({
+      ctx: inbox, host, events, observations, facts, availability, principal,
+      timeZone: options.timeZone, signal: controller.signal,
+      ...(memoryV2Mode !== 'legacy' ? {
+        onAdmittedMessage: message => memoryHost?.ingest({
+          source: 'inbox', endpointId: message.conversation, externalId: message.id, kind: 'message',
+          mode: message.addressed ? 'addressed_to_agent' : 'ambient', text: message.text,
+          capturedFrom: message.capturedAt, actorKey: message.sender,
+        }),
+      } : {}),
+    })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
@@ -256,6 +283,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     return runSense(trigger, raw, {
       observations,
       sessions,
+      onObservation,
       ...(perception === undefined ? {} : { perception }),
     })
   }

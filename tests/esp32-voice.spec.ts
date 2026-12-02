@@ -11,8 +11,9 @@ import { FactStore } from '../src/facts.ts'
 import { UnitStore } from '../src/units.ts'
 import { tools } from '../src/tools.ts'
 import { speechText } from '../src/source.ts'
+import type { NativeObservationObserver } from '../src/sense-service.ts'
 
-async function harness() {
+async function harness(onObservation?: NativeObservationObserver) {
   const values = new Map<string, unknown>()
   const state = {
     get<V>(key: string) { return values.get(key) as V | undefined },
@@ -28,6 +29,7 @@ async function harness() {
     observations, state, dataDir, notify, timeZone: 'Asia/Hong_Kong',
     host: { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike,
     perception: { transcribeAudio },
+    onObservation,
   })
   return { voice, observations, prompt, notify, dataDir, transcribeAudio, state }
 }
@@ -55,6 +57,27 @@ describe('ESP32 voice turns', () => {
         address: expect.objectContaining({ device: 'board-1', turnId: 'turn-1', expiresAt: expect.any(String) }),
       },
     }))
+  })
+
+  it('keeps ESP32 VAD audio ambient and does not substitute recording time for unknown capture time', async () => {
+    const onObservation = vi.fn<NativeObservationObserver>().mockImplementation(() => { throw new Error('observer unavailable') })
+    const { voice, prompt, observations } = await harness(onObservation)
+    const input = { deviceId: 'board-2', requestId: 'observation-test', turnId: 'turn-2', text: '  看到有人   在说话  ' }
+    const [result, duplicate] = await Promise.all([voice.utterance(input), voice.utterance(input)])
+    expect(result.status).toBe('accepted')
+    expect(duplicate.status).toBe('duplicate')
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(onObservation).toHaveBeenCalledExactlyOnceWith({
+      observationId: result.observationId,
+      source: 'esp32-voice',
+      deviceId: 'board-2',
+      externalId: 'observation-test',
+      sessionId: 'turn-2',
+      kind: 'asr',
+      mode: 'ambient',
+      text: '看到有人 在说话',
+      recordedAt: observations.get(result.observationId!)?.createdAt,
+    })
   })
 
   it('transcribes gateway WAVs and reuses evidence after a failed Router wake-up', async () => {

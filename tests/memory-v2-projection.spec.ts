@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
 import type { SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
@@ -10,13 +13,16 @@ import type { Evidence, Scope } from '../src/memory-v2/types.ts'
 
 const now = Date.parse('2026-12-02T05:00:00Z')
 const open = new Set<MemoryStore>()
+const temporaryDirectories = new Set<string>()
 afterEach(() => {
   for (const db of open) db.close()
   open.clear()
+  for (const path of temporaryDirectories) rmSync(path, { recursive: true, force: true })
+  temporaryDirectories.clear()
 })
 
-function setup(scopeId: string, kind: Scope['kind'], people: string[], purpose: string) {
-  const store = new MemoryStore(':memory:')
+function setup(scopeId: string, kind: Scope['kind'], people: string[], purpose: string, path = ':memory:') {
+  const store = new MemoryStore(path)
   open.add(store)
   const runtime = new MemoryRuntime(store, 'active')
   store.putScope({ id: scopeId, kind, timeZone: 'Asia/Hong_Kong' })
@@ -54,8 +60,8 @@ const homePolicy: ScopedEvidenceProjectionPolicy = {
   acceptFacts: true,
 }
 
-function episode(at: number, id = 'study'): SemanticEpisode {
-  return { id, scope_id: 'home', event_at: at, actor: { person_id: 'child', certainty: 'confirmed' } }
+function episode(at: number, id = 'study', personId = 'child'): SemanticEpisode {
+  return { id, scope_id: 'home', event_at: at, actor: { person_id: personId, certainty: 'confirmed' } }
 }
 
 const ambientBasis: ScopedEvidenceProjectionInput = {
@@ -78,17 +84,42 @@ const ambientIntent: SemanticExtractionResult = {
   facts: [],
 }
 
-async function observe(runtime: MemoryRuntime, source: string, id: string, key: string, value: string, episodeId = 'study') {
-  const at = now + 100
+const standingBasis: ScopedEvidenceProjectionInput = {
+  ...ambientBasis,
+  now: now + 60_000,
+  episode: undefined,
+  evidence: {
+    ...ambientBasis.evidence,
+    payload: { transcript: '苗苗，以后你做作业时，如果手机在放短视频，就先把作业写完。' },
+  },
+}
+
+const standingAgreement: SemanticExtractionResult = {
+  ...ambientIntent,
+  intents: ambientIntent.intents.map(intent => ({ ...intent, appliesTo: 'future_episodes' })),
+}
+
+function standingPolicy(futureEpisodeWindowMs?: number): ScopedEvidenceProjectionPolicy {
+  return {
+    ...homePolicy,
+    ambientReminders: { channelsBySpeakerAndRecipient: { adult: { child: 'private' } } },
+    futureEpisodeWindowMs,
+  }
+}
+
+async function observe(
+  runtime: MemoryRuntime, source: string, id: string, key: string, value: string,
+  episodeId = 'study', at = now + 100, personId = 'child',
+) {
   const kind = source === 'room-camera' ? 'vlm' : 'connector'
   const evidence: Evidence = {
     scopeId: 'home', id, externalId: id, sourceKey: source, kind,
     occurredFrom: at, occurredTo: at + 1, receivedAt: at,
     payload: kind === 'vlm' ? { summary: '孩子正在摊开的作业本上写字。' } : { text: '短视频播放器开始播放。' },
   }
-  const output = model({ intents: [], facts: [{ evidenceIds: [id], personId: 'child', key, value, truth: true, origin: 'observed' }] })
+  const output = model({ intents: [], facts: [{ evidenceIds: [id], personId, key, value, truth: true, origin: 'observed' }] })
   return projectScopedEvidence(runtime, output.extract, {
-    evidence, kind, mode: 'ambient', subjectPersonIds: ['child'], now: at, episode: episode(at, episodeId),
+    evidence, kind, mode: 'ambient', subjectPersonIds: [personId], now: at, episode: episode(at, episodeId, personId),
   }, homePolicy)
 }
 
@@ -118,6 +149,87 @@ describe('evidence projection', () => {
     expect(runtime.listActions('home').map(item => item.action.recipientId)).toEqual(enabled ? ['child'] : [])
     expect((await projectScopedEvidence(runtime, output.extract, ambientBasis, configured)).status).toBe('duplicate')
     expect(output.fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('restores a standing ambient agreement and applies it to the same actor in a later episode', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-ambient-episodes-'))
+    temporaryDirectories.add(directory)
+    const path = join(directory, 'memory.sqlite')
+    const before = setup('home', 'household', ['adult', 'child', 'sibling'], 'household', path)
+    const window = 24 * 60 * 60_000
+    const configured = standingPolicy(window)
+    grantChannel(before, configured, 'child', 'room-audio')
+
+    const output = model(standingAgreement)
+    const captured = await projectScopedEvidence(before, output.extract, standingBasis, configured)
+    const intent = captured.intents[0]!
+    expect(intent.state).toBe('active')
+    expect(captured.decisions).toEqual([])
+    expect(before.listActions('home')).toEqual([])
+    before.store.close()
+    open.delete(before.store)
+
+    const store = new MemoryStore(path)
+    open.add(store)
+    const runtime = new MemoryRuntime(store, 'active')
+    expect(runtime.getIntent('home', intent.id)).toMatchObject({
+      basisAccess: { kind: 'asr', subjectIds: ['adult', 'child'] },
+      rule: {
+        source: 'ambient_claim',
+        actor: { person_id: 'child' },
+        valid_from: now,
+        valid_until: now + window,
+      },
+    })
+    expect(runtime.getIntent('home', intent.id)?.episodeId).toBeUndefined()
+
+    const later = now + 2 * 60 * 60_000
+    const sibling = await observe(runtime, 'room-camera', 'sibling-1', 'activity', 'homework', 'sibling-study', later, 'sibling')
+    expect(sibling.decisions[0]?.reason).toBe('actor_mismatch')
+    expect(runtime.listActions('home')).toEqual([])
+
+    const camera = await observe(runtime, 'room-camera', 'camera-evening', 'activity', 'homework', 'evening-study', later)
+    expect(camera.decisions.map(decision => decision.kind)).toEqual(['observe'])
+    const app = await observe(runtime, 'study-app', 'app-evening', 'phone_activity', 'short_video', 'evening-study', later)
+    expect(app.decisions.map(decision => decision.kind)).toEqual(['deliver'])
+    expect(runtime.listActions('home').map(item => item.action.recipientId)).toEqual(['child'])
+
+    const expired = await observe(runtime, 'room-camera', 'camera-expired', 'activity', 'homework', 'tomorrow-study', now + window)
+    expect(expired.decisions[0]?.reason).toBe('expired')
+    await observe(runtime, 'study-app', 'app-expired', 'phone_activity', 'short_video', 'tomorrow-study', now + window)
+    expect(runtime.listActions('home')).toHaveLength(1)
+  })
+
+  it.each(['no_window', 'unknown_capture', 'expired_source'] as const)(
+    'keeps a future-episode candidate proposed for %s',
+    async condition => {
+      const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+      const configured = standingPolicy(condition === 'no_window' ? undefined : 10 * 60_000)
+      grantChannel(runtime, configured, 'child', 'room-audio')
+      const input = condition === 'unknown_capture'
+        ? { ...standingBasis, evidence: { ...standingBasis.evidence, occurredFrom: undefined, occurredTo: undefined } }
+        : { ...standingBasis, now: condition === 'expired_source' ? now + 10 * 60_000 : standingBasis.now }
+      const result = await projectScopedEvidence(runtime, model(standingAgreement).extract, input, configured)
+      expect(result.intents[0]?.state).toBe('proposed')
+      expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
+    },
+  )
+
+  it('checks remembered subjects of a standing agreement again at dispatch', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const configured = standingPolicy(24 * 60 * 60_000)
+    grantChannel(runtime, configured, 'child', 'room-audio')
+    await projectScopedEvidence(runtime, model(standingAgreement).extract, standingBasis, configured)
+
+    const later = now + 2 * 60 * 60_000
+    await observe(runtime, 'room-camera', 'camera-evening', 'activity', 'homework', 'evening-study', later)
+    await observe(runtime, 'study-app', 'app-evening', 'phone_activity', 'short_video', 'evening-study', later)
+    expect(runtime.listActions('home')[0]?.status).toBe('queued')
+    runtime.store.revokeGrant('home', 'remember-adult', later + 1)
+    const send = vi.fn(() => 'sent' as const)
+    expect(await runtime.dispatchNext(send, later + 1)).toBe(true)
+    expect(send).not.toHaveBeenCalled()
+    expect(runtime.listActions('home')[0]?.status).toBe('canceled')
   })
 
   it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {

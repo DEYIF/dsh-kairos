@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile, readdir } from 'node:fs/promises'
+import { lstat, readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { InboxConfig } from './inbox-kind.ts'
@@ -21,6 +21,18 @@ export interface InboxMessage {
   text: string
 }
 
+export type AdmittedInboxMessage = Readonly<{
+  id: string
+  source: 'feishu'
+  conversation: string
+  sender: string
+  capturedAt?: string
+  addressed?: 'direct' | 'mention'
+  text: string
+}>
+
+type ProviderMessage = InboxMessage & { admitted?: AdmittedInboxMessage }
+
 export interface InboxScan {
   messages: InboxMessage[]
   invalid: number
@@ -37,9 +49,12 @@ export interface InboxWatchOptions {
   principal?: Principal
   timeZone?: string
   intervalMs?: number
+  /** Accepts a connector record for durable processing without waiting for the legacy Router. */
+  onAdmittedMessage?: (message: AdmittedInboxMessage) => void | Promise<void>
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
+const ADMITTED_PREFIX = 'kairos-inbox:admitted:'
 export const MEMORY_RULES_FILE = 'kairos-memory-rules.md'
 
 export function memoryRulesPath(stateDir: string): string {
@@ -109,21 +124,37 @@ function parseMessage(raw: unknown, directory: string, file: string): InboxMessa
   }
 }
 
-async function readProvider(dir: string, directory: string, invalid: { count: number }): Promise<InboxMessage[]> {
-  let names: string[]
+function admittedFeishuMessage(raw: unknown, message: InboxMessage, directory: string, file: string): AdmittedInboxMessage | undefined {
+  if (directory !== 'feishu' || message.source !== 'feishu' || file !== `${message.id}.json`) return
+  const value = raw as Record<string, unknown>
+  if (value.source !== 'feishu' || value.id !== message.id || !/^om_[A-Za-z0-9_-]+$/u.test(message.id)
+    || !/^oc_[A-Za-z0-9_-]+$/u.test(message.conversation) || !/^ou_[A-Za-z0-9_-]+$/u.test(message.sender)) return
+  return { source: 'feishu', id: message.id, conversation: message.conversation, sender: message.sender,
+    text: message.text, capturedAt: message.capturedAt,
+    ...(value.chat_type === 'p2p' ? { addressed: 'direct' } : {}),
+  }
+}
+
+async function readProvider(dir: string, directory: string, invalid: { count: number }, admit = false): Promise<ProviderMessage[]> {
+  let entries: import('node:fs').Dirent[]
   try {
-    names = await readdir(dir)
+    if (admit && !(await lstat(dir)).isDirectory()) return []
+    entries = await readdir(dir, { withFileTypes: true })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
-  const messages: InboxMessage[] = []
-  for (const name of names) {
+  const messages: ProviderMessage[] = []
+  for (const entry of entries) {
+    const { name } = entry
     if (!name.toLowerCase().endsWith('.json')) continue
     try {
       const raw = parseJson(await readFile(join(dir, name), 'utf8'))
       const message = parseMessage(raw, directory, name)
-      if (message) messages.push(message)
+      if (message) {
+        const admitted = admit && entry.isFile() ? admittedFeishuMessage(raw, message, directory, name) : undefined
+        messages.push(admitted ? { ...message, admitted } : message)
+      }
       else invalid.count += 1
     } catch {
       invalid.count += 1
@@ -278,9 +309,56 @@ export function memoryPrompt(
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return }
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
   })
+}
+
+export async function watchInbox(options: InboxWatchOptions): Promise<void> {
+  const admitted = options.onAdmittedMessage
+  await Promise.all([watchLegacyInbox(options), ...(admitted ? [watchAdmittedInbox(options, admitted)] : [])])
+}
+
+async function watchAdmittedInbox(
+  { ctx, signal, intervalMs }: InboxWatchOptions,
+  accept: NonNullable<InboxWatchOptions['onAdmittedMessage']>,
+): Promise<void> {
+  await ctx.ready
+  let cursor: string | undefined
+  while (!signal.aborted) {
+    let wait = intervalMs ?? 5_000
+    try {
+      const config = ctx.configured() ? ctx.config<InboxConfig>(INBOX_KIND) : undefined
+      if (config !== undefined) {
+        const root = inboxDir(ctx.deployment.stateDir, config)
+        const entries = await readProvider(join(root, 'feishu'), 'feishu', { count: 0 }, true)
+        const pending = entries.flatMap(entry => entry.admitted && !ctx.state.get<boolean>(ADMITTED_PREFIX + inboxMessageKey(entry))
+          ? [{ message: entry.admitted, key: inboxMessageKey(entry) }] : [])
+        pending.sort((a, b) => (a.message.capturedAt ?? '').localeCompare(b.message.capturedAt ?? '') || a.key.localeCompare(b.key))
+        const from = pending.findIndex(item => item.key === cursor) + 1
+        const batch = pending.slice(from).concat(pending.slice(0, from)).slice(0, Math.max(1, Math.min(20, config.batchSize)))
+        for (const { message, key } of batch) {
+          if (signal.aborted) break
+          cursor = key
+          try {
+            await accept(message)
+            ctx.state.set(ADMITTED_PREFIX + key, true)
+          } catch {
+            ctx.report(INBOX_HEALTH, { state: 'error', detail: '消息证据入队失败，稍后重试' })
+          }
+        }
+        wait = intervalMs ?? Math.max(2_000, config.intervalSeconds * 1_000)
+      }
+    } catch {
+      ctx.report(INBOX_HEALTH, { state: 'error', detail: '消息证据读取失败，稍后重试' })
+    }
+    await delay(wait, signal)
+  }
 }
 
 /**
@@ -288,7 +366,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-export async function watchInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone }: InboxWatchOptions): Promise<void> {
+async function watchLegacyInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {

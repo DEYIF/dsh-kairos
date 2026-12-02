@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createDuetVoice, DUET_KIND, DUET_THREAD, registerDuetTools } from '../src/duet.ts'
 import { ObservationStore } from '../src/observations.ts'
+import type { NativeObservationEvidence, NativeObservationObserver } from '../src/sense-service.ts'
 import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
 import { DuetCaptureTime, capturedDuetRequestId } from '../scripts/duet-capture-time.mjs'
 import { findSourceTime } from '../src/source-time.ts'
@@ -33,7 +34,7 @@ interface Harness {
   dataDir: string
 }
 
-function harness(options: { promptsFail?: boolean } = {}): Harness {
+function harness(options: { promptsFail?: boolean; onObservation?: NativeObservationObserver } = {}): Harness {
   const state = new MemoryState()
   const observations = new ObservationStore(state)
   const prompts: { requestId: string; text: string }[] = []
@@ -55,6 +56,7 @@ function harness(options: { promptsFail?: boolean } = {}): Harness {
     state,
     timeZone: 'America/Los_Angeles',
     notify: message => notified.push(message),
+    onObservation: options.onObservation,
     now: () => new Date('2026-11-30T10:00:00.000Z'),
   })
   return { voice, state, observations, prompts, notified, dataDir }
@@ -93,6 +95,34 @@ describe('duet voice front end', () => {
     expect(second.observationId).toBe(first.observationId)
     expect(h.observations.list(5)).toHaveLength(1)
     expect(h.prompts).toHaveLength(1)
+  })
+
+  it('emits one bounded transcript event after persistence when the observer rejects', async () => {
+    const observed: NativeObservationEvidence[] = []
+    const h = harness({
+      onObservation: async event => {
+        observed.push(event)
+        throw new Error('observer unavailable')
+      },
+    })
+    const input = { text: ' 提醒我   带会议材料 ', requestId: 'observation-test', at: '2026-11-30T15:55:00+08:00' }
+    const result = h.voice.accept(input)
+    expect(h.voice.accept(input).status).toBe('duplicate')
+    expect(h.observations.get(result.observationId!)?.transcript).toBe('提醒我 带会议材料')
+    expect(h.prompts).toHaveLength(1)
+    await Promise.resolve()
+    expect(observed).toEqual([{
+      observationId: result.observationId,
+      source: 'duet',
+      deviceId: 'duet',
+      externalId: 'observation-test',
+      sessionId: 'duet-2026-11-30',
+      kind: 'asr',
+      mode: 'addressed_to_agent',
+      text: '提醒我 带会议材料',
+      capturedFrom: '2026-11-30T07:55:00.000Z',
+      recordedAt: '2026-11-30T10:00:00.000Z',
+    }])
   })
 
   it('ignores an empty transcript and keeps no evidence', () => {

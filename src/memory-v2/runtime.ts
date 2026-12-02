@@ -6,6 +6,7 @@ import type { Evidence, Grant } from './types.ts'
 export interface NoticeIntent {
   rule: SemanticIntent
   basisEvidenceId: string
+  basisAccess?: EvidenceAccess
   episodeId?: string
   recipientId: string
   purpose: string
@@ -14,6 +15,13 @@ export interface NoticeIntent {
   revision: number
   state: 'active' | 'paused' | 'canceled'
 }
+
+export interface EvidenceAccess {
+  kind: string
+  subjectIds: string[]
+}
+
+type StoredSemanticEvidence = SemanticEvidence & { access?: EvidenceAccess; purpose?: string }
 
 export interface NoticeAction {
   id: string
@@ -96,7 +104,10 @@ export class MemoryRuntime {
   }
 
   /** The observation already belongs to a checked connector scope. Derive provenance from the evidence graph. */
-  recordObservation(input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number): SemanticDecision[] {
+  recordObservation(
+    input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
+    authorization?: { access: EvidenceAccess; purpose: string },
+  ): SemanticDecision[] {
     if (input.scopeId !== episode.scope_id) throw new Error('Evidence and episode scopes differ')
     if (episode.actor?.person_id && !this.store.getPerson(input.scopeId, episode.actor.person_id)) {
       throw new Error('Unknown episode participant')
@@ -104,7 +115,7 @@ export class MemoryRuntime {
     return this.store.transaction(() => {
       const { evidence } = this.store.appendEvidence(input)
       if (evidence.id !== input.id) return []
-      const observation: SemanticEvidence = {
+      const observation: StoredSemanticEvidence = {
         id: evidence.id,
         scope_id: evidence.scopeId,
         episode_id: episode.id,
@@ -112,6 +123,7 @@ export class MemoryRuntime {
         event_at: evidence.occurredFrom ?? episode.event_at,
         roots: this.roots(evidence),
         facts,
+        ...authorization,
       }
       const stored = this.store.db.prepare(`
         INSERT INTO v2_semantic_observation VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING
@@ -156,15 +168,16 @@ export class MemoryRuntime {
       })
   }
 
-  private episodeEvidence(scopeId: string, episodeId: string): SemanticEvidence[] {
+  private episodeEvidence(scopeId: string, episodeId: string): StoredSemanticEvidence[] {
     const rows = this.store.db.prepare(`SELECT payload FROM v2_semantic_observation WHERE scope_id=? AND episode_id=?`)
       .all(scopeId, episodeId) as PayloadRow[]
-    return rows.map(row => payload<SemanticEvidence>(row))
+    return rows.map(row => payload<StoredSemanticEvidence>(row))
   }
 
-  private evaluate(intent: NoticeIntent, occurrence: string, now: number, evidence: SemanticEvidence[], episode?: SemanticEpisode): SemanticDecision {
+  private evaluate(intent: NoticeIntent, occurrence: string, now: number, observed: StoredSemanticEvidence[], episode?: SemanticEpisode): SemanticDecision {
     const { scope_id: scopeId, id } = intent.rule
     return this.store.transaction(() => {
+      const evidence = observed.filter(item => this.canUseObservation(intent, item, now))
       const result = evaluateOpportunity({
         intent: intent.rule,
         episode,
@@ -209,7 +222,24 @@ export class MemoryRuntime {
 
   private allowed(intent: NoticeIntent, now: number): boolean {
     const grants = this.store.listGrants(intent.rule.scope_id, now)
-    return grants.some(grant => this.matchesGrant(grant, intent, now))
+    return this.canRemember(intent, intent.basisEvidenceId, intent.basisAccess, now)
+      && grants.some(grant => this.matchesGrant(grant, intent, now))
+  }
+
+  private canUseObservation(intent: NoticeIntent, item: StoredSemanticEvidence, now: number): boolean {
+    return (!item.purpose || item.purpose === intent.purpose)
+      && this.canRemember(intent, item.id, item.access, now)
+  }
+
+  private canRemember(intent: NoticeIntent, evidenceId: string, access: EvidenceAccess | undefined, now: number): boolean {
+    if (!access) return true
+    const scopeId = intent.rule.scope_id
+    const source = this.store.getEvidence(scopeId, evidenceId)?.sourceKey
+    if (!source || !access.subjectIds.length) return false
+    const grants = this.store.listGrants(scopeId, now)
+    return access.subjectIds.every(subject => grants.some(grant => canRememberEvidence(
+      grant, subject, intent.purpose, source, access.kind,
+    )))
   }
 
   private matchesGrant(grant: Grant, intent: NoticeIntent, now: number): boolean {
@@ -262,7 +292,7 @@ export class MemoryRuntime {
       const action = payload<NoticeAction>(row)
       if (action.text !== text) return
       if (row.status === 'sent') return action // Channel transport must use the same idempotency key.
-      if (this.isEligible(action, now) && this.decisionStillAllows(action, row.occurrence_id)) return action
+      if (this.isEligible(action, now) && this.decisionStillAllows(action, row.occurrence_id, now)) return action
       this.store.db.prepare("UPDATE v2_notice_action SET status='canceled' WHERE id=?").run(id)
     })
   }
@@ -279,13 +309,18 @@ export class MemoryRuntime {
       && this.allowed(intent, now)
   }
 
-  private decisionStillAllows(action: NoticeAction, occurrenceId: string): boolean {
+  private decisionStillAllows(action: NoticeAction, occurrenceId: string, now: number): boolean {
     const row = this.store.db.prepare(`SELECT payload FROM v2_notice_decision
       WHERE scope_id=? AND intent_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1`)
       .get(action.scopeId, action.intentId, occurrenceId) as PayloadRow | undefined
     if (!row) return false
     const decision = payload<{ revision: number; result: SemanticDecision }>(row)
-    return decision.revision === action.revision && decision.result.kind === 'deliver'
+    if (decision.revision !== action.revision || decision.result.kind !== 'deliver') return false
+    if (!decision.result.evidence_ids.length) return true
+    const intent = this.getIntent(action.scopeId, action.intentId)
+    if (!intent) return false
+    const evidence = this.episodeEvidence(action.scopeId, occurrenceId)
+    return decision.result.evidence_ids.every(id => evidence.some(item => item.id === id && this.canUseObservation(intent, item, now)))
   }
 
   async dispatchNext(send: DispatchNotice, now: number): Promise<boolean> {
@@ -310,4 +345,18 @@ export class MemoryRuntime {
     }
     return true
   }
+}
+
+export function canRememberEvidence(grant: Grant, subject: string, purpose: string, sourceKey: string, kind: string): boolean {
+  if (grant.subjectPersonId !== subject || grant.granteeRef !== 'kairos' || grant.purpose !== purpose
+    || grant.operation !== 'remember' || grant.revokedAt !== undefined) return false
+  const raw = grant.restrictions
+  if (raw === undefined) return true
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  return Object.entries(raw).every(([key, value]) => {
+    if (!Array.isArray(value)) return false
+    if (key === 'sourceKeys') return value.includes(sourceKey)
+    if (key === 'kinds') return value.includes(kind)
+    return false
+  })
 }

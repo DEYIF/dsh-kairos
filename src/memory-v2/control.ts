@@ -5,8 +5,11 @@ import type { DeviceApiHost } from '../device-api.ts'
 import { isTimeZone, timeOriginSchema } from '../time.ts'
 import type { SemanticExtractor } from './extractor.ts'
 import { importLegacyMemory } from './legacy.ts'
+import { nativeActivitySchema, nativeBindingSchema, type NativeIngress } from './native.ts'
 import { projectScopedEvidence } from './projection.ts'
 import type { MemoryRuntime } from './runtime.ts'
+import { structuredWork, type ScopedWorkTracker, type WorkReportPointer } from './work.ts'
+import type { SourceContextLike } from '../contracts.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -71,11 +74,19 @@ const commands = z.discriminatedUnion('command', [
     scopeId: id, timeZone: z.string().refine(isTimeZone), purpose: id, sourceKeys: z.array(id).min(1).max(40),
     acceptFacts: z.boolean(), addressedReminders: z.object({ channelsByRecipient: channelMap }).optional(),
     ambientReminders: z.object({ channelsBySpeakerAndRecipient: z.record(id, channelMap) }).optional(),
+    futureEpisodeWindowMs: z.number().int().positive().optional(),
     rolesByPerson: z.record(id, z.array(id).max(20)).optional(),
   }) }),
   z.object({ command: z.literal('import-legacy'), input: scope }),
+  z.object({ command: z.literal('native-bind'), input: nativeBindingSchema }),
+  z.object({ command: z.literal('native-activity'), input: nativeActivitySchema }),
+  z.object({ command: z.literal('connector-event'), input: z.object({
+    endpointId: id, externalId: id, text: z.string().min(1).max(4000), capturedFrom: z.iso.datetime({ offset: true }),
+  }) }),
   z.object({ command: z.literal('actions'), scopeId: id }),
   z.object({ command: z.literal('claims'), scopeId: id }),
+  z.object({ command: z.literal('work-request'), input: structuredWork }),
+  z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
 ])
 
 function digest(value: string): Buffer { return createHash('sha256').update(value).digest() }
@@ -95,6 +106,8 @@ async function boundedJson(request: IncomingMessage): Promise<unknown> {
 export interface MemoryControlOptions {
   extractor?: SemanticExtractor
   legacy?: Parameters<typeof importLegacyMemory>[2]
+  native?: NativeIngress
+  work?: { tracker: ScopedWorkTracker; source: SourceContextLike; reports?: (thread: string) => WorkReportPointer[] }
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -117,8 +130,42 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       if (!options.legacy) throw new Error('Legacy sources are unavailable')
       return importLegacyMemory(runtime.store, input.input, options.legacy)
     }
+    case 'native-bind': {
+      if (!options.native) throw new Error('Native semantic extraction is unavailable')
+      options.native.bind(input.input)
+      return { bound: true }
+    }
+    case 'native-activity': {
+      if (!options.native) throw new Error('Native semantic extraction is unavailable')
+      options.native.setActivity(input.input)
+      return { attached: true }
+    }
+    case 'connector-event': {
+      if (!options.native) throw new Error('Native semantic extraction is unavailable')
+      const queued = options.native.enqueue({ ...input.input, source: 'connector', mode: 'ambient', kind: 'connector' })
+      return { queued }
+    }
     case 'actions': return runtime.listActions(input.scopeId)
     case 'claims': return runtime.store.listClaims(input.scopeId)
+    case 'work-request': {
+      const work = options.work
+      if (!work) throw new Error('DSH work is unavailable')
+      const record = work.tracker.request(input.input)
+      return runtime.mode === 'active' && work.source.configured()
+        ? work.tracker.submit(input.input.scopeId, record.id, work.source)
+        : record
+    }
+    case 'work-status': {
+      const work = options.work
+      if (!work) throw new Error('DSH work is unavailable')
+      let record = work.tracker.refresh(input.scopeId, input.id, work.source, input.ticketId)
+      if (record?.state === 'awaiting_report' || record?.state === 'reported') {
+        for (const report of work.reports?.(record.thread) ?? []) {
+          record = work.tracker.recordReport(input.scopeId, input.id, work.source, report)
+        }
+      }
+      return record
+    }
   }
 }
 

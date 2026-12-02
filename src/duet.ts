@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { KeyValueState } from './data.ts'
 import type { Observation, ObservationStore } from './observations.ts'
 import type { OutboundMessage, RuntimeLike } from './contracts.ts'
+import { emitNativeObservation, type NativeObservationObserver } from './sense-service.ts'
 import { observationSourceTime, sourceTimeInstruction, sourceTimestamp } from './source-time.ts'
 
 /**
@@ -59,6 +60,7 @@ export interface DuetVoiceDeps {
   /** Delivers an OutboundMessage through the duet Channel; omitted when no Kairos Source can reach it. */
   notify?(message: OutboundMessage): void
   now?(): Date
+  onObservation?: NativeObservationObserver
 }
 
 function safeId(value: string, fallback: string): string {
@@ -136,6 +138,9 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
           tags: ['duet', 'voice'],
         }, recordedAt)
         deps.state.set<SeenUtterance>(seenKey, { observationId: observation.id, queued: false })
+        emitNativeObservation(deps.onObservation, observation, {
+          source: 'duet', deviceId: DUET_KIND, externalId: requestId, mode: 'addressed_to_agent',
+        })
       }
     } catch {
       return { status: 'ignored', requestId }

@@ -25,6 +25,7 @@ const propose: SemanticExtractionResult = {
     evidenceIds: ['voice-1'],
     actor: { personId: 'child', role: 'child' },
     recipientPersonId: 'parent',
+    appliesTo: 'future_episodes',
     when: [{ key: 'meal_status', value: 'not_started', exclusive: true }],
     exceptions: [[{ key: 'meal_status', value: 'eating', exclusive: true }]],
     time: { kind: 'after_source', minutes: 5, origin: { kind: 'observation', id: 'source-1' } },
@@ -54,6 +55,7 @@ describe('semantic extraction', () => {
       expect(body.model).toBe('fake-model')
       expect(body.response_format).toEqual({ type: 'json_object' })
       expect(body.messages[0].role).toBe('system')
+      expect(body.messages[0].content).toContain('only when the evidence explicitly supports a standing rule')
       expect(JSON.parse(body.messages[1].content)).toEqual({
         timeZone: input.timeZone,
         evidence: input.evidence,
@@ -91,6 +93,8 @@ describe('semantic extraction', () => {
       ...propose,
       intents: [{ ...propose.intents[0], authorization: 'allowed' }],
     }))
+    await expect(extract(input)).rejects.toThrow('violates the candidate schema')
+    fetchImpl.mockResolvedValueOnce(completion({ ...propose, intents: [{ ...propose.intents[0], appliesTo: 'forever' }] }))
     await expect(extract(input)).rejects.toThrow('violates the candidate schema')
     fetchImpl.mockResolvedValueOnce(new Response('raw private data', { status: 429 }))
     await expect(extract(input)).rejects.toThrow(/^Semantic extraction failed \(HTTP 429\)$/)
