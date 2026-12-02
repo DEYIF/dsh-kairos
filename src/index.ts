@@ -125,9 +125,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       dataDir, mode: memoryV2Mode, controlToken: process.env.KAIROS_MEMORY_V2_CONTROL_TOKEN,
       extractor, legacy: { events, facts, observations },
       workSource: source,
-      reports: thread => reports.byThread(thread).map(report => ({
-        id: report.id, version: report.currentVersion, thread,
-      })),
+      reports, facts,
     })
     return () => {
       memoryHost?.dispose()
@@ -219,7 +217,11 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchMemory({ ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir, voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal })
+    void watchMemory({
+      ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir,
+      voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal,
+      handoffReminder: attempt => memoryHost?.handoffReminder(attempt) ?? false,
+    })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')
 

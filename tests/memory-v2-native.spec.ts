@@ -1,6 +1,9 @@
+import { mkdtempSync, rmdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
-import { NativeIngress } from '../src/memory-v2/native.ts'
+import { NativeIngress, nativeRoomUtteranceSchema, type NativeRoomUtterance, type NativeSignal } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 
@@ -69,4 +72,135 @@ it('drops a queued projection on revoke and rejects a concurrent response after 
   complete?.()
   await ingress.idle()
   expect(db.listClaims('home')).toEqual([])
+})
+
+it('projects an authenticated room agreement and two later native inputs across a restart', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-native-household-'))
+  const path = join(directory, 'memory.sqlite')
+  try {
+    const now = Date.now()
+    const spokenAt = now - 2 * 60 * 60_000
+    const lateAt = now + 100
+    const timestamp = (at: number) => new Date(at).toISOString()
+    const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => {
+      const item = evidence[0]!
+      if (item.kind === 'asr') {
+        expect(item).toMatchObject({ speakerPersonId: 'guardian', addresseePersonId: 'child', occurredAt: spokenAt })
+        expect(item.text).toContain('以后')
+        return { intents: [{
+          evidenceIds: [item.id], actor: { personId: 'child' }, recipientPersonId: 'child',
+          appliesTo: 'future_episodes',
+          when: [{ key: 'activity', value: 'homework' }, { key: 'phone_activity', value: 'short_video' }],
+          exceptions: [], time: null, message: '先把作业做完。',
+        }], facts: [] }
+      }
+      const predicate = item.kind === 'vlm' ? { key: 'activity', value: 'homework' }
+        : { key: 'phone_activity', value: 'short_video' }
+      return { intents: [], facts: [{ ...predicate, evidenceIds: [item.id],
+        personId: 'child', origin: 'observed', truth: true }] }
+    })
+    const db = store = new MemoryStore(path)
+    const runtime = new MemoryRuntime(db, 'active')
+    const before = new NativeIngress(runtime, extractor)
+    const shared = { scopeId: 'home', timeZone: 'Asia/Hong_Kong', purpose: 'assist' }
+    db.putScope({ id: 'home', kind: 'household', timeZone: shared.timeZone })
+    for (const id of ['guardian', 'child']) db.putPerson({ id, scopeId: 'home' })
+    db.appendEvidence({ id: 'permission', externalId: 'permission', sourceKey: 'setup',
+      scopeId: 'home', kind: 'confirmation', receivedAt: spokenAt - 100 })
+    for (const id of ['guardian', 'child']) db.putGrant({
+      scopeId: 'home', id: 'remember-' + id, grantedByPersonId: id, subjectPersonId: id,
+      operation: 'remember', granteeRef: 'kairos', purpose: 'assist', confirmationEvidenceId: 'permission',
+      validFrom: spokenAt - 50,
+      restrictions: { sourceKeys: ['verified-mic', 'desk-camera', 'registered-phone'] },
+    })
+    db.putGrant({
+      scopeId: 'home', id: 'deliver-child', grantedByPersonId: 'child', subjectPersonId: 'child',
+      operation: 'deliver', granteeRef: 'kairos', purpose: 'assist', confirmationEvidenceId: 'permission',
+      validFrom: spokenAt - 50,
+      restrictions: { sourceKeys: ['verified-mic'], channels: ['local-file'] },
+    })
+    before.bind({
+      ...shared, source: 'room-dialogue', endpointId: 'room-provider', sourceKey: 'verified-mic',
+      peopleBySender: { 'voice-guardian': 'guardian', 'voice-alias': 'guardian', 'voice-child': 'child' },
+      ambientReminders: { guardian: { child: 'local-file' } },
+      futureEpisodeWindowMs: 24 * 60 * 60_000,
+    })
+    before.bind({ ...shared, source: 'esp32-sense', endpointId: 'desk-unit', sourceKey: 'desk-camera' })
+    before.bind({ ...shared, source: 'connector', endpointId: 'activity-feed', sourceKey: 'registered-phone' })
+    const dialogue: NativeRoomUtterance = {
+      endpointId: 'room-provider', externalId: 'verified-turn-1', speakerKey: 'voice-guardian', addresseeKey: 'voice-child',
+      capturedFrom: timestamp(spokenAt), capturedTo: timestamp(spokenAt + 5000),
+      text: '苗苗，以后做作业的时候，如果手机在放短视频，就先把作业做完。',
+    }
+    expect(nativeRoomUtteranceSchema.safeParse({ ...dialogue, scopeId: 'another-home' }).success).toBe(false)
+    expect(before.enqueueRoomUtterance({ ...dialogue, speakerKey: 'unknown-voice' }, now)).toBe(false)
+    expect(before.enqueueRoomUtterance({ ...dialogue, addresseeKey: 'voice-alias' }, now)).toBe(false)
+    expect(before.enqueueRoomUtterance({ ...dialogue, capturedTo: dialogue.capturedFrom }, now)).toBe(false)
+    expect(extractor).not.toHaveBeenCalled()
+    expect(before.enqueueRoomUtterance(dialogue, now)).toBe(true)
+    before.tick(now)
+    await before.idle()
+    expect(extractor).toHaveBeenCalledOnce()
+    expect(runtime.listActions('home')).toEqual([])
+
+    db.close()
+    const restarted = store = new MemoryStore(path)
+    const restartedRuntime = new MemoryRuntime(restarted, 'active')
+    const after = new NativeIngress(restartedRuntime, extractor)
+    const group = {
+      episodeId: 'later-homework', actorId: 'child', startsAt: lateAt - 50, endsAt: lateAt + 1000,
+      endpoints: [
+        { source: 'esp32-sense' as const, endpointId: 'desk-unit' },
+        { source: 'connector' as const, endpointId: 'activity-feed' },
+      ],
+    }
+    after.setActivityGroup(group)
+    const camera: NativeSignal = {
+      source: 'esp32-sense', endpointId: 'desk-unit', externalId: 'capture-1',
+      kind: 'vlm', mode: 'ambient', text: '桌前的人正在写作业。',
+      capturedFrom: timestamp(lateAt), capturedTo: timestamp(lateAt + 10),
+    }
+    expect(after.enqueue({ ...camera, capturedTo: timestamp(group.endsAt + 1) }, lateAt + 20)).toBe(false)
+    expect(after.enqueue({ ...camera, actorKey: 'unmapped-human' }, lateAt + 20)).toBe(false)
+    expect(after.enqueue(camera, lateAt + 20)).toBe(true)
+    after.tick(lateAt + 20)
+    await after.idle()
+    expect(restartedRuntime.listActions('home')).toEqual([])
+
+    const phone: NativeSignal = {
+      source: 'connector', endpointId: 'activity-feed', externalId: 'session-1',
+      kind: 'connector', mode: 'ambient', text: '设备记录短视频进入播放状态。',
+      capturedFrom: timestamp(lateAt + 1),
+    }
+    expect(after.enqueue(phone, lateAt + 20)).toBe(true)
+    after.tick(lateAt + 20)
+    await after.idle()
+    expect(extractor).toHaveBeenCalledTimes(3)
+    expect(restartedRuntime.listActions('home')).toMatchObject([{ status: 'queued', action: {
+      recipientId: 'child', channel: 'local-file', text: '先把作业做完。',
+    } }])
+  } finally {
+    store?.close()
+    store = undefined
+    for (const file of ['memory.sqlite', 'memory.sqlite-journal', 'memory.sqlite-wal', 'memory.sqlite-shm']) {
+      rmSync(join(directory, file), { force: true })
+    }
+    rmdirSync(directory)
+  }
+})
+
+
+it('keeps a group atomic when endpoints belong to different scopes or repeat the same evidence source', () => {
+  const { db, ingress, now, binding } = setup(async () => ({ facts: [], intents: [] }))
+  db.putScope({ id: 'another-home', kind: 'household', timeZone: 'Asia/Hong_Kong' })
+  ingress.bind({ ...binding, source: 'connector', endpointId: 'remote', scopeId: 'another-home', sourceKey: 'other' })
+  ingress.bind({ ...binding, source: 'connector', endpointId: 'duplicate-origin' })
+  const camera = { source: 'esp32-sense' as const, endpointId: 'dev-1' }
+  const block = { episodeId: 'new-episode', actorId: 'actor', startsAt: now, endsAt: now + 5_000 }
+  expect(() => ingress.setActivityGroup({ ...block, endpoints: [camera, { source: 'connector', endpointId: 'remote' }] }))
+    .toThrow('must share a scope and purpose')
+  expect(() => ingress.setActivityGroup({ ...block, endpoints: [camera, { source: 'connector', endpointId: 'duplicate-origin' }] }))
+    .toThrow('must use distinct source keys')
+  const raw = db.db.prepare("SELECT payload FROM v2_native_activity WHERE endpoint_id='dev-1'").get()?.payload
+  expect(JSON.parse(String(raw)).episodeId).toBe('episode')
 })

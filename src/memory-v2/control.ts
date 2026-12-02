@@ -5,11 +5,14 @@ import type { DeviceApiHost } from '../device-api.ts'
 import { isTimeZone, timeOriginSchema } from '../time.ts'
 import type { SemanticExtractor } from './extractor.ts'
 import { importLegacyMemory } from './legacy.ts'
-import { nativeActivitySchema, nativeBindingSchema, type NativeIngress } from './native.ts'
+import { nativeActivityGroupSchema, nativeActivitySchema, nativeBindingSchema, nativeRoomUtteranceSchema, type NativeIngress } from './native.ts'
 import { projectScopedEvidence } from './projection.ts'
 import type { MemoryRuntime } from './runtime.ts'
-import { structuredWork, type ScopedWorkTracker, type WorkReportPointer } from './work.ts'
+import { structuredWork, type ScopedWorkTracker } from './work.ts'
 import type { SourceContextLike } from '../contracts.ts'
+import type { ScopedReportDelivery } from './report-delivery.ts'
+import type { LegacyNoticeHandoff } from './legacy-notices.ts'
+import type { FactStore } from '../facts.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -80,6 +83,8 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('import-legacy'), input: scope }),
   z.object({ command: z.literal('native-bind'), input: nativeBindingSchema }),
   z.object({ command: z.literal('native-activity'), input: nativeActivitySchema }),
+  z.object({ command: z.literal('native-activity-group'), input: nativeActivityGroupSchema }),
+  z.object({ command: z.literal('native-room-utterance'), input: nativeRoomUtteranceSchema }),
   z.object({ command: z.literal('connector-event'), input: z.object({
     endpointId: id, externalId: id, text: z.string().min(1).max(4000), capturedFrom: z.iso.datetime({ offset: true }),
   }) }),
@@ -87,6 +92,12 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('claims'), scopeId: id }),
   z.object({ command: z.literal('work-request'), input: structuredWork }),
   z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
+  z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id }),
+  z.object({ command: z.literal('legacy-enroll-reminder'), factId: id, input: z.object({
+    scopeId: id, recipientId: id, grantId: id, purpose: id,
+    channel: z.object({ source: id, thread: id, address: z.record(id, id) }),
+  }) }),
+  z.object({ command: z.literal('legacy-reminder-status'), scopeId: id, outboundId: id }),
 ])
 
 function digest(value: string): Buffer { return createHash('sha256').update(value).digest() }
@@ -107,7 +118,8 @@ export interface MemoryControlOptions {
   extractor?: SemanticExtractor
   legacy?: Parameters<typeof importLegacyMemory>[2]
   native?: NativeIngress
-  work?: { tracker: ScopedWorkTracker; source: SourceContextLike; reports?: (thread: string) => WorkReportPointer[] }
+  work?: { tracker: ScopedWorkTracker; source: SourceContextLike; delivery?: ScopedReportDelivery }
+  legacyNotices?: { tracker: LegacyNoticeHandoff; facts: Pick<FactStore, 'get'> }
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -116,7 +128,12 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     case 'person': return runtime.store.putPerson(input.input)
     case 'evidence': return runtime.store.appendEvidence(input.input)
     case 'grant': return runtime.store.putGrant(input.input)
-    case 'revoke': return runtime.store.revokeGrant(input.scopeId, input.id, Date.now())
+    case 'revoke': {
+      const now = Date.now()
+      const grant = runtime.store.revokeGrant(input.scopeId, input.id, now)
+      options.legacyNotices?.tracker.reconcile(now)
+      return grant
+    }
     case 'claim': return runtime.store.putClaim(input.input)
     case 'intent': runtime.putIntent(input.input); return { id: input.input.rule.id }
     case 'observe': return runtime.recordObservation(input.input, input.episode, input.facts, Date.now())
@@ -140,6 +157,15 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       options.native.setActivity(input.input)
       return { attached: true }
     }
+    case 'native-activity-group': {
+      if (!options.native) throw new Error('Native semantic extraction is unavailable')
+      options.native.setActivityGroup(input.input)
+      return { attached: true }
+    }
+    case 'native-room-utterance': {
+      if (!options.native) throw new Error('Native semantic extraction is unavailable')
+      return { queued: options.native.enqueueRoomUtterance(input.input) }
+    }
     case 'connector-event': {
       if (!options.native) throw new Error('Native semantic extraction is unavailable')
       const queued = options.native.enqueue({ ...input.input, source: 'connector', mode: 'ambient', kind: 'connector' })
@@ -158,13 +184,23 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     case 'work-status': {
       const work = options.work
       if (!work) throw new Error('DSH work is unavailable')
-      let record = work.tracker.refresh(input.scopeId, input.id, work.source, input.ticketId)
-      if (record?.state === 'awaiting_report' || record?.state === 'reported') {
-        for (const report of work.reports?.(record.thread) ?? []) {
-          record = work.tracker.recordReport(input.scopeId, input.id, work.source, report)
-        }
-      }
-      return record
+      return work.delivery?.refresh(input.scopeId, input.id, input.ticketId)
+        ?? work.tracker.refresh(input.scopeId, input.id, work.source, input.ticketId)
+    }
+    case 'work-deliver': {
+      if (runtime.mode !== 'active' || !options.work?.delivery) throw new Error('Work report delivery is unavailable')
+      const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId)
+      return { intentId: intent.rule.id }
+    }
+    case 'legacy-enroll-reminder': {
+      const notices = options.legacyNotices
+      if (!notices) throw new Error('Legacy reminder handoff is unavailable')
+      const fact = notices.facts.get(input.factId)
+      if (!fact) throw new Error('Legacy reminder does not exist')
+      return { outboundId: notices.tracker.enroll(fact, input.input) }
+    }
+    case 'legacy-reminder-status': {
+      return options.legacyNotices?.tracker.get(input.scopeId, input.outboundId)
     }
   }
 }

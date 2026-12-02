@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { SourceContextLike, SourceKindLike } from '../contracts.ts'
 import type { NoticeAction } from './runtime.ts'
+import type { ReportAttachment } from './report-delivery.ts'
 
 export const NOTICE_KIND = 'kairos-action'
 export const LOCAL_NOTICE_CHANNEL = 'local-file'
@@ -12,6 +13,7 @@ const actionId = /^kairos-v2:[a-f0-9]{64}$/u
 export interface NoticeController {
   validateDelivery(id: string, routeId: string, text: string, now: number): NoticeAction | undefined
   markDelivered(id: string): void
+  markUnavailable?(id: string): void
 }
 
 /** A transport must treat a repeated approved action ID as the same delivery. */
@@ -44,6 +46,7 @@ export function createNoticeChannel(controller: NoticeController, transport: Not
         if (!action) return 'gone'
         const result = await transport(action)
         if (result === 'sent') controller.markDelivered(action.id)
+        else controller.markUnavailable?.(action.id)
         return result
       },
       link() { return { url: '', label: title } },
@@ -59,12 +62,20 @@ export function submitNotice(ctx: Pick<SourceContextLike, 'notify'>, action: Not
 }
 
 /** Local test sink with atomic publication and idempotency across process restarts. */
-export function createLocalNoticeTransport(dir: string): NoticeTransport {
+export function createLocalNoticeTransport(dir: string, readAttachment?: (action: NoticeAction) => ReportAttachment | undefined): NoticeTransport {
   return async action => {
     if (action.channel !== LOCAL_NOTICE_CHANNEL) return 'gone'
     const name = createHash('sha256').update(action.id).digest('hex')
     const destination = join(dir, `${name}.json`)
-    const payload = `${JSON.stringify({ id: action.id, scopeId: action.scopeId, recipientId: action.recipientId, text: action.text })}\n`
+    const attachment = action.report && readAttachment?.(action)
+    if (action.report && !attachment) return 'gone'
+    const data = { id: action.id, scopeId: action.scopeId, recipientId: action.recipientId, text: action.text,
+      ...(attachment ? { report: {
+        id: action.report?.id, version: action.report?.version, fileName: attachment.name,
+        sha256: action.report?.digest, base64: attachment.content.toString('base64'),
+      } } : {}),
+    }
+    const payload = `${JSON.stringify(data)}\n`
     mkdirSync(dir, { recursive: true })
     const temporary = join(dir, `.${randomUUID()}.tmp`)
     try {

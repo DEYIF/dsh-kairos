@@ -15,7 +15,7 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 现有 DSH 安装的启动检查要求 GitHub 仓库身份。脚本为开发 profile 在 `.tmp-dsh/superagent-bundle` 生成可离线运行的上游构建副本。该副本使用原 Engine 和 Outbox，使用离线部署身份，禁用 GitHub、飞书和设备桥。开发实例的投递目标是 `.tmp-dsh/data/memory-v2/deliveries` 中按动作 ID 幂等写入的文件。
 
-开发控制 API 为 `/kairos/api/memory-v2`。持有 `.tmp-dsh/run/memory-v2-control.token` 中的本地 token 才能通过 `x-kairos-control-token` 发送管理命令。`project` 另外需要此 profile 的 `memoryV2ModelUrl` 和 `memoryV2ModelName`，可从启动进程环境读取 `KAIROS_MEMORY_V2_MODEL_API_KEY`。开发 API 用于可信测试来源和回放。正式连接器会从已验证账号、设备和来源配置得到作用域及归属。
+开发控制 API 为 `/kairos/api/memory-v2`。持有 `.tmp-dsh/run/memory-v2-control.token` 中的本地 token 才能通过 `x-kairos-control-token` 发送管理命令。`project` 需要为此 profile 配置语义提取模型。开发 API 用于可信测试来源和回放。正式连接器会从已验证账号、设备和来源配置得到作用域及归属。
 
 ## 接入原生信号
 
@@ -24,9 +24,23 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 3. 以相同的 `episodeId` 登记参与同一活动的多个来源。数字测试信号可通过 `connector-event` 进入相同的队列。来自同一个采集源的衍生信号共用 `sourceKey`。
 4. 启用了旁听提醒的成员关系可配置 `ambientReminders`。持续性约定另配置 `futureEpisodeWindowMs`，有效期从原始证据发生时间起算。没有已确认说话者或受话者的语音可留作后续判断；确认的成员、来源和权限满足时，系统才激活长期约定。
 
+`native-room-utterance` 接受已登记说话者、受话者和原始采集时间。当前控制接口由开发 token 鉴权，接入实际家庭时需要可信提供方给出这些身份。`native-activity-group` 将相机和独立的数字信号绑定到同一人和时间窗。
+
 飞书的独立 V2 游标允许收件箱在旧 Router 无法响应时继续接收有稳定来源标识的记录。已写入脚本的先行验证可由 `node scripts/memory-v2-native-smoke.mjs --voice` 重跑。该命令会在独立的临时 profile 中启动本地模型替身，送入飞书文件与 ESP32 合成转写，检查真实 DSH Outbox 和本地投递结果。
 
-`work-request` 记录具备作用域许可的 DSH 工单请求。`work-status` 查阅已接收的 Trigger、匹配的 Ticket 和报告版本。工单的原生回执进入内部通道，后续用户交付通过独立 Action 授权。已受理后的宿主撤回仍须接入。
+### 使用专用模型复验
+
+在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。
+
+~~~powershell
+node scripts/memory-v2-native-smoke.mjs --real-model --voice
+~~~
+
+该模式在 `127.0.0.1:3184` 启动临时 profile，通过专用端点提取合成飞书消息和合成转写，并验证原消息追加一分钟的绝对到期时间、群聊静默、转写归因和唯一的本地投递。语音输入经受控 ESP32 HTTP 入口提交转写。运行产物在 `.tmp-dsh/native-smoke-*`，脚本结束时停止临时实例。配置专用模型后，也可以用 `pwsh -File scripts/kairos-dev.ps1 -Action Start -RealModel` 启动常规开发 profile。
+
+`work-request` 记录具备作用域许可的 DSH 工单请求。`work-status` 查阅已接收的 Trigger、匹配的 Ticket 和报告版本，或登记 Worker 工作目录中的唯一成果。`work-deliver` 需要同一个人的报告投递授权，其中 `actions` 包含 `report_result`，`workIds` 包含工单 ID，`channels` 包含 `local-file`。投递文件带报告版本及附件摘要。工单的原生回执进入内部通道。已受理后的宿主撤回和外部终端交付仍须接入。
+
+`legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
 
 ## 当前验收
 

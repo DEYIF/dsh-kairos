@@ -14,6 +14,15 @@ export interface NoticeIntent {
   channel: string
   revision: number
   state: 'active' | 'paused' | 'canceled'
+  report?: ReportActionRef
+}
+
+export interface ReportActionRef {
+  workId: string
+  id: string
+  version: number
+  digest: string
+  grantId: string
 }
 
 export interface EvidenceAccess {
@@ -32,6 +41,7 @@ export interface NoticeAction {
   channel: string
   text: string
   expiresAt?: number
+  report?: ReportActionRef
 }
 
 export type ActionStatus = 'queued' | 'dispatching' | 'submitted' | 'sent' | 'unknown' | 'canceled'
@@ -69,7 +79,11 @@ type PayloadRow = { payload: string }
 function payload<T>(row: PayloadRow): T { return JSON.parse(row.payload) as T }
 
 export class MemoryRuntime {
-  constructor(readonly store: MemoryStore, readonly mode: 'shadow' | 'active') {
+  constructor(
+    readonly store: MemoryStore,
+    readonly mode: 'shadow' | 'active',
+    private readonly reportAllowed?: (intent: NoticeIntent, now: number) => boolean,
+  ) {
     store.db.exec(SCHEMA)
     const columns = store.db.prepare('PRAGMA table_info(v2_notice_action)').all()
     if (!columns.some(column => column.name === 'attempted')) {
@@ -212,6 +226,7 @@ export class MemoryRuntime {
     const key = [scopeId, intentId, occurrence, recipientId, channel]
     const id = `kairos-v2:` + createHash('sha256').update(JSON.stringify(key)).digest('hex')
     const action: NoticeAction = { id, scopeId, intentId, revision, recipientId, channel, text,
+      ...(intent.report ? { report: intent.report } : {}),
       ...(Number.isFinite(expiry) ? { expiresAt: expiry } : {}) }
     this.store.db.prepare(`
       INSERT INTO v2_notice_action (id, scope_id, intent_id, occurrence_id, status, payload) VALUES (?, ?, ?, ?, 'queued', ?)
@@ -221,6 +236,7 @@ export class MemoryRuntime {
   }
 
   private allowed(intent: NoticeIntent, now: number): boolean {
+    if (intent.report) return this.reportAllowed?.(intent, now) === true
     const grants = this.store.listGrants(intent.rule.scope_id, now)
     return this.canRemember(intent, intent.basisEvidenceId, intent.basisAccess, now)
       && grants.some(grant => this.matchesGrant(grant, intent, now))
@@ -250,6 +266,7 @@ export class MemoryRuntime {
     const restrictions = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : undefined
     const channels = restrictions?.channels
     if (!Array.isArray(channels) || !channels.includes(intent.channel)) return false
+    if (restrictions && Object.keys(restrictions).some(key => key !== 'channels' && key !== 'sourceKeys')) return false
     if (!restrictions || !('sourceKeys' in restrictions)) return true
     const source = this.store.getEvidence(intent.rule.scope_id, intent.basisEvidenceId)?.sourceKey
     return Array.isArray(restrictions.sourceKeys) && source !== undefined && restrictions.sourceKeys.includes(source)
@@ -299,6 +316,11 @@ export class MemoryRuntime {
 
   markDelivered(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='sent'
+      WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
+  }
+
+  markUnavailable(id: string): void {
+    this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
       WHERE id=? AND status IN ('dispatching', 'submitted', 'unknown')`).run(id)
   }
 

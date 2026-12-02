@@ -10,6 +10,7 @@ param(
   [ValidateRange(1, 65535)]
   [int] $MemoryFixturePort,
   [switch] $DeviceFixture,
+  [switch] $RealModel,
   [string] $DshInstallDir = 'D:\deepseekharness',
   [string] $SuperagentDir = 'E:\dsh-superagent-prototype'
 )
@@ -130,7 +131,18 @@ function Initialize-DevProfile {
   $dataPath = $dataDir.Replace('\', '/') | ConvertTo-Json -Compress
   $workPath = $workDir.Replace('\', '/') | ConvertTo-Json -Compress
   $hostPath = ('//?/' + $hostStateDir.Replace('\', '/')) | ConvertTo-Json -Compress
-  $modelPatch = if ($MemoryFixturePort) {
+  $modelPatch = if ($RealModel) {
+    [uri] $modelUri = $null
+    if (-not [uri]::TryCreate($env:KAIROS_DEV_MODEL_URL, [UriKind]::Absolute, [ref] $modelUri) -or
+        $modelUri.UserInfo -or $modelUri.Fragment -or
+        ($modelUri.Scheme -ne 'https' -and ($modelUri.Scheme -ne 'http' -or -not $modelUri.IsLoopback)) -or
+        [string]::IsNullOrWhiteSpace($env:KAIROS_DEV_MODEL_NAME)) {
+      throw 'Set KAIROS_DEV_MODEL_URL to a dedicated HTTPS or loopback HTTP endpoint and KAIROS_DEV_MODEL_NAME to its model.'
+    }
+    $modelUrl = $modelUri.AbsoluteUri | ConvertTo-Json -Compress
+    $modelName = $env:KAIROS_DEV_MODEL_NAME | ConvertTo-Json -Compress
+    "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName"
+  } elseif ($MemoryFixturePort) {
     "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
   } else { '' }
   $deviceEnabled = $DeviceFixture.IsPresent.ToString().ToLowerInvariant()
@@ -206,7 +218,7 @@ $processParams = @{
     KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $null }
     KAIROS_ESP32_BRIDGE_URL = if ($DeviceFixture) { "http://127.0.0.1:$MemoryFixturePort/say" } else { $null }
     KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
-    KAIROS_MEMORY_V2_MODEL_API_KEY = $null
+    KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
     GH_TOKEN = $null
     GITHUB_TOKEN = $null
     GH_ENTERPRISE_TOKEN = $null

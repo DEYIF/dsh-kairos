@@ -6,6 +6,7 @@ export interface ReportVersion {
   summary: string
   createdAt: string
   workerId?: string
+  contentDigest?: string
 }
 
 export interface Report {
@@ -27,6 +28,7 @@ export interface ReportInput {
   eventId?: string
   thread?: string
   workerId?: string
+  contentDigest?: string
 }
 
 interface ReportState {
@@ -65,6 +67,7 @@ export class ReportStore {
       summary: input.summary,
       createdAt: stamp,
       ...(input.workerId === undefined ? {} : { workerId: input.workerId }),
+      ...(input.contentDigest === undefined ? {} : { contentDigest: input.contentDigest }),
     }
     const report: Report = {
       id,

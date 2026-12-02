@@ -12,8 +12,12 @@ import { fileURLToPath } from 'node:url'
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
-assert(args.every(arg => arg === '--voice'), 'Usage: node scripts/memory-v2-native-smoke.mjs [--voice]')
+assert(args.every(arg => ['--voice', '--real-model'].includes(arg)), 'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model]')
 const withVoice = args.includes('--voice')
+const realModel = args.includes('--real-model')
+if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIROS_DEV_MODEL_NAME?.trim())) {
+  throw new Error('Real-model smoke needs KAIROS_DEV_MODEL_URL and KAIROS_DEV_MODEL_NAME from the dedicated test configuration.')
+}
 const runId = randomUUID().slice(0, 8)
 const runtimeName = `native-smoke-${runId}`
 const devDir = join(repo, '.tmp-dsh', runtimeName)
@@ -27,10 +31,10 @@ const purpose = 'native-smoke'
 const speaker = 'fixture-member'
 const chat = `oc_native${runId}`
 const sender = `ou_native${runId}`
-const addressedText = '请根据我发这条消息的时间提醒我喝水。'
+const addressedText = realModel ? '从我发送这条消息的时间算起，一分钟后请提醒我喝水。' : '请根据我发这条消息的时间提醒我喝水。'
 const ambientText = '我打算喝水，过会儿想起来就好。'
 const noticeText = '提醒你喝水。'
-const voiceText = '今天喝水以后睡得更好。'
+const voiceText = realModel ? '我今天喝了两杯水。' : '今天喝水以后睡得更好。'
 const voicePredicate = 'fixture.hydration_with_sleep'
 const deviceId = `fixture-esp32-${runId}`
 const observedRequests = []
@@ -107,6 +111,7 @@ async function runLauncher(action, modelPort) {
   const args = ['-NoProfile', '-File', launch, '-Action', action, '-Port', String(port), '-RuntimeName', runtimeName]
   if (modelPort) args.push('-MemoryFixturePort', String(modelPort))
   if (withVoice && modelPort) args.push('-DeviceFixture')
+  if (realModel && action === 'Start') args.push('-RealModel')
   const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit' })
   const [exitCode] = await once(child, 'exit')
   if (exitCode !== 0) throw new Error(`Kairos Dev launcher exited with code ${exitCode}.`)
@@ -156,24 +161,35 @@ function verifyOutbox(id) {
   }
 }
 
-function projectedIntents(excerpt, scopeId) {
+function projectionFor(scopeId, source, payloadField, text) {
   const db = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   try {
-    const projection = db.prepare('SELECT intents_json FROM v2_evidence_projection WHERE scope_id = ? AND evidence_id = ? AND purpose = ?')
-      .get(scopeId, excerpt.id, purpose)
-    return projection?.intents_json == null ? undefined : JSON.parse(projection.intents_json)
+    const projection = db.prepare(`SELECT e.id, e.occurred_from AS occurredAt, p.intents_json
+      FROM v2_evidence_projection p JOIN memory_evidence e ON p.scope_id = e.scope_id AND p.evidence_id = e.id
+      WHERE p.scope_id = ? AND p.purpose = ? AND e.source_key = ? AND json_extract(e.payload_json, ?) = ?`)
+      .get(scopeId, purpose, source, '$.' + payloadField, text)
+    return projection?.intents_json == null ? undefined : { ...projection, intents: JSON.parse(projection.intents_json) }
   } finally {
     db.close()
   }
 }
 
-async function verifyDelivery(id, scopeId) {
+function intentDueAt(scopeId, intentId) {
+  const db = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  try {
+    return db.prepare('SELECT due_at FROM v2_notice_intent WHERE scope_id = ? AND id = ?').get(scopeId, intentId)?.due_at
+  } finally {
+    db.close()
+  }
+}
+
+async function verifyDelivery(id, scopeId, expectedText) {
   const dir = join(devDir, 'data', 'memory-v2', 'deliveries')
   const filenames = (await readdir(dir)).filter(file => file.endsWith('.json'))
   assert.equal(filenames.length, 1)
   const deliveryPath = join(dir, filenames[0])
   const delivery = JSON.parse(await readFile(deliveryPath, 'utf8'))
-  assert.deepEqual(delivery, { id, scopeId, recipientId: speaker, text: noticeText })
+  assert.deepEqual(delivery, { id, scopeId, recipientId: speaker, text: expectedText })
   return deliveryPath
 }
 
@@ -201,15 +217,15 @@ async function verifyVoice(command, grant, scopeId, timeZone) {
   assert.equal(replay.status, 200)
   assert.deepEqual(await replay.json(), { status: 'duplicate', observationId: first.observationId })
 
-  const claim = await waitFor(async () => (await command('claims', { scopeId })).find(item =>
-    item.predicate === voicePredicate), 'native ESP32 transcript claim')
+  const projection = await waitFor(() => projectionFor(scopeId, voiceSourceKey, 'transcript', voiceText), 'native ESP32 transcript projection')
+  const claim = (await command('claims', { scopeId })).find(item => item.evidence.some(evidence => evidence.evidenceId === projection.id))
+  assert(claim, 'Expected a claim supported by the synthetic first-person transcript.')
+  if (!realModel) assert.equal(claim.predicate, voicePredicate)
   assert.equal(claim.subjectPersonId, speaker)
   assert.equal(claim.perspectivePersonId, speaker)
   assert.equal(claim.origin, 'reported')
-  const requests = observedRequests.filter(excerpt => excerpt.text === voiceText)
-  assert.equal(requests.length, 1)
-  assert.equal(requests[0].occurredAt, recordedAt)
-  assert.equal(claim.evidence[0].evidenceId, requests[0].id)
+  assert.equal(projection.occurredAt, recordedAt)
+  if (!realModel) assert.equal(observedRequests.filter(excerpt => excerpt.text === voiceText).length, 1)
   return { observationId: first.observationId, claimId: claim.id, recordedAt }
 }
 
@@ -254,7 +270,7 @@ async function smoke() {
     peopleBySender: { [sender]: speaker }, addressedReminders: { [speaker]: 'local-file' },
   } })
 
-  const capturedAt = Date.now()
+  const capturedAt = Date.now() - (realModel ? 57_000 : 0)
   const addressed = { id: `om_addressed${runId}`, chatType: 'p2p', text: addressedText, occurredAt: capturedAt }
   await writeInbox(addressed)
   const sent = await waitFor(async () => {
@@ -263,20 +279,24 @@ async function smoke() {
     return actions.find(item => item.status === 'sent')
   }, 'native Inbox reminder')
   verifyOutbox(sent.action.id)
-  assert.equal(observedRequests.find(excerpt => excerpt.text === addressedText)?.occurredAt, capturedAt)
-  const delivered = await verifyDelivery(sent.action.id, scopeId)
+  const addressedProjection = projectionFor(scopeId, sourceKey, 'text', addressedText)
+  assert.equal(addressedProjection?.occurredAt, capturedAt)
+  assert.equal(intentDueAt(scopeId, sent.action.intentId), capturedAt + (realModel ? 60_000 : 0))
+  if (realModel) assert.match(sent.action.text, /喝水|饮水/)
+  else assert.equal(sent.action.text, noticeText)
+  const delivered = await verifyDelivery(sent.action.id, scopeId, sent.action.text)
 
   await writeInbox(addressed)
   await writeInbox({ id: `om_ambient${runId}`, chatType: 'group', text: ambientText, occurredAt: Date.now() })
-  const ambient = await waitFor(() => observedRequests.find(excerpt => excerpt.text === ambientText), 'ambient Inbox inference')
-  const ambientIntents = await waitFor(() => projectedIntents(ambient, scopeId), 'ambient Inbox projection commit')
-  assert.equal(ambientIntents.length, 1)
-  assert.equal(ambientIntents[0].state, 'proposed')
+  const ambient = await waitFor(() => projectionFor(scopeId, sourceKey, 'text', ambientText), 'ambient Inbox projection commit')
+  if (!realModel) assert.equal(ambient.intents.length, 1)
+  assert(ambient.intents.every(intent => intent.state === 'proposed'))
   const voice = withVoice ? await verifyVoice(command, grant, scopeId, timeZone) : undefined
-  assert.equal(observedRequests.filter(excerpt => excerpt.text === addressedText).length, 1)
+  if (!realModel) assert.equal(observedRequests.filter(excerpt => excerpt.text === addressedText).length, 1)
   assert.equal((await command('actions', { scopeId })).length, 1)
-  await verifyDelivery(sent.action.id, scopeId)
-  console.log(JSON.stringify({ scopeId, actionId: sent.action.id, capturedAt, delivered, modelCalls: observedRequests.length, outbox: 'sent', voice }, null, 2))
+  await verifyDelivery(sent.action.id, scopeId, sent.action.text)
+  console.log(JSON.stringify({ scopeId, actionId: sent.action.id, capturedAt, delivered, model: realModel ? 'configured' : 'fixture',
+    modelCalls: realModel ? undefined : observedRequests.length, outbox: 'sent', voice }, null, 2))
 }
 
 fixture.listen(0, '127.0.0.1')

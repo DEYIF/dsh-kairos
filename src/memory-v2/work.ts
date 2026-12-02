@@ -119,6 +119,10 @@ export class ScopedWorkTracker {
     }
   }
 
+  canReadResult(work: ScopedWorkRecord, now: number): boolean {
+    return this.authorized(work.request, now)
+  }
+
   /** DSH intake has a stable Trigger ID across attempts and across restart. */
   async submit(scopeId: string, id: string, ctx: IntakeContext, now = Date.now()): Promise<ScopedWorkRecord | undefined> {
     const work = this.get(scopeId, id)

@@ -5,10 +5,12 @@ import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectio
 import type { MemoryRuntime } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import { isTimeZone } from '../time.ts'
+import { sourceTimestamp } from '../source-time.ts'
 
 const key = z.string().min(1).max(200)
 const channel = z.literal('local-file')
-const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector'])
+const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector', 'room-dialogue'])
+const episodeSource = z.enum(['esp32-sense', 'connector'])
 export const nativeBindingSchema = z.strictObject({
   source,
   endpointId: key,
@@ -39,14 +41,32 @@ export interface NativeSignal {
   actorKey?: string
   addresseeKey?: string
 }
-export const nativeActivitySchema = z.strictObject({
-  source,
-  endpointId: key,
+const activityWindow = {
   episodeId: key,
   actorId: key,
   startsAt: z.number().int().nonnegative(),
   endsAt: z.number().int().nonnegative(),
+}
+export const nativeActivitySchema = z.strictObject({ source, endpointId: key, ...activityWindow })
+
+export const nativeActivityGroupSchema = z.strictObject({
+  ...activityWindow,
+  endpoints: z.array(z.strictObject({ source: episodeSource, endpointId: key })).min(2).max(20),
 })
+
+/** A trusted provider supplies enrolled speaker and addressee principals and the original capture time. */
+export const nativeRoomUtteranceSchema = z.strictObject({
+  endpointId: key,
+  externalId: key,
+  speakerKey: key,
+  addresseeKey: key,
+  capturedFrom: z.iso.datetime({ offset: true }),
+  capturedTo: z.iso.datetime({ offset: true }).optional(),
+  text: z.string().trim().min(1).max(4000),
+})
+
+export type NativeActivityGroup = z.infer<typeof nativeActivityGroupSchema>
+export type NativeRoomUtterance = z.infer<typeof nativeRoomUtteranceSchema>
 
 type Activity = z.infer<typeof nativeActivitySchema>
 type BindingRow = { payload: string; revision: number }
@@ -78,9 +98,9 @@ const schema = `
 `
 
 function millis(time: string | undefined): number | undefined {
-  if (time === undefined || !/(Z|[+-]\d\d:\d\d)$/i.test(time)) return
-  const value = Date.parse(time)
-  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  const canonical = sourceTimestamp(time)
+  const value = canonical === undefined ? undefined : Date.parse(canonical)
+  return value !== undefined && value >= 0 ? value : undefined
 }
 
 function own<T>(map: Record<string, T> | undefined, name: string | undefined): T | undefined {
@@ -97,6 +117,7 @@ export class NativeIngress {
   bind(input: NativeBinding): void {
     const { source, endpointId, scopeId } = input
     const people = new Set(Object.values(input.peopleBySender ?? {}))
+    if (source === 'room-dialogue' && input.devicePersonId) throw new Error('Room dialogue requires enrolled participant principals')
     if (input.devicePersonId) people.add(input.devicePersonId)
     for (const person of people) {
       if (!this.runtime.store.getPerson(scopeId, person)) throw new Error('Native binding names an unknown person')
@@ -122,6 +143,36 @@ export class NativeIngress {
     }
     this.runtime.store.db.prepare(`INSERT INTO v2_native_activity VALUES (?, ?, ?) ON CONFLICT(source, endpoint_id)
       DO UPDATE SET payload=excluded.payload`).run(activity.source, activity.endpointId, JSON.stringify(activity))
+  }
+
+  /** Every listed input shares one verified activity, with each endpoint contributing its configured source. */
+  setActivityGroup(input: NativeActivityGroup): void {
+    const { endpoints, ...activity } = nativeActivityGroupSchema.parse(input)
+    this.runtime.store.transaction(() => {
+      const bindings = endpoints.map(({ source, endpointId }) => {
+        const row = this.binding(source, endpointId)
+        if (!row) throw new Error('Unknown native activity endpoint')
+        return JSON.parse(row.payload) as NativeBinding
+      })
+      const first = bindings[0]!
+      if (bindings.some(binding => binding.scopeId !== first.scopeId || binding.purpose !== first.purpose)) {
+        throw new Error('Native activity endpoints must share a scope and purpose')
+      }
+      if (new Set(bindings.map(binding => binding.sourceKey)).size !== bindings.length) {
+        throw new Error('Native activity endpoints must use distinct source keys')
+      }
+      for (const endpoint of endpoints) this.setActivity({ ...activity, ...endpoint })
+    })
+  }
+
+  /** Called by the authenticated room-provider ingress. Binding resolves both provider principals. */
+  enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now()): boolean {
+    const verified = nativeRoomUtteranceSchema.safeParse(input)
+    if (!verified.success) return false
+    const { speakerKey, addresseeKey, ...utterance } = verified.data
+    return this.enqueue({
+      ...utterance, actorKey: speakerKey, addresseeKey, source: 'room-dialogue', kind: 'asr', mode: 'ambient',
+    }, now)
   }
 
   enqueue(signal: NativeSignal, now = Date.now()): boolean {
@@ -190,20 +241,24 @@ export class NativeIngress {
 
   private normalize(binding: NativeBinding, signal: NativeSignal, now: number): ScopedEvidenceProjectionInput | undefined {
     const capturedFrom = millis(signal.capturedFrom)
-    const from = capturedFrom === undefined ? {} : {
-      occurredFrom: capturedFrom,
-      occurredTo: Math.max(capturedFrom + 1, millis(signal.capturedTo) ?? capturedFrom + 1),
-    }
+    const providedEnd = millis(signal.capturedTo)
+    const capturedTo = capturedFrom === undefined ? undefined : Math.max(capturedFrom + 1, providedEnd ?? capturedFrom + 1)
+    const from = capturedFrom === undefined ? {} : { occurredFrom: capturedFrom, occurredTo: capturedTo }
     const row = this.runtime.store.db.prepare('SELECT payload FROM v2_native_activity WHERE source=? AND endpoint_id=?')
       .get(binding.source, binding.endpointId) as { payload: string } | undefined
     const configuredActivity = row && JSON.parse(row.payload) as Activity
-    const activity = configuredActivity && capturedFrom !== undefined
-      && capturedFrom >= configuredActivity.startsAt && capturedFrom < configuredActivity.endsAt ? configuredActivity : undefined
+    const activity = configuredActivity && capturedFrom !== undefined && capturedTo !== undefined
+      && capturedFrom >= configuredActivity.startsAt && capturedTo <= configuredActivity.endsAt ? configuredActivity : undefined
     const person = signal.actorKey === undefined ? binding.devicePersonId : own(binding.peopleBySender, signal.actorKey)
     const addressee = own(binding.peopleBySender, signal.addresseeKey)
+    if (signal.source === 'room-dialogue' && (
+      signal.kind !== 'asr' || signal.mode !== 'ambient' || !signal.actorKey || !person || !addressee || person === addressee
+      || capturedFrom === undefined || capturedFrom > now
+      || (signal.capturedTo !== undefined && (providedEnd === undefined || providedEnd <= capturedFrom || providedEnd > now))
+    )) return
     const observation = signal.kind === 'vlm' || signal.kind === 'connector'
     if (!person && (!observation || !activity)) return
-    if (signal.addresseeKey && !addressee) return
+    if ((signal.actorKey && !person) || (signal.addresseeKey && !addressee)) return
     if (person && observation && activity && person !== activity.actorId) return
     const subjectPersonIds = [...new Set([person, addressee, activity?.actorId].filter((value): value is string => Boolean(value)))]
     const id = 'native:' + createHash('sha256').update(JSON.stringify([

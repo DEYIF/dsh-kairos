@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -15,6 +15,9 @@ import { memoryKind, MEMORY_KIND } from '../src/kind.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { createWorkReplyKind, ScopedWorkTracker, WORK_GRANT_ACTION, WORK_REPLY_KIND, type StructuredWork } from '../src/memory-v2/work.ts'
 import { ReportStore } from '../src/reports.ts'
+import { createLocalNoticeTransport, createNoticeChannel, submitNotice } from '../src/memory-v2/channel.ts'
+import { ScopedReportDelivery } from '../src/memory-v2/report-delivery.ts'
+import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 
 const now = Date.parse('2026-12-02T08:00:00Z')
 const request: StructuredWork = {
@@ -61,7 +64,7 @@ function setup(options: { sourceEnabled?: boolean; mode?: 'auto' | 'observe' } =
   const ctx = sourceContextOf({ store: dsh, outbox, engine, sources, commands, deployment,
     ready: Promise.resolve(), configured: () => true, receive: trigger => engine.receive(trigger),
   }, memoryKind)
-  return { dsh, engine, outbox, effects, ctx, get memory() { return memory },
+  return { dir, dsh, engine, outbox, effects, sources, ctx, get memory() { return memory },
     restart() { memory.close(); memory = new MemoryStore(memoryPath); return new ScopedWorkTracker(memory) },
     async close() { await effects.drain(); memory.close(); dsh.close(); rmSync(dir, { recursive: true, force: true }) },
   }
@@ -110,6 +113,60 @@ it('reconciles real DSH intake, acceptance, result and report without publishing
     expect(work.recordReport(scope, original.id, h.ctx, { id: report.id, version: report.currentVersion, thread: report.thread! }))
       .toMatchObject({ state: 'reported', report: { id: report.id, version: 1, thread: original.thread } })
     expect(work.get(scope, original.id)?.report).not.toHaveProperty('path')
+  } finally { await h.close() }
+})
+
+it('delivers one versioned Worker report through DSH and rechecks permission and content', async () => {
+  const h = setup()
+  try {
+    const work = new ScopedWorkTracker(h.memory)
+    const { scopeId, purpose, requesterId } = request
+    const item = work.request(request, now)
+    await work.submit(scopeId, item.id, h.ctx, now)
+    const ticketId = h.engine.decide(item.triggerId, { kind: 'accept', title: request.title, scope: 'summary only',
+      reason: 'matches enabled policy', rules: ['write-report'] }).ticketId!
+    const ticket = h.dsh.tickets.get(ticketId)!
+    const directory = join(h.dir, 'worker')
+    const output = join(directory, 'summary.md')
+    mkdirSync(directory)
+    writeFileSync(output, 'Review accepted.')
+    h.dsh.tickets.save({ ...ticket, execution: { directory, name: 'test-worker', assignment: 'summary' } })
+    h.engine.assignmentStarted(ticketId, ticket.assignments[0]!.id)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Review ready' })
+    const reports = new ReportStore(h.ctx.state)
+    const delivery = new ScopedReportDelivery(work, h.ctx, reports)
+    const runtime = new MemoryRuntime(h.memory, 'active', (intent, at) => delivery.allowed(h.memory, intent, at))
+    const sink = join(h.dir, 'out')
+    h.sources.register(createNoticeChannel(runtime, createLocalNoticeTransport(sink, action => delivery.attachment(action)), () => now) as never)
+    const grant = 'deliver-report'
+    expect(delivery.refresh(scopeId, item.id, ticketId)).toMatchObject({ state: 'reported', report: { version: 1 } })
+    expect(() => delivery.queue(runtime, 'other', item.id, grant, now)).toThrow('not available')
+    expect(() => delivery.queue(runtime, scopeId, item.id, grant, now)).toThrow('not authorized')
+    h.memory.putGrant({ scopeId, id: grant, purpose, granteeRef: 'kairos', operation: 'deliver', grantedByPersonId: requesterId,
+      subjectPersonId: requesterId, confirmationEvidenceId: request.basisEvidenceId, validFrom: now,
+      restrictions: { actions: ['report_result'], channels: ['local-file'], workIds: [item.id] },
+    })
+    expect(delivery.queue(runtime, scopeId, item.id, grant, now)).toEqual(delivery.queue(runtime, scopeId, item.id, grant, now + 1))
+    runtime.evaluateDue(now)
+    const [queued] = runtime.listActions(scopeId)
+    expect(queued?.status).toBe('queued')
+    await runtime.dispatchNext(action => submitNotice(h.ctx, action), now)
+    h.effects.start()
+    await h.outbox.sent()
+    expect(h.dsh.receipts.get(queued!.action.id)).toMatchObject({ status: 'sent' })
+    const [file] = readdirSync(sink)
+    const delivered = JSON.parse(readFileSync(join(sink, file!), 'utf8'))
+    expect(delivered.report).toMatchObject({ version: 1, fileName: 'summary.md' })
+    expect(Buffer.from(delivered.report.base64, 'base64').toString()).toBe('Review accepted.')
+
+    writeFileSync(output, 'Amended review.')
+    expect(delivery.refresh(scopeId, item.id)).toMatchObject({ report: { version: 2 } })
+    delivery.queue(runtime, scopeId, item.id, grant, now)
+    runtime.evaluateDue(now)
+    h.memory.revokeGrant(scopeId, grant, now)
+    await runtime.dispatchNext(action => submitNotice(h.ctx, action), now)
+    expect(runtime.listActions(scopeId).map(value => value.status)).toEqual(['sent', 'canceled'])
+    expect(readdirSync(sink)).toHaveLength(1)
   } finally { await h.close() }
 })
 

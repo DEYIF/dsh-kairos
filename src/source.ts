@@ -37,6 +37,7 @@ export interface WatchOptions {
   dataDir?: string
   /** Owner binding used to resolve private delivery at send time. */
   principal?: Principal
+  handoffReminder?: (attempt: LegacyReminderAttempt) => boolean
 }
 
 export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
@@ -117,6 +118,7 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
 }
 
 const NOTIFIED_PREFIX = 'kairos-memory:notified:'
+const REMINDER_OWNER_PREFIX = 'kairos-memory:reminder-owner:'
 
 function withoutRelativeLead(text: string): string {
   return text.trim().replace(/^(?:再)?(?:[0-9一二两三四五六七八九十半百]+\s*(?:个)?(?:秒(?:钟)?|分(?:钟)?|小?时|天|周|个月)(?:以|之)?后|稍后|待会儿?|今天|明天|后天|下周)\s*[，,、：:]?\s*/, '')
@@ -182,11 +184,26 @@ function reminderKey(fact: Fact, channelIndex: number): string {
   return `${fact.id}${version}${channelIndex === 0 ? '' : `:${channelIndex}`}`
 }
 
+export function reminderOutboundId(fact: Fact, channelIndex = 0): string {
+  return `kairos-reminder:${reminderKey(fact, channelIndex)}`
+}
+
+export interface LegacyReminderAttempt {
+  fact: Fact
+  channel?: FactChannel
+  outboundId: string
+  alreadyNotified: boolean
+  now: number
+  claimV2(): void
+  confirm(): void
+  notify(): NotifyResult
+}
+
 export function withdrawFactReminders(fact: Fact, outbox: NonNullable<RuntimeLike['outbox']>): void {
   if (factDelivery(fact) !== 'notify') return
   // Owner-private delivery can add one destination before the configured non-IM channels.
   for (let index = 0; index <= factChannels(fact).length; index += 1) {
-    outbox.withdraw(`kairos-reminder:${reminderKey(fact, index)}`)
+    outbox.withdraw(reminderOutboundId(fact, index))
   }
 }
 
@@ -194,7 +211,8 @@ export function withdrawFactReminders(fact: Fact, outbox: NonNullable<RuntimeLik
  * Sends one pure reminder to every channel on the fact. Each channel is idempotent on its own key, so a partial Outbox
  * failure retries only the destination that failed; the fact is marked emitted only after the whole fanout succeeds.
  */
-export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, principal?: Principal): NotifyResult {
+export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS,
+  principal?: Principal, handoff?: WatchOptions['handoffReminder'], now = Date.now()): NotifyResult {
   const current = facts.get(fact.id)
   if (!current || current.status === 'cancelled') return 'skipped'
   if (current.status === 'done') return 'sent'
@@ -207,6 +225,26 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
     ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${current.subject}”未投递：${String(error)}` })
     return 'failed'
   }
+  const outboundId = reminderOutboundId(current)
+  const marker = REMINDER_OWNER_PREFIX + outboundId
+  const notify = () => notifyTargets(ctx, facts, current, targets, voiceMaxChars)
+  if (handoff?.({
+    fact: current, channel: targets.length === 1 ? targets[0] : undefined, outboundId, now,
+    alreadyNotified: ctx.state.get<boolean>(NOTIFIED_PREFIX + reminderKey(current, 0)) === true,
+    claimV2() { if (!ctx.state.get<boolean>(marker)) ctx.state.set(marker, true) },
+    confirm() {
+      ctx.state.set(NOTIFIED_PREFIX + reminderKey(current, 0), true)
+      facts.markEmitted(current.id)
+      describe(ctx, current, '已提交提醒')
+    },
+    notify,
+  })) return 'skipped'
+  if (ctx.state.get<boolean>(marker)) return 'skipped'
+  return notify()
+}
+
+function notifyTargets(ctx: SourceContextLike, facts: FactStore, current: Fact,
+  targets: readonly FactChannel[], voiceMaxChars: number): NotifyResult {
   let pending = 0
   let sent = 0
   for (const [index, channel] of targets.entries()) {
@@ -222,7 +260,7 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
         ? new Date(Date.now() + ESP32_NOTICE_TTL_MS).toISOString()
         : undefined
       ctx.notify({
-        id: `kairos-reminder:${key}`,
+        id: reminderOutboundId(current, index),
         channel: expiresAt === undefined ? channel : { ...channel, address: { ...channel.address, expiresAt } },
         text: textForChannel(current, channel, voiceMaxChars),
         kind: 'notice',
@@ -267,7 +305,7 @@ const MAX_ATTACHMENT_DEPTH = 2
  * Finds documents, tables and images a Worker left in its ticket directory. It skips helper code and temporary files on
  * purpose: the point is to send what a person asked for, not every artifact a working directory happens to contain.
  */
-function collectAttachments(directory: string | undefined): OutboundAttachment[] {
+export function collectAttachments(directory: string | undefined): OutboundAttachment[] {
   if (directory === undefined) return []
   const found: OutboundAttachment[] = []
   const walk = (dir: string, depth: number): void => {
@@ -481,7 +519,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir, principal }: WatchOptions): Promise<void> {
+export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS, host, availability, reports, workspaceDir, dataDir, principal, handoffReminder }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -523,7 +561,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
             } else if (fact.interruptionPolicy === 'plan' && host !== undefined) {
               await promptPlanDecision(ctx, host, fact, availability?.render(), workspaceDir, reports)
             } else {
-              notifyFact(ctx, facts, fact, voiceMaxChars, principal)
+              notifyFact(ctx, facts, fact, voiceMaxChars, principal, handoffReminder, now.getTime())
             }
           } else await emitFact(ctx, facts, fact, ticketTemplate)
         }
