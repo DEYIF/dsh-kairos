@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { affirmationNeedsCitation, groundingWindows } from '../src/memory-v2/grounding-citations.ts'
+import { affirmationNeedsCitation, groundingWindows, onlyReportsVisualSetup } from '../src/memory-v2/grounding-citations.ts'
 
 describe('grounding citation windows', () => {
   it('retains exact source punctuation and whitespace for adjacent sentences', () => {
@@ -49,4 +49,17 @@ describe('grounding polarity cues', () => {
     expect(affirmationNeedsCitation('notice', 'The notice is visible.')).toBe(false)
     expect(affirmationNeedsCitation('notarized', 'The notarized copy is visible.')).toBe(false)
   })
+})
+
+it.each([
+  ['cartoon person sitting on the ground with a notebook and a pencil in their hands.', 'writing', true],
+  ['小林在桌前，面前有攤開的練習簿，手裡拿著筆。', '正在寫字', true],
+  ['The bow rests across their lap.', 'playing violin', true],
+  ['小林在桌前坐着。', '坐着', false],
+  ['A person holding a pencil is writing in a notebook.', 'writing', false],
+  ['林林坐在书桌旁，正在逐题填写答案。', '正在写作业', false],
+  ['Lin is standing at the door, then steps outside.', 'leaving', false],
+  ['林林坐在桌边，没有写作业。', '写作业', false],
+] as const)('distinguishes a setup quote from direct or mixed evidence in %s', (quote, hypothesis, onlySetup) => {
+  expect(onlyReportsVisualSetup(quote, hypothesis)).toBe(onlySetup)
 })

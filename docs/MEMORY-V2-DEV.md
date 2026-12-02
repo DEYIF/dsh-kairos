@@ -240,7 +240,13 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar.json
 ~~~
 
-既有作业回放曾把「手持笔和本子」画面判成正在写字，同一输入原样复跑保持静默。日程取消和去重有独立的确定性测试，视觉动作仍需要真实家庭画面和更强的模糊动作对照来验收。
+既有作业回放曾把「手持笔和本子」画面判成正在写字。开启观测证据核对时，Kairos 会先检查视觉描述的引用是否仅描述物件持有、姿态或位置，再复核候选引文与条件的语义关系。明确发生的动作可以使用同义表达和跨语言描述。已确认动作的目的仍需来自能说明目的的证据，例如同一个伴学条件下获准的日程状态。定时单帧保留采集时间作为证据时间，不把绝对时钟混入模型的视觉描述提示。
+
+下面的回放检查视觉引用与触发结果，涵盖持笔、拿钥匙、同义动作、明确否定与成员归属。模型输入来自合成案例。日程、视觉模型和模拟板的联测使用上面的独立命令。
+
+~~~powershell
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --observations-only --ground-observations --source-scoped-observations --observation-holdouts --trace-observations
+~~~
 
 ### ESP32 实地试用与定时视觉
 

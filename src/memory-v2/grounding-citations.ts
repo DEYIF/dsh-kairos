@@ -7,6 +7,23 @@ const chineseHazard = /没有|并未|尚未|仍未|从未|并不|不再|不是|�
 const englishHazard = /\b(?:no|not|never|none|neither|nor|without|uncertain|unknown|unclear|ambiguous|unconfirmed|unlikely|maybe|perhaps|possibly|might|may|appear(?:s|ed)?|seem(?:s|ed)?|unable|cannot|lack(?:s|ed|ing)?|(?:ca|wo|do|does|did|is|are|was|were|have|has|had|could|would|should|must)n['’]t)\b/iu
 const chineseUncertainty = /暂缺|缺测|未(?:知|确认|提供|能确认)|不(?:明|清楚|确定)|(?:无法|不能|难以)(?:确认|确定|判断|测量|核实)|(?:缺少|没有)(?:数据|读数|记录|观测|报告)|疑似|似乎|可能|或许/u
 const englishUncertainty = /\b(?:unavailable|uncertain|unknown|unclear|ambiguous|unconfirmed|maybe|perhaps|possibly|might|(?:cannot|can't|could not|couldn't|unable to) (?:confirm|tell|determine|verify|measure)|(?:no|missing) (?:data|reading|record|measurement|report))\b/iu
+const visualSetupRelations = [
+  /\b(?:hold(?:s|ing)?|held|carry(?:ing|ies)?|grasp(?:s|ing|ed)?|in (?:their|his|her|both|one) hands?)\b|(?:手[裡里中上])?[拿握捏抱持][着著]|手[持握]|手[裡里中上]有/giu,
+  /\b(?:sit(?:s|ting)?|sat|seated|stand(?:s|ing)?|stood|kneel(?:ing|s)?|knelt|leaning)\b|(?:坐|站|跪|蹲)(?:在|着|著|於|于)|(?:倚|靠)着/giu,
+  /\b(?:rest(?:s|ing)?|placed|positioned|located|visible|seen|near|beside)\b|放[在着著]|摆[在着著]|擺[在著]|位[于於]|(?:畫面|画面|镜头|鏡頭)[裡里中][有是]/giu,
+]
+
+/** A quoted setup can establish its own relation, but has no proof of a different activity. */
+export function onlyReportsVisualSetup(quote: string, hypothesis: string): boolean {
+  const text = quote.normalize('NFKC')
+  const condition = hypothesis.normalize('NFKC').replace(/[_.-]+/gu, ' ')
+  const relation = visualSetupRelations.map(pattern => text.search(pattern) >= 0)
+  if (!relation.some(Boolean) || relation.some((found, index) => found && condition.search(visualSetupRelations[index]!) >= 0)) return false
+  if (hasPolarityHazard(text)) return false
+  const remainder = visualSetupRelations.reduce((source, pattern) => source.replace(pattern, ' '), text)
+  // Leave mixed descriptions and movement clauses to the review. The guard only handles recognizable setup language.
+  return !/\b(?:[a-z]{3,}(?:ing|ed)|while|then)\b|正在|開始|开始|一邊|一边|隨後|随后|同時|同时|接著|接着|沿著|沿着|往前|向前/iu.test(remainder)
+}
 
 function sourceSentences(text: string) {
   return text.matchAll(/[^\r\n]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=[\r\n]|$))/gu)

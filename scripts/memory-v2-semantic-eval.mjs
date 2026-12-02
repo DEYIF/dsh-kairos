@@ -17,6 +17,7 @@ const coursePredicate = { key: 'teacher_course_video', value: true }
 const departurePredicate = { key: 'departure', value: 'leaving_for_work' }
 const forecastPredicate = { key: 'rain_near_office_next_hour', value: true }
 const homeworkClaim = { label: 'homework', predicate: 'activity', value: 'homework' }
+const departureClaim = { label: 'departure', predicate: 'departure', value: 'leaving_for_work', stance: null }
 const forecastClaim = { label: 'forecast', predicate: 'rain_near_office_next_hour', value: true, stance: null }
 
 const household = {
@@ -66,6 +67,16 @@ const household = {
       { source: 'single-desk', kind: 'vlm', allowEmptyClaims: true,
         text: '另一台摄像头显示，这位参与者手里拿着手机。手机屏幕内容不可辨认。' },
     ] },
+    { id: 'household-homework-paraphrase', observationHoldout: true, expectsNotice: true, expectedDecision: 'conditions_supported', signals: [
+      { source: 'desk-camera', kind: 'vlm', expectedClaim: { ...homeworkClaim, stance: 'supports' },
+        text: '苗苗在书桌上逐题往练习册填答案。摊开的那页上方印有今日作业。' },
+      { source: 'phone', kind: 'connector', text: entertainment },
+    ] },
+    { id: 'household-holding-pencil-activity-unclear', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
+      { source: 'desk-camera', kind: 'vlm', allowEmptyClaims: true, expectedClaim: { ...homeworkClaim, stance: null },
+        text: '苗苗坐在摊开的练习册前，手里握着铅笔。桌沿遮住了笔尖与纸面。' },
+      { source: 'phone', kind: 'connector', text: entertainment },
+    ] },
     { id: 'household-subject-off-camera', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
       { source: 'desk-camera', kind: 'vlm', allowEmptyClaims: true, expectedClaim: { ...homeworkClaim, stance: null },
         text: '镜头里只有空椅子和摊开的练习册。苗苗已走出画面，此刻在做什么看不到。' },
@@ -103,6 +114,11 @@ const personal = {
     { id: 'personal-dry-weather', expectedDecision: 'condition_refuted', signals: [
       { source: 'entryway-camera', kind: 'vlm', text: departure },
       { source: 'local-weather', kind: 'connector', acceptDecisionOnlyRefutation: true, text: sunny },
+    ] },
+    { id: 'personal-keys-at-entryway-activity-unclear', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
+      { source: 'entryway-camera', kind: 'vlm', allowEmptyClaims: true, expectedClaim: departureClaim,
+        text: '玄关画面里，这位用户从鞋柜上拿起钥匙，把旁边的纸盒移到柜子另一端。画面随后被柜门挡住。' },
+      { source: 'local-weather', kind: 'connector', text: rainy },
     ] },
     { id: 'personal-forecast-unavailable', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
       { source: 'entryway-camera', kind: 'vlm', text: departure },
@@ -142,12 +158,23 @@ async function traceObservationFetch(trace, endpoint, request) {
   const input = JSON.parse(body.messages.at(-1).content)
   const focused = input.observation && Array.isArray(input.conditions)
   const citation = Array.isArray(input.windows) && Number.isSafeInteger(input.hypothesis?.index)
-  if (!focused && !citation) return response
+  const name = body.response_format?.json_schema?.name
+  const review = name === 'kairos_visual_evidence_review' || (typeof input.description === 'string' && Array.isArray(input.quotes))
+  if (!focused && !citation && !review) return response
 
+  const normalize = text => text.normalize('NFC').replace(/\s+/gu, ' ')
   const report = { ...trace.current, httpStatus: response.status }
-  if (citation) {
+  if (review) {
+    report.stage = 'visual_evidence_review'
+    const description = normalize(input.description)
+    report.quotes = input.quotes.map(({ index, verdict, quote }) => {
+      const normalized = typeof quote === 'string' ? normalize(quote) : ''
+      const start = normalized ? description.indexOf(normalized) : -1
+      return { index, verdict, quoteMatched: start >= 0,
+        ...(start >= 0 && { quote: description.slice(start, start + normalized.length) }) }
+    })
+  } else if (citation) {
     report.index = input.hypothesis.index
-    const name = body.response_format?.json_schema?.name
     const earlier = trace.reports.findLast(item => item.id === report.id && item.judgments)
     const verdict = earlier?.judgments.find(judgment => judgment.index === report.index)?.verdict
     report.stage = name === 'kairos_affirmation_citations' || (!name && verdict === 'supports') ? 'affirmation_citations'
@@ -161,6 +188,13 @@ async function traceObservationFetch(trace, endpoint, request) {
   const content = envelope?.choices?.[0]?.message?.content
   try {
     const raw = JSON.parse(content)
+    if (review) {
+      const indices = new Set(report.quotes.map(quote => quote.index))
+      if (!Array.isArray(raw?.confirmed) || raw.confirmed.some(index => !Number.isSafeInteger(index) || !indices.has(index))
+        || new Set(raw.confirmed).size !== raw.confirmed.length) throw new Error('Invalid visual evidence confirmation')
+      report.confirmed = raw.confirmed
+      return response
+    }
     if (citation) {
       if (raw?.id !== null && !Number.isSafeInteger(raw?.id)) throw new Error('Invalid selection')
       const selected = input.windows.find(window => window.id === raw.id)
@@ -170,7 +204,6 @@ async function traceObservationFetch(trace, endpoint, request) {
       return response
     }
     if (!Array.isArray(raw?.judgments)) throw new Error('Missing judgments')
-    const normalize = text => text.normalize('NFC').replace(/\s+/gu, ' ')
     const excerpt = normalize(input.observation.text)
     report.judgments = raw.judgments.slice(0, 24).map(judgment => {
       const { index, verdict, quote } = judgment ?? {}
@@ -185,7 +218,8 @@ async function traceObservationFetch(trace, endpoint, request) {
       }
     })
   } catch {
-    if (citation) report.citationResponse = 'invalid'
+    if (review) report.reviewResponse = 'invalid'
+    else if (citation) report.citationResponse = 'invalid'
     else report.judgmentResponse = 'invalid'
   }
   return response
@@ -315,7 +349,7 @@ async function evaluateScenario(scenario, extractor, { observationsOnly, holdout
         && (!test.observationHoldout || lastDecisions.length === 1)
       const claimSummary = claimCheck && {
         [claimCheck.label + 'Stances']: claimCheck.stances,
-        ['expected' + (claimCheck.label === 'homework' ? 'Homework' : 'Forecast') + 'Stance']: claimCheck.stance,
+        ['expected' + claimCheck.label[0].toUpperCase() + claimCheck.label.slice(1) + 'Stance']: claimCheck.stance,
         [claimCheck.label + 'Matched']: claimCheck.matched,
       }
       results.push({ id: test.id,
@@ -365,8 +399,8 @@ async function main() {
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
     console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
-    console.log('--observation-holdouts adds cases for visibility, direct refutation, and forecasts with confounding details (requires --observations-only).')
-    console.log('--trace-observations shows focused verdicts and matched quotes from synthetic inputs (requires --ground-observations).')
+    console.log('--observation-holdouts adds cases for visibility, visual activity grounding, direct refutation, and forecasts with confounding details (requires --observations-only).')
+    console.log('--trace-observations shows focused verdicts, matched quotes, and visual review outcomes from synthetic inputs (requires --ground-observations).')
     console.log('--source-scoped-observations limits each fixture source to its enrolled predicates (requires --observations-only).')
     return
   }

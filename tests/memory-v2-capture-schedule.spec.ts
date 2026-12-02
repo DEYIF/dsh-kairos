@@ -79,6 +79,8 @@ it('captures a verified activity through the V2 native queue and stops projectin
     // Registered source, purpose and activity resolve the captured member; camera text supplies only facts.
     expect(extract).toHaveBeenCalledOnce()
     expect(extract.mock.calls[0]?.[0].people[0]?.id).toBe('member')
+    expect(extract.mock.calls[0]?.[0].evidence[0]?.occurredAt).toBe(now)
+    expect(describeImage).toHaveBeenCalledWith({ bytes: frame('first').bytes, contentType: 'image/jpeg' })
 
     schedules = new CaptureSchedules(runtime, ingress, capture, at)
     schedules.tick()

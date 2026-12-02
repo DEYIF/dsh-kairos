@@ -120,6 +120,11 @@ describe('semantic extraction', () => {
     ]
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
       const body = JSON.parse(String(init?.body))
+      if (body.response_format.json_schema.name === 'kairos_visual_evidence_review') {
+        expect(JSON.parse(body.messages[1].content)).toEqual({ subject: '林林', description: observation.text,
+          quotes: [{ index: 0, verdict: 'supports', quote: '正在写作业', condition: conditions[0] }] })
+        return completion({ confirmed: [0] })
+      }
       expect(body.response_format.json_schema.name).toBe('kairos_observation_judgments')
       expect(JSON.parse(body.messages[1].content)).toMatchObject({ subject: '林林',
         observation: { kind: 'vlm', text: observation.text },
@@ -139,6 +144,55 @@ describe('semantic extraction', () => {
       intents: [], observationGrounding: 'judged', facts: [{ evidenceIds: ['camera'], personId: 'child', key: 'activity',
         value: 'homework', origin: 'observed', truth: true }],
     })
+  })
+
+  it('leaves an action or its purpose unknown when the cited frame shows only objects or a posture', async () => {
+    const text = '小林坐在桌前，手里拿着笔。打开的本子放在桌上。'
+    const hints = ['写字', '写作业', '坐着'].map(value => ({ key: 'visible.action', value }))
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [
+        { index: 0, verdict: 'supports', quote: '手里拿着笔' },
+        { index: 1, verdict: 'supports', quote: '打开的本子放在桌上' },
+        { index: 2, verdict: 'supports', quote: '小林坐在桌前' },
+      ] }))
+      .mockResolvedValueOnce(completion({ confirmed: [2] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: hints,
+      evidence: [{ id: 'camera', kind: 'vlm', observedPersonId: 'child', text }] })
+    const review = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))
+    expect(review.response_format.json_schema.name).toBe('kairos_visual_evidence_review')
+    expect(JSON.parse(review.messages[1].content).quotes).toMatchObject([{ index: 2 }])
+    expect(result.facts).toEqual([{ ...hints[2], truth: true, origin: 'observed', evidenceIds: ['camera'], personId: 'child' }])
+  })
+
+  it('retains an explicit negative quote for a boolean condition expressed in another language', async () => {
+    const text = '手机正在播放娱乐短视频。当前视频不是老师发的课程短视频。'
+    const hints = [{ key: 'phone_activity', value: 'short_video' }, { key: 'teacher_course_video', value: true }]
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [
+        { index: 0, verdict: 'supports', quote: '手机正在播放娱乐短视频' },
+        { index: 1, verdict: 'refutes', quote: '当前视频不是老师发的课程短视频' },
+      ] }))
+      .mockResolvedValueOnce(completion({ confirmed: [0] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: hints,
+      evidence: [{ id: 'camera', kind: 'vlm', observedPersonId: 'child', text }] })
+    expect(JSON.parse(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)).messages[1].content).quotes)
+      .toMatchObject([{ index: 0 }])
+    expect(result.facts).toMatchObject([{ ...hints[0], truth: true }, { ...hints[1], truth: false }])
+  })
+
+  it.each([[1], [0, 0]])('rejects a review containing unknown or duplicate indexes (%j)', async (...confirmed) => {
+    const text = 'The person is writing a note.'
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'supports', quote: 'is writing a note' }] }))
+      .mockResolvedValueOnce(completion({ confirmed }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', groundObservations: true, fetchImpl })
+    await expect(extract({ ...input, predicateHints: [{ key: 'visible.action', value: '正在写字' }],
+      evidence: [{ id: 'camera', kind: 'vlm', observedPersonId: 'child', text }] }))
+      .rejects.toThrow('invalid judgment reference')
   })
 
   it('compiles literal permission and trigger quotes against the verified household listener', async () => {
@@ -168,7 +222,9 @@ describe('semantic extraction', () => {
     ['林林', '林林坐在桌边，正在看漫画，没有写作业。', '林林坐在桌边，正在看漫画，没有写作业', true],
     ['Lin (home)', 'Lin (home) is not visible in the frame.', 'Lin (home) is not visible in the frame', false],
   ] as const)('distinguishes visibility from a stated opposing activity for %s', async (name, text, quote, directlyRefuted) => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(completion({ judgments: [{ index: 0, verdict: 'refutes', quote }] }))
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'refutes', quote }] }))
+      .mockResolvedValueOnce(completion({ confirmed: [0] }))
     const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', groundObservations: true, fetchImpl })
     const result = await extract({
       ...input, people: [{ id: 'child', name }],
@@ -178,6 +234,7 @@ describe('semantic extraction', () => {
     expect(result.facts).toEqual(directlyRefuted
       ? [{ key: 'condition', value: '写作业', personId: 'child', origin: 'observed', truth: false, evidenceIds: ['vision-1'] }]
       : [])
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('does not let a shared excerpt refute an unrelated condition quoted from dialogue', async () => {

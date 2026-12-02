@@ -14,7 +14,8 @@ export function createScheduledVision(
     if (!current() || !frame || frame.deviceId !== endpointId) return
     const capturedFrom = sourceTimestamp(frame.capturedAt)
     if (!capturedFrom) return
-    const image = { bytes: frame.bytes, contentType: 'image/jpeg', capturedAt: capturedFrom }
+    // A single frame shows no wall-clock context. Keep the time on the resulting evidence.
+    const image = { bytes: frame.bytes, contentType: 'image/jpeg' }
     const analysis = perception.describeImage
       ? await perception.describeImage(image)
       : await perception.describeImages?.({ frames: [image] })
