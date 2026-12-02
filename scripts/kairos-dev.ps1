@@ -25,6 +25,7 @@ KAIROS_DEV_VLM_URL and KAIROS_DEV_VLM_NAME for image understanding. Both accept
 HTTPS or loopback HTTP. Set KAIROS_DEV_ASR_API_KEY or KAIROS_DEV_VLM_API_KEY if
 the corresponding endpoint requires authentication. Semantic projection uses
 the separate Memory V2 model configuration.
+Use -RoomAudioGateway with -DeviceGateway to expose the authorized room-audio capture endpoint.
 #>
 
 #Requires -Version 7.4
@@ -41,6 +42,7 @@ param(
   [switch] $DeviceFixture,
   [switch] $TerminalFixture,
   [switch] $DeviceGateway,
+  [switch] $RoomAudioGateway,
   [ValidatePattern('^([0-9]{1,3}\.){3}[0-9]{1,3}$')]
   [string] $GatewayBind = '127.0.0.1',
   [ValidateRange(1024, 65535)]
@@ -254,6 +256,13 @@ if ($Action -eq 'Stop') {
   return
 }
 
+if ($Action -eq 'Start' -and $RoomAudioGateway -and -not $DeviceGateway) {
+  throw 'Use -RoomAudioGateway with -DeviceGateway.'
+}
+if ($Action -eq 'Start' -and $RoomAudioGateway -and $runningGateway) {
+  $gatewayMeta = Get-Content -LiteralPath $gatewayRuntimeFile -Raw | ConvertFrom-Json
+  if (-not $gatewayMeta.roomAudio) { throw 'Stop this development runtime before enabling room audio.' }
+}
 if ($Action -eq 'Start' -and $DeviceGateway -and $running -and -not $runningGateway) {
   throw 'Use a fresh -RuntimeName or stop this profile before enabling its development ESP32 gateway.'
 }

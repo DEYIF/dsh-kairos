@@ -344,6 +344,13 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
       const token = request.headers['x-kairos-source-token']
       const route = typeof token === 'string' && access.authorize(token, 'room-dialogue')
       if (!route || !route.audio || typeof token !== 'string') return send(response, { error: 'Unauthorized' }, 401)
+      if (request.method === 'GET') {
+        if (!native.roomAudioCaptureAllowed({ endpointId: route.endpointId, speakerKey: route.speakerKey,
+          addresseeKeys: route.audio.addressees.map(target => target.key) })) {
+          return send(response, { error: 'Room audio permission required' }, 403)
+        }
+        return send(response, { endpointId: route.endpointId })
+      }
       if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
       if (request.headers['content-type']?.toLowerCase() !== 'audio/wav') {
         return send(response, { error: 'Expected audio/wav' }, 415)

@@ -3,14 +3,17 @@ import { createReadStream } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
+import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
 
 const maxWavBytes = 2 * 1024 * 1024
 const tokenFormat = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const key = z.string().regex(/^[!-~]{1,200}$/u)
+const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/u)
 const captureTime = z.iso.datetime({ offset: true })
 const eventMetadata = z.strictObject({
   externalId: key,
@@ -35,9 +38,17 @@ const speakerConfig = z.strictObject({
   minMargin: z.number().min(0).max(1).optional(),
   people: z.array(z.strictObject({
     speakerId: key,
-    tokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/u),
+    tokenEnv: envName,
     samples: z.array(z.string().min(1).max(500)).min(2).max(12),
   })).min(1).max(12),
+  gateway: z.strictObject({
+    url: z.string().url(),
+    deviceId: key,
+    tokenEnv: envName,
+    captureSpeakerId: key,
+    seconds: z.number().int().min(2).max(8).default(4),
+    intervalMs: z.number().int().min(2000).max(120_000).default(7000),
+  }).optional(),
 }).refine(config => new Set(config.people.map(person => person.speakerId)).size === config.people.length
   && new Set(config.people.map(person => person.tokenEnv.toUpperCase())).size === config.people.length)
 
@@ -57,7 +68,7 @@ export function createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetch
   const endpoint = roomAudioUrl(baseUrl)
   if (typeof matchSpeaker !== 'function' || typeof tokenFor !== 'function') throw new Error('Configure speaker matching and credential lookup')
   return {
-    async submit({ wav, ...metadata }) {
+    async submit({ wav, ...metadata }, { signal } = {}) {
       const parsed = eventMetadata.safeParse(metadata)
       if (!parsed.success) throw new Error('Invalid room audio event metadata')
       if (!(wav instanceof Uint8Array) || wav.byteLength < 44 || wav.byteLength > maxWavBytes) {
@@ -79,7 +90,9 @@ export function createRoomSpeakerSource({ baseUrl, matchSpeaker, tokenFor, fetch
       }
       let response
       try {
-        response = await fetchImpl(endpoint, { method: 'POST', headers, body: bytes, redirect: 'error', signal: AbortSignal.timeout(70_000) })
+        const timeout = AbortSignal.timeout(70_000)
+        response = await fetchImpl(endpoint, { method: 'POST', headers, body: bytes, redirect: 'error',
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
       } catch { throw new Error('Kairos room audio request failed') }
       if (response.status !== 202) {
         await response.body?.cancel().catch(() => {})
@@ -123,9 +136,39 @@ async function verifyModel(path, expected) {
   if (digest.digest('hex') !== expected) throw new Error('Room speaker model checksum mismatch')
 }
 
+async function runCapture(config, source, tokenFor, until) {
+  const endsAt = captureTime.safeParse(until).success ? Date.parse(until) : NaN
+  const gateway = config.gateway
+  if (!gateway || !(endsAt > Date.now())) throw new Error('Device sampling needs gateway configuration and a future --until timestamp')
+  const capture = createRoomSpeakerCapture({ baseUrl: config.baseUrl, gatewayUrl: gateway.url, deviceId: gateway.deviceId,
+    gatewayToken: process.env[gateway.tokenEnv], captureToken: tokenFor(gateway.captureSpeakerId), seconds: gateway.seconds, source })
+  const controller = new AbortController()
+  const cancel = () => controller.abort()
+  process.once('SIGINT', cancel)
+  try {
+    while (endsAt - Date.now() >= gateway.seconds * 1000 && !controller.signal.aborted) {
+      const start = Date.now()
+      const remaining = Math.min(endsAt - start, 90_000)
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remaining)])
+      try {
+        console.log(JSON.stringify(await capture.sample({ signal })))
+      } catch (error) {
+        if (controller.signal.aborted || Date.now() >= endsAt) break
+        throw error
+      }
+      const wait = Math.min(endsAt - Date.now(), start + gateway.intervalMs - Date.now())
+      if (wait > 0) await delay(wait, undefined, { signal: controller.signal })
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) throw error
+  } finally { process.off('SIGINT', cancel) }
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { config: { type: 'string' } } })
-  if (!values.config) throw new Error('Supply --config for the room speaker source, then send NDJSON records on stdin')
+  const { values } = parseArgs({ options: { config: { type: 'string' }, capture: { type: 'boolean' }, until: { type: 'string' } } })
+  if (!values.config || (values.capture !== true && values.until)) {
+    throw new Error('Supply --config and send room turns on stdin, or use --capture with --until')
+  }
   const path = resolve(values.config)
   const directory = dirname(path)
   const config = await loadConfig(path)
@@ -144,8 +187,9 @@ async function main() {
   const matchSpeaker = createRoomSpeakerMatcher({ modelPath, runtimePath: resolve(directory, config.runtimePath), enrollments,
     minScore: config.minScore, minMargin: config.minMargin })
   const credentialNames = new Map(config.people.map(person => [person.speakerId, person.tokenEnv]))
-  const connector = createRoomSpeakerSource({ baseUrl: config.baseUrl, matchSpeaker,
-    tokenFor: speakerId => process.env[credentialNames.get(speakerId)] })
+  const tokenFor = speakerId => process.env[credentialNames.get(speakerId)]
+  const connector = createRoomSpeakerSource({ baseUrl: config.baseUrl, matchSpeaker, tokenFor })
+  if (values.capture) return runCapture(config, connector, tokenFor, values.until)
 
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     if (!line.trim()) continue

@@ -1,0 +1,137 @@
+import { z } from 'zod'
+
+const wavHeaderBytes = 44
+const pcmBytesPerSecond = 32_000
+const maxApprovalBytes = 1024
+const sourceToken = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+const deviceName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
+const eventId = /^[!-~]{1,200}$/u
+const instant = z.iso.datetime({ offset: true })
+
+function endpoint(url, path) {
+  let origin
+  try { origin = new URL(url) } catch { throw new Error('Invalid room capture URL') }
+  const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(origin.hostname)
+  if ((origin.protocol !== 'https:' && !(origin.protocol === 'http:' && loopback))
+    || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
+    throw new Error('Room capture requires an HTTPS or loopback HTTP origin')
+  }
+  return new URL(path, origin).href
+}
+
+function deadline(signal, ms) {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+async function discard(response) {
+  await response.body?.cancel().catch(() => {})
+}
+
+async function boundedBody(response, maxBytes) {
+  if (!response.body || Number(response.headers.get('content-length')) > maxBytes) {
+    await discard(response)
+    throw new Error('Invalid room capture response size')
+  }
+  const chunks = []
+  let size = 0
+  for await (const chunk of response.body) {
+    size += chunk.byteLength
+    if (size > maxBytes) throw new Error('Invalid room capture response size')
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+function captureMetadata(headers, deviceId) {
+  const externalId = headers.get('x-kairos-source-event-id')
+  const capturedFrom = headers.get('x-kairos-captured-from')
+  const capturedTo = headers.get('x-kairos-captured-to')
+  if (headers.get('x-kairos-device-id') !== deviceId || !externalId || !eventId.test(externalId)
+    || !instant.safeParse(capturedFrom).success || !instant.safeParse(capturedTo).success) return
+  const start = Date.parse(capturedFrom)
+  const end = Date.parse(capturedTo)
+  if (!(start >= 0 && end > start && end - start <= 30_000 && end <= Date.now())) return
+  return { externalId, capturedFrom, capturedTo }
+}
+
+function isGatewayWave(bytes, pcmBytes) {
+  return bytes.length === wavHeaderBytes + pcmBytes
+    && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.readUInt32LE(4) === bytes.length - 8
+    && bytes.toString('ascii', 8, 16) === 'WAVEfmt ' && bytes.readUInt32LE(16) === 16
+    && bytes.readUInt16LE(20) === 1 && bytes.readUInt16LE(22) === 1 && bytes.readUInt32LE(24) === 16_000
+    && bytes.readUInt32LE(28) === pcmBytesPerSecond && bytes.readUInt16LE(32) === 2
+    && bytes.readUInt16LE(34) === 16 && bytes.toString('ascii', 36, 40) === 'data'
+    && bytes.readUInt32LE(40) === pcmBytes
+}
+
+/** Samples one authorized room clip and gives it directly to the local speaker source. */
+export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken, deviceId,
+  seconds, source, fetchImpl = fetch }) {
+  const approvalUrl = endpoint(baseUrl, '/kairos/api/memory-v2/room-audio')
+  const captureUrl = endpoint(gatewayUrl, '/sense/room-audio')
+  if (typeof deviceId !== 'string' || !deviceName.test(deviceId) || !Number.isInteger(seconds) || seconds < 2 || seconds > 8
+    || typeof captureToken !== 'string' || !sourceToken.test(captureToken)
+    || typeof gatewayToken !== 'string' || !/^[!-~]{1,512}$/u.test(gatewayToken)
+    || typeof source?.submit !== 'function') throw new Error('Invalid room capture configuration')
+  let pending = false
+
+  async function authorize(signal) {
+    try {
+      const response = await fetchImpl(approvalUrl, { method: 'GET', redirect: 'error', cache: 'no-store',
+        signal: deadline(signal, 5_000),
+        headers: { accept: 'application/json', 'x-kairos-source-token': captureToken },
+      })
+      if (response.status !== 200) {
+        await discard(response)
+        throw new Error('Invalid room capture authorization')
+      }
+      const receipt = JSON.parse((await boundedBody(response, maxApprovalBytes)).toString('utf8'))
+      if (!receipt || receipt.endpointId !== deviceId || Object.keys(receipt).length !== 1) {
+        throw new Error('Invalid room capture authorization')
+      }
+    } catch {
+      throw new Error('Room audio capture is not authorized')
+    }
+  }
+
+  async function capture(signal) {
+    try {
+      const response = await fetchImpl(captureUrl, { method: 'POST', redirect: 'error', signal: deadline(signal, 20_000),
+        headers: { accept: 'audio/wav', 'content-type': 'application/json', authorization: `Bearer ${gatewayToken}` },
+        body: JSON.stringify({ deviceId, seconds }),
+      })
+      const metadata = captureMetadata(response.headers, deviceId)
+      const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      if (response.status !== 200 || contentType !== 'audio/wav' || !metadata) {
+        await discard(response)
+        throw new Error('Invalid room audio capture response')
+      }
+      const pcmBytes = seconds * pcmBytesPerSecond
+      const wav = await boundedBody(response, wavHeaderBytes + pcmBytes)
+      if (!isGatewayWave(wav, pcmBytes)) throw new Error('Invalid WAV response')
+      return { wav, ...metadata }
+    } catch {
+      throw new Error('Room audio capture failed')
+    }
+  }
+
+  return {
+    async sample({ signal } = {}) {
+      if (pending) throw new Error('Room audio capture is already in progress')
+      pending = true
+      try {
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        await authorize(signal)
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        const clip = await capture(signal)
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        await authorize(signal)
+        if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        try { return await source.submit(clip, { signal }) } catch { throw new Error('Room audio submission failed') }
+      } finally {
+        pending = false
+      }
+    },
+  }
+}

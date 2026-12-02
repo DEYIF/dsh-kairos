@@ -44,6 +44,7 @@ distinguished_name = dn
     '--utterance-url', "http://127.0.0.1:$Port/kairos/api/esp32/utterance",
     '--tts-backend', 'windows'
   )
+  if ($RoomAudioGateway) { $gatewayArgs += '--room-audio' }
   $gateway = Start-Process -FilePath $node -ArgumentList $gatewayArgs -WorkingDirectory $workDir `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runDir 'gateway.out.log') `
     -RedirectStandardError (Join-Path $runDir 'gateway.err.log') -Environment @{ KAIROS_TTS_API_KEY = $null }
@@ -56,7 +57,7 @@ distinguished_name = dn
       $wss = $listeners | Where-Object { $_.LocalAddress -eq $GatewayBind -and $_.LocalPort -eq $GatewayWssPort }
       if ($http -and $wss -and (Get-GatewayHealth $GatewayHttpPort).backend -eq 'device-gateway') {
         @{ pid = $gateway.Id; startedAt = $gateway.StartTime.ToUniversalTime().Ticks; bind = $GatewayBind
-           httpPort = $GatewayHttpPort; wssPort = $GatewayWssPort } |
+           httpPort = $GatewayHttpPort; wssPort = $GatewayWssPort; roomAudio = [bool]$RoomAudioGateway } |
           ConvertTo-Json | Set-Content -LiteralPath $gatewayRuntimeFile -Encoding utf8
         return $gateway
       }

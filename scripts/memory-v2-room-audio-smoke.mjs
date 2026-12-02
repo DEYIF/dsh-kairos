@@ -71,7 +71,7 @@ export function createRoomAudioFixture(transcript, clips) {
   }
 }
 
-export async function createRoomSpeakerFixture(transcript, repo) {
+export async function createRoomSpeakerFixture(transcript, repo, captureWave = wav => wav) {
   const [{ createRoomSpeakerMatcher }, { createRoomSpeakerSource }] = await Promise.all([
     import('./room-speaker-embedding.mjs'), import('./room-speaker-source.mjs'),
   ])
@@ -90,8 +90,9 @@ export async function createRoomSpeakerFixture(transcript, repo) {
       + '. Set KAIROS_SPEAKER_FIXTURE_DIR to the cache with campplus-pinned.onnx, the Sherpa-ONNX runtime, and the synthetic WAV files.')
   })
   return {
-    fixture: createRoomAudioFixture(transcript, { wav, anchorWav, unclearWav }),
-    unknown,
+    fixture: createRoomAudioFixture(transcript, { wav: captureWave(wav), anchorWav: captureWave(anchorWav),
+      unclearWav: captureWave(unclearWav) }),
+    unknown: captureWave(unknown),
     createRoomSpeakerSource,
     createMatcher: speakerKey => createRoomSpeakerMatcher({
       runtimePath, modelPath,

@@ -381,12 +381,25 @@ export class NativeIngress {
 
   roomAudioAdmission(input: { endpointId: string; externalId: string; speakerKey: string; addresseeKeys: readonly string[];
     capturedFrom: number }, now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
+    const binding = this.authorizedRoomAudio(input, input.capturedFrom, now)
+    if (!binding) return 'denied'
+    const id = nativeEvidenceId(binding, input.externalId, 'asr')
+    return this.runtime.store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(id)
+      || this.runtime.store.getEvidence(binding.scopeId, id) ? 'duplicate' : 'allowed'
+  }
+
+  roomAudioCaptureAllowed(input: { endpointId: string; speakerKey: string; addresseeKeys: readonly string[] }, now = Date.now()): boolean {
+    return Boolean(this.authorizedRoomAudio(input, now, now))
+  }
+
+  private authorizedRoomAudio(input: { endpointId: string; speakerKey: string; addresseeKeys: readonly string[] },
+    capturedFrom: number, now: number): NativeBinding | undefined {
     const row = this.binding('room-dialogue', input.endpointId)
-    if (!row || !input.addresseeKeys.length) return 'denied'
+    if (!row || !input.addresseeKeys.length) return
     const binding = JSON.parse(row.payload) as NativeBinding
     const people = [input.speakerKey, ...input.addresseeKeys].map(key => own(binding.peopleBySender, key))
     const { scopeId, purpose, sourceKey } = binding
-    const grants = this.runtime.store.listGrants(scopeId, now).filter(grant => grant.validFrom <= input.capturedFrom)
+    const grants = this.runtime.store.listGrants(scopeId, now).filter(grant => grant.validFrom <= capturedFrom)
     const allowed = people.every(person => person && grants.some(grant => canRememberEvidence(grant, person, purpose, sourceKey, 'asr'))
       && grants.some(grant => {
         if (grant.subjectPersonId !== person || grant.operation !== 'capture' || grant.granteeRef !== 'kairos'
@@ -397,10 +410,7 @@ export class NativeIngress {
           && Array.isArray(restrictions.kinds) && restrictions.kinds.includes('asr')
           && Object.keys(restrictions).every(key => key === 'sourceKeys' || key === 'kinds')
       }))
-    if (!allowed) return 'denied'
-    const id = nativeEvidenceId(binding, input.externalId, 'asr')
-    return this.runtime.store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(id)
-      || this.runtime.store.getEvidence(scopeId, id) ? 'duplicate' : 'allowed'
+    if (allowed) return binding
   }
 
   enqueue(signal: NativeSignal, now = Date.now()): boolean {

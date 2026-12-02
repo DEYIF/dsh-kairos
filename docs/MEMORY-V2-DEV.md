@@ -75,7 +75,32 @@ Get-Content -LiteralPath 'C:/path/to/room-turns.ndjson' | node scripts/room-spea
 node scripts/memory-v2-native-smoke.mjs --room-speaker
 ~~~
 
-`--room-speaker` 在隔离 DSH profile 中使用真实 CAM++ 权重和留出的合成声音。本地夹具默认位于 `.tmp-dsh/speaker-probe`，可以通过 `KAIROS_SPEAKER_FIXTURE_DIR` 指向同结构的目录。它需要 `campplus-pinned.onnx`、`npm/node_modules/sherpa-onnx-node`，以及 `english-slt-0.wav` 到 `english-slt-5.wav`、`english-rms-0.wav` 到 `english-rms-2.wav` 和 `english-awb-3.wav`。验证覆盖已知声音选择正确凭据、未知声音在上传前拒识，以及约定由后续观测触发一次 DSH 本地送达。转写、语义抽取和观测使用测试替身。家庭远场收音、重叠讲话和实际 ESP32 采集仍待验证。
+`--room-speaker` 在隔离 DSH profile 中使用真实 CAM++ 权重和留出的合成声音。本地夹具默认位于 `.tmp-dsh/speaker-probe`，可以通过 `KAIROS_SPEAKER_FIXTURE_DIR` 指向同结构的目录。它需要 `campplus-pinned.onnx`、`npm/node_modules/sherpa-onnx-node`，以及 `english-slt-0.wav` 到 `english-slt-5.wav`、`english-rms-0.wav` 到 `english-rms-2.wav` 和 `english-awb-3.wav`。验证覆盖已知声音选择正确凭据、未知声音在上传前拒识，以及约定由后续观测触发一次 DSH 本地送达。转写、语义抽取和观测使用测试替身。
+
+### ESP32 房间音频试用
+
+在独立开发实例中用 `-DeviceGateway -RoomAudioGateway -RealModel -DevicePerception` 启用房间音频，配对开发板并在设备上打开自主模式。按房间音频入口流程登记参与者，房间 `endpointId` 使用该板的完整 `deviceId`。按本机说话人识别连接器的做法为成员建立声纹登记和凭据。在 `room-source.json` 中增加以下 `gateway` 配置。`tokenEnv` 指向当前进程中提供开发网关令牌的变量，`captureSpeakerId` 选择该房间的采音授权凭据。凭据对应的说话人与受话人名单应覆盖本次采样的参与者。
+
+~~~json
+{
+  "url": "http://127.0.0.1:18790",
+  "deviceId": "dev-room-esp32",
+  "tokenEnv": "KAIROS_ROOM_GATEWAY_TOKEN",
+  "captureSpeakerId": "voice-adult",
+  "seconds": 4,
+  "intervalMs": 7000
+}
+~~~
+
+~~~powershell
+$kairosRoomEnds = [DateTimeOffset]::Now.AddMinutes(5).ToString('o')
+node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig --capture --until $kairosRoomEnds
+node scripts/memory-v2-esp32-room-smoke.mjs
+~~~
+
+连接器在每次采音前后检查授权。网关按设备会话采集 2–8 秒的音频，只返回完整 WAV 和采集区间，原始采样留在内存。设备关闭自主模式、断开或当前采集不完整时，本次请求结束。开启房间模式时，房间语音通过已归因的采样入口进入记忆，设备正在播放时仍可打断播放。固定长度的采样独立判断，源自连续对话的 `conversationId` 和 `previousExternalId` 继续由具备话轮分段能力的采集端提供。
+
+ESP32 回归使用模拟板、真实 TLS 网关、真实 CAM++ 和隔离 DSH。它验证普通房间语音不会进入旧语音队列，已登记声音可以建立约定并产生一次本地送达，未知声音以及采音后撤权都不会进入 ASR。家庭远场、重叠讲话、实际 ESP32 麦克风仍待实地验证。
 
 ### 家庭场景回放
 

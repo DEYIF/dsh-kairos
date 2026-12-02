@@ -293,7 +293,7 @@ function waitForListen(server, port, host) {
 export async function createDeviceGateway({
   host, token, dataDir, port = 8790, wsPort = 8791, tls,
   utteranceUrl = 'http://127.0.0.1:3083/kairos/api/esp32/utterance',
-  tts = windowsTts, qwenTts, log = console.log,
+  tts = windowsTts, qwenTts, log = console.log, roomAudio = false,
 }) {
   if (typeof host !== 'string' || !host || typeof token !== 'string' || token.length < 16) {
     throw new Error('An explicit device bind address and a gateway token of at least 16 characters are required')
@@ -371,6 +371,13 @@ export async function createDeviceGateway({
           clearSpeech(session)
           session.turnId = undefined
         }
+        if (!message.autonomous) {
+          for (const pending of session.pending.values()) {
+            if (!pending.requireAutonomous) continue
+            pending.finish({ status: 'disabled' })
+            void send(socket, { type: 'cancel', id: pending.id }).catch(() => {})
+          }
+        }
         trace('device.mode', { deviceId: session.deviceId, autonomous: session.autonomous })
       }
       return
@@ -378,7 +385,8 @@ export async function createDeviceGateway({
     if (!wireId(message.id)) return
     if (message.type === 'speech.start') {
       const override = Boolean(session.play || session.speechAllowedUntil > Date.now())
-      if ((!session.autonomous && !override) || session.speech?.id === message.id) return
+      // Room speech enters memory through attributed samples. Keep reply interruption on the voice path.
+      if ((!override && (roomAudio || !session.autonomous)) || session.speech?.id === message.id) return
       clearSpeech(session)
       session.turnId = `${session.epoch}-${message.id}`
       session.speech = { id: message.id, turnId: session.turnId, override, chunks: [], bytes: 0, at: new Date().toISOString() }
@@ -516,8 +524,7 @@ export async function createDeviceGateway({
     ws.handleUpgrade(req, socket, head, device => ws.emit('connection', device))
   })
 
-  async function sense(body, frameLimit, seconds) {
-    const session = getActive(body.deviceId ?? body.device)
+  async function captureSense(session, frameLimit, seconds, requireAutonomous = false) {
     if ([...session.pending.values()].some(pending => pending.kind === 'sense')) {
       throw new GatewayError('ESP32 capture is busy', 503)
     }
@@ -525,7 +532,7 @@ export async function createDeviceGateway({
     const startedAt = new Date().toISOString()
     const sessionId = `sense-${compactTime()}-${randomUUID().slice(0, 8)}`
     const entry = createPending(session, id, 'sense', Math.max(6000, (seconds + 6) * 1000), {
-      frameLimit, seconds, frames: [], audio: { chunks: [], bytes: 0 },
+      frameLimit, seconds, requireAutonomous, frames: [], audio: { chunks: [], bytes: 0 },
     })
     try {
       await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
@@ -533,6 +540,12 @@ export async function createDeviceGateway({
       entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
     }
     const result = await entry.promise
+    return { entry, result, sessionId, startedAt }
+  }
+
+  async function sense(body, frameLimit, seconds) {
+    const session = getActive(body.deviceId ?? body.device)
+    const { entry, result, sessionId, startedAt } = await captureSense(session, frameLimit, seconds)
     const dir = join(dataDir, 'perceptions', sessionId)
     await mkdir(dir, { recursive: true })
     const frames = await Promise.all(entry.frames.map(async ({ bytes, capturedAt }, index) => {
@@ -552,6 +565,34 @@ export async function createDeviceGateway({
     const error = result.error ?? (!complete ? 'ESP32 returned incomplete media' : undefined)
     trace('sense.done', { requestId: sessionId, deviceId: session.deviceId, status, frameCount: frames.length, durationMs: audio?.durationMs, error })
     return { ...capture, ...(error ? { error } : {}) }
+  }
+
+  async function captureRoomAudio(body) {
+    const { deviceId, seconds } = body ?? {}
+    if (!body || Object.keys(body).length !== 2 || !name(deviceId)
+      || !Number.isInteger(seconds) || seconds < 2 || seconds > MAX_SENSE_SECONDS) {
+      throw new GatewayError('Expected an exact ESP32 device ID and 2–8 seconds', 400, 'invalid', false)
+    }
+    const session = getActive(deviceId)
+    if (session.deviceId !== deviceId) {
+      throw new GatewayError('Room audio requires the exact ESP32 device ID', 400, 'invalid', false)
+    }
+    if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+
+    const { entry, result, sessionId, startedAt } = await captureSense(session, 0, seconds, true)
+    const endedAt = new Date().toISOString()
+    if (closing || board !== session || session.socket.readyState !== WebSocket.OPEN || result.status === 'offline') {
+      throw new GatewayError('ESP32 disconnected during room audio capture', 503, 'offline')
+    }
+    if (!session.autonomous || result.status === 'disabled') {
+      throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+    }
+    if (result.status !== 'ok' || entry.invalidAudio || entry.audio.bytes !== seconds * PCM_BYTES_PER_SECOND
+      || endedAt < startedAt) {
+      throw new GatewayError('ESP32 returned incomplete room audio')
+    }
+    const wav = wavFromPcm(Buffer.concat(entry.audio.chunks, entry.audio.bytes))
+    return { wav, sessionId, startedAt, endedAt }
   }
 
   function assertPlaybackCurrent(session, body) {
@@ -744,6 +785,26 @@ export async function createDeviceGateway({
         })
         return
       }
+      if (roomAudio === true && req.method === 'POST' && req.url === '/sense/room-audio') {
+        if (!lengthSafeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
+          req.resume()
+          throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
+        }
+        const body = await requestBody(req)
+        const capture = await captureRoomAudio(body)
+        if (res.destroyed) return
+        res.writeHead(200, {
+          'content-type': 'audio/wav',
+          'content-length': capture.wav.length,
+          'cache-control': 'no-store',
+          'x-kairos-source-event-id': capture.sessionId,
+          'x-kairos-captured-from': capture.startedAt,
+          'x-kairos-captured-to': capture.endedAt,
+          'x-kairos-device-id': body.deviceId,
+        })
+        res.end(capture.wav)
+        return
+      }
       if (req.method === 'POST' && req.url === '/sense/vision') {
         const body = await requestBody(req)
         const deviceId = body.deviceId ?? body.device
@@ -818,6 +879,7 @@ async function main() {
   const { values } = parseArgs({ options: {
     host: { type: 'string' }, port: { type: 'string' }, 'ws-port': { type: 'string' },
     'data-dir': { type: 'string' }, 'token-file': { type: 'string' },
+    'room-audio': { type: 'boolean' },
     'tls-key-file': { type: 'string' }, 'tls-cert-file': { type: 'string' },
     'utterance-url': { type: 'string' },
     'tts-backend': { type: 'string', default: 'windows' },
@@ -836,6 +898,7 @@ async function main() {
     token: tokenFile ? (await readFile(tokenFile, 'utf8')).replace(/^\uFEFF/, '').trim() : process.env.KAIROS_DEVICE_GATEWAY_TOKEN,
     tls: certFile ? { cert: await readFile(certFile), key: await readFile(keyFile) } : undefined,
     utteranceUrl: values['utterance-url'],
+    roomAudio: values['room-audio'],
     qwenTts: backend === 'qwen' ? {
       url: qwenTtsUrl(values['qwen-tts-region']),
       voice: values['qwen-tts-voice'],
