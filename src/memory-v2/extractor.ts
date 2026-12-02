@@ -173,12 +173,14 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (ground && observation.observedPersonId && predicateHints?.length) {
       const subjectId = observation.observedPersonId
       const subject = people.find(person => person.id === subjectId)
+      const subjectLabel = subject?.name ?? subjectId
       const focused = await complete(groundingPrompt, {
         observation: { kind: observation.kind, text: observation.text },
-        subject: subject?.name ?? subjectId,
+        subject: subjectLabel,
         conditions: predicateHints.map(({ key, value, exclusive }, index) => ({ index, key, value, exclusive })),
       }, 'kairos_observation_judgments', groundingSchema)
-      return { intents: [], facts: groundedFacts(focused, observation.id, subjectId, observation.text, predicateHints),
+      return { intents: [], facts: groundedFacts(focused, observation.id, subjectId, observation.text, predicateHints,
+        observation.kind === 'vlm' ? subjectLabel : undefined),
         observationGrounding: 'judged' }
     }
     const candidate = await complete(systemPrompt, { timeZone, interactionMode, evidence, people, predicateKeys, predicateHints },
@@ -205,19 +207,54 @@ function parseModelJson(content: string): unknown {
 }
 
 function groundedFacts(content: string, evidenceId: string, personId: string, text: string,
-  hints: z.output<typeof predicate>[]): SemanticExtractionResult['facts'] {
+  hints: z.output<typeof predicate>[], visualSubject?: string): SemanticExtractionResult['facts'] {
   const parsed = observationJudgments.safeParse(parseModelJson(content))
   if (!parsed.success) throw new Error('Semantic extraction result violates the observation judgment schema')
   const counts = new Map<number, number>()
   for (const { index } of parsed.data.judgments) counts.set(index, (counts.get(index) ?? 0) + 1)
   const excerpt = text.normalize('NFC').replace(/\s+/gu, ' ')
+  const quotes = new Map<string, number>()
+  for (const { index, verdict, quote } of parsed.data.judgments) {
+    if (!hints[index] || counts.get(index) !== 1 || verdict === 'unknown' || !quote) continue
+    const span = quote.normalize('NFC').replace(/\s+/gu, ' ').replace(/[。.!！?？]+$/u, '')
+    quotes.set(span, (quotes.get(span) ?? 0) + 1)
+  }
   return parsed.data.judgments.flatMap(({ index, verdict, quote }) => {
     const condition = hints[index]
-    if (!condition || counts.get(index) !== 1 || verdict === 'unknown' || !quote
-      || !excerpt.includes(quote.normalize('NFC').replace(/\s+/gu, ' '))) return []
+    if (!condition || counts.get(index) !== 1 || verdict === 'unknown' || !quote) return []
+    const span = quote.normalize('NFC').replace(/\s+/gu, ' ')
+    if (!excerpt.includes(span)) return []
+    if (verdict === 'refutes' && (
+      (visualSubject && onlyReportsSubjectVisibility(span, visualSubject))
+      || ((quotes.get(span.replace(/[。.!！?？]+$/u, '')) ?? 0) > 1 && condition.key === 'condition'
+        && !condition.exclusive && typeof condition.value === 'string' && !sharesConditionWords(span, condition.value))
+    )) return []
     return [{ evidenceIds: [evidenceId], personId, key: condition.key, value: condition.value,
       truth: verdict === 'supports', origin: 'observed' as const }]
   })
+}
+
+/** Repeated citations must name the clause they claim to contradict unless its value is exclusive. */
+function sharesConditionWords(quote: string, condition: string): boolean {
+  const excerpt = quote.normalize('NFKC').toLowerCase()
+  const words = condition.normalize('NFKC').toLowerCase().match(/\p{Script=Han}+|[\p{Script=Latin}]{3,}/gu) ?? []
+  return words.some(word => {
+    if (!/\p{Script=Han}/u.test(word)) return excerpt.includes(word)
+    const characters = Array.from(word)
+    return characters.slice(1).some((character, index) => excerpt.includes(characters[index] + character))
+  })
+}
+
+/** A claim of non-visibility alone cannot contradict the activity of that person. */
+function onlyReportsSubjectVisibility(quote: string, subject: string): boolean {
+  const normalized = quote.normalize('NFC').trim().replace(/[。.!！?？]+$/u, '')
+  const name = subject.normalize('NFC').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const unseen = `(?:(?:画面|镜头)(?:中|里)\\s*)?(?:没有|没|未)(?:能)?(?:看到|看见|拍到)\\s*${name}`
+  const outside = `${name}\\s*(?:(?:没有|没|未)入镜|不在(?:画面|镜头)(?:中|里)?|(?:已经?|刚刚?)?(?:走出|离开)(?:画面|镜头))`
+  const unknownAction = '(?:[，,]\\s*(?:此刻|现在)?在做什么(?:看不到|无法判断))?'
+  const chinese = new RegExp(`^(?:${unseen}|${outside}${unknownAction})$`, 'u')
+  const english = new RegExp(`^(?:(?:I|we|the camera) (?:did not|cannot|can['’]t) see ${name}|${name} (?:is|was) (?:off[ -]screen|not (?:visible|seen|in (?:the )?frame)))(?: (?:in|on) (?:the )?(?:frame|camera))?$`, 'iu')
+  return chinese.test(normalized) || english.test(normalized)
 }
 
 function validateExtractionReferences(

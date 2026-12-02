@@ -276,7 +276,10 @@ node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --config
 ~~~powershell
 node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations
 node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --observations-only
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --observations-only --observation-holdouts --trace-observations
 ~~~
+
+额外的观察回放核对两种情况的事实方向和最终决定。目标成员出画保持未知，仍在画面里且明确未写作业可以成为反证。`--trace-observations` 按条件索引记录模型判断和引文是否出现在合成输入中，便于区分误判与引文核验失败。诊断开关沿用同一批模型请求。
 
 Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合法候选，但没有填写提醒收件人和结构化触发条件。个人案例还把「接下来一小时会下雨」错解成一小时后提醒。人工初始化约定后的观察专项评估为 5/8。模型正确判断了课程例外、其他成员、单一来源、屏幕内容不可辨认和下雨时带伞。模型在娱乐视频场景引入冲突，过期观测场景给出错误的静默理由，并把明确晴朗无雨的报告判为下雨，排队了一条误提醒。逐条件核对保持为可选配置。 [Qwen3 模型卡](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 
@@ -288,11 +291,15 @@ Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合�
 
 本地 Qwen3-4B 的补充回放中，写作业和录音两条原话都建立了适用于已确认听话人的约定，并分别保留两个触发条件和例外。「今天」限定、引文和转述三个对照均保持静默。三个对照的通用抽取仍会生成无法验证的角色引用，抽取器拒绝了这些结果。
 
+显式家庭约定的原话若同时包含活动前提和后续条件，Kairos 可补齐模型漏掉的明确活动引文。另句引用的许可保留为例外。观察中单独说明成员未入镜的引文保持未知。同一引文被用来反驳多条非互斥的原话条件时，Kairos 检查引文是否涉及对应条件，再接受反证。
+
 ~~~powershell
 node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --compact-standing
 ~~~
 
 用同一个 Qwen3-4B 权重重跑固定文字回放得到 7/9。家庭与个人两条长期约定均从原话激活，带伞正例产生一次排队，晴天缺乏明确反证，陪学正例因模型给出冲突证据保持静默。另外用真实 Qwen3-4B、本地 SQLite 和合成玄关描述复验已登记天气字段。模型从原话抽取出预报条件，结构化无雨状态得到 `condition_refuted`，后续有雨状态得到 `conditions_supported` 并排队一次。实际房间音视频和终端送达仍按各自的实地验收记录确认。
+
+补齐原话条件和引文核验后，原有九条固定文字回放得到 8/9。陪学正例可用相机和手机两份文字观察排队一次。无雨文字回放保持静默，仍因模型引用不成立而缺少有效反证。观察专项中的出画对照在摄像头观察阶段保持未知，但随后手机文字仍可能误判作业条件。结构化来源继续使用已验证的数据字段判断。
 
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --real-model --voice

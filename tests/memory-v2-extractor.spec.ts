@@ -162,6 +162,99 @@ describe('semantic extraction', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['林林', '镜头里另一个人在写作业。画面里没有看到林林。', '画面里没有看到林林', false],
+    ['林林', '林林已走出画面，此刻在做什么看不到。', '林林已走出画面，此刻在做什么看不到', false],
+    ['林林', '林林坐在桌边，正在看漫画，没有写作业。', '林林坐在桌边，正在看漫画，没有写作业', true],
+    ['Lin (home)', 'Lin (home) is not visible in the frame.', 'Lin (home) is not visible in the frame', false],
+  ] as const)('distinguishes visibility from a stated opposing activity for %s', async (name, text, quote, directlyRefuted) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(completion({ judgments: [{ index: 0, verdict: 'refutes', quote }] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', groundObservations: true, fetchImpl })
+    const result = await extract({
+      ...input, people: [{ id: 'child', name }],
+      evidence: [{ id: 'vision-1', kind: 'vlm', observedPersonId: 'child', text }],
+      predicateHints: [{ key: 'condition', value: '写作业' }],
+    })
+    expect(result.facts).toEqual(directlyRefuted
+      ? [{ key: 'condition', value: '写作业', personId: 'child', origin: 'observed', truth: false, evidenceIds: ['vision-1'] }]
+      : [])
+  })
+
+  it('does not let a shared excerpt refute an unrelated condition quoted from dialogue', async () => {
+    const premise = '手机正在显示小林的画。它不是老师发的课程视频。'
+    const quote = '它不是老师发的课程视频。'
+    const hints = ['写作业', '显示小林的画', '老师发的课程视频'].map(value => ({ key: 'condition', value }))
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(completion({ judgments: [
+      { index: 0, verdict: 'refutes', quote },
+      { index: 1, verdict: 'supports', quote: '手机正在显示小林的画。' },
+      { index: 2, verdict: 'refutes', quote },
+    ] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', groundObservations: true, fetchImpl })
+    const result = await extract({
+      ...input, evidence: [{ id: 'phone', kind: 'connector', observedPersonId: 'child', text: premise }],
+      predicateHints: hints,
+    })
+    expect(result.facts).toMatchObject([
+      { key: 'condition', value: '显示小林的画', truth: true },
+      { key: 'condition', value: '老师发的课程视频', truth: false },
+    ])
+  })
+
+  it.each([false, true])('recovers the explicit activity and preserves the separate permission with duplicated condition %s',
+    async duplicatedPermission => {
+      const permission = '你可以继续看老师发的课程短视频'
+      const text = `林林，以后写作业时如果你在刷手机短视频，就先把作业写完。${permission}。`
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+        targetQuote: '林林', standingQuote: '以后写作业时', actionQuote: '先把作业写完',
+        conditions: ['你在刷手机短视频', ...(duplicatedPermission ? [permission] : [])],
+        exceptionGroups: [[permission]],
+      } }))
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+        responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+      await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+        .resolves.toMatchObject({ compiledStanding: true, intents: [{
+          actor: { personId: 'child' }, recipientPersonId: 'child',
+          when: ['写作业', '你在刷手机短视频'].map(value => ({ key: 'condition', value })),
+          exceptions: [[{ key: 'condition', value: permission }]], message: '先把作业写完',
+        }] })
+      expect(fetchImpl).toHaveBeenCalledOnce()
+    })
+
+  it.each([
+    { conditions: ['你可以继续录其他音轨'], exceptionGroups: [['你可以继续录其他音轨']] },
+    { conditions: ['你开始讲话', '你可以继续录其他音轨'], exceptionGroups: [] },
+  ])('keeps an unclear secondary trigger or unlabeled separate permission advisory with %j', async slots => {
+    const text = '林林，以后录音时如果你开始讲话，就请先停下来。你可以继续录其他音轨。'
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule: {
+        targetQuote: '林林', standingQuote: '以后录音时', actionQuote: '请先停下来', ...slots,
+      } }))
+      .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toMatchObject({ standingReviewRequired: 'conditional', intents: [] })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an addressed explicit condition pair without recovering a redundant actor or time variant', async () => {
+    const text = 'Kairos，以后我准备出门去公司时，如果公司附近接下来一小时会下雨，就提醒我带伞。'
+    const conditions = ['准备出门去公司', '公司附近接下来一小时会下雨']
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+      targetQuote: '我', standingQuote: '以后我准备出门去公司时，如果公司附近接下来一小时会下雨',
+      actionQuote: '提醒我带伞', conditions, exceptionGroups: [],
+    } }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, interactionMode: 'addressed_to_agent', evidence: [{
+      ...standingDialogue.evidence[0]!, kind: 'message', addresseePersonId: undefined, text,
+    }] })).resolves.toMatchObject({ compiledStanding: true, intents: [{
+      actor: { personId: 'parent' }, recipientPersonId: 'parent',
+      when: conditions.map(value => ({ key: 'condition', value })), exceptions: [], message: '提醒我带伞',
+    }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it('rejects fabricated compact spans and falls back to the advisory generic result', async () => {
     const generic: SemanticExtractionResult = {
       facts: [], intents: [{ evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',

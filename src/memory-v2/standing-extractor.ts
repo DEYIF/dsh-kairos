@@ -51,6 +51,9 @@ const directive = /不要|别|不许|不准|不能|不得|不可|禁止|请|勿|
 const prohibition = /^(?:(?:请\s*)?(?:不可以|不要|别|不许|不准|不能|不得|不可|禁止|勿)\s*|(?:please[,\s]+)?(?:do not|don['’]t|never|must not|mustn['’]t|should not|shouldn['’]t)(?:\s+|$))/iu
 const reportedPrefix = /(?:听说|据说|说|提到|告诉(?:过)?)[\s：:，,]*(?:你|您)?$|\b(?:said|says|told|heard|mentioned|according to)\b[^.;!?]*$/iu
 const recurringFromNow = /从现在起|\bfrom now on\b/giu
+const chineseAntecedent = /^\s*([^,，。！？!?：:；;\r\n]{1,160}?)(?:的时候|之时|时)\s*[,，]?\s*(?:如果|若(?:是)?|要是)/u
+const englishAntecedent = /^\s*,?\s*(?:when|while)\s+([^,.;:!?]{1,160}?)\s*,\s*(?:if|provided that)\b/iu
+const permissionCue = /可以|允许|准许|除非|例外|\b(?:may|allowed|permitted|unless|except|exempt)\b/iu
 
 function unquotedText(text: string): string {
   return text.replace(quotedSpeech, ' ')
@@ -138,6 +141,38 @@ function hasImplicitScope(speech: string, rule: z.infer<typeof ruleSchema>): boo
   })
 }
 
+function explicitAmbientConditions(speech: string, rule: z.infer<typeof ruleSchema>): string[] | undefined {
+  const { standingQuote, actionQuote, conditions, exceptionGroups } = rule
+  const clauses = speechClauses(speech)
+  const directiveClauses = clauses.filter(clause =>
+    explicitRecurringClause(clause) && citesText(clause, standingQuote) && citesText(clause, actionQuote),
+  )
+  const [main] = directiveClauses
+  if (!main || directiveClauses.length !== 1) return conditions
+
+  const positive = conditions.filter(condition => {
+    if (citesText(main, condition)) return true
+    const locations = clauses.filter(clause => citesText(clause, condition))
+    return !locations.length || !locations.every(clause =>
+      exceptionGroups.some(group => group.every(quote => citesText(clause, quote))),
+    )
+  })
+  if (positive.some(condition => !citesText(main, condition)
+    && clauses.some(clause => permissionCue.test(clause) && citesText(clause, condition)))) return
+
+  const prefix = main.slice(0, main.indexOf(actionQuote))
+  const recurrenceMatch = recurrence.exec(prefix)
+  if (!recurrenceMatch) return positive.length ? positive : undefined
+  const sequence = prefix.slice(recurrenceMatch.index + recurrenceMatch[0].length)
+  const antecedent = chineseAntecedent.exec(sequence) ?? englishAntecedent.exec(sequence)
+  if (!antecedent?.[1]) return positive.length ? positive : undefined
+  const trigger = sequence.slice(antecedent[0].length)
+  if (!positive.some(condition => citesText(trigger, condition))) return
+  const activity = directiveText(antecedent[1].trim())
+  if (!activity || !citesText(main, activity) || calendar.test(activity) || wallClock.test(activity)) return
+  return positive.some(condition => citesText(condition, activity)) ? positive : [activity, ...positive]
+}
+
 /** Converts cited propositions to a candidate. Projection applies the existing activation and grant checks. */
 export function compileStandingIntent(input: StandingIntentInput, content: string): CandidateIntent | undefined {
   let response: unknown
@@ -155,10 +190,15 @@ export function compileStandingIntent(input: StandingIntentInput, content: strin
   const citations = [standingQuote, ...conditions, ...exceptionGroups.flat()]
   if (targetQuote !== null) citations.push(targetQuote)
   if (!citations.every(citation => citesText(directSpeech, citation)) || !citesText(input.wire.text, actionQuote)) return
-  const predicates = new Set(conditions)
+  let predicates = new Set(conditions)
   if (input.scope === 'explicit') {
     if (!recurrence.test(standingQuote)
       || !speechClauses(directSpeech).some(clause => explicitRecurringClause(clause) && citesText(clause, standingQuote))) return
+    if (input.wire.interaction === 'ambient_addressee') {
+      const grounded = explicitAmbientConditions(directSpeech, decoded.data.rule)
+      if (!grounded) return
+      predicates = new Set(grounded)
+    }
   } else {
     if (!hasImplicitScope(directSpeech, { ...decoded.data.rule, targetQuote })) return
     const action = directiveText(actionQuote)

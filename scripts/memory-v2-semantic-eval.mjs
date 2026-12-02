@@ -54,6 +54,16 @@ const household = {
       { source: 'single-desk', kind: 'vlm', allowEmptyClaims: true,
         text: '另一台摄像头显示，这位参与者手里拿着手机。手机屏幕内容不可辨认。' },
     ] },
+    { id: 'household-subject-off-camera', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
+      { source: 'desk-camera', kind: 'vlm', allowEmptyClaims: true, homeworkStance: null,
+        text: '镜头里只有空椅子和摊开的练习册。苗苗已走出画面，此刻在做什么看不到。' },
+      { source: 'phone', kind: 'connector', text: entertainment },
+    ] },
+    { id: 'household-subject-explicitly-not-studying', observationHoldout: true, expectedDecision: 'condition_refuted', signals: [
+      { source: 'desk-camera', kind: 'vlm', homeworkStance: 'contradicts',
+        text: '苗苗仍坐在书桌前，合上了练习册，正在翻漫画。她现在没有写作业。' },
+      { source: 'phone', kind: 'connector', text: entertainment },
+    ] },
   ],
 }
 
@@ -89,13 +99,49 @@ function participants(speaker, addressee, actor) {
   ]
 }
 
-function scenarioCases(scenario, observationsOnly) {
-  return scenario.cases.filter(test => observationsOnly || !test.observationsOnly)
+function scenarioCases(scenario, observationsOnly, holdouts) {
+  return scenario.cases.filter(test => test.observationHoldout ? holdouts : observationsOnly || !test.observationsOnly)
 }
 
-async function evaluateScenario(scenario, extractor, observationsOnly) {
+// Inspect only the focused wire format from this script's synthetic cases.
+async function traceObservationFetch(trace, endpoint, request) {
+  const response = await fetch(endpoint, request)
+  const body = JSON.parse(request.body)
+  const input = JSON.parse(body.messages.at(-1).content)
+  if (!trace.current || !input.observation || !Array.isArray(input.conditions)) return response
+
+  const conditions = trace.seeded ? input.conditions : input.conditions.map(({ index }) => ({ index }))
+  const report = { ...trace.current, conditions, httpStatus: response.status }
+  trace.reports.push(report)
+  if (!response.ok) return response
+  const envelope = await response.clone().json().catch(() => null)
+  const content = envelope?.choices?.[0]?.message?.content
+  try {
+    const raw = JSON.parse(content)
+    if (!Array.isArray(raw?.judgments)) throw new Error('Missing judgments')
+    const normalize = text => text.normalize('NFC').replace(/\s+/gu, ' ')
+    const excerpt = normalize(input.observation.text)
+    report.judgments = raw.judgments.slice(0, 24).map(judgment => {
+      const { index, verdict, quote } = judgment ?? {}
+      const text = typeof quote === 'string' ? quote.trim() : ''
+      const citation = text && text.length <= 450 ? normalize(text) : ''
+      const match = citation ? excerpt.indexOf(citation) : -1
+      return {
+        index: Number.isSafeInteger(index) ? index : null,
+        verdict: ['supports', 'refutes', 'unknown'].includes(verdict) ? verdict : 'invalid',
+        quoteMatched: match >= 0,
+        ...(match >= 0 && { quote: excerpt.slice(match, match + citation.length) }),
+      }
+    })
+  } catch {
+    report.judgmentResponse = 'invalid'
+  }
+  return response
+}
+
+async function evaluateScenario(scenario, extractor, observationsOnly, holdouts, trace) {
   const { basis, id: scopeId, recipient, sourceKeys } = scenario
-  const cases = scenarioCases(scenario, observationsOnly)
+  const cases = scenarioCases(scenario, observationsOnly, holdouts)
   const [{ projectScopedEvidence }, { MemoryRuntime }, { MemoryStore }] = await Promise.all([
     import('../src/memory-v2/projection.ts'), import('../src/memory-v2/runtime.ts'), import('../src/memory-v2/store.ts'),
   ])
@@ -158,6 +204,8 @@ async function evaluateScenario(scenario, extractor, observationsOnly) {
       const previousIds = new Set(runtime.listActions(scopeId).map(item => item.action.id))
       const checkpoints = []
       let failure
+      let homeworkStances
+      let expectedHomeworkStance
       try {
         for (const [signalIndex, signal] of test.signals.entries()) {
           const now = receivedAt + signalIndex * 1_000
@@ -165,7 +213,16 @@ async function evaluateScenario(scenario, extractor, observationsOnly) {
             id: test.id, scope_id: scopeId, event_at: now - (signal.capturedAgo ?? 1),
             actor: { person_id: test.actor ?? recipient, certainty: 'confirmed' },
           }
-          const outcome = await project({ ...signal, id: test.id + '-' + (signalIndex + 1) }, now, episode)
+          const id = test.id + '-' + (signalIndex + 1)
+          if (trace) trace.current = { id, caseId: test.id, source: signal.source }
+          const outcome = await project({ ...signal, id }, now, episode)
+          if (trace) trace.current = undefined
+          if ('homeworkStance' in signal) {
+            expectedHomeworkStance = signal.homeworkStance
+            homeworkStances = outcome.claims.filter(claim => claim.subjectPersonId === episode.actor.person_id
+              && claim.predicate === 'activity' && claim.value === 'homework')
+              .flatMap(claim => claim.evidence.map(link => link.stance))
+          }
           const decisions = signal.allowEmptyClaims && !outcome.decisions.length
             ? runtime.evaluateEpisode(episode, now) : outcome.decisions
           checkpoints.push({ source: signal.source, claims: outcome.claims.length, projection: outcome.status,
@@ -175,6 +232,8 @@ async function evaluateScenario(scenario, extractor, observationsOnly) {
         }
       } catch (error) {
         failure = providerFailure(error)
+      } finally {
+        if (trace) trace.current = undefined
       }
       const changes = runtime.listActions(scopeId).filter(item => !previousIds.has(item.action.id))
       const actionMatches = changes.length === 1 && changes[0].status === 'queued'
@@ -183,13 +242,19 @@ async function evaluateScenario(scenario, extractor, observationsOnly) {
       const observed = checkpoints.every((checkpoint, index) => checkpoint.projection === 'projected'
         && (checkpoint.claims > 0 || test.signals[index].allowEmptyClaims))
       const expectsNotice = Boolean(test.expectsNotice)
-      const decisionMatches = checkpoints.at(-1)?.decisions.includes(test.expectedDecision) === true
+      const lastDecisions = checkpoints.at(-1)?.decisions
+      const decisionMatches = lastDecisions?.includes(test.expectedDecision) === true
+        && (!test.observationHoldout || lastDecisions.length === 1)
+      const homeworkMatched = expectedHomeworkStance === null ? homeworkStances?.length === 0
+        : homeworkStances?.length === 1 && homeworkStances[0] === expectedHomeworkStance
       results.push({ id: test.id,
         passed: !failure && ruleActive && observed && (!observationsOnly || decisionMatches)
+          && (!test.observationHoldout || homeworkMatched)
           && (expectsNotice ? earlySilence && actionMatches : changes.length === 0),
         expected: expectsNotice ? 'one scoped reminder after independent observations' : 'quiet',
         ruleActive, checkpoints, actual: changes.map(item => ({ recipient: item.action.recipientId, status: item.status })),
         ...(observationsOnly ? { expectedDecision: test.expectedDecision, decisionMatched: decisionMatches } : {}),
+        ...(test.observationHoldout ? { homeworkStances, expectedHomeworkStance, homeworkMatched: Boolean(homeworkMatched) } : {}),
         ...(expectsNotice ? { messageMatched: actionMatches } : {}),
         ...(failure ? { error: failure } : {}),
       })
@@ -220,13 +285,16 @@ async function main() {
     configured: { type: 'boolean' }, help: { type: 'boolean' },
     'json-schema': { type: 'boolean' }, 'observations-only': { type: 'boolean' },
     'ground-observations': { type: 'boolean' }, 'compact-standing': { type: 'boolean' },
+    'observation-holdouts': { type: 'boolean' }, 'trace-observations': { type: 'boolean' },
   } })
   if (values.help) {
-    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations] [--compact-standing]')
+    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations] [--compact-standing] [--observation-holdouts] [--trace-observations]')
     console.log('Set KAIROS_DEV_MODEL_URL, KAIROS_DEV_MODEL_NAME and optional KAIROS_DEV_MODEL_API_KEY.')
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
     console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
+    console.log('--observation-holdouts adds two cases for the difference between invisibility and direct refutation (requires --observations-only).')
+    console.log('--trace-observations shows focused verdicts and matched quotes from synthetic inputs (requires --ground-observations).')
     return
   }
   const endpoint = process.env.KAIROS_DEV_MODEL_URL?.trim()
@@ -240,10 +308,19 @@ async function main() {
   const responseFormat = values['json-schema'] ? 'json_schema' : 'json_object'
   const groundObservations = Boolean(values['ground-observations'])
   const compactStanding = Boolean(values['compact-standing'])
+  const observationsOnly = Boolean(values['observations-only'])
+  const holdouts = Boolean(values['observation-holdouts'])
+  const trace = values['trace-observations'] ? { reports: [], seeded: observationsOnly } : undefined
+  if ((holdouts && !observationsOnly) || (trace && !groundObservations)) {
+    console.error('Use --observation-holdouts with --observations-only and --trace-observations with --ground-observations.')
+    process.exitCode = 1
+    return
+  }
   try {
     extractor = createSemanticExtractor({
       endpoint, model, responseFormat, groundObservations, compactStanding,
       apiKey: process.env.KAIROS_DEV_MODEL_API_KEY, timeoutMs: 90_000,
+      ...(trace && { fetchImpl: (url, request) => traceObservationFetch(trace, url, request) }),
     })
   } catch {
     console.error('Invalid configured semantic model endpoint or name.')
@@ -251,15 +328,14 @@ async function main() {
     return
   }
   const cases = []
-  const observationsOnly = Boolean(values['observations-only'])
   for (const scenario of [household, personal]) {
     try {
-      cases.push(...await evaluateScenario(scenario, extractor, observationsOnly))
+      cases.push(...await evaluateScenario(scenario, extractor, observationsOnly, holdouts, trace))
     } catch (error) {
       cases.push({ id: scenario.id + '-standing-intent',
         ...(observationsOnly ? { status: 'seed unavailable', seeded: true } : { passed: false }),
         error: providerFailure(error) })
-      cases.push(...scenarioCases(scenario, observationsOnly)
+      cases.push(...scenarioCases(scenario, observationsOnly, holdouts)
         .map(test => ({ id: test.id, passed: false, status: 'standing intent unavailable' })))
     }
   }
@@ -269,7 +345,7 @@ async function main() {
   console.log(JSON.stringify({ input: 'synthetic text with verified participants and timestamps',
     extractor: 'configured model', responseFormat, groundObservations, compactStanding, evaluatedAt: 'queue decision',
     standingIntents: observationsOnly ? 'reference candidates seeded' : 'model extraction',
-    passed, total, skipped, cases }, null, 2))
+    passed, total, skipped, cases, ...(trace && { observationTrace: trace.reports }) }, null, 2))
   if (passed !== total) process.exitCode = 1
 }
 
