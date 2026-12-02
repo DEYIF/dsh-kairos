@@ -418,6 +418,7 @@ try {
       KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $physicalDeviceToken }
       KAIROS_ESP32_BRIDGE_URL = $deviceBridgeUrl
       KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
+      KAIROS_MEMORY_V2_CALENDAR_FEEDS_FILE = $env:KAIROS_DEV_CALENDAR_FEEDS_FILE
       KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
       KAIROS_MEMORY_V2_FEISHU_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($feishuTerminalTokenPath).Trim() } else { $null }
       KAIROS_MEMORY_V2_ESP32_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($esp32TerminalTokenPath).Trim() } else { $physicalDeviceToken }

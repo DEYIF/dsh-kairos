@@ -28,6 +28,8 @@ export interface SemanticFact {
   truth?: boolean
   /** Secondary connector evidence can only refute an otherwise unknown required condition. */
   refutationOnly?: true
+  /** Positive context reported by the provider that owns this bounded activity. */
+  scheduledContext?: true
 }
 
 export interface SemanticEvidence {
@@ -55,6 +57,7 @@ export interface SemanticEpisode {
   id: string
   scope_id: string
   event_at: number
+  ends_at?: number
   actor?: SemanticActor
 }
 
@@ -108,12 +111,15 @@ export type SemanticDecision =
     kind: 'deliver'
     reason: 'clock_due' | 'conditions_supported'
     evidence_ids: string[]
+    proof_expires_at?: number
   }
+
+interface FactProof { evidence: SemanticEvidence; fact: SemanticFact }
 
 interface PredicateEvaluation {
   predicate: SemanticPredicate
-  support: SemanticEvidence[]
-  refutation: SemanticEvidence[]
+  support: FactProof[]
+  refutation: FactProof[]
   state: 'supported' | 'refuted' | 'unknown' | 'conflicting'
 }
 
@@ -157,7 +163,8 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
   if (episode.event_at > now) {
     return { kind: 'wait', reason: 'episode_in_future', evidence_ids: [], wake_at: episode.event_at }
   }
-  if (valid_from !== undefined && episode.event_at < valid_from) {
+  if ((episode.ends_at !== undefined && now >= episode.ends_at)
+    || (valid_from !== undefined && episode.event_at < valid_from)) {
     return { kind: 'silent', reason: 'episode_outside_validity', evidence_ids: [] }
   }
 
@@ -172,11 +179,13 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
   const episodeEvidence = input.evidence.filter(item =>
     item.scope_id === intent.scope_id
     && Number.isFinite(item.event_at)
-    && item.event_at <= now && item.event_at >= now - maxAge
+    && item.event_at <= now
     && (item.episode_id === undefined || item.episode_id === episode.id)
     && (item.person_id === undefined || item.person_id === episode.actor?.person_id)
     && (item.episode_id === episode.id || item.person_id !== undefined),
-  )
+  ).map(item => item.event_at >= now - maxAge ? item : {
+    ...item, facts: item.facts.filter(fact => scheduledContext(item, fact, episode)),
+  })
   const latestStates = new Map<string, number>()
   const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([
     item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, fact.key, fact.value, fact.refutationOnly === true,
@@ -233,7 +242,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
 
   const usedEvidence = evidenceIds([...required, ...evaluatedExceptions.flat()])
   const support = required.flatMap(result => result.support)
-  if (!hasIndependentSources(support, input.min_independent_sources === 1 ? 1 : 2)) {
+  if (!hasIndependentSources(support.map(match => match.evidence), input.min_independent_sources === 1 ? 1 : 2)) {
     return {
       kind: 'observe',
       reason: 'independent_sources_missing',
@@ -241,7 +250,20 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
       predicates: [...conditions],
     }
   }
-  return authorizedDecision(input.authorization, 'conditions_supported', usedEvidence)
+  const result = authorizedDecision(input.authorization, 'conditions_supported', usedEvidence)
+  if (result.kind !== 'deliver') return result
+  const factsUsed = [...required, ...evaluatedExceptions.flat()].flatMap(({ support, refutation }) => [...support, ...refutation])
+  if (!factsUsed.some(({ evidence, fact }) => scheduledContext(evidence, fact, episode))) return result
+  const proofExpiresAt = Math.min(...factsUsed.map(({ evidence, fact }) => scheduledContext(evidence, fact, episode)
+    ? evidence.valid_until!
+    : Math.min(evidence.valid_until ?? Infinity, evidence.event_at + maxAge)))
+  return { ...result, proof_expires_at: proofExpiresAt }
+}
+
+function scheduledContext(item: SemanticEvidence, fact: SemanticFact, episode: SemanticEpisode): boolean {
+  return fact.scheduledContext === true && fact.truth === true && fact.refutationOnly !== true
+    && item.episode_id === episode.id && item.connector !== undefined && item.state_source !== undefined
+    && episode.ends_at !== undefined && item.valid_until !== undefined && item.valid_until <= episode.ends_at
 }
 
 export function compareActor(
@@ -269,9 +291,9 @@ function evaluatePredicate(
   evidence: readonly SemanticEvidence[],
   required = false,
 ): PredicateEvaluation {
-  const support: SemanticEvidence[] = []
-  const refutation: SemanticEvidence[] = []
-  const secondaryRefutation: SemanticEvidence[] = []
+  const support: FactProof[] = []
+  const refutation: FactProof[] = []
+  const secondaryRefutation: FactProof[] = []
   const binding = predicate.connector
   const { key, value } = binding ?? predicate
   for (const item of evidence) {
@@ -282,14 +304,14 @@ function evaluatePredicate(
     for (const fact of item.facts) {
       if (fact.key !== key) continue
       if (fact.refutationOnly === true) {
-        if (required && fact.truth === false && fact.value === value) secondaryRefutation.push(item)
+        if (required && fact.truth === false && fact.value === value) secondaryRefutation.push({ evidence: item, fact })
         continue
       }
       if (fact.value === value) {
-        if (fact.truth === false) refutation.push(item)
-        else support.push(item)
+        if (fact.truth === false) refutation.push({ evidence: item, fact })
+        else support.push({ evidence: item, fact })
       } else if (predicate.exclusive && fact.truth !== false) {
-        refutation.push(item)
+        refutation.push({ evidence: item, fact })
       }
     }
   }
@@ -303,7 +325,7 @@ function evaluatePredicate(
 
 function evidenceIds(evaluations: readonly PredicateEvaluation[]): string[] {
   const ids = evaluations.flatMap(result =>
-    [...result.support, ...result.refutation].map(item => item.id),
+    [...result.support, ...result.refutation].map(({ evidence }) => evidence.id),
   )
   return [...new Set(ids)].sort()
 }

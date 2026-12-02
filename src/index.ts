@@ -54,6 +54,7 @@ export const Config = z.object({
   memoryV2ModelTimeoutMs: z.number().int().min(1000).max(120_000).default(15_000).describe('语义提取请求超时毫秒数'),
   memoryV2GroundObservations: z.boolean().default(false).describe('按已生效意图的条件核对当前观察'),
   memoryV2CompactStanding: z.boolean().default(false).describe('为已确认成员提取带原话引文的长期约定'),
+  memoryV2CalendarFeedsFile: z.string().trim().default('').describe('已授权的本地 iCalendar 来源配置文件绝对路径'),
   memoryV2FeishuBridgeUrl: z.string().trim().default('').describe('V2 飞书桥 /send 地址'),
   memoryV2Esp32BridgeUrl: z.string().trim().default('').describe('V2 ESP32 网关 /say 地址'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
@@ -146,6 +147,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     memoryHost = startMemoryHost(host, ctx.webServer, {
       dataDir, mode: memoryV2Mode, controlToken: process.env.KAIROS_MEMORY_V2_CONTROL_TOKEN,
       extractor, legacy: { events, facts, observations, deletions: () => listLegacyEventDeletions(state) },
+      calendarFeedsFile: options.memoryV2CalendarFeedsFile || process.env.KAIROS_MEMORY_V2_CALENDAR_FEEDS_FILE,
       workSource: source,
       reports, facts,
       connection: ctx.connection,

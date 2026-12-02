@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, matchesObservationBinding,
-  type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticObservationBinding,
+  type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticObservationBinding, type SemanticValue,
   type SemanticPredicate,
 } from './semantics.ts'
 import { MemoryStore } from './store.ts'
@@ -50,7 +50,7 @@ export type ObservationBinding = Omit<SemanticObservationBinding, 'sourceKey'>
 
 type ObservationBindingIdentity = StructuredSourceIdentity & { source: ObservationBinding['source']; purpose: string }
 
-type StructuredState = { validUntil?: number } & (
+type StructuredState = { validUntil?: number; activityContext?: { key: string; value: SemanticValue } } & (
   | NonNullable<SemanticEvidence['connector']>
   | { endpointId?: never; bindingRevision?: never }
 )
@@ -256,6 +256,7 @@ export class MemoryRuntime {
       const { evidence } = this.store.appendEvidence(input)
       if (evidence.id !== input.id || this.store.isEvidenceWithdrawn(input.scopeId, evidence.id)) return []
       const { structuredState: structured, observationBinding } = authorization ?? {}
+      const activityContext = structured?.activityContext
       const observation: StoredSemanticEvidence = {
         id: evidence.id,
         scope_id: evidence.scopeId,
@@ -264,7 +265,9 @@ export class MemoryRuntime {
         event_at: evidence.occurredFrom ?? episode.event_at,
         roots: this.roots(evidence),
         facts: facts.filter(fact => fact.refutationOnly !== true
-          || (authorization?.access.kind === 'connector' && fact.truth === false)),
+          || (authorization?.access.kind === 'connector' && fact.truth === false)).map(({ scheduledContext: _internal, ...fact }) =>
+          activityContext && fact.truth === true && fact.key === activityContext.key && fact.value === activityContext.value
+            ? { ...fact, scheduledContext: true as const } : fact),
         ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
         ...(observationBinding && { observationBinding: { ...observationBinding, sourceKey: evidence.sourceKey } }),
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
@@ -297,7 +300,8 @@ export class MemoryRuntime {
     episode: SemanticEpisode, purpose: string, now: number, accept?: (predicate: SemanticPredicate) => boolean,
     binding?: SemanticObservationBinding,
   ): SemanticPredicate[] {
-    if (this.episodeClosed(episode.scope_id, episode.id) || episode.event_at > now) return []
+    if (this.episodeClosed(episode.scope_id, episode.id) || episode.event_at > now
+      || (episode.ends_at !== undefined && now >= episode.ends_at)) return []
     const currentBinding = binding && this.observationBindingCurrent?.({
       ...binding, scopeId: episode.scope_id, purpose,
     }) === true ? binding : undefined
@@ -376,7 +380,8 @@ export class MemoryRuntime {
         const agesOutAt = evidence.filter(item => matches.has(item.id))
           .map(item => Math.min(item.valid_until ?? Infinity,
             item.event_at + (intent.rule.max_evidence_age_ms ?? DEFAULT_MAX_EVIDENCE_AGE_MS)))
-        this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, ...agesOutAt), sequence)
+        const proofExpiresAt = result.proof_expires_at ?? Math.min(...agesOutAt)
+        this.enqueue(intent, occurrence, Math.min(intent.rule.valid_until ?? Infinity, episode?.ends_at ?? Infinity, proofExpiresAt), sequence)
       } else if (this.mode === 'active') {
         this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
           WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND status IN ('queued', 'submitted')`).run(scopeId, id, occurrence)

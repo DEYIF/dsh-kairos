@@ -29,7 +29,8 @@ function routeFrom(address: Record<string, string>): string | undefined {
 }
 
 /** Registers an outbound-only Source. The runtime resolves the opaque route at send time. */
-export function createNoticeChannel(controller: NoticeController, transport: NoticeTransport, now = Date.now): SourceKindLike {
+export function createNoticeChannel(controller: NoticeController, transport: NoticeTransport, now = Date.now,
+  beforeDelivery?: () => Promise<boolean>): SourceKindLike {
   const title = { zh: 'Kairos 主动提醒', en: 'Kairos proactive notices' }
   return {
     kind: NOTICE_KIND,
@@ -45,6 +46,7 @@ export function createNoticeChannel(controller: NoticeController, transport: Not
         const routeId = routeFrom(message.channel.address)
         if (message.channel.source !== NOTICE_KIND || message.kind !== 'notice' || routeId !== message.id
           || message.channel.thread !== routeId || message.ticketId !== undefined || message.attachments?.length) return 'gone'
+        if (beforeDelivery && !await beforeDelivery()) return 'gone'
 
         const action = controller.validateDelivery(message.id, routeId, message.text, now())
         if (!action || controller.beginDelivery?.(action.id) === false) return 'gone'

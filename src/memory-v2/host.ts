@@ -23,6 +23,7 @@ import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp
 import { SourceAccess } from './source-access.ts'
 import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
 import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
+import { CalendarFeedSource } from './calendar-source.ts'
 import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
 import { RoomMemoryRecall } from './room-recall.ts'
@@ -42,6 +43,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   captureVision?: CaptureVision
   roomAudio?: Pick<PerceptionProvider, 'transcribeAudio'>
   connection?: MemberPanelConnection
+  calendarFeedsFile?: string
 }
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
@@ -79,6 +81,9 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))
+  const calendar = options.mode === 'active' && native && sourceAccess
+    ? new CalendarFeedSource(store, native, sourceAccess, options.calendarFeedsFile) : undefined
+  const calendarReady = calendar && Promise.withResolvers<boolean>()
   const captureSchedules = options.mode === 'active' && native && options.captureVision
     ? new CaptureSchedules(runtime, native, options.captureVision, Date.now, sourceAccess) : undefined
   if (options.mode === 'active') runtime.recover()
@@ -99,7 +104,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     if (action.channel === FEISHU_NOTICE_CHANNEL && feishu) return feishu(action)
     if (action.channel === ESP32_NOTICE_CHANNEL && esp32) return esp32(action)
     return local(action)
-  })
+  }, Date.now, calendarReady && (() => calendarReady.promise))
   const unregisterSource = host.sources.register(channel)
   const source = host.context(channel)
   const unregisterWork = workSource && host.sources.register(createWorkReplyKind())
@@ -141,7 +146,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
-  const unregisterStructured = sourceAccess && native && registerStructuredConnector(web, native, sourceAccess)
+  const unregisterStructured = sourceAccess && native && registerStructuredConnector(web, native, sourceAccess, withdrawOutbox)
   const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
     ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio, roomRecall && roomRecallSource
       ? input => roomRecall.enqueue(input, roomRecallSource) : undefined) : undefined
@@ -157,7 +162,14 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     while (running) {
       try {
         reconcileLegacyDeletions()
-        native?.tick()
+        const endedByCalendar = await calendar?.tick(controller.signal)
+        if (!running) break
+        const expiredActivities = native?.tick()
+        for (const id of [...(endedByCalendar ?? []), ...(expiredActivities ?? [])]) {
+          try { withdrawOutbox?.(id) } catch { console.error('Kairos could not reconcile an ended activity notice') }
+        }
+        // Recovered DSH Outbox messages can arrive before the first local feed snapshot.
+        calendarReady?.resolve(true)
         captureSchedules?.tick()
         if (automaticWork && !checkingWork) {
           checkingWork = automaticWork.tick()
@@ -178,6 +190,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   })().catch(error => {
     if (running) console.error('Kairos Memory V2 stopped', error)
   }).finally(async () => {
+    calendarReady?.resolve(false)
     await native?.idle()
     await captureSchedules?.idle()
     await checkingWork
@@ -201,6 +214,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     },
     dispose() {
       running = false
+      calendarReady?.resolve(false)
       unregisterControl?.()
       unregisterIngress?.()
       unregisterStructured?.()

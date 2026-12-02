@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { readFile, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
@@ -11,10 +11,11 @@ import WebSocket from 'ws'
 const [fixturePath] = process.argv.slice(2)
 assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
-const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition } = fixture
+const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false } = fixture
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
 assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
+assert(typeof calendarActivity === 'boolean' && (!calendarActivity || homeworkComposition))
 if (homeworkComposition) {
   assert(typeof homeworkComposition.withoutWritingJpegPath === 'string' && homeworkComposition.withoutWritingJpegPath.length > 0)
   assert(Array.isArray(homeworkComposition.aliases) && homeworkComposition.aliases.length > 0)
@@ -28,6 +29,10 @@ const [wav, jpeg] = await Promise.all([readFile(wavPath), readFile(jpegPath)])
 const withoutWritingJpeg = homeworkComposition && await readFile(homeworkComposition.withoutWritingJpegPath)
 const runtime = 'fused-media-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
+const feedPath = resolve(dir, 'calendar-feeds.json')
+const icsPath = resolve(dir, 'fixture-calendar.ics')
+const calendarUid = 'approved-test-window@kairos.test'
+const calendarSummary = 'Synthetic calendar title for privacy assertion'
 const port = 3184
 const gatewayPort = 18990
 const base = 'http://127.0.0.1:' + port
@@ -38,14 +43,14 @@ const speaker = 'guardian'
 const sibling = 'sibling'
 const room = { source: 'room-dialogue', endpointId: 'fused-room' }
 const camera = { source: 'esp32-sense', endpointId: deviceId }
-const desk = { source: 'connector', endpointId: 'fused-desk' }
+const desk = { source: 'connector', endpointId: calendarActivity ? 'fused-calendar' : 'fused-desk' }
 const phone = { source: 'connector', endpointId: 'fused-phone' }
 const siblingPhone = { source: 'connector', endpointId: 'fused-sibling-phone' }
-const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: 'desk-presence', phone: 'phone-state' }
-const presence = { key: 'desk.session', value: true }
+const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: calendarActivity ? 'calendar-file' : 'desk-presence', phone: 'phone-state' }
+const presence = { key: calendarActivity ? 'calendar.window_active' : 'desk.session', value: true }
 const writing = { key: 'visible.action', value: 'writing' }
-const homework = { key: 'activity.purpose', value: 'homework' }
-const freeWriting = { ...homework, value: 'free_writing' }
+const homework = calendarActivity ? presence : { key: 'activity.purpose', value: 'homework' }
+const freeWriting = { key: 'activity.purpose', value: 'free_writing' }
 const entertainment = { key: 'phone.entertainment', value: true }
 const exception = { key: 'phone.research', value: true }
 const scopeId = runtime
@@ -59,7 +64,8 @@ async function launch(action) {
     '-GatewayHttpPort', String(gatewayPort), '-GatewayWssPort', String(gatewayPort + 1))
   const child = spawn('pwsh.exe', args, {
     windowsHide: true, stdio: 'inherit', env: { ...process.env, KAIROS_DEV_MODEL_RESPONSE_FORMAT: 'json_schema',
-      KAIROS_DEV_GROUND_OBSERVATIONS: '1', KAIROS_DEV_COMPACT_STANDING: '1', KAIROS_DEV_MODEL_TIMEOUT_MS: '30000' },
+      KAIROS_DEV_GROUND_OBSERVATIONS: '1', KAIROS_DEV_COMPACT_STANDING: '1', KAIROS_DEV_MODEL_TIMEOUT_MS: '30000',
+      KAIROS_DEV_CALENDAR_FEEDS_FILE: calendarActivity ? feedPath : '' },
   })
   assert.equal((await once(child, 'exit'))[0], 0, 'Dev launcher ' + action)
 }
@@ -73,6 +79,25 @@ let currentJpeg = jpeg
 const playback = []
 const received = new Map()
 const at = epoch => new Date(epoch).toISOString()
+
+async function replaceFile(path, value) {
+  const staging = path + '.tmp'
+  await writeFile(staging, value, { mode: 0o600 })
+  await rename(staging, path)
+}
+
+const calendarTime = epoch => at(epoch).replace(/[-:]|\.\d{3}/gu, '')
+let calendarSequence = 0
+let scheduledWindow
+async function writeCalendar(window, status = 'CONFIRMED', sequence = calendarSequence++) {
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Kairos//Synthetic local calendar test//EN']
+  if (window) {
+    lines.push('BEGIN:VEVENT', 'UID:' + calendarUid, 'DTSTAMP:' + calendarTime(Date.now()),
+      'DTSTART:' + calendarTime(window.startsAt), 'DTEND:' + calendarTime(window.endsAt),
+      'SEQUENCE:' + sequence, 'STATUS:' + status, 'SUMMARY:' + calendarSummary, 'END:VEVENT')
+  }
+  await replaceFile(icsPath, [...lines, 'END:VCALENDAR', ''].join('\r\n'))
+}
 
 async function waitFor(read, label) {
   const until = Date.now() + 32_000
@@ -170,7 +195,7 @@ try {
   const bindMember = (endpoint, sourceKey, options = {}) => command('native-bind', { input: {
     ...shared, ...endpoint, sourceKey, devicePersonId: actor, ...options,
   } })
-  await bindMember(desk, sourceKeys.desk)
+  await bindMember(desk, sourceKeys.desk, calendarActivity ? { providerActivityWindow: true } : {})
   if (homeworkComposition) {
     await bindMember(camera, sourceKeys.camera, {
       observationPredicates: [writing],
@@ -225,10 +250,16 @@ try {
     await bindMember(camera, sourceKeys.camera, { observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
   }
   const deskPermissions = [{ key: presence.key, values: [true] }]
-  if (homeworkComposition) deskPermissions.push({ key: homework.key, values: [homework.value, freeWriting.value] })
+  if (homeworkComposition && !calendarActivity) deskPermissions.push({ key: homework.key, values: [homework.value, freeWriting.value] })
   const deskAuth = await command('source-credential-issue', { input: { ...desk, evidence: deskPermissions,
     activity: { actorId: actor, endpoints: [camera, phone], maxDurationMs: 65_000, observed: presence,
       capture: { endpointId: deviceId, grantId: 'camera-capture', intervalMs: 30_000, maxWindowMs: 34_000 } } } })
+  if (calendarActivity) {
+    await writeCalendar(undefined)
+    await replaceFile(feedPath, JSON.stringify([{
+      filePath: icsPath, uid: calendarUid, endpointId: desk.endpointId, scopeId, actorId: actor, purpose, token: deskAuth.token,
+    }]))
+  }
   const phonePermissions = [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
   const issuePhone = endpoint => command('source-credential-issue', { input: { ...endpoint, evidence: phonePermissions } })
   const phoneAuth = await issuePhone(phone)
@@ -245,25 +276,76 @@ try {
     'SELECT o.payload, e.payload_json FROM v2_semantic_observation o JOIN memory_evidence e '
     + 'ON e.scope_id=o.scope_id AND e.id=o.evidence_id WHERE o.scope_id=? AND o.episode_id=? AND e.source_key=?'
   )
+  const cameraActivity = () => payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
+  const calendarClosures = []
+  let earlierCancellation
+  if (calendarActivity) {
+    const response = await fetch(api + '/connector-evidence', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-kairos-source-token': deskAuth.token },
+      body: JSON.stringify(event('public-calendar-window', [{ ...presence, truth: true }])),
+      signal: AbortSignal.timeout(8_000),
+    })
+    assert.equal(response.status, 403)
+    assert.deepEqual(await response.json(), { error: 'Use the enrolled local provider for this activity' })
+    assert.equal(cameraActivity(), undefined)
+    assert.equal(captures, 0)
+  }
   async function startEpisode(name, frame, contextFacts = []) {
     currentJpeg = frame
-    const facts = [{ ...presence, truth: true }, ...contextFacts]
-    assert.equal((await submit(deskAuth.token, event(name + '-start', facts))).status, 'recorded')
-    const activity = payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
+    let activity
+    if (calendarActivity) {
+      const previous = cameraActivity()?.episodeId
+      const startsAt = Math.floor(Date.now() / 1000) * 1000 - 1_000
+      scheduledWindow = { startsAt, endsAt: startsAt + 55_000 }
+      await writeCalendar(scheduledWindow)
+      activity = await waitFor(() => {
+        const active = cameraActivity()
+        return active?.episodeId && active.episodeId !== previous ? active : undefined
+      }, 'calendar activity ' + name)
+      assert.equal(activity.startsAt, scheduledWindow.startsAt)
+      assert.equal(activity.endsAt, scheduledWindow.endsAt)
+    } else {
+      const facts = [{ ...presence, truth: true }, ...contextFacts]
+      assert.equal((await submit(deskAuth.token, event(name + '-start', facts))).status, 'recorded')
+      activity = cameraActivity()
+    }
     assert(activity?.episodeId, name)
     const visual = await waitFor(() => visualForEpisode.get(scopeId, activity.episodeId, sourceKeys.camera),
       'grounded actual JPEG for ' + name)
     return { activity, visual }
   }
   async function endEpisode(name) {
-    assert.equal((await submit(deskAuth.token, event(name + '-end', [{ ...presence, truth: false }]))).status, 'recorded')
+    if (!calendarActivity) {
+      assert.equal((await submit(deskAuth.token, event(name + '-end', [{ ...presence, truth: false }]))).status, 'recorded')
+      return
+    }
+    const episodeId = cameraActivity()?.episodeId
+    assert(episodeId)
+    const operation = name === 'study' ? 'removed' : 'canceled'
+    if (operation === 'canceled') {
+      earlierCancellation = { window: scheduledWindow, sequence: calendarSequence }
+      await writeCalendar(scheduledWindow, 'CANCELLED')
+    } else {
+      await writeCalendar(undefined)
+    }
+    await waitFor(() => {
+      const row = memory.prepare('SELECT closed_at FROM v2_connector_activity WHERE scope_id=? AND episode_id=?')
+        .get(scopeId, episodeId)
+      return row?.closed_at
+    }, 'calendar activity ' + operation + ' for ' + name)
+    assert.equal((await submit(phoneAuth.token, phoneEvent(name + '-after-' + operation, true, false))).status, 'ignored')
+    calendarClosures.push(operation)
   }
   const controls = []
   if (homeworkComposition) {
-    for (const control of [
+    const cases = [
       { name: 'homework-without-writing', frame: withoutWritingJpeg, context: [{ ...homework, truth: true }], expectsWriting: false },
-      { name: 'free-writing', frame: jpeg, context: [{ ...homework, truth: false }, { ...freeWriting, truth: true }], expectsWriting: true },
-    ]) {
+    ]
+    if (!calendarActivity) {
+      cases.push({ name: 'free-writing', frame: jpeg, context: [{ ...homework, truth: false }, { ...freeWriting, truth: true }], expectsWriting: true })
+    }
+    for (const control of cases) {
       const { activity, visual } = await startEpisode(control.name, control.frame, control.context)
       const { facts } = JSON.parse(visual.payload)
       const caption = JSON.parse(visual.payload_json)
@@ -284,6 +366,13 @@ try {
   const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [])
   console.log(JSON.stringify({ scopeId, transcript, rule: intent.rule, visual: JSON.parse(visual.payload_json), facts: JSON.parse(visual.payload).facts }))
   assert(JSON.parse(visual.payload).facts.some(fact => fact.truth === true), 'VLM observation did not support the activity')
+  if (calendarActivity) {
+    const currentSequence = calendarSequence - 1
+    await writeCalendar(earlierCancellation.window, 'CANCELLED', earlierCancellation.sequence)
+    await delay(1_500)
+    assert.equal(cameraActivity()?.episodeId, activity.episodeId, 'An older calendar cancellation must not close the active revision')
+    await writeCalendar(scheduledWindow, 'CONFIRMED', currentSequence)
+  }
   assert.equal((await submit(otherPhoneAuth.token, phoneEvent('other-member', true, false))).status, 'ignored')
   assert.deepEqual(await actions(), [])
   assert.equal((await submit(phoneAuth.token, phoneEvent('research-permitted', true, true))).status, 'recorded')
@@ -299,7 +388,15 @@ try {
   assert.equal(decision.evidence_ids.length, homeworkComposition ? 3 : 2)
   assert.equal(origins.get(sourceKeys.camera), JSON.parse(visual.payload).id)
   assert(origins.has(sourceKeys.phone))
-  if (homeworkComposition) {
+  if (calendarActivity) {
+    assert(origins.has(sourceKeys.desk))
+    const calendarBasis = memory.prepare('SELECT payload_json FROM memory_evidence WHERE scope_id=? AND id=?')
+      .get(scopeId, origins.get(sourceKeys.desk))
+    assert(!calendarBasis.payload_json.includes(calendarSummary))
+    assert(!calendarBasis.payload_json.includes(calendarUid))
+    assert(JSON.parse(calendarBasis.payload_json).facts.some(fact =>
+      fact.key === presence.key && fact.value === presence.value && fact.truth === true))
+  } else if (homeworkComposition) {
     const expectedDeskId = 'native:' + createHash('sha256').update(JSON.stringify(
       [scopeId, desk.source, desk.endpointId, 'study-start', 'connector'])).digest('hex')
     assert.equal(origins.get(sourceKeys.desk), expectedDeskId)
@@ -338,9 +435,18 @@ try {
   console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
     basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
     actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated',
-    ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }) }, null, 2))
+    ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }),
+    ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
+      staleCancellation: 'ignored', publicConnectorEvidence: 403 } }) }, null, 2))
 } finally {
   board?.terminate()
   memory?.close()
-  if (started) await launch('Stop')
+  try {
+    if (started) await launch('Stop')
+  } finally {
+    if (calendarActivity) {
+      await rm(feedPath, { force: true })
+      await rm(feedPath + '.tmp', { force: true })
+    }
+  }
 }

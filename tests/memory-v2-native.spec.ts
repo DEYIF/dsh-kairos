@@ -647,6 +647,137 @@ it('waits for a newer off state to rearm an expired observed episode across rest
   }
 })
 
+it('pins provider activity to its reported window across restart and rejects stale reschedules', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-provider-window-'))
+  const path = join(directory, 'memory.sqlite')
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    key: 'visible.action', value: 'writing', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] })
+  try {
+    const { db, runtime, ingress, now, common, camera, owner, plan: sensorPlan } = connectorLifecycleSetup(extractor, path)
+    const timestamp = (at: number) => new Date(at).toISOString()
+    const startsAt = now - 5_000
+    const endsAt = now + 300
+    const predicate = { key: 'appointment.active', value: true }
+    const window = (end = endsAt) => ({ activityStartedAt: timestamp(startsAt), activityEndsAt: timestamp(end) })
+    const send = (native: NativeIngress, plan: typeof sensorPlan, externalId: string, capturedAt: number, truth: boolean,
+      originalWindow?: ReturnType<typeof window>, observedAt = capturedAt, closedActions?: (ids: readonly string[]) => void,
+    ) => native.recordStructuredConnector({
+      endpointId: owner.endpointId, externalId, capturedFrom: timestamp(capturedAt), validUntil: timestamp(now + 10_000),
+      ...originalWindow, facts: [{ ...predicate, truth }],
+    }, observedAt, { plan, predicate, credentialId: 'provider' }, closedActions)
+    expect(send(ingress, sensorPlan, 'before-opt-in', now, true, window())).toBe('ignored')
+    ingress.bind({ ...common, ...owner, sourceKey: 'phone-activity', providerActivityWindow: true })
+    const phone = { source: 'connector' as const, endpointId: 'member-phone' }
+    ingress.bind({ ...common, ...phone, sourceKey: 'member-phone' })
+    db.putGrant({ ...db.getGrant('home', 'remember')!, id: 'remember-phone', restrictions: { sourceKeys: ['member-phone'] } })
+    const plan = ingress.resolveConnectorActivityPlan({ endpointId: owner.endpointId, actorId: 'child',
+      endpoints: [camera, phone], maxDurationMs: 60_000 })
+    const observed = { plan, predicate, credentialId: 'provider' }
+    expect(plan.providerActivityWindow).toBe(true)
+    expect(send(ingress, plan, 'missing-window', now, true)).toBe('ignored')
+    expect(send(ingress, plan, 'open', now, true, window())).toBe('recorded')
+    const first = ingress.observedCaptureTarget(observed, camera.endpointId, now)
+    expect(first).toMatchObject({ openedAt: startsAt, endsAt })
+    expect(db.listClaims('home').find(claim => claim.predicate === predicate.key)).toBeUndefined()
+    const opening = db.getEvidence('home', String(db.db.prepare(
+      "SELECT id FROM memory_evidence WHERE scope_id='home' AND occurred_from=?",
+    ).get(now)?.id))
+    expect(opening?.payload).toMatchObject({ validUntil: timestamp(endsAt) })
+    expect(send(ingress, plan, 'unsignaled-reschedule', now + 1, true, window(endsAt + 600))).toBe('ignored')
+    expect(ingress.captureTarget('home', camera.endpointId, now + 1)?.endsAt).toBe(endsAt)
+    runtime.putIntent({ rule: { scope_id: 'home', id: 'reminder', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [{ key: 'visible.action', value: 'writing' }, { key: 'handheld.state', value: 'recreation' }],
+    }, basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: 'Stay focused', channel: 'local-file',
+    revision: 1, state: 'active' })
+    expect(ingress.enqueue({ ...camera, externalId: 'frame', kind: 'vlm', mode: 'ambient',
+      text: 'The enrolled person is writing.', capturedFrom: timestamp(now + 2) }, now + 2)).toBe(true)
+    ingress.tick(now + 2)
+    await ingress.idle()
+    expect(ingress.recordStructuredConnector({ endpointId: phone.endpointId, externalId: 'phone', capturedFrom: timestamp(now + 3),
+      facts: [{ key: 'handheld.state', value: 'recreation', truth: true }],
+    }, now + 3)).toBe('recorded')
+    expect(runtime.listActions('home')).toMatchObject([{ status: 'queued', action: { expiresAt: endsAt } }])
+    const [queued] = runtime.listActions('home')
+    await runtime.dispatchNext(() => 'submitted', endsAt - 1)
+    expect(runtime.validateDelivery(queued!.action.id, queued!.action.id, queued!.action.text, endsAt)).toBeUndefined()
+    db.close()
+
+    const reopened = store = new MemoryStore(path)
+    const resumedRuntime = new MemoryRuntime(reopened, 'active')
+    const resumed = new NativeIngress(resumedRuntime, extractor)
+    expect(resumed.tick(endsAt)).toEqual([])
+    expect(resumed.captureTarget('home', camera.endpointId, endsAt)).toBeUndefined()
+    expect(send(resumed, plan, 'open', now, true, window(), endsAt)).toBe('duplicate')
+    expect(send(resumed, plan, 'closed', endsAt + 1, false)).toBe('recorded')
+    expect(send(resumed, plan, 'old-on', endsAt, true, window(endsAt + 600), endsAt + 2)).toBe('ignored')
+    expect(send(resumed, plan, 'new-on', endsAt + 2, true, window(endsAt + 600))).toBe('recorded')
+    const second = resumed.captureTarget('home', camera.endpointId, endsAt + 2)!
+    expect(second.episodeId).not.toBe(first?.episodeId)
+    expect(second.endsAt).toBe(endsAt + 600)
+    expect(resumed.withdrawProviderActivity(observed, 'open', endsAt + 3)).toEqual([])
+    expect(resumed.captureTarget('home', camera.endpointId, endsAt + 3)?.episodeId).toBe(second.episodeId)
+    expect(resumed.withdrawProviderActivity({ ...observed, credentialId: 'foreign' }, 'new-on', endsAt + 3)).toEqual([])
+    expect(resumed.captureTarget('home', camera.endpointId, endsAt + 3)?.episodeId).toBe(second.episodeId)
+    expect(resumed.withdrawProviderActivity(observed, 'new-on', endsAt + 3)).toEqual([])
+    expect(resumed.captureTarget('home', camera.endpointId, endsAt + 3)).toBeUndefined()
+    expect(send(resumed, plan, 'stale-after-withdrawal', endsAt + 3, true, window(endsAt + 600), endsAt + 4)).toBe('ignored')
+    await resumed.idle()
+  } finally {
+    store?.close()
+    store = undefined
+    for (const file of ['memory.sqlite', 'memory.sqlite-journal', 'memory.sqlite-wal', 'memory.sqlite-shm']) {
+      rmSync(join(directory, file), { force: true })
+    }
+    rmdirSync(directory)
+  }
+})
+
+it('extends activity context through the provider window while co-reported sensor evidence ages out', async () => {
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    key: 'visible.action', value: 'writing', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] })
+  const { db, runtime, ingress, now, common, camera, owner } = connectorLifecycleSetup(extractor)
+  const timestamp = (at: number) => new Date(at).toISOString()
+  const endsAt = now + 600_000
+  const cameraAt = now + 121_000
+  const predicate = { key: 'appointment.active', value: true }
+  const addedReading = { key: 'desk.lamp.lit', value: true }
+  ingress.bind({ ...common, ...owner, sourceKey: 'phone-activity', providerActivityWindow: true })
+  const plan = ingress.resolveConnectorActivityPlan({ endpointId: owner.endpointId, actorId: 'child',
+    endpoints: [camera], maxDurationMs: endsAt - now + 1000 })
+  const observed = { plan, predicate, credentialId: 'provider' }
+  const frame = { key: 'visible.action', value: 'writing' }
+  const schedule = { ...predicate, connector: { sourceKey: 'phone-activity', endpointId: owner.endpointId,
+    bindingRevision: plan.endpoints.find(endpoint => endpoint.endpointId === owner.endpointId)!.bindingRevision, ...predicate,
+  } }
+  for (const [id, when] of [['scheduled', [schedule, frame]], ['transient', [schedule, addedReading, frame]]] as const) {
+    runtime.putIntent({ rule: { scope_id: 'home', id, source: 'ambient_claim', actor: { person_id: 'child' }, when },
+      basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: 'Stay focused', channel: 'local-file',
+      revision: 1, state: 'active',
+    })
+  }
+  expect(ingress.recordStructuredConnector({ endpointId: owner.endpointId, externalId: 'opening', capturedFrom: timestamp(now),
+    activityStartedAt: timestamp(now - 500), activityEndsAt: timestamp(endsAt),
+    facts: [{ ...predicate, truth: true }, { ...addedReading, truth: true }],
+  }, now, observed)).toBe('recorded')
+  expect(db.listClaims('home').map(claim => claim.predicate)).toEqual([addedReading.key])
+  expect(ingress.enqueue({ ...camera, externalId: 'late-frame', kind: 'vlm', mode: 'ambient',
+    text: 'The enrolled person is writing.', capturedFrom: timestamp(cameraAt) }, cameraAt)).toBe(true)
+  ingress.tick(cameraAt)
+  await ingress.idle()
+  const [queued] = runtime.listActions('home')
+  expect(runtime.listActions('home')).toMatchObject([{
+    status: 'queued', action: { intentId: 'scheduled', expiresAt: cameraAt + 120_000 },
+  }])
+  const withdraw = vi.fn()
+  expect(ingress.recordStructuredConnector({ endpointId: owner.endpointId, externalId: 'early-close',
+    capturedFrom: timestamp(cameraAt + 1), facts: [{ ...predicate, truth: false }],
+  }, cameraAt + 1, observed, withdraw)).toBe('recorded')
+  expect(withdraw).toHaveBeenCalledExactlyOnceWith([queued!.action.id])
+  expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+})
+
 it('opens a bounded connector-owned episode, combines both enrolled inputs, and withdraws its queued reminder on end', async () => {
   const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => ({ intents: [], facts: [{
     key: 'activity', value: 'homework', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],

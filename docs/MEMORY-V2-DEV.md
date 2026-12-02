@@ -224,6 +224,24 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 
 给语义评测的 `--observations-only` 回放增加 `--source-scoped-observations`，可以在固定的已批准意图上测试来源范围。启用来源范围后，本地 Qwen3-4B 在 13 个合成语义用例上的结果从 9/13 变为 10/13。补齐文本连接器的条件判断与不确定反证复核后达到 13/13，覆盖明确有雨、有雨并夹带无关否定、明确无雨、预报缺失、地点和时段不同。同一模型从原话开始的基础回放为 9/9，两条长期约定均由模型从合成原话提取并通过激活校验。可提供结构化状态的天气源使用结构化证据接入。
 
+### 本地日程作为活动上下文
+
+在独立开发实例设置 `KAIROS_DEV_CALENDAR_FEEDS_FILE` 为本地 JSON 文件的绝对路径。启动后可原子替换该文件及 `.ics` 全量快照。每个来源字段为 `filePath`、`uid`、`endpointId`、`scopeId`、`actorId`、`purpose` 和 `token`。其中 `filePath` 是快照的本地绝对路径，`uid` 是获准读取的单个事件标识，`token` 使用该连接器的独立来源凭据。配置文件包含凭据，应存放在私有 runtime 目录。开发 profile 以外也可通过插件选项 `memoryV2CalendarFeedsFile` 配置。
+
+1. 在 `native-bind` 中登记 `source: "connector"`、确切的作用域、成员和用途，并设 `providerActivityWindow: true`。为相同成员和用途登记相机与其他联合输入来源。
+2. 使用 `source-credential-issue` 签发该来源凭据。将 `activity.observed` 设为 `{"key":"calendar.window_active","value":true}`，在 `evidence` 给同一个键配置 `values: [true]`，并在 `activity.endpoints` 列出需要加入该活动的输入。`activity.maxDurationMs` 仍限制活动最长时长。自动取证还要在同一凭据指定 `activity.capture`，并持有独立的 `capture` 授权。日程来源本身需要成员的 `remember` 授权。
+3. 若某个口头条件需要同时证明日程计划与现实行为，在 `observationCompositions` 中将 `context` 指向日程来源及 `calendar.window_active=true`，将 `observation` 指向相机可判断的动作。其他数字信号可以作为独立条件或例外继续使用。
+
+读取范围限定为精确 UID 的单次事件，目前支持 UTC 或可明确解析的 IANA 时区以及明确的 `DTSTART` 和 `DTEND`。快照保留事件起止和版本作为窗口依据，写入记忆的日程证据只有结构化状态和时间。活动在日程结束与授权的最大时长中较早的时刻失效。取消、将事件移出全量快照或来源失效会撤回活动和仍可撤回的投递。改期递增 `SEQUENCE`，重启保留已接受版本，忽略较低版本。仅更新版本且起止时间相同会保留原活动。实际改期创建新的活动窗口，条件再次具备时可能再次投递。来源读取失败后会关闭已开启的窗口，同一个已关闭版本恢复后保持关闭。当前适配范围为本地 `.ics`，循环事件、全天事件和云日历账号还需独立接入。 [iCalendar RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.8.7.4)
+
+使用下面的命令在独立 DSH 中回放。该用例生成专用日程，覆盖计划开启、取消、旧版本重放和从完整快照移除。相机、语音和手机输入使用合成夹具，ASR、VLM、语义模型和 DSH 投递均通过运行中的实际服务。
+
+~~~powershell
+node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar.json
+~~~
+
+既有作业回放曾把「手持笔和本子」画面判成正在写字，同一输入原样复跑保持静默。日程取消和去重有独立的确定性测试，视觉动作仍需要真实家庭画面和更强的模糊动作对照来验收。
+
 ### ESP32 实地试用与定时视觉
 
 `Get-Help ./scripts/kairos-dev.ps1 -Full` 提供独立网关启动与配对步骤。使用 `-DeviceGateway -RuntimeName board-lab` 将开发设备令牌、TLS 证书及采集目录放入该 runtime。设备指向对应的 WSS 入口。开发 profile 的 `-DevicePerception` 读取专用的 `KAIROS_DEV_VLM_URL`、`KAIROS_DEV_VLM_NAME` 和可选 `KAIROS_DEV_VLM_API_KEY`，ASR 可用同样方式独立配置。

@@ -43,7 +43,9 @@ it('routes only registered notice messages to the local sink through DSH SourceC
   })
   const markDelivered = vi.fn()
   const transport = vi.fn(createLocalNoticeTransport(deliveryDir))
-  const kind = createNoticeChannel({ validateDelivery, markDelivered }, transport, () => tick)
+  const ready = Promise.withResolvers<boolean>()
+  const beforeDelivery = vi.fn(() => ready.promise)
+  const kind = createNoticeChannel({ validateDelivery, markDelivered }, transport, () => tick, beforeDelivery)
   const unregister = sources.register(kind as never)
   const ctx = sourceContextOf({
     store, outbox, commands, sources, deployment,
@@ -71,6 +73,10 @@ it('routes only registered notice messages to the local sink through DSH SourceC
     })
 
     effects.start()
+    await vi.waitFor(() => expect(beforeDelivery).toHaveBeenCalled())
+    expect(validateDelivery).not.toHaveBeenCalled()
+    expect(transport).not.toHaveBeenCalled()
+    ready.resolve(true)
     await outbox.sent()
     expect(store.receipts.get(local.id)?.status).toBe('sent')
     for (const digit of ['b', 'c', 'd', 'e', 'f']) {
@@ -86,6 +92,7 @@ it('routes only registered notice messages to the local sink through DSH SourceC
       id: local.id, scopeId: local.scopeId, recipientId: local.recipientId, text: local.text,
     })
   } finally {
+    ready.resolve(false)
     await effects.drain()
     unregister()
     store.close()

@@ -377,7 +377,8 @@ const structuredConnectorEvent = z.strictObject({
     && (input.validUntil === undefined || Date.parse(input.validUntil) > to)
 })
 
-export function registerStructuredConnector(web: DeviceApiHost, native: NativeIngress, access: SourceAccess): () => void {
+export function registerStructuredConnector(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
+  withdrawOutbox?: (id: string) => void): () => void {
   return web.register({
     kind: 'exact', path: '/kairos/api/memory-v2/connector-evidence',
     async handler(request, response) {
@@ -390,6 +391,7 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
       try { event = structuredConnectorEvent.parse(await boundedJson(request)) }
       catch { return send(response, { error: 'Invalid structured connector evidence' }, 400) }
       try {
+        let closedActions: readonly string[] = []
         const status = access.withCredential(token, 'connector', route => {
           const allowed = route.evidence
           if (!allowed) return
@@ -397,10 +399,16 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
             return 'unsupported'
           }
           const activity = access.authorizeObservedActivity(token)
-          return native.recordStructuredConnector({ ...event, endpointId: route.endpointId }, Date.now(), activity)
+          if (activity?.plan.providerActivityWindow) return 'local-provider'
+          return native.recordStructuredConnector({ ...event, endpointId: route.endpointId }, Date.now(), activity,
+            ids => { closedActions = ids })
         })
         if (!status) return send(response, { error: 'Unauthorized' }, 401)
+        if (status === 'local-provider') return send(response, { error: 'Use the enrolled local provider for this activity' }, 403)
         if (status === 'unsupported') return send(response, { error: 'Structured connector value is not enrolled' }, 400)
+        for (const id of closedActions) {
+          try { withdrawOutbox?.(id) } catch { console.error('Kairos could not reconcile an ended activity notice') }
+        }
         return send(response, { status }, 202)
       } catch { return send(response, { error: 'Structured connector storage unavailable' }, 503) }
     },
