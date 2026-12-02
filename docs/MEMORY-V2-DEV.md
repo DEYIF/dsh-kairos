@@ -181,6 +181,16 @@ node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --config
 
 Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合法候选，但没有填写提醒收件人和结构化触发条件。个人案例还把「接下来一小时会下雨」错解成一小时后提醒。人工初始化约定后的观察专项评估为 5/8。模型正确判断了课程例外、其他成员、单一来源、屏幕内容不可辨认和下雨时带伞。模型在娱乐视频场景引入冲突，过期观测场景给出错误的静默理由，并把明确晴朗无雨的报告判为下雨，排队了一条误提醒。逐条件核对保持为可选配置。 [Qwen3 模型卡](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 
+### 从原话提取长期约定
+
+开发 profile 可通过 `KAIROS_DEV_COMPACT_STANDING=1` 启用长期约定的紧凑提取。对于具有重复适用表述且参与者已核验的发言，模型从原话引用适用范围、触发条件、例外和提醒内容。代码核对原话引文，并用事件路由中已核验的身份绑定收件人。面向 Kairos 的本人请求绑定说话人，家庭环境对话绑定已经确认的受话人。未通过引文核验的条件候选保留为提案。激活仍经由现有的成员、来源、有效期和投递授权判断。
+
+~~~powershell
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --compact-standing
+~~~
+
+用同一个 Qwen3-4B 权重重跑固定文字回放得到 7/9。家庭与个人两条长期约定均从原话激活，带伞正例产生一次排队，晴天未产生误提醒但缺乏明确反证，陪学正例因模型给出冲突证据保持静默。当前原文引文用于核对文本描述。已登记数字字段与原文条件的语义绑定，以及实际房间音视频中的触发仍需验收。
+
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --real-model --voice
 ~~~

@@ -219,13 +219,14 @@ async function main() {
   const { values } = parseArgs({ options: {
     configured: { type: 'boolean' }, help: { type: 'boolean' },
     'json-schema': { type: 'boolean' }, 'observations-only': { type: 'boolean' },
-    'ground-observations': { type: 'boolean' },
+    'ground-observations': { type: 'boolean' }, 'compact-standing': { type: 'boolean' },
   } })
   if (values.help) {
-    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations]')
+    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations] [--compact-standing]')
     console.log('Set KAIROS_DEV_MODEL_URL, KAIROS_DEV_MODEL_NAME and optional KAIROS_DEV_MODEL_API_KEY.')
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
+    console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
     return
   }
   const endpoint = process.env.KAIROS_DEV_MODEL_URL?.trim()
@@ -238,9 +239,11 @@ async function main() {
   let extractor
   const responseFormat = values['json-schema'] ? 'json_schema' : 'json_object'
   const groundObservations = Boolean(values['ground-observations'])
+  const compactStanding = Boolean(values['compact-standing'])
   try {
     extractor = createSemanticExtractor({
-      endpoint, model, responseFormat, groundObservations, apiKey: process.env.KAIROS_DEV_MODEL_API_KEY, timeoutMs: 90_000,
+      endpoint, model, responseFormat, groundObservations, compactStanding,
+      apiKey: process.env.KAIROS_DEV_MODEL_API_KEY, timeoutMs: 90_000,
     })
   } catch {
     console.error('Invalid configured semantic model endpoint or name.')
@@ -264,7 +267,7 @@ async function main() {
   const total = cases.filter(test => !test.seeded).length
   const skipped = cases.filter(test => test.status === 'standing intent unavailable').length
   console.log(JSON.stringify({ input: 'synthetic text with verified participants and timestamps',
-    extractor: 'configured model', responseFormat, groundObservations, evaluatedAt: 'queue decision',
+    extractor: 'configured model', responseFormat, groundObservations, compactStanding, evaluatedAt: 'queue decision',
     standingIntents: observationsOnly ? 'reference candidates seeded' : 'model extraction',
     passed, total, skipped, cases }, null, 2))
   if (passed !== total) process.exitCode = 1

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
+import { compileStandingIntent, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt } from './standing-extractor.ts'
 
 const reference = z.string().min(1).max(400)
 const predicateKey = z.string().min(1).max(120)
@@ -90,7 +91,10 @@ const groundingPrompt = [
 ].join('\n')
 
 export type SemanticExtractionInput = z.input<typeof extractionInput>
-export type SemanticExtractionResult = z.output<typeof extractionResult> & { observationGrounding?: 'judged' | 'no_conditions' }
+export type SemanticExtractionResult = z.output<typeof extractionResult> & {
+  observationGrounding?: 'judged' | 'no_conditions'
+  standingReviewRequired?: true
+}
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
 
 export interface SemanticExtractorOptions {
@@ -103,6 +107,7 @@ export interface SemanticExtractorOptions {
   /** Select when the configured provider supports schema-constrained chat completions. */
   responseFormat?: 'json_object' | 'json_schema'
   groundObservations?: boolean
+  compactStanding?: boolean
 }
 
 export function createSemanticExtractor(options: SemanticExtractorOptions): SemanticExtractor {
@@ -141,7 +146,8 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
   }
 
   return async input => {
-    const { evidence, people, timeZone, interactionMode, predicateKeys, predicateHints } = extractionInput.parse(input)
+    const parsedInput = extractionInput.parse(input)
+    const { evidence, people, timeZone, interactionMode, predicateKeys, predicateHints } = parsedInput
     const knownPeople = new Set(people.map(person => person.id))
     const knownEvidence = new Map(evidence.map(item => [item.id, item]))
     if (knownPeople.size !== people.length || knownEvidence.size !== evidence.length) {
@@ -150,6 +156,13 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (evidence.some(item => [item.speakerPersonId, item.addresseePersonId, item.observedPersonId]
       .some(id => id && !knownPeople.has(id)))) {
       throw new Error('Semantic extraction input contains an unknown person reference')
+    }
+
+    const standing = options.compactStanding ? standingIntentInput(parsedInput) : undefined
+    if (standing) {
+      const raw = await complete(standingIntentPrompt, standing.wire, 'kairos_standing_intent', standingIntentJsonSchema)
+      const compiled = compileStandingIntent(standing, raw)
+      if (compiled) return { intents: [compiled], facts: [] }
     }
 
     const observation = evidence.length === 1 ? evidence[0] : undefined
@@ -171,6 +184,7 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
     if (!parsed.success) throw new Error('Semantic extraction result violates the candidate schema')
     const result = parsed.data
     validateExtractionReferences(result, knownEvidence, people)
+    if (standing) return { ...result, standingReviewRequired: true }
     return ground ? { ...result, observationGrounding: 'no_conditions' } : result
   }
 }

@@ -232,6 +232,17 @@ describe('evidence projection', () => {
     expect(runtime.listActions('home')[0]?.status).toBe('canceled')
   })
 
+  it('preserves an uncited conditional fallback as a proposal without activating delivery', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = standingPolicy(86_400_000)
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const result = await projectScopedEvidence(runtime,
+      async () => ({ ...standingAgreement, standingReviewRequired: true }), standingBasis, policy)
+    expect(result.intents).toMatchObject([{ state: 'proposed' }])
+    expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
+    expect(runtime.listActions('home')).toEqual([])
+  })
+
   it('only supplies exact predicate hints for the verified actor and currently authorized agreement', async () => {
     const runtime = setup('home', 'household', ['adult', 'child', 'sibling'], 'household')
     const policy = standingPolicy(24 * 60 * 60_000)

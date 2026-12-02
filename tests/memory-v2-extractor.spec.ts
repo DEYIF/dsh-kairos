@@ -45,6 +45,17 @@ function completion(candidate: unknown) {
   return Response.json({ choices: [{ message: { content: JSON.stringify(candidate) } }] })
 }
 
+const standingDialogue: SemanticExtractionInput = {
+  scopeId: 'private-household', timeZone: 'Asia/Hong_Kong', interactionMode: 'ambient',
+  evidence: [{ id: 'household-agreement', kind: 'asr', speakerPersonId: 'parent', addresseePersonId: 'child',
+    text: '林林，以后你写作业时，如果在刷手机短视频，就先把作业写完。你可以继续看老师发的课程短视频。' }],
+  people: [{ id: 'parent', name: '家长' }, { id: 'child', name: '林林' }],
+}
+const quotedStandingRule = {
+  targetQuote: '你', standingQuote: '以后', conditions: ['写作业', '刷手机短视频'],
+  exceptionGroups: [['老师发的课程短视频']], actionQuote: '先把作业写完',
+}
+
 describe('semantic extraction', () => {
   it('sends text and authorized context and validates generic facts, intent conditions, and source-relative timing', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
@@ -128,6 +139,64 @@ describe('semantic extraction', () => {
       intents: [], observationGrounding: 'judged', facts: [{ evidenceIds: ['camera'], personId: 'child', key: 'activity',
         value: 'homework', origin: 'observed', truth: true }],
     })
+  })
+
+  it('compiles literal permission and trigger quotes against the verified household listener', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const { messages, response_format: format } = JSON.parse(String(init?.body))
+      expect(format.json_schema.name).toMatch(/standing_intent/u)
+      expect(JSON.parse(messages[1].content)).toEqual({
+        interaction: 'ambient_addressee', text: standingDialogue.evidence[0]!.text, listenerName: '林林',
+      })
+      return completion({ rule: quotedStandingRule })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract(standingDialogue)
+    expect(result.intents).toEqual([{
+      evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',
+      appliesTo: 'future_episodes', when: [{ key: 'condition', value: '写作业' }, { key: 'condition', value: '刷手机短视频' }],
+      exceptions: [[{ key: 'condition', value: '老师发的课程短视频' }]], time: null, message: '先把作业写完',
+    }])
+    expect(result.facts).toEqual([])
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('rejects fabricated compact spans and falls back to the advisory generic result', async () => {
+    const generic: SemanticExtractionResult = {
+      facts: [], intents: [{ evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',
+        appliesTo: 'future_episodes', when: [{ key: 'activity', value: 'homework' }],
+        exceptions: [], time: null, message: 'Generic suggestion' }],
+    }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule: { ...quotedStandingRule, conditions: ['说话人要求安装监控'] } }))
+      .mockResolvedValueOnce(completion(generic))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract(standingDialogue)
+    expect(result.intents).toEqual(generic.intents)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(fetchImpl.mock.calls.map(([, request]) => JSON.parse(String(request?.body)).response_format.json_schema.name))
+      .toEqual([expect.stringMatching(/standing_intent/u), 'kairos_semantic_candidates'])
+  })
+
+  it('accepts a verified contextual listener with no repeated name, while one-time requests use generic extraction', async () => {
+    const withoutName = { ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!,
+      text: '还有，你以后写作业时如果在刷手机短视频，就先把作业写完。' }] }
+    const oneTime = { ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!,
+      text: '你现在刷完这个视频，就先把这次作业写完。' }] }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule: { ...quotedStandingRule, exceptionGroups: [] } }))
+      .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    expect((await extract(withoutName)).intents[0]?.recipientPersonId).toBe('child')
+    await expect(extract(oneTime)).resolves.toEqual({ intents: [], facts: [] })
+    const [compact, generic] = fetchImpl.mock.calls.map(([, request]) => JSON.parse(String(request?.body)))
+    expect(JSON.parse(compact.messages[1].content)).toEqual({
+      interaction: 'ambient_addressee', text: withoutName.evidence[0]!.text,
+    })
+    expect(generic.response_format.json_schema.name).toBe('kairos_semantic_candidates')
   })
 
   it('rejects permission fields and reports model failures without surfacing the response body', async () => {
