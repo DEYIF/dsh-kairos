@@ -5,6 +5,14 @@ const naturalRequest = /^(?:帮我查一下关于(.+)的记忆|幫我查一下�
 const requestControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 const emptyReply = '当前没有可显示的相关记忆。'
 const maximumItems = 5
+const kairosAddress = /^(?:kairos(?=[ ,:。!?])|[凯凱][罗羅洛]斯)[ ,:、。!?]*/iu
+
+export function spokenKairosRequest(text: string): string | undefined {
+  if (requestControls.test(text)) return
+  const line = text.normalize('NFKC').trim()
+  const address = kairosAddress.exec(line)
+  if (address) return line.slice(address[0].length).trim() || undefined
+}
 
 export function parseMemoryRecall(text: string): { query: string } | undefined {
   if (text.length > 256 || requestControls.test(text)) return
@@ -19,11 +27,9 @@ export function parseMemoryRecall(text: string): { query: string } | undefined {
 
 /** Room audio must contain an explicit address to Kairos before the full recall request. */
 export function parseSpokenMemoryRecall(text: string): { query: string } | undefined {
-  if (text.length > 256 || requestControls.test(text)) return
-  const prefix = /^(?:kairos(?=[ ,:。!?])|[凯凱][罗羅洛]斯)[ ,:、。!?]*/iu
-  const line = text.normalize('NFKC').trim()
-  const address = prefix.exec(line)
-  if (address) return parseMemoryRecall(line.slice(address[0].length))
+  if (text.length > 256) return
+  const request = spokenKairosRequest(text)
+  if (request) return parseMemoryRecall(request)
 }
 
 export function renderMemoryRecall(hits: MemoryQueryHit[]): string {

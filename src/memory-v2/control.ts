@@ -28,7 +28,7 @@ import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, trans
 import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
 import type { MemberQueryAccess } from './member-query-api.ts'
 import { feishuRecallBindingSchema, recallConversation, type FeishuMemoryRecall } from './feishu-recall.ts'
-import { parseSpokenMemoryRecall } from './recall-text.ts'
+import { parseSpokenMemoryRecall, spokenKairosRequest } from './recall-text.ts'
 import type { RoomRecallInput } from './room-recall.ts'
 
 const path = '/kairos/api/memory-v2'
@@ -356,9 +356,9 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
           ? access.withCredential(token, source, route => native.enqueue({
             ...payload, source, endpointId: route.endpointId, mode: 'ambient', kind: 'connector',
           }))
-          : access.withCredential(token, source, route => !route.audio && native.enqueueRoomUtterance({
+          : access.withCredential(token, source, route => !route.audio && route.addresseeKey ? native.enqueueRoomUtterance({
             ...payload, endpointId: route.endpointId, speakerKey: route.speakerKey, addresseeKey: route.addresseeKey,
-          }))
+          }) : false)
       } catch {
         return send(response, { error: 'Source queue unavailable' }, 503)
       }
@@ -448,7 +448,7 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
       if (!route || !route.audio || typeof token !== 'string') return send(response, { error: 'Unauthorized' }, 401)
       if (request.method === 'GET') {
         if (!native.roomAudioCaptureAllowed({ endpointId: route.endpointId, speakerKey: route.speakerKey,
-          addresseeKeys: route.audio.addressees.map(target => target.key) })) {
+          addresseeKeys: route.audio.addressees.map(target => target.key), addressedRequests: route.audio.addressedRequests })) {
           return send(response, { error: 'Room audio permission required' }, 403)
         }
         return send(response, { endpointId: route.endpointId })
@@ -472,7 +472,8 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
         return send(response, { error: 'Invalid audio capture interval' }, 400)
       }
       const admit = (current: typeof route) => native.roomAudioAdmission({ endpointId: current.endpointId, externalId,
-        speakerKey: current.speakerKey, addresseeKeys: current.audio?.addressees.map(target => target.key) ?? [], capturedFrom: startsAt })
+        speakerKey: current.speakerKey, addresseeKeys: current.audio?.addressees.map(target => target.key) ?? [],
+        addressedRequests: current.audio?.addressedRequests, capturedFrom: startsAt })
       const status = admit(route)
       if (status === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
       if (status === 'duplicate') return send(response, { queued: false }, 202)
@@ -507,8 +508,9 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           if (admission === 'denied') return 'denied'
           if (admission === 'duplicate') return { queued: false }
           const recall = transcript && parseSpokenMemoryRecall(transcript)
+          const addressed = transcript && spokenKairosRequest(transcript)
           const aliases = current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases }))
-          const attribution = recall ? { kind: 'ambiguous' as const }
+          const attribution = addressed ? { kind: 'ambiguous' as const }
             : classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)
           const revision = conversationId && native.credentialBinding('room-dialogue', current.endpointId)?.revision
           const now = Date.now()
@@ -521,6 +523,12 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
             const credentialId = roomRecall && access.roomRecallCredential(token)
             const queued = Boolean(credentialId && roomRecall?.({ endpointId: current.endpointId, speakerKey: current.speakerKey,
               externalId, capturedFrom: startsAt, credentialId, query: recall.query }))
+            return { queued, turn, evidenceId: undefined }
+          }
+          if (addressed) {
+            const queued = Boolean(current.audio.addressedRequests && transcript && native.enqueueRoomAddressedUtterance({
+              endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript, speakerKey: current.speakerKey,
+            }, now))
             return { queued, turn, evidenceId: undefined }
           }
           const resolution = turn ? conversations.resolve(turn) : undefined

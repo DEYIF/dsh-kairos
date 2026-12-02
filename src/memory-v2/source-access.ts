@@ -28,16 +28,20 @@ export const typedConnectorFacts = z.array(z.strictObject({ key: typedFactKey, v
 const roomAudio = z.strictObject({
   addressees: z.array(z.strictObject({
     key, aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
-  })).min(1).max(12),
+  })).max(12),
+  addressedRequests: z.literal(true).optional(),
   recall: z.literal(true).optional(),
-})
+}).refine(audio => audio.addressees.length > 0 || audio.addressedRequests === true,
+  'Room audio requires ambient addressees or explicit addressed requests')
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,
     activity: activitySetup.optional(),
     evidence: typedEvidencePermission.optional() }),
-  z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key,
-    audio: roomAudio.optional() }),
+  z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key.optional(),
+    audio: roomAudio.optional() }).refine(route => route.audio?.addressees.length === 0
+    ? route.addresseeKey === undefined
+    : route.addresseeKey !== undefined, 'A fixed addressee is required for ambient room access'),
 ])
 export const sourceCredentialIdSchema = z.uuid()
 
@@ -134,8 +138,10 @@ function roomPairIsEnrolled(route: SourceCredentialRoute, binding: SourceBinding
   const people = binding.peopleBySender
   if (!people || !Object.hasOwn(people, route.speakerKey)) return false
   const speaker = people[route.speakerKey]
+  if (!speaker) return false
+  if (route.addresseeKey === undefined) return route.audio?.addressedRequests === true && route.audio.addressees.length === 0
   const enrolledTarget = (key: string) => Object.hasOwn(people, key) && Boolean(people[key]) && people[key] !== speaker
-  if (!speaker || !enrolledTarget(route.addresseeKey)) return false
+  if (!enrolledTarget(route.addresseeKey)) return false
   if (!route.audio) return true
   const targets = route.audio.addressees
   return targets.some(target => target.key === route.addresseeKey) && targets.every(target => enrolledTarget(target.key))
@@ -314,7 +320,8 @@ export class SourceAccess {
     `).run(
       id, digest(token), route.source, route.endpointId, bindingRevision,
       route.source === 'room-dialogue' ? route.speakerKey : null,
-      route.source === 'room-dialogue' ? route.addresseeKey : null,
+      // Addressed-only credentials use the speaker key to satisfy the existing SQLite constraint.
+      route.source === 'room-dialogue' ? route.addresseeKey ?? route.speakerKey : null,
       now,
     )
     if (activity) this.store.db.prepare('INSERT INTO v2_source_activity_permission VALUES (?, ?)')
@@ -337,9 +344,12 @@ export class SourceAccess {
     }
     if (!current.speaker_key || !current.addressee_key) return
     const audio = current.audio_plan_json ? roomAudio.parse(JSON.parse(current.audio_plan_json)) : undefined
+    const addressedOnly = audio?.addressedRequests === true && audio.addressees.length === 0
+    if (addressedOnly && current.addressee_key !== current.speaker_key) return
     const route = {
       source: current.source, endpointId: current.endpoint_id,
-      speakerKey: current.speaker_key, addresseeKey: current.addressee_key,
+      speakerKey: current.speaker_key,
+      ...(!addressedOnly && { addresseeKey: current.addressee_key }),
       ...(audio && { audio }),
     }
     if (roomPairIsEnrolled(route, binding)) return route

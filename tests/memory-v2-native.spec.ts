@@ -14,6 +14,46 @@ import { runSense } from '../src/sense-service.ts'
 let store: MemoryStore | undefined
 afterEach(() => { store?.close() })
 
+it('admits a directly addressed room request for its authorized speaker without assigning the room activity', async () => {
+  const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
+  const { db, ingress, now } = setup(extractor)
+  db.putPerson({ scopeId: 'home', id: 'another-member' })
+  ingress.bind({ source: 'room-dialogue', endpointId: 'room', scopeId: 'home', timeZone: 'Asia/Hong_Kong', purpose: 'assist',
+    sourceKey: 'verified-room', peopleBySender: { speaker: 'actor', listener: 'another-member' },
+    addressedReminders: { actor: 'local-file' },
+  })
+  ingress.setActivity({ source: 'room-dialogue', endpointId: 'room', episodeId: 'somebody-elses-activity',
+    actorId: 'another-member', startsAt: now - 5_000, endsAt: now + 5_000 })
+  const request = { endpointId: 'room', speakerKey: 'speaker', externalId: 'direct-room-request',
+    capturedFrom: new Date(now - 2_000).toISOString(), capturedTo: new Date(now - 1_000).toISOString(),
+    text: '以后我准备出门时提醒我带伞。',
+  }
+  const admission = { endpointId: request.endpointId, speakerKey: request.speakerKey, externalId: request.externalId,
+    capturedFrom: now - 2_000, addresseeKeys: [] }
+  const optedIn = { ...admission, addressedRequests: true } as const
+  for (const operation of ['remember', 'capture'] as const) {
+    expect(ingress.enqueueRoomAddressedUtterance(request, now)).toBe(false)
+    db.putGrant({ scopeId: 'home', id: 'room-' + operation, grantedByPersonId: 'actor', subjectPersonId: 'actor',
+      operation, granteeRef: 'kairos', purpose: 'assist', confirmationEvidenceId: 'permission', validFrom: now - 3_000,
+      restrictions: { sourceKeys: ['verified-room'], kinds: ['asr'] },
+    })
+  }
+  expect(ingress.roomAudioAdmission(admission, now)).toBe('denied')
+  expect(ingress.roomAudioAdmission({ ...optedIn, addresseeKeys: ['listener'] }, now)).toBe('denied')
+  expect(ingress.roomAudioAdmission({ ...optedIn, speakerKey: 'listener' }, now)).toBe('denied')
+  expect(ingress.roomAudioAdmission(optedIn, now)).toBe('allowed')
+  expect(ingress.enqueueRoomAddressedUtterance(request, now)).toBe(true)
+  expect(ingress.roomAudioAdmission(optedIn, now)).toBe('duplicate')
+  ingress.tick(now)
+  await ingress.idle()
+  expect(extractor).toHaveBeenCalledOnce()
+  const [input] = extractor.mock.calls[0]!
+  expect(input.interactionMode).toBe('addressed_to_agent')
+  expect(input.people.map(person => person.id)).toEqual(['actor'])
+  expect(input.evidence[0]).toMatchObject({ text: request.text, speakerPersonId: 'actor' })
+  expect(input.evidence[0]?.addresseePersonId).toBeUndefined()
+})
+
 function setup(extractor: SemanticExtractor) {
   const db = store = new MemoryStore(':memory:')
   const runtime = new MemoryRuntime(db, 'active')

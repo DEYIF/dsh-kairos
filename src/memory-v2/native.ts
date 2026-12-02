@@ -121,9 +121,17 @@ export const nativeRoomUtteranceSchema = z.strictObject({
   capturedTo: z.iso.datetime({ offset: true }).optional(),
   text: z.string().trim().min(1).max(4000),
 })
+export const nativeRoomAddressedUtteranceSchema = nativeRoomUtteranceSchema.omit({ addresseeKey: true })
 
 export type NativeActivityGroup = z.infer<typeof nativeActivityGroupSchema>
 export type NativeRoomUtterance = z.infer<typeof nativeRoomUtteranceSchema>
+
+interface RoomAudioParties {
+  endpointId: string
+  speakerKey: string
+  addresseeKeys: readonly string[]
+  addressedRequests?: true
+}
 
 export interface NativeCaptureTarget {
   scopeId: string
@@ -523,6 +531,14 @@ export class NativeIngress {
     }, now)
   }
 
+  /** Called after the authenticated room audio ingress verifies a direct address to Kairos. */
+  enqueueRoomAddressedUtterance(input: Omit<NativeRoomUtterance, 'addresseeKey'>, now = Date.now()): boolean {
+    const verified = nativeRoomAddressedUtteranceSchema.safeParse(input)
+    if (!verified.success) return false
+    const { speakerKey, ...utterance } = verified.data
+    return this.enqueue({ ...utterance, actorKey: speakerKey, source: 'room-dialogue', kind: 'asr', mode: 'addressed_to_agent' }, now)
+  }
+
   roomAudioEvidenceId(endpointId: string, externalId: string): string | undefined {
     const row = this.binding('room-dialogue', endpointId)
     return row && nativeEvidenceId(JSON.parse(row.payload) as NativeBinding, externalId, 'asr')
@@ -536,8 +552,8 @@ export class NativeIngress {
     if (principalId) return { scopeId, purpose, sourceKey, principalId, bindingRevision: row.revision }
   }
 
-  roomAudioAdmission(input: { endpointId: string; externalId: string; speakerKey: string; addresseeKeys: readonly string[];
-    capturedFrom: number }, now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
+  roomAudioAdmission(input: RoomAudioParties & { externalId: string; capturedFrom: number },
+    now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
     const binding = this.authorizedRoomAudio(input, input.capturedFrom, now)
     if (!binding) return 'denied'
     const id = nativeEvidenceId(binding, input.externalId, 'asr')
@@ -545,16 +561,18 @@ export class NativeIngress {
       || this.runtime.store.getEvidence(binding.scopeId, id) ? 'duplicate' : 'allowed'
   }
 
-  roomAudioCaptureAllowed(input: { endpointId: string; speakerKey: string; addresseeKeys: readonly string[] }, now = Date.now()): boolean {
+  roomAudioCaptureAllowed(input: RoomAudioParties, now = Date.now()): boolean {
     return Boolean(this.authorizedRoomAudio(input, now, now))
   }
 
-  private authorizedRoomAudio(input: { endpointId: string; speakerKey: string; addresseeKeys: readonly string[] },
+  private authorizedRoomAudio(input: RoomAudioParties,
     capturedFrom: number, now: number): NativeBinding | undefined {
     const row = this.binding('room-dialogue', input.endpointId)
-    if (!row || !input.addresseeKeys.length) return
+    if (!row || (!input.addresseeKeys.length && input.addressedRequests !== true)) return
     const binding = JSON.parse(row.payload) as NativeBinding
-    const people = [input.speakerKey, ...input.addresseeKeys].map(key => own(binding.peopleBySender, key))
+    const speaker = own(binding.peopleBySender, input.speakerKey)
+    if (!speaker || (input.addressedRequests === true && !own(binding.addressedReminders, speaker))) return
+    const people = [speaker, ...input.addresseeKeys.map(key => own(binding.peopleBySender, key))]
     const { scopeId, purpose, sourceKey } = binding
     const grants = this.runtime.store.listGrants(scopeId, now).filter(grant => grant.validFrom <= capturedFrom)
     const allowed = people.every(person => person && grants.some(grant => canRememberEvidence(grant, person, purpose, sourceKey, 'asr'))
@@ -940,7 +958,8 @@ export class NativeIngress {
     const providedEnd = millis(signal.capturedTo)
     const capturedTo = capturedFrom === undefined ? undefined : Math.max(capturedFrom + 1, providedEnd ?? capturedFrom + 1)
     const from = capturedFrom === undefined ? {} : { occurredFrom: capturedFrom, occurredTo: capturedTo }
-    const configuredActivity = this.activity(binding.source, binding.endpointId)
+    const addressedRoom = signal.source === 'room-dialogue' && signal.mode === 'addressed_to_agent'
+    const configuredActivity = addressedRoom ? undefined : this.activity(binding.source, binding.endpointId)
     const activity = configuredActivity && capturedFrom !== undefined && capturedTo !== undefined
       && (!configuredActivity.connectorOwner || now < configuredActivity.endsAt)
       && capturedFrom >= configuredActivity.startsAt && capturedTo <= configuredActivity.endsAt ? configuredActivity : undefined
@@ -952,11 +971,15 @@ export class NativeIngress {
     const person = sense ? activity?.actorId
       : signal.actorKey === undefined ? binding.devicePersonId : own(binding.peopleBySender, signal.actorKey)
     const addressee = own(binding.peopleBySender, signal.addresseeKey)
-    if (signal.source === 'room-dialogue' && (
-      signal.kind !== 'asr' || signal.mode !== 'ambient' || !signal.actorKey || !person || !addressee || person === addressee
-      || capturedFrom === undefined || capturedFrom > now
-      || (signal.capturedTo !== undefined && (providedEnd === undefined || providedEnd <= capturedFrom || providedEnd > now))
-    )) return
+    if (signal.source === 'room-dialogue') {
+      if (signal.kind !== 'asr' || !signal.actorKey || !person || capturedFrom === undefined || capturedFrom > now
+        || (signal.capturedTo !== undefined && (providedEnd === undefined || providedEnd <= capturedFrom || providedEnd > now))) return
+      if (addressedRoom) {
+        if (signal.addresseeKey !== undefined || signal.attributionEvidenceId !== undefined
+          || !this.authorizedRoomAudio({ endpointId: signal.endpointId, speakerKey: signal.actorKey, addresseeKeys: [],
+            addressedRequests: true }, capturedFrom, now)) return
+      } else if (signal.mode !== 'ambient' || !addressee || person === addressee) return
+    }
     const observation = signal.kind === 'vlm' || signal.kind === 'connector'
     if (!person && (!observation || !activity)) return
     if ((signal.actorKey && !person) || (signal.addresseeKey && !addressee)) return

@@ -211,6 +211,12 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 
 `node scripts/memory-v2-native-smoke.mjs --holdout` 复验个人出门带伞的条件提醒。玄关和天气使用同一套记忆与判断接口。回放覆盖活动前静默、补齐独立证据、结束后撤回，以及另一个作用域继续送达。
 
+`node scripts/memory-v2-personal-proactive-smoke.mjs` 使用隔离 DSH、配置中的语义模型和本地投递。默认经绑定到本人的模拟飞书私聊提交原话，并分别给玄关与天气连接器签发凭据。校验个人约定包含两个独立条件。另一个个人作用域的雨天报告、缺少本人的天气证据和本人明确无雨均保持静默。本人玄关与雨天证据齐备后，DSH 只投递一次。玄关与天气均使用可重复的合成状态。
+
+为房间来源登记本人的 `addressedReminders` 投递渠道后，可用带 `audio.addressedRequests: true` 的已登记说话人凭据，通过 `room-audio` 建立同类个人约定。仅用于本人请求的凭据省略 `addresseeKey`，并设置 `audio: { "addressees": [], "addressedRequests": true }`。同一凭据同时用于环境对话时，仍须登记受话人并为他们提供采音、记忆授权。音频需先明确称呼 Kairos。说话人身份沿用已登记采集端的凭据。语音转写只以请求本人为记忆主体。
+
+`node scripts/memory-v2-personal-proactive-smoke.mjs --audio <wav>` 从同一路径回放实际转写。在本机 Whisper base 和 Qwen3-4B 上，测试音频说「凯罗斯，以后如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我拿雨伞」。可用 Windows Huihui 合成 16 kHz 单声道 PCM16 WAV。当前模型在更省略的说法「以后我准备出门去公司，如果公司附近接下来一小时会下雨，提醒我带伞」中曾漏提取出门条件。验证脚本要求两项条件都被绑定。
+
 `--bound-connector` 在独立 DSH 中经私聊 Inbox 提交原话，使用模型替身和合成数据。回放核对约定中的目录绑定、普通文本与其他端点保持静默、无雨状态构成反证、有雨且玄关观察独立时只投递一次，以及待发动作因预报过期而取消。
 
 `--family-bound-connector` 通过房间凭据提交母子对话，用另一位同名成员、错误端点和正确端点的文本报告做对照。三个对照均保持静默。已确认成员的书桌观察与获准手机端点的结构化状态齐备时，实际 DSH Outbox 向开发用本地渠道送达一次。重新提交同一手机事件仍只有一条送达。语音转写、书桌观察、手机状态和语义响应为合成夹具。

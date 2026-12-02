@@ -183,6 +183,58 @@ describe('external source access', () => {
     expect(admit).toHaveBeenCalledExactlyOnceWith(room)
   })
 
+  it('stores and rotates a single-speaker addressed audio credential without a public addressee', () => {
+    const db = store = new MemoryStore(':memory:')
+    const { resolve, set } = bindings()
+    const { addresseeKey: _addressee, ...speakerOnly } = room
+    set(room, { revision: 1, peopleBySender: { 'speaker-a': 'adult' } })
+    const route = { ...speakerOnly, audio: { addressees: [], addressedRequests: true, recall: true } } as const
+    const input = sourceCredentialIssueSchema.parse(route)
+    const access = new SourceAccess(db, resolve)
+    const issued = access.issue(input, 100)
+    const stored = db.db.prepare('SELECT speaker_key, addressee_key FROM v2_source_credential WHERE id=?').get(issued.id)
+    expect(stored).toEqual({ speaker_key: room.speakerKey, addressee_key: room.speakerKey })
+    const authorized = access.authorize(issued.token, 'room-dialogue')
+    expect(authorized).toEqual(route)
+    expect(authorized).not.toHaveProperty('addresseeKey')
+    expect(access.roomRecallCredential(issued.token)).toBe(issued.id)
+
+    const rotated = access.rotate(issued.id, 200)!
+    expect(access.authorize(issued.token, 'room-dialogue')).toBeUndefined()
+    expect(access.roomRecallCredential(issued.token)).toBeUndefined()
+    expect(access.authorize(rotated.token, 'room-dialogue')).toEqual(route)
+    expect(access.roomRecallCredential(rotated.token)).toBe(rotated.id)
+    set(room, { revision: 2, peopleBySender: { 'speaker-a': 'adult' } })
+    expect(access.authorize(rotated.token, 'room-dialogue')).toBeUndefined()
+  })
+
+  it('keeps ambient access and mixed audio credentials restricted to distinct enrolled addressees', () => {
+    const db = store = new MemoryStore(':memory:')
+    const access = new SourceAccess(db, bindings().resolve)
+    const { addresseeKey: _addressee, ...speakerOnly } = room
+    const child = { key: room.addresseeKey, aliases: ['小雨'] }
+    const mixed = { ...room, audio: { addressedRequests: true as const, addressees: [child] } }
+    const legacyAudio = { ...room, audio: { addressees: [child] } }
+    for (const route of [mixed, legacyAudio]) {
+      expect(access.authorize(access.issue(route).token, 'room-dialogue')).toEqual(route)
+    }
+    for (const invalid of [
+      speakerOnly,
+      { ...speakerOnly, audio: { addressees: [], recall: true } },
+      { ...speakerOnly, audio: { addressees: [], addressedRequests: false } },
+      { ...speakerOnly, audio: mixed.audio },
+      { ...room, audio: { addressees: [], addressedRequests: true } },
+    ]) {
+      expect(sourceCredentialIssueSchema.safeParse(invalid).success).toBe(false)
+    }
+    expect(() => access.issue({ ...mixed, audio: { ...mixed.audio,
+      addressees: [child, { key: 'alias-a', aliases: ['同一说话人'] }],
+    } })).toThrow(/distinct enrolled principals/)
+    expect(() => access.issue({ ...mixed, audio: { ...mixed.audio,
+      addressees: [{ key: 'unknown', aliases: ['陌生人'] }],
+    } })).toThrow(/distinct enrolled principals/)
+  })
+
   it('persists only token hashes and makes rotation and revocation durable', () => {
     const directory = mkdtempSync(join(tmpdir(), 'kairos-source-access-'))
     const filename = join(directory, 'memory.sqlite')

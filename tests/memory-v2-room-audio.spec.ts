@@ -57,7 +57,7 @@ function conversation(id: string, previous?: string): Record<string, string> {
 type Transcribe = NonNullable<PerceptionProvider['transcribeAudio']>
 type RoomRoute = Parameters<DeviceApiHost['register']>[0]
 
-function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enrolled = [first, second]) {
+function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enrolled = [first, second], addressed = false) {
   const db = store = new MemoryStore(':memory:')
   const runtime = new MemoryRuntime(db, 'active')
   const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
@@ -72,6 +72,7 @@ function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enr
   db.appendEvidence({ scopeId, id: 'permission', externalId: 'permission', sourceKey: 'trusted-setup', kind: 'confirmation', receivedAt: approvalAt })
   native.bind({ source: 'room-dialogue', scopeId, endpointId, sourceKey: roomSource, purpose, timeZone: 'Asia/Hong_Kong',
     peopleBySender: { [speakerKey]: speaker, [addresseeKey]: first, [secondKey]: second },
+    ...(addressed && { addressedReminders: { [speaker]: 'local-file' } }),
   })
   const grant = (personId: string, operation: 'capture' | 'remember') => db.putGrant({
     scopeId, id: `${operation}-${personId}`, grantedByPersonId: personId, subjectPersonId: personId,
@@ -127,6 +128,29 @@ function postConversationTurn(h: ReturnType<typeof setup>, anchorAt: number) {
 }
 
 describe('room audio intake', () => {
+  it('stores an explicitly addressed voice request as the enrolled speaker only after opt-in', async () => {
+    const request = '凯罗斯，以后我出门时如果会下雨，就提醒我拿雨伞。'
+    const asr = vi.fn<Transcribe>()
+      .mockResolvedValueOnce({ transcript: request })
+      .mockResolvedValueOnce({ transcript: '以后我出门时如果会下雨，就提醒我拿雨伞。' })
+      .mockResolvedValueOnce({ transcript: request })
+    const h = setup(asr, [first, second], true)
+    h.grantAll()
+    const personal = h.access.issue({ source: 'room-dialogue', endpointId, speakerKey,
+      audio: { addressees: [], addressedRequests: true } })
+    expect(await h.post({ id: 'ambient-only' })).toEqual({ status: 202, body: { queued: false } })
+    expect(await h.post({ id: 'unaddressed', token: personal.token })).toEqual({ status: 202, body: { queued: false } })
+    expect(await h.post({ id: 'personal-request', token: personal.token })).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledOnce()
+    const projection = h.extractor.mock.calls[0]![0]
+    expect(projection.interactionMode).toBe('addressed_to_agent')
+    expect(projection.evidence).toEqual([expect.objectContaining({ speakerPersonId: speaker, addresseePersonId: undefined, text: request })])
+    expect(projection.people.map(person => person.id)).toEqual([speaker])
+    expect(await h.post({ id: 'personal-request', token: personal.token })).toEqual({ status: 202, body: { queued: false } })
+    expect(asr).toHaveBeenCalledTimes(3)
+  })
+
   it('transcribes verified WAV bytes, removes its temporary copy, and rejects malformed input before ASR', async () => {
     const wav = monoWav()
     let staged = ''
