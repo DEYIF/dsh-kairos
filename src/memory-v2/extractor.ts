@@ -64,6 +64,8 @@ const observationJudgments = z.strictObject({
   })).max(24),
 })
 const { $schema: _groundingDialect, ...groundingSchema } = z.toJSONSchema(observationJudgments)
+const refutationCitation = z.strictObject({ id: z.number().int().min(1).max(15).nullable() })
+const { $schema: _citationDialect, ...refutationCitationSchema } = z.toJSONSchema(refutationCitation)
 
 const systemPrompt = [
   'Extract reusable semantic candidates from authorized evidence for a personal, household or workspace assistant.',
@@ -92,8 +94,16 @@ const groundingPrompt = [
   JSON.stringify(groundingSchema),
 ].join('\n')
 
+const refutationCitationPrompt = [
+  'This checks whether a quoted observation explicitly contradicts a single hypothesis. Choose the numeric window ID containing the direct opposite assertion for the same subject, property, place and time.',
+  'If no window expressly proves the opposite, return null. A missing report, lack of visibility, different actor, place, time, or property do not contradict a hypothesis. Select the shortest sufficient window.',
+  'Return exactly one JSON object containing id.',
+].join('\n')
+
 export type SemanticExtractionInput = z.input<typeof extractionInput>
-export type SemanticExtractionResult = z.output<typeof extractionResult> & {
+type GroundedFact = z.output<typeof extractionResult>['facts'][number] & { refutationOnly?: true }
+export type SemanticExtractionResult = Omit<z.output<typeof extractionResult>, 'facts'> & {
+  facts: GroundedFact[]
   observationGrounding?: 'judged' | 'no_conditions'
   standingReviewRequired?: 'conditional' | 'future_episodes'
   compiledStanding?: true
@@ -179,9 +189,31 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
         subject: subjectLabel,
         conditions: predicateHints.map(({ key, value, exclusive }, index) => ({ index, key, value, exclusive })),
       }, 'kairos_observation_judgments', groundingSchema)
-      return { intents: [], facts: groundedFacts(focused, observation.id, subjectId, observation.text, predicateHints,
-        observation.kind === 'vlm' ? subjectLabel : undefined),
-        observationGrounding: 'judged' }
+      const parsed = observationJudgments.safeParse(parseModelJson(focused))
+      if (!parsed.success) throw new Error('Semantic extraction result violates the observation judgment schema')
+      const { judgments } = parsed.data
+      const facts = groundedFacts(judgments, observation.id, subjectId, observation.text, predicateHints,
+        observation.kind === 'vlm' ? subjectLabel : undefined)
+      if (observation.kind === 'connector') {
+        const hypothesis = uncitedRefutation(judgments, observation.text, predicateHints)
+        if (hypothesis) {
+          const windows = refutationWindows(observation.text)
+          if (windows.length) {
+            try {
+              const raw = await complete(refutationCitationPrompt, { subject: subjectLabel, hypothesis, windows },
+                'kairos_refutation_citations', refutationCitationSchema)
+              const citation = refutationCitation.safeParse(parseModelJson(raw))
+              if (citation.success && windows.some(window => window.id === citation.data.id)) {
+                facts.push({ evidenceIds: [observation.id], personId: subjectId, key: hypothesis.key, value: hypothesis.value,
+                  truth: false, origin: 'observed', refutationOnly: true })
+              }
+            } catch {
+              // Keep the original accepted facts if optional citation selection fails.
+            }
+          }
+        }
+      }
+      return { intents: [], facts, observationGrounding: 'judged' }
     }
     const candidate = await complete(systemPrompt, { timeZone, interactionMode, evidence, people, predicateKeys, predicateHints },
       'kairos_semantic_candidates', candidateSchema)
@@ -206,23 +238,47 @@ function parseModelJson(content: string): unknown {
   }
 }
 
-function groundedFacts(content: string, evidenceId: string, personId: string, text: string,
+type ObservationJudgment = z.output<typeof observationJudgments>['judgments'][number]
+type PredicateHint = z.output<typeof predicate>
+
+function uncitedRefutation(judgments: ObservationJudgment[], text: string, hints: PredicateHint[]) {
+  const excerpt = normalizeExcerpt(text)
+  const candidates = judgments.filter(({ index, verdict, quote }) => hints[index] && verdict === 'refutes'
+    && quote && !excerpt.includes(normalizeExcerpt(quote)) && judgments.filter(candidate => candidate.index === index).length === 1)
+  if (candidates.length !== 1) return
+  const index = candidates[0]!.index
+  return { index, ...hints[index]! }
+}
+
+/** Keep source offsets so an adjacent pair preserves punctuation and whitespace verbatim. */
+function refutationWindows(text: string): Array<{ id: number; text: string }> {
+  const sentences = [...text.matchAll(/[^\r\n]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=[\r\n]|$))/gu)]
+    .slice(0, 8).map(match => ({ start: match.index, end: match.index + match[0].length }))
+  const adjacent = sentences.slice(1).map((right, index) => ({ start: sentences[index]!.start, end: right.end }))
+  const excerpts = new Set([...sentences, ...adjacent].map(({ start, end }) => text.slice(start, end).trim())
+    .filter(excerpt => excerpt.length > 0 && excerpt.length <= 450))
+  return [...excerpts].map((excerpt, index) => ({ id: index + 1, text: excerpt }))
+}
+
+function normalizeExcerpt(text: string): string {
+  return text.normalize('NFC').replace(/\s+/gu, ' ')
+}
+
+function groundedFacts(judgments: ObservationJudgment[], evidenceId: string, personId: string, text: string,
   hints: z.output<typeof predicate>[], visualSubject?: string): SemanticExtractionResult['facts'] {
-  const parsed = observationJudgments.safeParse(parseModelJson(content))
-  if (!parsed.success) throw new Error('Semantic extraction result violates the observation judgment schema')
   const counts = new Map<number, number>()
-  for (const { index } of parsed.data.judgments) counts.set(index, (counts.get(index) ?? 0) + 1)
-  const excerpt = text.normalize('NFC').replace(/\s+/gu, ' ')
+  for (const { index } of judgments) counts.set(index, (counts.get(index) ?? 0) + 1)
+  const excerpt = normalizeExcerpt(text)
   const quotes = new Map<string, number>()
-  for (const { index, verdict, quote } of parsed.data.judgments) {
+  for (const { index, verdict, quote } of judgments) {
     if (!hints[index] || counts.get(index) !== 1 || verdict === 'unknown' || !quote) continue
-    const span = quote.normalize('NFC').replace(/\s+/gu, ' ').replace(/[。.!！?？]+$/u, '')
+    const span = normalizeExcerpt(quote).replace(/[。.!！?？]+$/u, '')
     quotes.set(span, (quotes.get(span) ?? 0) + 1)
   }
-  return parsed.data.judgments.flatMap(({ index, verdict, quote }) => {
+  return judgments.flatMap(({ index, verdict, quote }) => {
     const condition = hints[index]
     if (!condition || counts.get(index) !== 1 || verdict === 'unknown' || !quote) return []
-    const span = quote.normalize('NFC').replace(/\s+/gu, ' ')
+    const span = normalizeExcerpt(quote)
     if (!excerpt.includes(span)) return []
     if (verdict === 'refutes' && (
       (visualSubject && onlyReportsSubjectVisibility(span, visualSubject))

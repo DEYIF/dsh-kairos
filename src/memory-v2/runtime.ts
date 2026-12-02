@@ -247,7 +247,8 @@ export class MemoryRuntime {
         person_id: episode.actor?.person_id,
         event_at: evidence.occurredFrom ?? episode.event_at,
         roots: this.roots(evidence),
-        facts,
+        facts: facts.filter(fact => fact.refutationOnly !== true
+          || (authorization?.access.kind === 'connector' && fact.truth === false)),
         ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
         ...(structured?.endpointId !== undefined && {

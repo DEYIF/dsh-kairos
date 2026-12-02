@@ -200,6 +200,39 @@ describe('semantic extraction', () => {
     ])
   })
 
+  it.each([1, null, 8] as const)('accepts only a supplied source window as a recovered connector refutation (%s)', async selection => {
+    const text = '下一小时现场温度会低于报警阈值。\n隔壁机房没有读数。'
+    const hint = { key: 'condition', value: '下一小时现场温度会达到报警阈值' }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'refutes', quote: hint.value }] }))
+      .mockResolvedValueOnce(completion({ id: selection }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: [hint],
+      evidence: [{ id: 'forecast', kind: 'connector', observedPersonId: 'child', text }] })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const second = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))
+    expect(second.response_format.json_schema.name).toBe('kairos_refutation_citations')
+    expect(JSON.parse(second.messages[1].content)).toEqual({
+      subject: '林林', hypothesis: { index: 0, ...hint }, windows: [
+        { id: 1, text: '下一小时现场温度会低于报警阈值。' }, { id: 2, text: '隔壁机房没有读数。' }, { id: 3, text },
+      ],
+    })
+    expect(result.facts).toEqual(selection === 1 ? [{ ...hint, truth: false, origin: 'observed',
+      evidenceIds: ['forecast'], personId: 'child', refutationOnly: true }] : [])
+  })
+
+  it('leaves unsupported camera refutations without a second provider call', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(completion({ judgments: [
+      { index: 0, verdict: 'refutes', quote: '没有写作业' },
+    ] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, predicateHints: [{ key: 'condition', value: '写作业' }],
+      evidence: [{ id: 'camera', kind: 'vlm', observedPersonId: 'child', text: '书桌前没人。' }] })
+    expect(result.facts).toEqual([])
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it.each([false, true])('recovers the explicit activity and preserves the separate permission with duplicated condition %s',
     async duplicatedPermission => {
       const permission = '你可以继续看老师发的课程短视频'

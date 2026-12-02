@@ -19,6 +19,8 @@ export interface SemanticFact {
   value: SemanticValue
   /** Supply false when a source has affirmatively ruled out this exact fact. */
   truth?: boolean
+  /** Secondary connector evidence can only refute an otherwise unknown required condition. */
+  refutationOnly?: true
 }
 
 export interface SemanticEvidence {
@@ -169,7 +171,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
   )
   const latestStates = new Map<string, number>()
   const stateKey = (item: SemanticEvidence, fact: SemanticFact) => JSON.stringify([
-    item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, fact.key, fact.value,
+    item.state_source, item.connector?.endpointId, item.connector?.bindingRevision, fact.key, fact.value, fact.refutationOnly === true,
   ])
   for (const item of episodeEvidence) {
     if (!item.state_source) continue
@@ -182,7 +184,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
     .map(item => item.state_source ? {
       ...item, facts: item.facts.filter(fact => latestStates.get(stateKey(item, fact)) === item.event_at),
     } : item)
-  const required = conditions.map(predicate => evaluatePredicate(predicate, evidence))
+  const required = conditions.map(predicate => evaluatePredicate(predicate, evidence, true))
   const provenFalse = required.filter(result => result.state === 'refuted')
   if (provenFalse.length) {
     return { kind: 'silent', reason: 'condition_refuted', evidence_ids: evidenceIds(provenFalse) }
@@ -249,9 +251,11 @@ export function compareActor(
 function evaluatePredicate(
   predicate: SemanticPredicate,
   evidence: readonly SemanticEvidence[],
+  required = false,
 ): PredicateEvaluation {
   const support: SemanticEvidence[] = []
   const refutation: SemanticEvidence[] = []
+  const secondaryRefutation: SemanticEvidence[] = []
   const binding = predicate.connector
   const { key, value } = binding ?? predicate
   for (const item of evidence) {
@@ -259,6 +263,10 @@ function evaluatePredicate(
       || item.connector.bindingRevision !== binding.bindingRevision)) continue
     for (const fact of item.facts) {
       if (fact.key !== key) continue
+      if (fact.refutationOnly === true) {
+        if (required && fact.truth === false && fact.value === value) secondaryRefutation.push(item)
+        continue
+      }
       if (fact.value === value) {
         if (fact.truth === false) refutation.push(item)
         else support.push(item)
@@ -267,6 +275,7 @@ function evaluatePredicate(
       }
     }
   }
+  if (!support.length && !refutation.length) refutation.push(...secondaryRefutation)
 
   let state: PredicateEvaluation['state'] = 'unknown'
   if (support.length) state = refutation.length ? 'conflicting' : 'supported'

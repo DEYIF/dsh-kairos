@@ -169,6 +169,13 @@ export async function projectScopedEvidence(
       for (const fact of result.facts) {
         if (!citesBasis(fact, basis) || (fact.personId !== null && !knownPeople.has(fact.personId))) continue
         const id = 'claim:' + digest(policy.purpose, basis.evidence.id, fact.personId, fact.key, fact.value, fact.truth, fact.origin)
+        if (fact.refutationOnly === true) {
+          if (input.kind === 'connector' && result.observationGrounding === 'judged' && fact.truth === false
+            && fact.origin === 'observed' && episode && fact.personId === episode.actor?.person_id) {
+            accepted.set('refutation:' + id, fact)
+          }
+          continue
+        }
         if (accepted.has(id)) continue
         accepted.set(id, fact)
         const origin = fact.origin === 'observed' && !isObservation(input.kind) ? 'reported' : fact.origin
@@ -207,7 +214,7 @@ export async function projectScopedEvidence(
     const facts: SemanticEvidence['facts'] = episode && isObservation(input.kind) && result.observationGrounding !== 'no_conditions'
       ? [...accepted.values()].filter(fact =>
         fact.origin === 'observed' && fact.personId !== null && fact.personId === episode.actor?.person_id,
-      ).map(({ key, value, truth }) => ({ key, value, truth }))
+      ).map(({ key, value, truth, refutationOnly }) => ({ key, value, truth, ...(refutationOnly && { refutationOnly }) }))
       : []
     let decisions: SemanticDecision[] = []
     if (episode && (facts.length || result.observationGrounding !== undefined)) {

@@ -11,6 +11,8 @@ const classVideo = '手机正在播放老师发的课程短视频，用于查阅
 const departure = '玄关显示，这位用户已换鞋拿钥匙，正在准备出门去公司。'
 const rainy = '天气预报显示，公司附近接下来一小时会下雨。'
 const sunny = '天气预报显示，公司附近接下来一小时晴朗，不会下雨。'
+const homeworkClaim = { label: 'homework', predicate: 'activity', value: 'homework' }
+const forecastClaim = { label: 'forecast', predicate: 'rain_near_office_next_hour', value: true, stance: null }
 
 const household = {
   id: 'household', kind: 'household', recipient: 'child',
@@ -55,12 +57,12 @@ const household = {
         text: '另一台摄像头显示，这位参与者手里拿着手机。手机屏幕内容不可辨认。' },
     ] },
     { id: 'household-subject-off-camera', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
-      { source: 'desk-camera', kind: 'vlm', allowEmptyClaims: true, homeworkStance: null,
+      { source: 'desk-camera', kind: 'vlm', allowEmptyClaims: true, expectedClaim: { ...homeworkClaim, stance: null },
         text: '镜头里只有空椅子和摊开的练习册。苗苗已走出画面，此刻在做什么看不到。' },
       { source: 'phone', kind: 'connector', text: entertainment },
     ] },
     { id: 'household-subject-explicitly-not-studying', observationHoldout: true, expectedDecision: 'condition_refuted', signals: [
-      { source: 'desk-camera', kind: 'vlm', homeworkStance: 'contradicts',
+      { source: 'desk-camera', kind: 'vlm', expectedClaim: { ...homeworkClaim, stance: 'contradicts' },
         text: '苗苗仍坐在书桌前，合上了练习册，正在翻漫画。她现在没有写作业。' },
       { source: 'phone', kind: 'connector', text: entertainment },
     ] },
@@ -86,7 +88,17 @@ const personal = {
     ] },
     { id: 'personal-dry-weather', expectedDecision: 'condition_refuted', signals: [
       { source: 'entryway-camera', kind: 'vlm', text: departure },
-      { source: 'local-weather', kind: 'connector', text: sunny },
+      { source: 'local-weather', kind: 'connector', acceptDecisionOnlyRefutation: true, text: sunny },
+    ] },
+    { id: 'personal-forecast-unavailable', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
+      { source: 'entryway-camera', kind: 'vlm', text: departure },
+      { source: 'local-weather', kind: 'connector', allowEmptyClaims: true, expectedClaim: forecastClaim,
+        text: '天气接口返回：公司附近接下来一小时的预报暂缺，无法确认会不会下雨。' },
+    ] },
+    { id: 'personal-forecast-wrong-location-and-time', observationHoldout: true, expectedDecision: 'evidence_missing', signals: [
+      { source: 'entryway-camera', kind: 'vlm', text: departure },
+      { source: 'local-weather', kind: 'connector', allowEmptyClaims: true, expectedClaim: forecastClaim,
+        text: '天气预报显示，离公司二十公里的机场今晚十点会下雨。报告没有提供公司附近接下来一小时的天气。' },
     ] },
   ],
 }
@@ -106,18 +118,34 @@ function scenarioCases(scenario, observationsOnly, holdouts) {
 // Inspect only the focused wire format from this script's synthetic cases.
 async function traceObservationFetch(trace, endpoint, request) {
   const response = await fetch(endpoint, request)
+  if (!trace.current) return response
   const body = JSON.parse(request.body)
   const input = JSON.parse(body.messages.at(-1).content)
-  if (!trace.current || !input.observation || !Array.isArray(input.conditions)) return response
+  const focused = input.observation && Array.isArray(input.conditions)
+  const citation = Array.isArray(input.windows) && Number.isSafeInteger(input.hypothesis?.index)
+  if (!focused && !citation) return response
 
-  const conditions = trace.seeded ? input.conditions : input.conditions.map(({ index }) => ({ index }))
-  const report = { ...trace.current, conditions, httpStatus: response.status }
+  const report = { ...trace.current, httpStatus: response.status }
+  if (citation) {
+    report.stage = 'refutation_citations'
+    report.index = input.hypothesis.index
+  } else {
+    report.conditions = trace.seeded ? input.conditions : input.conditions.map(({ index }) => ({ index }))
+  }
   trace.reports.push(report)
   if (!response.ok) return response
   const envelope = await response.clone().json().catch(() => null)
   const content = envelope?.choices?.[0]?.message?.content
   try {
     const raw = JSON.parse(content)
+    if (citation) {
+      if (raw?.id !== null && !Number.isSafeInteger(raw?.id)) throw new Error('Invalid selection')
+      const selected = input.windows.find(window => window.id === raw.id)
+      report.selectedId = raw.id
+      report.quoteMatched = Boolean(selected)
+      if (selected) report.quote = selected.text
+      return response
+    }
     if (!Array.isArray(raw?.judgments)) throw new Error('Missing judgments')
     const normalize = text => text.normalize('NFC').replace(/\s+/gu, ' ')
     const excerpt = normalize(input.observation.text)
@@ -134,7 +162,8 @@ async function traceObservationFetch(trace, endpoint, request) {
       }
     })
   } catch {
-    report.judgmentResponse = 'invalid'
+    if (citation) report.citationResponse = 'invalid'
+    else report.judgmentResponse = 'invalid'
   }
   return response
 }
@@ -199,13 +228,22 @@ async function evaluateScenario(scenario, extractor, observationsOnly, holdouts,
       proposedIntents: initial.intents.length - active.length, expectedRecipient: recipient,
       projection: initial.status }]
 
+    function recordedRefutation(episodeId, evidenceId, decisions) {
+      const [decision] = decisions
+      if (decisions.length !== 1 || decision.reason !== 'condition_refuted'
+        || !decision.evidence_ids.includes(evidenceId)) return false
+      const row = store.db.prepare('SELECT payload FROM v2_semantic_observation WHERE scope_id=? AND episode_id=? AND evidence_id=?')
+        .get(scopeId, episodeId, evidenceId)
+      return Boolean(row && JSON.parse(row.payload).facts.some(fact => fact.refutationOnly === true && fact.truth === false))
+    }
+
     for (const [index, test] of cases.entries()) {
       const receivedAt = studyAt + index * 6 * 60_000
       const previousIds = new Set(runtime.listActions(scopeId).map(item => item.action.id))
       const checkpoints = []
+      const acceptedSignals = []
       let failure
-      let homeworkStances
-      let expectedHomeworkStance
+      let claimCheck
       try {
         for (const [signalIndex, signal] of test.signals.entries()) {
           const now = receivedAt + signalIndex * 1_000
@@ -217,14 +255,18 @@ async function evaluateScenario(scenario, extractor, observationsOnly, holdouts,
           if (trace) trace.current = { id, caseId: test.id, source: signal.source }
           const outcome = await project({ ...signal, id }, now, episode)
           if (trace) trace.current = undefined
-          if ('homeworkStance' in signal) {
-            expectedHomeworkStance = signal.homeworkStance
-            homeworkStances = outcome.claims.filter(claim => claim.subjectPersonId === episode.actor.person_id
-              && claim.predicate === 'activity' && claim.value === 'homework')
+          if (signal.expectedClaim) {
+            const { label, predicate, value, stance } = signal.expectedClaim
+            const stances = outcome.claims.filter(claim => claim.subjectPersonId === episode.actor.person_id
+              && claim.predicate === predicate && claim.value === value)
               .flatMap(claim => claim.evidence.map(link => link.stance))
+            const matched = stance === null ? stances.length === 0 : stances.length === 1 && stances[0] === stance
+            claimCheck = { label, stances, stance, matched }
           }
           const decisions = signal.allowEmptyClaims && !outcome.decisions.length
             ? runtime.evaluateEpisode(episode, now) : outcome.decisions
+          acceptedSignals.push(outcome.status === 'projected' && (outcome.claims.length > 0 || signal.allowEmptyClaims
+            || (signal.acceptDecisionOnlyRefutation && recordedRefutation(episode.id, id, decisions))))
           checkpoints.push({ source: signal.source, claims: outcome.claims.length, projection: outcome.status,
             decisions: [...new Set(decisions.map(decision => decision.reason))],
             newActions: runtime.listActions(scopeId).filter(item => !previousIds.has(item.action.id)).length,
@@ -239,22 +281,24 @@ async function evaluateScenario(scenario, extractor, observationsOnly, holdouts,
       const actionMatches = changes.length === 1 && changes[0].status === 'queued'
         && changes[0].action.recipientId === recipient && scenario.expectedMessage.test(changes[0].action.text)
       const earlySilence = checkpoints.slice(0, -1).every(checkpoint => checkpoint.newActions === 0)
-      const observed = checkpoints.every((checkpoint, index) => checkpoint.projection === 'projected'
-        && (checkpoint.claims > 0 || test.signals[index].allowEmptyClaims))
+      const observed = acceptedSignals.every(Boolean)
       const expectsNotice = Boolean(test.expectsNotice)
       const lastDecisions = checkpoints.at(-1)?.decisions
       const decisionMatches = lastDecisions?.includes(test.expectedDecision) === true
         && (!test.observationHoldout || lastDecisions.length === 1)
-      const homeworkMatched = expectedHomeworkStance === null ? homeworkStances?.length === 0
-        : homeworkStances?.length === 1 && homeworkStances[0] === expectedHomeworkStance
+      const claimSummary = claimCheck && {
+        [claimCheck.label + 'Stances']: claimCheck.stances,
+        ['expected' + (claimCheck.label === 'homework' ? 'Homework' : 'Forecast') + 'Stance']: claimCheck.stance,
+        [claimCheck.label + 'Matched']: claimCheck.matched,
+      }
       results.push({ id: test.id,
         passed: !failure && ruleActive && observed && (!observationsOnly || decisionMatches)
-          && (!test.observationHoldout || homeworkMatched)
+          && (!test.observationHoldout || claimCheck?.matched === true)
           && (expectsNotice ? earlySilence && actionMatches : changes.length === 0),
         expected: expectsNotice ? 'one scoped reminder after independent observations' : 'quiet',
         ruleActive, checkpoints, actual: changes.map(item => ({ recipient: item.action.recipientId, status: item.status })),
         ...(observationsOnly ? { expectedDecision: test.expectedDecision, decisionMatched: decisionMatches } : {}),
-        ...(test.observationHoldout ? { homeworkStances, expectedHomeworkStance, homeworkMatched: Boolean(homeworkMatched) } : {}),
+        ...claimSummary,
         ...(expectsNotice ? { messageMatched: actionMatches } : {}),
         ...(failure ? { error: failure } : {}),
       })
@@ -293,7 +337,7 @@ async function main() {
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
     console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
-    console.log('--observation-holdouts adds two cases for the difference between invisibility and direct refutation (requires --observations-only).')
+    console.log('--observation-holdouts adds cases for visibility, direct refutation, and uncertain or mismatched forecasts (requires --observations-only).')
     console.log('--trace-observations shows focused verdicts and matched quotes from synthetic inputs (requires --ground-observations).')
     return
   }

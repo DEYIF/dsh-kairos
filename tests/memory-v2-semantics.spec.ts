@@ -108,6 +108,37 @@ describe('proactive memory semantics', () => {
     })
   })
 
+  it('uses a secondary refutation as proof only for an otherwise unknown required condition', () => {
+    const secondary = evidence('verified-secondary', ['school-app-session'], [
+      { key: 'activity.kind', value: 'study', truth: false, refutationOnly: true },
+    ], { state_source: 'school-app-session' })
+    expect(decide({ evidence: [camera, useEntertainment, secondary] })).toEqual({
+      kind: 'silent', reason: 'condition_refuted', evidence_ids: ['verified-secondary'],
+    })
+
+    const ordinary = { ...schoolApp, state_source: 'school-app-session', event_at: now - 2_000 }
+    expect(decide({ evidence: [camera, useEntertainment, ordinary, secondary] })).toEqual({
+      kind: 'deliver', reason: 'conditions_supported', evidence_ids: [useEntertainment.id, camera.id, ordinary.id].sort(),
+    })
+  })
+
+  it('keeps secondary evidence out of exception truth and ignores malformed or nonmatching secondary facts', () => {
+    const secondary = evidence('secondary-purpose', ['app-context'], [
+      { key: 'handheld.purpose', value: 'study-reference', truth: false, refutationOnly: true },
+    ])
+    const positiveSecondary = evidence('secondary-rest', ['presence'], [
+      { key: 'activity.kind', value: 'rest', truth: true, refutationOnly: true },
+      { key: 'activity.kind', value: 'study', refutationOnly: true },
+      { key: 'activity.kind', value: 'training', truth: false, refutationOnly: true },
+    ])
+    expect(decide({ evidence: [schoolApp, camera, secondary] })).toMatchObject({
+      kind: 'observe', reason: 'exception_uncertain', evidence_ids: [camera.id, schoolApp.id],
+    })
+    expect(decide({ evidence: [camera, useEntertainment, positiveSecondary] })).toMatchObject({
+      kind: 'observe', reason: 'evidence_missing', predicates: [{ key: 'activity.kind' }],
+    })
+  })
+
   it('keeps simultaneous connector states in conflict and never revives a superseded state after expiry', () => {
     const structured = (id: string, truth: boolean, eventAt: number, validUntil?: number) => evidence(
       id, ['phone-activity'], [{ key: 'handheld.in_use', value: true, truth }],
