@@ -337,6 +337,30 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
 
+### 继续跟踪在途旧工单
+
+从受控 Memory V2 接口调用 `legacy-adopt-work`，将 DSH 已受理的旧工单纳入个人作用域。发起人须为自己提供当前可用的 `read` 授权，`granteeRef` 为 `kairos`，授权用途与登记请求一致，`restrictions` 为 `{"actions":["dsh_work"],"ticketIds":["原 Ticket ID"]}`。确认依据要保留该成员已核验的说话人关系。下例中的 ID 对应当前 profile 的旧 Fact、DSH Ticket 和 V2 授权。
+
+~~~json
+{
+  "command": "legacy-adopt-work",
+  "factId": "legacy-fact-id",
+  "input": {
+    "scopeId": "owner",
+    "requesterId": "owner",
+    "grantId": "read-ticket-id",
+    "purpose": "office",
+    "ticketId": "original-ticket-id"
+  }
+}
+~~~
+
+V2 核对 DSH 保存的唯一发起 Trigger、原 Thread 与 Ticket 关联，记录原标识并使用原 Worker。已完成的工单也可使用 DSH 保留的接受决定建立关联。后续用 `{"command":"legacy-work-status","scopeId":"owner","ticketId":"original-ticket-id"}` 查进度、可核实的报告版本和原 `kairos-result:<ticketId>` 回执。缺失回执保持 `unknown`。撤回读取授权后，V2 隐藏记录。重复登记同一工单继续复用原映射，其他成员或作用域无法重新绑定。
+
+已登记工单的执行与交付继续由原 DSH 链路负责。跨版本回放使用同一份当前 DSH 库和旧状态，覆盖 Worker 运行中登记、重启、完成报告、私聊附件交付与回到旧版后对账。现有 DSH 原生 `orchestrator_reply` 仍按原 Trigger 的目标出站。历史工单的发送权切换需要覆盖该出口和发件队列内已开始的发送。
+
+### 事件删除与证据撤回
+
 在事件面板删除旧事件时，旧库在同一次提交中保存事件和相关服务的删除标记。V2 读取标记后撤回这个来源下各作用域中的导入副本和衍生证据，保留独立 Observation 及其他事件。旧快照再次导入也会跳过已删除的 ID。待发提醒按原投递 ID 撤回，重启会补做尚未完成的撤回。已发送的回执保留。若撤回时外部发送已开始且结果未返回，继续按原 ID 核对状态。已受理的 DSH 工单仍可交付结果。
 
 ### 终端投递
@@ -399,4 +423,4 @@ node --experimental-transform-types scripts/memory-v2-media-bundle.mjs --bundle 
 - 飞书收件箱和 ESP32 转写通过独立 DSH 实例复验。家庭约定跨活动生效、相机与数字状态合用、成员识别例外和撤权均有回归用例。
 - 单段合成普通话 WAV 已通过本机 Whisper base 及 Kairos ASR HTTP 适配器进入媒体回放。说话人和受话人来自人工填写的清单，视觉和语义采用受控响应。此样本在书桌信号单独到达时保持观察，手机信号补齐后排队一次提醒。
 - 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的六条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道、私聊报告和到期后复用既有工作区附件。复用路径无须新建 Worker，重启后仍只送达一次。取消项保持取消，重复导入无新增版本。
-- 真机和真实模型的多模态归因、在途工单迁移以及实体终端送达仍待现场验收。
+- 在途旧工单的只读接入已覆盖 DSH 重启与保留同一份库回退到旧模式。生产发件权切换、真机与真实模型的联合归因以及实体终端送达仍待现场验收。

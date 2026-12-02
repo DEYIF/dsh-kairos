@@ -16,6 +16,7 @@ import { structuredWork, type ScopedWorkTracker } from './work.ts'
 import type { SourceContextLike } from '../contracts.ts'
 import type { ScopedReportDelivery } from './report-delivery.ts'
 import type { LegacyNoticeHandoff } from './legacy-notices.ts'
+import type { LegacyWorkIndex } from './legacy-work.ts'
 import type { FactStore } from '../facts.ts'
 import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './terminal-routes.ts'
 import { sourceCredentialIdSchema, sourceCredentialIssueSchema, typedConnectorFacts, type SourceAccess } from './source-access.ts'
@@ -107,6 +108,10 @@ const commands = z.discriminatedUnion('command', [
   z.object({ command: z.literal('claims'), scopeId: id }),
   z.object({ command: z.literal('work-request'), input: structuredWork }),
   z.object({ command: z.literal('work-status'), scopeId: id, id, ticketId: id.optional() }),
+  z.strictObject({ command: z.literal('legacy-adopt-work'), factId: id, input: z.strictObject({
+    scopeId: id, requesterId: id, grantId: id, purpose: id, ticketId: id,
+  }) }),
+  z.strictObject({ command: z.literal('legacy-work-status'), scopeId: id, ticketId: id }),
   z.object({ command: z.literal('work-deliver'), scopeId: id, id, grantId: id,
     channel: z.enum(['local-file', 'feishu-private']).optional() }),
   z.strictObject({ command: z.literal('work-subscribe'), scopeId: id, id, grantId: id,
@@ -148,6 +153,7 @@ export interface MemoryControlOptions {
   native?: NativeIngress
   work?: { tracker: ScopedWorkTracker; source: SourceContextLike; delivery?: ScopedReportDelivery }
   legacyNotices?: { tracker: LegacyNoticeHandoff; facts: Pick<FactStore, 'get'> }
+  legacyWork?: { index: LegacyWorkIndex; facts: Pick<FactStore, 'get'> }
   routes?: TerminalRoutes
   sourceAccess?: SourceAccess
   automaticWork?: AutomaticWorkReports
@@ -233,6 +239,14 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return work.delivery?.refresh(input.scopeId, input.id, input.ticketId)
         ?? work.tracker.refresh(input.scopeId, input.id, work.source, input.ticketId)
     }
+    case 'legacy-adopt-work': {
+      const work = options.legacyWork
+      if (!work) throw new Error('Legacy DSH work is unavailable')
+      const fact = work.facts.get(input.factId)
+      if (!fact) throw new Error('Legacy work fact is unavailable')
+      return work.index.adopt(fact, input.input)
+    }
+    case 'legacy-work-status': return options.legacyWork?.index.get(input.scopeId, input.ticketId)
     case 'work-deliver': {
       if (runtime.mode !== 'active' || !options.work?.delivery) throw new Error('Work report delivery is unavailable')
       const intent = options.work.delivery.queue(runtime, input.scopeId, input.id, input.grantId, Date.now(), input.channel)

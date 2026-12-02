@@ -41,6 +41,7 @@ export interface WatchOptions {
 }
 
 export function factThreadKey(fact: Pick<Fact, 'id'>): string { return `${MEMORY_KIND}:fact:${fact.id}` }
+export function legacyTicketResultId(ticketId: string): string { return `kairos-result:${ticketId}` }
 
 export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
   return primaryChannel(fact) ?? { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
@@ -406,7 +407,7 @@ function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, tick
       })
     }
     ctx.notify({
-      id: `kairos-result:${ticket.id}`,
+      id: legacyTicketResultId(ticket.id),
       channel: destination,
       text: summary,
       kind: 'reply',

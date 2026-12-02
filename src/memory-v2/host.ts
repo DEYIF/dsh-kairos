@@ -12,6 +12,7 @@ import { MemoryStore } from './store.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
 import { LegacyNoticeHandoff } from './legacy-notices.ts'
+import { LegacyWorkIndex } from './legacy-work.ts'
 import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
 import type { LegacyReminderAttempt } from '../source.ts'
@@ -97,9 +98,14 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const unregisterWork = workSource && host.sources.register(createWorkReplyKind())
   const work = tracker && workSource && { tracker, source: workSource, delivery: reportDelivery }
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
+  const legacyWork = workSource && options.facts && {
+    index: new LegacyWorkIndex(store, workSource, id => host.outbox?.status?.(id), options.reports,
+      (thread, triggerId, ticketId) => findAcceptedWorkTicket(host, { thread, triggerId }, ticketId) === ticketId),
+    facts: options.facts,
+  }
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
-      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
+      ...options, native, work, legacyNotices, legacyWork, routes, sourceAccess, automaticWork, captureSchedules, reconcileLegacyDeletions,
       withdrawOutbox: id => host.outbox?.withdraw(id),
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)

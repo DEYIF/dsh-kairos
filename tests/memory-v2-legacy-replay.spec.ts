@@ -1,6 +1,8 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { expect, it, vi } from 'vitest'
 import { Effects } from '@upstream/app/effects.ts'
 import { Outbox } from '@upstream/app/outbox.ts'
@@ -14,16 +16,21 @@ import { SourceRegistry } from '@upstream/sources/registry.ts'
 import { AvailabilityStore } from '../src/availability.ts'
 import type { RuntimeLike } from '../src/contracts.ts'
 import { JsonState, scopedContext } from '../src/data.ts'
+import type { DeviceApiHost } from '../src/device-api.ts'
 import { esp32Kind, ESP32_KIND } from '../src/esp32-kind.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
 import { inboxKind, INBOX_KIND } from '../src/inbox-kind.ts'
 import { memoryKind, MEMORY_KIND } from '../src/kind.ts'
 import { migrateMemoryInvariants } from '../src/memory.ts'
+import { findAcceptedWorkTicket } from '../src/memory-v2/auto-work.ts'
+import { registerMemoryControl } from '../src/memory-v2/control.ts'
 import { importLegacyMemory, legacyMemoryId } from '../src/memory-v2/legacy.ts'
+import { LegacyWorkIndex, type LegacyWorkApproval } from '../src/memory-v2/legacy-work.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import type { Scope } from '../src/memory-v2/types.ts'
+import { WORK_GRANT_ACTION } from '../src/memory-v2/work.ts'
 import { ObservationStore } from '../src/observations.ts'
 import { ReportStore } from '../src/reports.ts'
 import { factThreadKey, reminderOutboundId, watchMemory } from '../src/source.ts'
@@ -242,6 +249,169 @@ it('replays copied legacy state and gets identical reminder and result receipts 
     const withShadow = await replay(join(dir, 'shadow'), snapshot, fixture, true)
     expect(withShadow).toEqual(baseline)
     expect(readFileSync(snapshot, 'utf8')).toBe(original)
+  } finally {
+    vi.useRealTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function grantLegacyWorkRead(store: MemoryStore, approval: LegacyWorkApproval) {
+  const { scopeId, requesterId, grantId, purpose, ticketId } = approval
+  store.putPerson({ scopeId, id: requesterId })
+  store.appendEvidence({ scopeId, id: 'ticket-consent', sourceKey: 'fixture', externalId: 'ticket-consent',
+    kind: 'message', receivedAt: start, participants: [{ relation: 'speaker', ref: 'speaker', personId: requesterId }],
+  })
+  store.putGrant({ scopeId, id: grantId, purpose, operation: 'read', granteeRef: 'kairos', grantedByPersonId: requesterId,
+    subjectPersonId: requesterId, confirmationEvidenceId: 'ticket-consent', validFrom: start,
+    restrictions: { actions: [WORK_GRANT_ACTION], ticketIds: [ticketId] },
+  })
+}
+
+function legacyWorkControl(run: ReturnType<typeof openReplay>, index: LegacyWorkIndex) {
+  let route!: Parameters<DeviceApiHost['register']>[0]
+  const token = 'test-only-control-secret'
+  registerMemoryControl({ register(value) { route = value; return () => {} } }, run.runtime!, token,
+    { legacyWork: { index, facts: run.legacy.facts } })
+  expect(route.path).toBe('/kairos/api/memory-v2')
+  return async (command: unknown, suppliedToken = token) => {
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(command))]), {
+      method: 'POST', headers: { 'x-kairos-control-token': suppliedToken },
+    }) as unknown as IncomingMessage
+    let status = 0
+    let body: unknown
+    const response = { writeHead(code: number) { status = code }, end(data: string) { body = JSON.parse(data) } }
+    await route.handler(request, response as unknown as ServerResponse)
+    return { status, body }
+  }
+}
+
+it('reads a running legacy DSH ticket across cutover and keeps its single private result', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(start)
+  const dir = mkdtempSync(join(tmpdir(), 'kairos-legacy-work-replay-'))
+  try {
+    const legacy = legacyStores(new JsonState(join(dir, 'state.json')))
+    const work = legacy.facts.record({ kind: 'schedule', delivery: 'ticket', timing: 'hard', channel: originalRoom,
+      subject: '设计评审纪要', text: '整理已确认的评审事项', dueAt: iso(start - 60_000), reportId: 'inflight-review',
+    }, new Date(start - 600_000))
+    migrateMemoryInvariants(legacy.events, legacy.units, legacy.facts, new Date(start - 600_000))
+    const thread = factThreadKey(work)
+
+    const original = openReplay(dir, false)
+    let triggerId: string
+    let ticketId: string
+    let assignmentId: string
+    try {
+      await vi.waitFor(() => expect(original.legacy.facts.get(work.id)?.status).toBe('done'))
+      triggerId = (original.ctx.triggers.latest(thread) as { id: string }).id
+      const accepted = original.engine.decide(triggerId, { kind: 'accept', title: work.subject, scope: 'meeting notes',
+        reason: 'approved before migration', rules: ['report'],
+      })
+      ticketId = accepted.ticketId!
+      assignmentId = original.dsh.tickets.get(ticketId)!.assignments[0]!.id
+      original.engine.assignmentStarted(ticketId, assignmentId)
+      expect(original.launch).toHaveBeenCalledTimes(1)
+      expect(original.deliver).not.toHaveBeenCalled()
+    } finally { await original.close() }
+
+    const resultId = `kairos-result:${ticketId}`
+    const approval: LegacyWorkApproval = { scopeId: scope.id, requesterId: 'owner', purpose: 'replay',
+      grantId: 'legacy-ticket-read', ticketId,
+    }
+    const existing = { scopeId: scope.id, requesterId: approval.requesterId, factId: work.id, triggerId, thread, ticketId, resultId }
+    const inFlight = { ...existing, state: 'accepted', resultStatus: 'unknown' }
+    const adopt = { command: 'legacy-adopt-work', factId: work.id, input: approval }
+    const status = { command: 'legacy-work-status', scopeId: scope.id, ticketId }
+    const index = (run: ReturnType<typeof openReplay>) => new LegacyWorkIndex(run.v2!, run.ctx,
+      id => run.dsh.replyStatus(id), run.legacy.reports,
+      (thread, triggerId, ticketId) => findAcceptedWorkTicket({ store: run.dsh }, { thread, triggerId }, ticketId) === ticketId)
+
+    const cutover = openReplay(dir, true)
+    try {
+      const store = cutover.v2!
+      importLegacyMemory(store, scope, cutover.legacy)
+      const otherScope = { ...scope, id: 'other-owner' }
+      store.putScope(otherScope)
+      grantLegacyWorkRead(store, approval)
+      grantLegacyWorkRead(store, { ...approval, scopeId: otherScope.id })
+      const reading = index(cutover)
+      const post = legacyWorkControl(cutover, reading)
+      const emitted = cutover.legacy.facts.get(work.id)!
+      expect(reading.get(scope.id, ticketId)).toBeUndefined()
+      expect(() => reading.adopt(emitted, { ...approval, requesterId: 'wrong-owner' })).toThrow('not authorized')
+      expect(() => reading.adopt({ ...emitted, id: 'another-fact' }, approval)).toThrow('matching accepted DSH ticket')
+      expect(await post(adopt, 'wrong-secret')).toEqual({ status: 401, body: { error: 'Unauthorized' } })
+      expect(await post(adopt)).toEqual({ status: 200, body: { result: inFlight } })
+      expect(reading.adopt(emitted, approval)).toEqual(inFlight)
+      expect(await post({ ...status, scopeId: otherScope.id })).toEqual({ status: 200, body: { result: null } })
+      expect(() => reading.adopt(emitted, { ...approval, scopeId: otherScope.id })).toThrow('already bound')
+      expect(cutover.launch).not.toHaveBeenCalled()
+      expect(cutover.deliver).not.toHaveBeenCalled()
+    } finally { await cutover.close() }
+
+    vi.setSystemTime(free)
+    const resumed = openReplay(dir, true)
+    try {
+      expect(await legacyWorkControl(resumed, index(resumed))(status)).toEqual({ status: 200, body: { result: inFlight } })
+      expect(resumed.dsh.tickets.get(ticketId)?.assignments).toMatchObject([{ id: assignmentId, state: 'running' }])
+      expect(resumed.dsh.receipts.get(resultId)).toBeUndefined()
+      writeFileSync(join(resumed.outputDir, 'inflight.md'), '# 迁移前受理的评审纪要')
+      resumed.engine.report(ticketId, { state: 'ready', summary: '原工单已完成' })
+      await vi.waitFor(() => expect(resumed.dsh.replyStatus(resultId)).toBe('sent'))
+      expect(resumed.launch).not.toHaveBeenCalled()
+      expect(resumed.deliver).toHaveBeenCalledTimes(1)
+      expect(resumed.runtime?.listActions(scope.id)).toEqual([])
+    } finally { await resumed.close() }
+
+    const completed = openReplay(dir, true)
+    try {
+      const reading = index(completed)
+      const delivered = { ...existing, state: 'reported', resultStatus: 'sent',
+        report: { id: work.reportId, version: 1 },
+      }
+      expect(reading.get(scope.id, ticketId)).toEqual(delivered)
+      const receipt = completed.dsh.receipts.get(resultId)!
+      expect(receipt).toMatchObject({ id: resultId, ticketId, text: '原工单已完成', channel: { source: INBOX_KIND,
+        address: { userId: principal.feishuUserId },
+      } })
+      const attachments = (receipt as typeof receipt & { attachments?: { path: string; name: string }[] }).attachments ?? []
+      expect(attachments.map(item => [item.name, readFileSync(item.path, 'utf8')])).toEqual([['inflight.md', '# 迁移前受理的评审纪要']])
+      expect(completed.dsh.db.prepare('SELECT COUNT(*) AS count FROM trigger').get()?.count).toBe(1)
+      expect(completed.dsh.db.prepare('SELECT COUNT(*) AS count FROM ticket').get()?.count).toBe(1)
+      expect(completed.dsh.db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count).toBe(1)
+      completed.v2!.revokeGrant(scope.id, approval.grantId, free + 1)
+      expect(reading.get(scope.id, ticketId, free + 1)).toBeUndefined()
+      expect(completed.dsh.replyStatus(resultId)).toBe('sent')
+      expect(completed.launch).not.toHaveBeenCalled()
+      expect(completed.deliver).not.toHaveBeenCalled()
+
+      const record = completed.dsh.threads.get(thread)!
+      completed.dsh.threads.save({ ...record, subscriptions: [] })
+      const lateStore = new MemoryStore(':memory:')
+      try {
+        lateStore.putScope(scope)
+        grantLegacyWorkRead(lateStore, approval)
+        const emitted = completed.legacy.facts.get(work.id)!
+        const withoutDecision = new LegacyWorkIndex(lateStore, completed.ctx, id => completed.dsh.replyStatus(id), completed.legacy.reports)
+        expect(() => withoutDecision.adopt(emitted, approval)).toThrow('matching accepted DSH ticket')
+        const withDecision = new LegacyWorkIndex(lateStore, completed.ctx, id => completed.dsh.replyStatus(id), completed.legacy.reports,
+          (thread, triggerId, ticketId) => findAcceptedWorkTicket({ store: completed.dsh }, { thread, triggerId }, ticketId) === ticketId)
+        expect(withDecision.adopt(emitted, approval)).toEqual(delivered)
+      } finally { lateStore.close() }
+    } finally { await completed.close() }
+
+    const rolledBack = openReplay(dir, false)
+    try {
+      await rolledBack.outbox.sent()
+      expect(rolledBack.v2).toBeUndefined()
+      expect(rolledBack.dsh.tickets.get(ticketId)?.assignments).toMatchObject([{ id: assignmentId, state: 'ended' }])
+      expect(rolledBack.dsh.receipts.get(resultId)).toMatchObject({ status: 'sent', text: '原工单已完成', channel: {
+        source: INBOX_KIND, address: { userId: principal.feishuUserId },
+      } })
+      expect(rolledBack.dsh.db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count).toBe(1)
+    } finally { await rolledBack.close() }
+    expect(rolledBack.launch).not.toHaveBeenCalled()
+    expect(rolledBack.deliver).not.toHaveBeenCalled()
   } finally {
     vi.useRealTimers()
     rmSync(dir, { recursive: true, force: true })

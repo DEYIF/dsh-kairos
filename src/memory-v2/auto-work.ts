@@ -53,13 +53,15 @@ const schema = `
 `
 
 /** The installed DSH Runtime keeps accepted decisions on the isolated origin thread after Ticket completion. */
-export function findAcceptedWorkTicket(host: unknown, work: ScopedWorkRecord): string | undefined {
+export function findAcceptedWorkTicket(host: unknown, work: Pick<ScopedWorkRecord, 'thread' | 'triggerId'>,
+  expectedTicketId?: string): string | undefined {
   const decisions = (host as { store?: { decisions?: { byThread?: (thread: string) => unknown[] } } } | null)?.store?.decisions
   if (typeof decisions?.byThread !== 'function') return
   for (const entry of decisions.byThread(work.thread)) {
     if (!entry || typeof entry !== 'object') continue
     const { kind, ticketId, triggerIds } = entry as { kind?: unknown; ticketId?: unknown; triggerIds?: unknown }
     if (kind === 'accept' && typeof ticketId === 'string' && Array.isArray(triggerIds)
+      && (expectedTicketId === undefined || expectedTicketId === ticketId)
       && triggerIds.length === 1 && triggerIds[0] === work.triggerId) return ticketId
   }
 }
