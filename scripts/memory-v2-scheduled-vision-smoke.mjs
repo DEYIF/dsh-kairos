@@ -10,12 +10,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && ['--automatic', '--family', '--family-android', '--family-implicit'].includes(args[0])),
-  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [--automatic|--family|--family-android|--family-implicit]')
+const modes = ['--automatic', '--family', '--family-android', '--family-implicit', '--family-source-scoped']
+assert(args.length === 0 || (args.length === 1 && modes.includes(args[0])),
+  'Usage: node scripts/memory-v2-scheduled-vision-smoke.mjs [' + modes.join('|') + ']')
 const automatic = args.includes('--automatic')
 const android = args.includes('--family-android')
 const implicit = args.includes('--family-implicit')
-const family = args.includes('--family') || android || implicit
+const sourceScoped = args.includes('--family-source-scoped')
+const family = args.includes('--family') || android || implicit || sourceScoped
 const runtime = 'scheduled-vision-' + randomUUID().slice(0, 8)
 const dir = join('.tmp-dsh', runtime)
 const devPort = 3184
@@ -27,7 +29,7 @@ const jpeg = Buffer.from(
   'base64',
 )
 const personId = family ? 'xiaoyu' : 'member'
-const deskWork = '写作业'
+const deskWork = family && !implicit ? '在写作业' : '写作业'
 const phoneUse = implicit ? '玩手机' : '刷娱乐视频'
 const notice = implicit ? '不要玩手机' : '先把作业写完再玩'
 const agreement = implicit ? '小宇，写作业的时候不要玩手机。查资料可以。'
@@ -47,6 +49,12 @@ let standingCalls = 0
 let episodeBoundCalls = 0
 let captureCalls = 0
 const observations = []
+const scopedConnectorCalls = []
+const phoneText = '手机应用状态显示，小宇的前台正在播放娱乐视频。'
+const unrelatedText = '辅助桌面状态只报告座椅传感器被压下。'
+const deskContext = { key: 'condition', value: deskWork }
+const phoneContext = { key: 'condition', value: phoneUse }
+const unrelatedContext = { key: 'condition', value: '坐在书桌前' }
 
 async function assertNoScheduledMediaFiles() {
   // This runtime gives the gateway and Kairos the same isolated data root.
@@ -83,6 +91,26 @@ const server = createServer(async (request, response) => {
         content = { facts: [], intents: [{ evidenceIds: [basis.id], actor: { personId }, recipientPersonId: personId,
           appliesTo: 'future_episodes', when: [deskWork, phoneUse].map(value => ({ key: 'condition', value })),
           exceptions: [], time: null, message: '这次不要玩手机' }] }
+      } else if (sourceScoped) {
+        const [evidence] = input.evidence
+        const foundPredicates = (input.predicateHints ?? []).map(({ key, value }) => ({ key, value }))
+        let facts
+        if (evidence.kind === 'vlm') {
+          assert.deepEqual(foundPredicates, [deskContext])
+          extractionCalls++
+          observations.push({ id: evidence.id, occurredAt: evidence.occurredAt })
+          facts = [{ ...deskContext, truth: true }, { ...phoneContext, truth: true }]
+        } else {
+          assert.equal(evidence.kind, 'connector')
+          scopedConnectorCalls.push(evidence.id)
+          assert.equal(evidence.text, phoneText)
+          assert.deepEqual(foundPredicates, [phoneContext])
+          facts = [{ ...deskContext, truth: false }, { ...phoneContext, truth: true }]
+        }
+        assert.equal(input.people.length, 1)
+        assert.equal(input.people[0].id, personId)
+        assert.equal(evidence.observedPersonId, personId)
+        content = { intents: [], facts: facts.map(fact => ({ ...fact, origin: 'observed', personId, evidenceIds: [evidence.id] })) }
       } else {
         extractionCalls++
         const { evidence, people } = input
@@ -178,7 +206,8 @@ try {
   await command({ command: 'scope', input: { id: scopeId, kind: 'household', timeZone: 'Asia/Hong_Kong' } })
   await command({ command: 'person', input: { scopeId, id: personId, ...(family && { displayName: '小宇' }) } })
   await command({ command: 'native-bind', input: { source: 'esp32-sense', endpointId: deviceId, sourceKey,
-    scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: personId } })
+    scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: personId,
+    ...(sourceScoped && { observationPredicates: [deskContext] }) } })
   await command({ command: 'evidence', input: { scopeId, id: 'approval', sourceKey: 'setup',
     externalId: 'approval', kind: 'confirmation', receivedAt: now } })
 
@@ -320,6 +349,8 @@ try {
   async function verifyFamily() {
     const room = { source: 'room-dialogue', endpointId: 'family-room' }
     const phone = { source: 'connector', endpointId: 'xiaoyu-phone' }
+    const auxiliary = { source: 'connector', endpointId: 'auxiliary-desk' }
+    const auxiliarySource = 'auxiliary-desk-state'
     const phoneSource = 'xiaoyu-digital-state'
     const shared = { scopeId, purpose, timeZone: 'Asia/Hong_Kong' }
     const actions = () => command({ command: 'actions', scopeId })
@@ -345,12 +376,34 @@ try {
       throw new Error('Timed out waiting for ' + label)
     }
 
+    async function confirmDelivery(action) {
+      const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
+      try {
+        const receipts = dsh.prepare("SELECT json_extract(value, '$.status') AS status, json_extract(value, '$.channel.source') AS source FROM outbox WHERE id=?")
+          .all(action.id)
+        assert.deepEqual(receipts.map(item => ({ ...item })), [{ status: 'sent', source: 'kairos-action' }])
+      } finally {
+        dsh.close()
+      }
+      const deliveryDir = join(dir, 'data', 'memory-v2', 'deliveries')
+      const files = (await readdir(deliveryDir)).filter(name => name.endsWith('.json'))
+      assert.equal(files.length, 1)
+      assert.deepEqual(JSON.parse(await readFile(join(deliveryDir, files[0]), 'utf8')),
+        { id: action.id, scopeId, recipientId: personId, text: notice })
+      await assertNoScheduledMediaFiles()
+    }
+
     await command({ command: 'person', input: { scopeId, id: 'mother', displayName: '妈妈' } })
     await enrollDesk()
     const predicateCatalog = [{ ...phoneState, aliases: [phoneUse] }]
     if (implicit) predicateCatalog.push({ ...researchState, aliases: [researchException] })
     await command({ command: 'native-bind', input: { ...shared, ...phone, sourceKey: phoneSource,
-      devicePersonId: personId, predicateCatalog } })
+      devicePersonId: personId, ...(sourceScoped ? { observationPredicates: [phoneContext] } : { predicateCatalog }) } })
+    if (sourceScoped) {
+      await command({ command: 'native-bind', input: { ...shared, ...auxiliary, sourceKey: auxiliarySource,
+        devicePersonId: personId, observationPredicates: [unrelatedContext] } })
+      await memoryGrant('remember-auxiliary', 'remember', auxiliarySource, 'connector')
+    }
     await command({ command: 'native-bind', input: { ...shared, ...room, sourceKey: room.source,
       peopleBySender: { 'voice-mother': 'mother', 'voice-xiaoyu': personId },
       ambientReminders: { mother: { [personId]: 'local-file' } }, futureEpisodeWindowMs: 3_600_000 } })
@@ -359,10 +412,12 @@ try {
     await memoryGrant('remember-xiaoyu-room', 'remember', room.source, 'asr')
     await grant('deliver-xiaoyu-room', 'deliver', { sourceKeys: [room.source], channels: ['local-file'] })
 
-    const desk = await issueDesk('capture', [phone])
+    const desk = await issueDesk('capture', sourceScoped ? [phone, auxiliary] : [phone])
     const evidencePermissions = [{ key: phoneState.key, values: android ? Object.values(packageCategories) : [phoneState.value] }]
     if (implicit) evidencePermissions.push({ key: researchState.key, values: [researchState.value] })
-    const enrolledPhone = await command({ command: 'source-credential-issue', input: { ...phone, evidence: evidencePermissions } })
+    const enrolledPhone = await command({ command: 'source-credential-issue', input: {
+      ...phone, ...(!sourceScoped && { evidence: evidencePermissions }),
+    } })
     const adapter = android ? await import('./android-foreground-source.mjs') : undefined
     const androidConfig = {
       baseUrl: 'http://127.0.0.1:' + devPort, tokenEnv: 'KAIROS_DEV_ANDROID_SOURCE_TOKEN',
@@ -439,6 +494,64 @@ try {
     assert.equal(standing.rule.actor.person_id, personId)
     assert.equal(standing.recipientId, personId)
     assert.equal(standing.episodeId, undefined)
+    if (sourceScoped) {
+      assert.deepEqual(standing.rule.when, [deskContext, phoneContext])
+      assert.equal(standingCalls, 1)
+      const enrolledAuxiliary = await command({ command: 'source-credential-issue', input: auxiliary })
+      const episode = await begin(desk, 'source-scoped-study-start', 1)
+      const cameraEvidenceId = observations[0].id
+      const claimsFor = evidenceId => memory.prepare(
+        'SELECT claim.predicate, claim.value_json, claim.subject_person_id, link.stance '
+        + 'FROM memory_claim claim JOIN memory_claim_evidence link ON link.scope_id=claim.scope_id '
+        + 'AND link.claim_id=claim.id AND link.claim_revision=claim.revision WHERE link.scope_id=? AND link.evidence_id=?',
+      ).all(scopeId, evidenceId).map(row => ({ key: row.predicate, value: JSON.parse(row.value_json),
+        subject: row.subject_person_id, stance: row.stance }))
+      const factsFor = evidenceId => {
+        const row = memory.prepare('SELECT payload FROM v2_semantic_observation WHERE scope_id=? AND episode_id=? AND evidence_id=?')
+          .get(scopeId, episode.id, evidenceId)
+        return row && JSON.parse(row.payload).facts
+      }
+      async function submitText(source, origin, eventId, text) {
+        const event = timedEvidence(eventId, { source: 'connector', text })
+        assert.deepEqual(await sourcePost('ingress', source, event), { queued: true })
+        const row = await waitFor(() => memory.prepare(
+          'SELECT e.id FROM memory_evidence e JOIN v2_evidence_projection p ON p.scope_id=e.scope_id AND p.evidence_id=e.id '
+          + "WHERE e.scope_id=? AND e.source_key=? AND json_extract(e.payload_json, '$.text')=? AND p.intents_json IS NOT NULL",
+        ).get(scopeId, origin, text), eventId + ' projection')
+        return { evidenceId: row.id, event }
+      }
+
+      assert.deepEqual(factsFor(cameraEvidenceId), [{ ...deskContext, truth: true }])
+      assert.deepEqual(claimsFor(cameraEvidenceId), [{ ...deskContext, subject: personId, stance: 'supports' }])
+      assert.equal(decision(episode.id)?.reason, 'evidence_missing')
+      assert.deepEqual(await actions(), [])
+      const extra = await submitText(enrolledAuxiliary, auxiliarySource, 'out-of-scope-phone-assertion', unrelatedText)
+      assert.deepEqual(scopedConnectorCalls, [])
+      assert.deepEqual(factsFor(extra.evidenceId), [])
+      assert.deepEqual(claimsFor(extra.evidenceId), [])
+      assert.equal(decision(episode.id)?.reason, 'evidence_missing')
+      assert.deepEqual(await actions(), [])
+
+      const digital = await submitText(enrolledPhone, phoneSource, 'approved-phone-assertion', phoneText)
+      assert.deepEqual(scopedConnectorCalls, [digital.evidenceId])
+      assert.deepEqual(factsFor(digital.evidenceId), [{ ...phoneContext, truth: true }])
+      assert.deepEqual(claimsFor(digital.evidenceId), [{ ...phoneContext, subject: personId, stance: 'supports' }])
+      const reasoning = decision(episode.id)
+      assert.equal(reasoning?.reason, 'conditions_supported')
+      assert.deepEqual([...reasoning.evidence_ids].sort(), [cameraEvidenceId, digital.evidenceId].sort())
+      const delivery = await waitFor(async () => (await actions()).find(item => item.status === 'sent'), 'scoped source delivery')
+      assert.equal(delivery.action.intentId, standing.rule.id)
+      assert.equal(delivery.action.recipientId, personId)
+      assert.equal(delivery.action.channel, 'local-file')
+      assert.deepEqual(await sourcePost('ingress', enrolledPhone, digital.event), { queued: false })
+      await report(desk, 'source-scoped-study-end', false)
+      assert.deepEqual(await actions(), [delivery])
+      await confirmDelivery(delivery.action)
+      console.log(JSON.stringify({ scopeId, mode: 'family-source-scoped', episode, evidence: reasoning.evidence_ids,
+        cameraHints: [deskContext], phoneHints: [phoneContext], auxiliaryModelCalls: 0, outOfScope: 'quiet',
+        crossSourceFacts: 'discarded', actionId: delivery.action.id, outbox: 'sent' }))
+      return
+    }
     assert.deepEqual(standing.rule.when.find(item => item.value === phoneUse)?.connector,
       { ...phoneState, sourceKey: phoneSource, endpointId: phone.endpointId, bindingRevision: 1 })
     if (implicit) assert.deepEqual(standing.rule.exceptions, [[{ key: 'condition', value: researchException,
@@ -505,20 +618,7 @@ try {
     await staysQuiet(previousCaptures + 2)
     assert.deepEqual(await actions(), [delivery])
 
-    const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
-    try {
-      const receipts = dsh.prepare("SELECT json_extract(value, '$.status') AS status, json_extract(value, '$.channel.source') AS source FROM outbox WHERE id=?")
-        .all(action.id)
-      assert.deepEqual(receipts.map(item => ({ ...item })), [{ status: 'sent', source: 'kairos-action' }])
-    } finally {
-      dsh.close()
-    }
-    const deliveryDir = join(dir, 'data', 'memory-v2', 'deliveries')
-    const files = (await readdir(deliveryDir)).filter(name => name.endsWith('.json'))
-    assert.equal(files.length, 1)
-    assert.deepEqual(JSON.parse(await readFile(join(deliveryDir, files[0]), 'utf8')),
-      { id: action.id, scopeId, recipientId: personId, text: notice })
-    await assertNoScheduledMediaFiles()
+    await confirmDelivery(action)
     if (adapter) assert.equal(androidReports, 4)
     const mode = implicit ? 'family-implicit' : android ? 'family-android' : 'family'
     console.log(JSON.stringify({ scopeId, mode, standingIntent: standing.rule.id, episodes: [first, second],

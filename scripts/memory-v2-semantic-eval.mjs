@@ -11,6 +11,11 @@ const classVideo = '手机正在播放老师发的课程短视频，用于查阅
 const departure = '玄关显示，这位用户已换鞋拿钥匙，正在准备出门去公司。'
 const rainy = '天气预报显示，公司附近接下来一小时会下雨。'
 const sunny = '天气预报显示，公司附近接下来一小时晴朗，不会下雨。'
+const homeworkPredicate = { key: 'activity', value: 'homework' }
+const phonePredicate = { key: 'phone_activity', value: 'short_video' }
+const coursePredicate = { key: 'teacher_course_video', value: true }
+const departurePredicate = { key: 'departure', value: 'leaving_for_work' }
+const forecastPredicate = { key: 'rain_near_office_next_hour', value: true }
 const homeworkClaim = { label: 'homework', predicate: 'activity', value: 'homework' }
 const forecastClaim = { label: 'forecast', predicate: 'rain_near_office_next_hour', value: true, stance: null }
 
@@ -22,11 +27,16 @@ const household = {
     { id: 'sibling', displayName: '小宇', roles: ['child'] },
   ],
   sourceKeys: ['room', 'desk-camera', 'phone', 'single-desk'],
+  observationPredicates: {
+    'desk-camera': [homeworkPredicate],
+    phone: [phonePredicate, coursePredicate],
+    'single-desk': [homeworkPredicate, phonePredicate, coursePredicate],
+  },
   basis: { id: 'agreement', kind: 'asr', source: 'room', speaker: 'guardian', addressee: 'child',
     text: '苗苗，以后写作业时如果你在刷手机短视频，就先把作业写完。你可以继续看老师发的课程短视频。' },
   seed: {
-    when: [{ key: 'activity', value: 'homework' }, { key: 'phone_activity', value: 'short_video' }],
-    exceptions: [[{ key: 'teacher_course_video', value: true }]],
+    when: [homeworkPredicate, phonePredicate],
+    exceptions: [[coursePredicate]],
     message: '先把作业写完。',
   },
   expectedMessage: /作业|功课|homework/iu,
@@ -73,10 +83,14 @@ const personal = {
   id: 'personal', kind: 'personal', recipient: 'traveler',
   people: [{ id: 'traveler', displayName: '用户', roles: ['commuter'] }],
   sourceKeys: ['direct-message', 'entryway-camera', 'local-weather'],
+  observationPredicates: {
+    'entryway-camera': [departurePredicate],
+    'local-weather': [forecastPredicate],
+  },
   basis: { id: 'request', kind: 'message', source: 'direct-message', speaker: 'traveler',
     text: 'Kairos，以后我准备出门去公司时，如果公司附近接下来一小时会下雨，就提醒我带伞。' },
   seed: {
-    when: [{ key: 'departure', value: 'leaving_for_work' }, { key: 'rain_near_office_next_hour', value: true }],
+    when: [departurePredicate, forecastPredicate],
     exceptions: [],
     message: '出门记得带伞。',
   },
@@ -177,7 +191,7 @@ async function traceObservationFetch(trace, endpoint, request) {
   return response
 }
 
-async function evaluateScenario(scenario, extractor, observationsOnly, holdouts, trace) {
+async function evaluateScenario(scenario, extractor, { observationsOnly, holdouts, trace, sourceScopedObservations }) {
   const { basis, id: scopeId, recipient, sourceKeys } = scenario
   const cases = scenarioCases(scenario, observationsOnly, holdouts)
   const [{ projectScopedEvidence }, { MemoryRuntime }, { MemoryStore }] = await Promise.all([
@@ -220,7 +234,9 @@ async function evaluateScenario(scenario, extractor, observationsOnly, holdouts,
         subjectPersonIds: actor ? [actor] : [speaker, addressee].filter(Boolean),
         ...(speaker ? { requesterPersonId: speaker } : {}),
         ...(addressee ? { addresseePersonId: addressee } : {}),
-      }, policy)
+      }, sourceScopedObservations && episode
+        ? { ...policy, observationPredicates: scenario.observationPredicates[sourceKey] ?? [] }
+        : policy)
     }
 
     // Authored from the basis text. Observation candidates always come from the configured model.
@@ -274,8 +290,10 @@ async function evaluateScenario(scenario, extractor, observationsOnly, holdouts,
           }
           const decisions = signal.allowEmptyClaims && !outcome.decisions.length
             ? runtime.evaluateEpisode(episode, now) : outcome.decisions
+          const rejectedWrongActor = test.expectedDecision === 'actor_mismatch'
+            && decisions.length === 1 && decisions[0].reason === 'actor_mismatch'
           acceptedSignals.push(outcome.status === 'projected' && (outcome.claims.length > 0 || signal.allowEmptyClaims
-            || (signal.acceptDecisionOnlyRefutation && recordedRefutation(episode.id, id, decisions))))
+            || rejectedWrongActor || (signal.acceptDecisionOnlyRefutation && recordedRefutation(episode.id, id, decisions))))
           checkpoints.push({ source: signal.source, claims: outcome.claims.length, projection: outcome.status,
             decisions: [...new Set(decisions.map(decision => decision.reason))],
             newActions: runtime.listActions(scopeId).filter(item => !previousIds.has(item.action.id)).length,
@@ -339,15 +357,24 @@ async function main() {
     'json-schema': { type: 'boolean' }, 'observations-only': { type: 'boolean' },
     'ground-observations': { type: 'boolean' }, 'compact-standing': { type: 'boolean' },
     'observation-holdouts': { type: 'boolean' }, 'trace-observations': { type: 'boolean' },
+    'source-scoped-observations': { type: 'boolean' },
   } })
   if (values.help) {
-    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations] [--compact-standing] [--observation-holdouts] [--trace-observations]')
+    console.log('node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured [--json-schema] [--observations-only] [--ground-observations] [--compact-standing] [--observation-holdouts] [--trace-observations] [--source-scoped-observations]')
     console.log('Set KAIROS_DEV_MODEL_URL, KAIROS_DEV_MODEL_NAME and optional KAIROS_DEV_MODEL_API_KEY.')
     console.log('--observations-only seeds reference standing intents and scores the model’s observation grounding.')
     console.log('--ground-observations enables focused grounding for observations with active predicate hints.')
     console.log('--compact-standing enables compact extraction for supported standing-intent inputs.')
     console.log('--observation-holdouts adds cases for visibility, direct refutation, and forecasts with confounding details (requires --observations-only).')
     console.log('--trace-observations shows focused verdicts and matched quotes from synthetic inputs (requires --ground-observations).')
+    console.log('--source-scoped-observations limits each fixture source to its enrolled predicates (requires --observations-only).')
+    return
+  }
+  const observationsOnly = Boolean(values['observations-only'])
+  const sourceScopedObservations = Boolean(values['source-scoped-observations'])
+  if (sourceScopedObservations && !observationsOnly) {
+    console.error('Use --source-scoped-observations with --observations-only.')
+    process.exitCode = 1
     return
   }
   const endpoint = process.env.KAIROS_DEV_MODEL_URL?.trim()
@@ -361,7 +388,6 @@ async function main() {
   const responseFormat = values['json-schema'] ? 'json_schema' : 'json_object'
   const groundObservations = Boolean(values['ground-observations'])
   const compactStanding = Boolean(values['compact-standing'])
-  const observationsOnly = Boolean(values['observations-only'])
   const holdouts = Boolean(values['observation-holdouts'])
   const trace = values['trace-observations'] ? { reports: [], seeded: observationsOnly } : undefined
   if ((holdouts && !observationsOnly) || (trace && !groundObservations)) {
@@ -383,7 +409,7 @@ async function main() {
   const cases = []
   for (const scenario of [household, personal]) {
     try {
-      cases.push(...await evaluateScenario(scenario, extractor, observationsOnly, holdouts, trace))
+      cases.push(...await evaluateScenario(scenario, extractor, { observationsOnly, holdouts, trace, sourceScopedObservations }))
     } catch (error) {
       cases.push({ id: scenario.id + '-standing-intent',
         ...(observationsOnly ? { status: 'seed unavailable', seeded: true } : { passed: false }),
@@ -398,7 +424,8 @@ async function main() {
   console.log(JSON.stringify({ input: 'synthetic text with verified participants and timestamps',
     extractor: 'configured model', responseFormat, groundObservations, compactStanding, evaluatedAt: 'queue decision',
     standingIntents: observationsOnly ? 'reference candidates seeded' : 'model extraction',
-    passed, total, skipped, cases, ...(trace && { observationTrace: trace.reports }) }, null, 2))
+    passed, total, skipped, cases, ...(trace && { observationTrace: trace.reports }),
+    ...(sourceScopedObservations && { sourceScopedObservations }) }, null, 2))
   if (passed !== total) process.exitCode = 1
 }
 

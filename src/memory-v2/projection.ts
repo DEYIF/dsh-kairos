@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { resolveTime } from '../time.ts'
 import type { TimeOrigin } from '../time.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
-import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
-import type { SemanticDecision, SemanticEpisode, SemanticEvidence } from './semantics.ts'
+import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent, type ObservationBinding } from './runtime.ts'
+import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
@@ -30,6 +30,9 @@ export interface ScopedEvidenceProjectionPolicy {
   purpose: string
   sourceKeys: readonly string[]
   acceptFacts: boolean
+  /** Exact predicates that this visual or connector source may recognize. */
+  observationPredicates?: readonly { key: string; value: SemanticValue }[]
+  observationBinding?: ObservationBinding
   addressedReminders?: { channelsByRecipient: Readonly<Record<string, string>> }
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
@@ -131,9 +134,17 @@ export async function projectScopedEvidence(
 
   const { basis, excerpt, origin, episode, basisKey } = admission
   const knownPeople = new Set(basis.people.map(person => person.id))
-  const observedPersonId = isObservation(input.kind) ? episode?.actor?.person_id : undefined
-  const predicateHints = observedPersonId && episode ? runtime.observationPredicateHints(episode, policy.purpose, input.now) : []
-  const result = await extractor({
+  const observation = isObservation(input.kind)
+  const observationPredicates = observation ? policy.observationPredicates : undefined
+  const recognizes = ({ key, value }: { key: string; value: SemanticValue }) => observationPredicates === undefined
+    || observationPredicates.some(predicate => predicate.key === key && predicate.value === value)
+  const observedPersonId = observation ? episode?.actor?.person_id : undefined
+  const predicateHints = observedPersonId && episode
+    ? runtime.observationPredicateHints(episode, policy.purpose, input.now, recognizes) : []
+  const noScopedPredicates = observationPredicates !== undefined
+    && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
+  const result: SemanticExtractionResult = noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' }
+    : await extractor({
     scopeId: policy.scopeId,
     timeZone: policy.timeZone,
     interactionMode: input.mode,
@@ -152,7 +163,8 @@ export async function projectScopedEvidence(
       name: person.displayName,
       roles: [...(ownValue(policy.rolesByPerson, person.id) ?? [])],
     })),
-    predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now),
+    predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now)
+      .filter(key => observationPredicates === undefined || observationPredicates.some(predicate => predicate.key === key)),
     ...(predicateHints.length && { predicateHints }),
   })
 
@@ -167,7 +179,7 @@ export async function projectScopedEvidence(
     const accepted = new Map<string, CandidateFact>()
     if (policy.acceptFacts) {
       for (const fact of result.facts) {
-        if (!citesBasis(fact, basis) || (fact.personId !== null && !knownPeople.has(fact.personId))) continue
+        if (!recognizes(fact) || !citesBasis(fact, basis) || (fact.personId !== null && !knownPeople.has(fact.personId))) continue
         const id = 'claim:' + digest(policy.purpose, basis.evidence.id, fact.personId, fact.key, fact.value, fact.truth, fact.origin)
         if (fact.refutationOnly === true) {
           if (input.kind === 'connector' && result.observationGrounding === 'judged' && fact.truth === false
@@ -218,7 +230,10 @@ export async function projectScopedEvidence(
       : []
     let decisions: SemanticDecision[] = []
     if (episode && (facts.length || result.observationGrounding !== undefined)) {
-      decisions = runtime.recordObservation(basis.evidence, episode, facts, now, { access: basisAccess, purpose: policy.purpose })
+      decisions = runtime.recordObservation(basis.evidence, episode, facts, now, {
+        access: basisAccess, purpose: policy.purpose,
+        ...(observation && policy.observationBinding && { observationBinding: policy.observationBinding }),
+      })
     } else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
       decisions = runtime.evaluateEpisode(episode, now)
     }

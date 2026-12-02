@@ -13,6 +13,13 @@ import { sourceTimestamp } from '../source-time.ts'
 const key = z.string().min(1).max(200)
 const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector', 'room-dialogue'])
 const episodeSource = z.enum(['esp32-sense', 'connector'])
+const observationPredicatesSchema = z.array(z.strictObject({
+  key: z.string().trim().min(1).max(120),
+  value: z.union([z.string().trim().min(1).max(400), z.number(), z.boolean()]),
+})).max(24).refine(
+  predicates => new Set(predicates.map(({ key, value }) => JSON.stringify([key, value]))).size === predicates.length,
+  'Observation predicates must have distinct key and value pairs',
+)
 export const nativeBindingSchema = z.strictObject({
   source,
   endpointId: key,
@@ -23,6 +30,7 @@ export const nativeBindingSchema = z.strictObject({
   peopleBySender: z.record(key, key).optional(),
   devicePersonId: key.optional(),
   predicateCatalog: connectorPredicateCatalogSchema.optional(),
+  observationPredicates: observationPredicatesSchema.optional(),
   addressedReminders: z.record(key, channel).optional(),
   ambientReminders: z.record(key, z.record(key, channel)).optional(),
   futureEpisodeWindowMs: z.number().int().positive().optional(),
@@ -192,7 +200,7 @@ function own<T>(map: Record<string, T> | undefined, name: string | undefined): T
   return name && map && Object.hasOwn(map, name) ? map[name] : undefined
 }
 
-function isEpisodeSource(value: NativeSource): boolean {
+function isEpisodeSource(value: NativeSource): value is z.infer<typeof episodeSource> {
   return value === 'esp32-sense' || value === 'connector'
 }
 
@@ -238,6 +246,12 @@ export class NativeIngress {
       const binding = JSON.parse(row.payload) as NativeBinding
       return binding.scopeId === scopeId && binding.sourceKey === sourceKey
     })
+    runtime.setObservationBindingCurrent(({ scopeId, source, sourceKey, endpointId, bindingRevision, purpose }) => {
+      const row = this.binding(source, endpointId)
+      if (row?.revision !== bindingRevision) return false
+      const binding = JSON.parse(row.payload) as NativeBinding
+      return binding.scopeId === scopeId && binding.sourceKey === sourceKey && binding.purpose === purpose
+    })
   }
 
   credentialBinding(source: 'connector' | 'room-dialogue', endpointId: string): {
@@ -256,6 +270,9 @@ export class NativeIngress {
     if (source === 'room-dialogue' && input.devicePersonId) throw new Error('Room dialogue requires enrolled participant principals')
     if (input.predicateCatalog?.length && (source !== 'connector' || !input.devicePersonId)) {
       throw new Error('Connector conditions require an enrolled member')
+    }
+    if (input.observationPredicates !== undefined && !isEpisodeSource(source)) {
+      throw new Error('Observation predicates require a camera or connector binding')
     }
     if (input.devicePersonId) people.add(input.devicePersonId)
     for (const person of people) {
@@ -664,7 +681,9 @@ export class NativeIngress {
         return current?.closed_at === null && current.ends_at > Math.max(now, Date.now())
       }
       try {
-        await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, { ...this.policy(binding), active, clock: Date.now })
+        await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, {
+          ...this.policy(binding, row.revision), active, clock: Date.now,
+        })
       } catch {
         const backoff = Math.min(60_000, 1_000 * 2 ** Math.min(job.attempts, 6))
         db.prepare('UPDATE v2_native_job SET attempts=attempts+1,available_at=? WHERE id=?').run(Date.now() + backoff, job.id)
@@ -743,7 +762,7 @@ export class NativeIngress {
     return row && JSON.parse(row.payload) as VerifiedActivity
   }
 
-  private policy(binding: NativeBinding): ScopedEvidenceProjectionPolicy {
+  private policy(binding: NativeBinding, revision?: number): ScopedEvidenceProjectionPolicy {
     const sourceKeys = [binding.sourceKey]
     const related = this.runtime.store.db.prepare('SELECT payload FROM v2_native_binding').all() as Array<{ payload: string }>
     for (const row of related) {
@@ -753,6 +772,10 @@ export class NativeIngress {
     return {
       scopeId: binding.scopeId, timeZone: binding.timeZone, purpose: binding.purpose, sourceKeys,
       acceptFacts: true, rolesByPerson: binding.rolesByPerson,
+      observationPredicates: binding.observationPredicates,
+      observationBinding: revision !== undefined && isEpisodeSource(binding.source)
+        ? { source: binding.source, endpointId: binding.endpointId, bindingRevision: revision }
+        : undefined,
       addressedReminders: binding.addressedReminders && { channelsByRecipient: binding.addressedReminders },
       ambientReminders: binding.ambientReminders && { channelsBySpeakerAndRecipient: binding.ambientReminders },
       futureEpisodeWindowMs: binding.futureEpisodeWindowMs,

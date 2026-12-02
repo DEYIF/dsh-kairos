@@ -42,12 +42,24 @@ export interface StructuredSourceIdentity {
   bindingRevision: number
 }
 
+export interface ObservationBinding {
+  source: 'esp32-sense' | 'connector'
+  endpointId: string
+  bindingRevision: number
+}
+
+type ObservationBindingIdentity = StructuredSourceIdentity & { source: ObservationBinding['source']; purpose: string }
+
 type StructuredState = { validUntil?: number } & (
   | NonNullable<SemanticEvidence['connector']>
   | { endpointId?: never; bindingRevision?: never }
 )
 
-type StoredSemanticEvidence = SemanticEvidence & { access?: EvidenceAccess; purpose?: string }
+type StoredSemanticEvidence = SemanticEvidence & {
+  access?: EvidenceAccess
+  purpose?: string
+  observationBinding?: ObservationBinding
+}
 
 export interface NoticeAction {
   id: string
@@ -105,6 +117,7 @@ function payload<T>(row: PayloadRow): T { return JSON.parse(row.payload) as T }
 
 export class MemoryRuntime {
   private structuredSourceCurrent?: (source: StructuredSourceIdentity) => boolean
+  private observationBindingCurrent?: (binding: ObservationBindingIdentity) => boolean
 
   constructor(
     readonly store: MemoryStore,
@@ -124,6 +137,10 @@ export class MemoryRuntime {
 
   setStructuredSourceCurrent(check: (source: StructuredSourceIdentity) => boolean): void {
     this.structuredSourceCurrent = check
+  }
+
+  setObservationBindingCurrent(check: (binding: ObservationBindingIdentity) => boolean): void {
+    this.observationBindingCurrent = check
   }
 
   terminalFor(scopeId: string, recipientId: string, channel: string): TerminalRef | undefined {
@@ -229,7 +246,7 @@ export class MemoryRuntime {
   /** The observation already belongs to a checked connector scope. Derive provenance from the evidence graph. */
   recordObservation(
     input: Evidence, episode: SemanticEpisode, facts: SemanticEvidence['facts'], now: number,
-    authorization?: { access: EvidenceAccess; purpose: string; structuredState?: StructuredState },
+    authorization?: { access: EvidenceAccess; purpose: string; structuredState?: StructuredState; observationBinding?: ObservationBinding },
   ): SemanticDecision[] {
     if (input.scopeId !== episode.scope_id) throw new Error('Evidence and episode scopes differ')
     if (episode.actor?.person_id && !this.store.getPerson(input.scopeId, episode.actor.person_id)) {
@@ -249,7 +266,9 @@ export class MemoryRuntime {
         roots: this.roots(evidence),
         facts: facts.filter(fact => fact.refutationOnly !== true
           || (authorization?.access.kind === 'connector' && fact.truth === false)),
-        ...(authorization && { access: authorization.access, purpose: authorization.purpose }),
+        ...(authorization && {
+          access: authorization.access, purpose: authorization.purpose, observationBinding: authorization.observationBinding,
+        }),
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
         ...(structured?.endpointId !== undefined && {
           connector: { endpointId: structured.endpointId, bindingRevision: structured.bindingRevision },
@@ -276,7 +295,9 @@ export class MemoryRuntime {
     return this.episodeIntents(episode).map(intent => this.evaluate(intent, episode.id, now, evidence, episode))
   }
 
-  observationPredicateHints(episode: SemanticEpisode, purpose: string, now: number): SemanticPredicate[] {
+  observationPredicateHints(
+    episode: SemanticEpisode, purpose: string, now: number, accept?: (predicate: SemanticPredicate) => boolean,
+  ): SemanticPredicate[] {
     if (this.episodeClosed(episode.scope_id, episode.id) || episode.event_at > now) return []
     const hints = new Map<string, SemanticPredicate>()
     for (const intent of this.episodeIntents(episode)) {
@@ -286,7 +307,7 @@ export class MemoryRuntime {
         || (rule.valid_from !== undefined && episode.event_at < rule.valid_from)
         || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
-        if (predicate.connector) continue
+        if (predicate.connector || (accept && !accept(predicate))) continue
         const key = JSON.stringify([predicate.key, predicate.value])
         const previous = hints.get(key)
         if (!previous || predicate.exclusive) hints.set(key, predicate)
@@ -405,6 +426,12 @@ export class MemoryRuntime {
     if (item.connector && (!item.state_source || this.structuredSourceCurrent?.({
       scopeId: item.scope_id, sourceKey: item.state_source, ...item.connector,
     }) !== true)) return false
+    if (item.observationBinding) {
+      const sourceKey = this.store.getEvidence(item.scope_id, item.id)?.sourceKey
+      if (!item.purpose || !sourceKey || this.observationBindingCurrent?.({
+        scopeId: item.scope_id, sourceKey, purpose: item.purpose, ...item.observationBinding,
+      }) !== true) return false
+    }
     return (!item.purpose || item.purpose === intent.purpose)
       && this.canRemember(intent, item.id, item.access, now)
   }

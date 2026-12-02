@@ -77,6 +77,40 @@ it('drops a queued projection on revoke and rejects a concurrent response after 
   expect(db.listClaims('home')).toEqual([])
 })
 
+it('rechecks the native observation binding before dispatching an already queued reminder', async () => {
+  const reading = { key: 'activity', value: 'reading' }
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    ...reading, truth: true, origin: 'observed', personId: 'actor', evidenceIds: [evidence[0]!.id],
+  }] })
+  const { db, runtime, ingress, binding, grant, signal, now } = setup(extractor)
+  const second = { source: 'connector' as const, endpointId: 'reader' }
+  db.putGrant({ ...grant, restrictions: { sourceKeys: ['gateway', 'reader'], kinds: ['vlm', 'connector'] } })
+  db.putGrant({ ...grant, id: 'deliver', operation: 'deliver', restrictions: { channels: ['local-file'] } })
+  runtime.putIntent({
+    rule: { scope_id: 'home', id: 'notice', source: 'ambient_claim', actor: { person_id: 'actor' }, when: [reading] },
+    basisEvidenceId: 'permission', recipientId: 'actor', purpose: 'assist', text: 'Read with focus.',
+    channel: 'local-file', revision: 1, state: 'active',
+  })
+  ingress.bind({ ...binding, observationPredicates: [reading] })
+  ingress.bind({ ...binding, ...second, sourceKey: 'reader', devicePersonId: 'actor', observationPredicates: [reading] })
+  ingress.setActivity({ source: 'esp32-sense', endpointId: 'dev-1', episodeId: 'episode',
+    actorId: 'actor', startsAt: now - 1000, endsAt: now + 1000 })
+  ingress.setActivity({ ...second, episodeId: 'episode', actorId: 'actor', startsAt: now - 1000, endsAt: now + 1000 })
+  expect(ingress.enqueue({ ...signal, capturedTo: undefined }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+  expect(ingress.enqueue({ ...signal, ...second, kind: 'connector', externalId: 'second-reading', capturedTo: undefined }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+  expect(runtime.listActions('home')[0]?.status).toBe('queued')
+
+  ingress.bind({ ...binding, observationPredicates: [] })
+  const send = vi.fn(async () => 'sent' as const)
+  expect(await runtime.dispatchNext(send, now)).toBe(true)
+  expect(send).not.toHaveBeenCalled()
+  expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+})
+
 it('projects an authenticated room agreement and two later native inputs across a restart', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'kairos-native-household-'))
   const path = join(directory, 'memory.sqlite')

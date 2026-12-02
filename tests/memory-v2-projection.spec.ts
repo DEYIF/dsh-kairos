@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
-import type { SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
+import type { SemanticExtractionResult, SemanticExtractor } from '../src/memory-v2/extractor.ts'
 import { projectScopedEvidence } from '../src/memory-v2/projection.ts'
 import type { ScopedEvidenceProjectionInput, ScopedEvidenceProjectionPolicy } from '../src/memory-v2/projection.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
@@ -305,6 +305,71 @@ describe('evidence projection', () => {
       }, policy)
     expect(didNotResolve.decisions).toMatchObject([{ kind: 'observe', reason: 'evidence_missing' }])
     expect(runtime.listActions('home')).toEqual([])
+  })
+
+  it('constrains observation hints, claims and secondary refutations by exact value', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = standingPolicy(86_400_000)
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    await projectScopedEvidence(runtime, model(standingAgreement).extract, standingBasis, policy)
+
+    const at = now + 120_000
+    const id = 'scoped-connector'
+    const activity = { key: 'activity', value: 'homework' }
+    const observationBinding = { source: 'connector' as const, endpointId: 'study-app-device', bindingRevision: 3 }
+    const scopes = { ...policy, observationPredicates: [activity], observationBinding }
+    const observed = { evidenceIds: [id], personId: 'child', origin: 'observed' as const }
+    const extractor = vi.fn<SemanticExtractor>().mockResolvedValue({ intents: [], observationGrounding: 'judged', facts: [
+      { ...observed, ...activity, truth: true },
+      { ...observed, key: activity.key, value: 'reading', truth: true },
+      { ...observed, key: 'phone_activity', value: 'short_video', truth: false, refutationOnly: true },
+    ] })
+    const record = vi.spyOn(runtime, 'recordObservation')
+    const result = await projectScopedEvidence(runtime, extractor, {
+      kind: 'connector', mode: 'ambient', subjectPersonIds: ['child'], now: at, episode: episode(at),
+      evidence: { scopeId: 'home', id, externalId: id, sourceKey: 'study-app', kind: 'connector',
+        occurredFrom: at, occurredTo: at + 1, receivedAt: at, payload: { text: 'Current study activity.' } },
+    }, scopes)
+    expect(extractor.mock.calls[0]?.[0]).toMatchObject({ predicateHints: [activity], predicateKeys: [activity.key] })
+    expect(result.claims.map(({ predicate, value }) => ({ key: predicate, value }))).toEqual([activity])
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({ id }), episode(at),
+      [{ ...activity, truth: true }], at, expect.objectContaining({ observationBinding }))
+    expect(result.decisions).toMatchObject([{ kind: 'observe', reason: 'evidence_missing' }])
+    expect(runtime.listActions('home')).toEqual([])
+  })
+
+  it.each([{ observationPredicates: [] }, { observationPredicates: [{ key: 'activity', value: 'reading' }] }])(
+    'records an empty observation and reevaluates when the scope excludes all current hints %#', async ({ observationPredicates }) => {
+      const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+      const policy = standingPolicy(86_400_000)
+      grantChannel(runtime, policy, 'child', 'room-audio')
+      await projectScopedEvidence(runtime, model(standingAgreement).extract, standingBasis, policy)
+      const at = now + 120_000
+      const id = 'unrecognized-observation'
+      const extractor = vi.fn<SemanticExtractor>()
+      const record = vi.spyOn(runtime, 'recordObservation')
+      const result = await projectScopedEvidence(runtime, extractor, {
+        kind: 'vlm', mode: 'ambient', subjectPersonIds: ['child'], now: at, episode: episode(at),
+        evidence: { scopeId: 'home', id, externalId: id, sourceKey: 'room-camera', kind: 'vlm',
+          occurredFrom: at, occurredTo: at + 1, receivedAt: at, payload: { summary: 'Unrestricted caption.' } },
+      }, { ...policy, observationPredicates })
+      expect(extractor).not.toHaveBeenCalled()
+      expect(record).toHaveBeenCalledWith(expect.objectContaining({ id }), episode(at), [], at, expect.anything())
+      expect(result).toMatchObject({ status: 'projected', claims: [], decisions: [{ kind: 'observe', reason: 'evidence_missing' }] })
+      expect(runtime.listActions('home')).toEqual([])
+    },
+  )
+
+  it('keeps dialogue extraction outside a visual or connector predicate restriction', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = { ...standingPolicy(86_400_000), observationPredicates: [] }
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const extractor = vi.fn<SemanticExtractor>().mockResolvedValue({ ...standingAgreement, facts: [{
+      evidenceIds: ['basis'], personId: 'child', key: 'activity', value: 'homework', truth: true, origin: 'reported',
+    }] })
+    const result = await projectScopedEvidence(runtime, extractor, standingBasis, policy)
+    expect(extractor).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({ claims: [{ predicate: 'activity', value: 'homework' }], intents: [{ state: 'active' }] })
   })
 
   it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {

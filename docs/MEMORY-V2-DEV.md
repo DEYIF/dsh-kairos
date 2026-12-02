@@ -1,6 +1,6 @@
 # Kairos 记忆重构开发环境
 
-开发入口为 `scripts/kairos-dev.ps1`。脚本用本 worktree 的 `.tmp-dsh` 存放 DSH home、`kairos-dev` profile、插件数据、工作目录和日志，默认绑定 `127.0.0.1:3183`。启动前检查监听冲突，停止时校验独立实例的 PID 和启动时间。
+开发入口为 `scripts/kairos-dev.ps1`。脚本用本 worktree 的 `.tmp-dsh` 存放 DSH home、`kairos-dev` profile、插件数据、工作目录和日志，默认绑定 `127.0.0.1:3183`。启动前检查生产保留端口和监听冲突，停止时校验独立实例的 PID 和启动时间。
 
 ~~~powershell
 pnpm install --frozen-lockfile
@@ -196,6 +196,16 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 另用真实 Qwen3-4B、本地 SQLite 与带凭据的 HTTP 入口回放一段独立的合成家庭对话。相机描述单独到达时静默，登记手机报告条件为假时静默，错误端点报告为真时仍缺证据，登记端点报告为真且书桌描述支持同一成员正在做功课时排队一次。单人和多人归属对照覆盖四条合成描述。模型仍可能把目标出画误判为反驳，从而漏掉提醒。
 
 书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。
+
+### 文本观测的来源范围
+
+管理员可在 `native-bind` 中为 `esp32-sense` 和 `connector` 设置 `observationPredicates`。每项由条件键和具体值组成，必须与活动意图中的条件键值一致。例如，相机可登记 `[{"key":"condition","value":"写作业"}]`，手机连接器可登记 `[{"key":"condition","value":"刷娱乐视频"},{"key":"condition","value":"播放课程"}]`。部署者可按来源能力为其他场景配置自己的键值。
+
+系统先按来源范围给模型提示，再逐条检查生成的支持和反驳。已关联活动且没有任何适用条件时，系统记录空观测并重新评估活动。省略该字段沿用原有文本抽取方式，空数组禁用该来源的文本事实。成员、用途、时间范围、记忆授权和投递授权仍分别校验。新写入活动的原生文本观测带有来源绑定版本。来源绑定变更后，带旧版本号的观测会退出触发判断和待发提醒校验，已留存的历史证据仍可审计。结构化事实使用连接器凭据中的 `evidence` 和对应的绑定版本。
+
+使用 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-source-scoped` 回放相机、手机与无关的第三来源。模型与设备数据采用合成夹具，提醒由隔离 DSH 的实际发件队列投递。
+
+给语义评测的 `--observations-only` 回放增加 `--source-scoped-observations`，可以在固定的已批准意图上测试来源范围。用本地 Qwen3-4B 的 13 个合成语义用例对照，整组由 9/13 变为 10/13。家庭观察、过期画面和无雨反驳的失败有改善，两条有雨文本漏发，另有一条缺失预报被误判为反证但保持静默。可提供结构化状态的天气源继续通过结构化证据接入。
 
 ### ESP32 实地试用与定时视觉
 
