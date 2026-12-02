@@ -2,548 +2,207 @@
 
 **把 DSH 变成会记事、会主动推进、也能在需要时感知现场的个人 Agent。**
 
-Kairos 是 DeepSeek Harness 的 Host 插件。它不重写 agent runtime，而是在
-`dsh-superagent` 之上增加长期记忆、主动服务、到期决策、Ticket/Worker 和通知
-Channel。当前版本的重点不是“做一个聊天窗口”，而是回答：
+领导在飞书上说一句「今天 15:00 开个会讨论一下Kairos的下一步技术路线」，Kairos 会建立记忆，并形成提醒与材料准备的主动服务。为了判断用户所处的环境是否适合语音播报提醒，Kairos 可以先请 ESP32 采集 5 帧画面和 5 秒录音，再决定发文字、播语音或两者同时发送。收到一条评审安排时，它还可以根据会议时间查找已有材料，或派 Worker 准备报告，再把文件交给你。
 
-> 用户在聊天里说“下周三下午三点评审，我还没准备材料”。
-> 系统记住这件事，在合适的时间提醒、准备交付物，并按 `audience` 把结果送回
-> 原会话或 owner 私聊；如果用户改期或取消，相关服务要一起调整。
+Kairos 是 DSH 的 Host 插件。Kairos 管理事件、主动服务、时间、感知和交付渠道。`dsh-superagent` 提供 Router 会话、任务准入、Ticket、Worker 与 Outbox。日常操作在 DSH 的 Router 会话完成，Kairos 面板可只读查看提醒、服务与忙碌时段。
 
-## News
+## 当前能力
 
-- **2026-11-30 · ESP32 bridge 纳入 Kairos 启停**：`8790` bridge 不再依赖手工常驻，
-  `kairos.cmd start/stop/status/logs` 与 supervisor 会一起管理它；设备 IP 在
-  `scripts/kairos.config.json` 配置。这样 Sense 失败不会再被误判成模型失败，
-  bridge 掉线也能自动重启。
-- **2026-11-30 · 交付位置由 Router 决定**：新增 `audience`（owner_private / origin_thread /
-  owner_approved_group）；交付件默认私聊 owner，普通回复回原会话，群任务不自动把交付件发回群；
-  没有私聊绑定则 fail closed。飞书 bridge 支持按 `ou_` open_id 私聊。
-- **2026-11-30 · 统一记忆模型**：所有长期记忆以 Event 为根，Event 必须有且只有一个
-  Unit，Fact 只能由 Unit 的 services 生成；`kairos_memory_apply` 是 Router 唯一记忆
-  写入口，旧裸 Fact 会在启动时自动迁移到合成 Event/Unit。
-- **2026-11-30 · 事件关联与硬日程感知**：Unit 子服务可以声明 `interruptionPolicy`，
-  会议/考试等硬日程的纯提醒默认先让 Router 做一次环境感知；新消息可以显式把已有
-  Fact 关联到 Event/Unit（`kairos_fact_link_event`），避免同一件事并行生成两个 Worker。
-  交付物默认只建一个主报告，汇报提纲作为报告章节，不再额外建第二个 Ticket。
-- **2026-11-30 · 面板展示忙碌时段**：Kairos 面板新增“忙碌时段”区，显示当前是否
-  忙碌、正在/即将生效的区间，以及下一个可用时间；数据仍以 Router 的
-  `kairos_availability_*` 工具为准。
-- **2026-11-30 · 会议调研报告主动服务**：全局忙碌区间、只读工作区检索、报告版本与
-  `plan` 投递关口接通；16:10（busy 结束 + 10 分钟）由 Router 决定提醒、建 Worker
-  或跳过，报告作为飞书附件默认私聊 owner。
-- **2026-11-30 · duet 全双工语音前台**：duet 的转写先写成 Observation，再唤醒 Router；
-  Router 用 `kairos_duet_say` 从同一语音前台回复，不把语音回复混进文字 Channel。
-- **2026-11-28 · Sense 多模态窗口**：ESP32 的一次 Sense 是 5 秒窗口，采集 5 帧图像和 1 段
-  音频；原始文件落在 dataDir，Qwen VLM/ASR 生成带 `sessionId` 的 Observation。
-- **2026-11-28 · 设备到提醒的闭环**：`Fact.interruptionPolicy = sense` 的提醒到期后不直接
-  播放，而是先让 Router 调用 `kairos_device_sense`，再由 Router 用
-  `kairos_fact_deliver` 选择语音或文字。摄像头遮挡时默认语音。
-- **2026-11-28 · 最小 ESP-IDF 固件**：`firmware/lckfb-szpi-idf-minimal` 只保留摄像头、
-  麦克风、扬声器，共用一条新 I2C 总线；不再依赖完整官方 LVGL 工程。
-
-## 当前状态
-
-| 领域 | 状态 |
-|---|---|
-| 事件记忆 | Event 是唯一根；每个 Event 有且只有一个 Unit，Unit 的 services 生成 Fact |
-| 主动服务单元 | Unit 可为空服务；事件变化后 Unit stale，Router 通过 `kairos_memory_apply` 全量重建 |
-| 提醒投递 | `direct` 立即发送；`sense`/`plan` 到期先交给 Router 决策，敏感/动态场景不直接播报 |
-| 交付位置 | Router 选 audience；ticket/报告默认私聊 owner，普通回复回原会话，群发送需明确批准 |
-| Principal | 单用户绑定 `feishuUserId`（ou_）；无绑定则私聊 fail closed |
-| 忙碌与延后 | 全局忙碌区间在面板可见；忙碌期间暂停投递，计划事实按忙碌结束 + 10 分钟校准 |
-| 工作区与报告 | 只读工作区检索、报告版本链、飞书附件投递 |
-| 多 Channel | 飞书、ESP32 语音、duet 语音、文件 Outbox；按 importance/targets 选择 |
-| 语音前台 | duet 浏览器/桌面：语音转写 → Observation；Router 用 `kairos_duet_say` 回复 |
-| Ticket/Worker | 上游 Policy/Eval/Ticket/Worker；完成结果默认私聊 owner，带附件 |
-| 多模态理解 | Qwen VLM/ASR 或 OpenAI-compatible provider；空内容不伪造 Observation |
-| 设备固件 | 最小 IDF 固件：真实摄像头、录音、5 秒 Sense、TTS 播放 |
-| 设备连接 | `8790` bridge 由 Kairos supervisor 启停/监控；`status` 显示 ready/unavailable |
-| 记忆接口 | Router 只调 `kairos_memory_apply`；`MemoryGateway` 原子写 Event/Unit/Fact |
-| 屏幕/触控 | 最小固件不含屏幕/触控；官方 BSP 仍在未来工作里 |
-| 持续感知 | 不支持；Sense/observe/listen 都必须显式触发 |
-
-### 诚实边界
-
-- 最小固件没有屏幕、触摸、LVGL 或物理按钮，不能拿它演示屏幕 UI。
-- Sense 是显式窗口，不是“一直开着的摄像头”；也没有唤醒词。
-- 麦克风只负责录音，ASR 在 Host 侧完成；安静环境下转写可能为空，这是合法结果。
-- 摄像头已经由最小固件输出真实 RGB565 画面；旧 ESPHome 路线的黑图问题不再代表当前固件。
-- `data/` 只应保存运行状态和原始 media；可编辑 prompt 在 `configDir`。
+| 场景 | 当前行为 |
+| --- | --- |
+| 飞书与微信 | 飞书桥接收群聊或私聊文字，也能发送文字和文件。微信提供 `POST /message` 供外部适配器入站。 |
+| 语音与感知 | ESP32 和可选的 Duet 语音前台把转写登记为 Observation，由 Router 理解和回应。ESP32 还支持显式抓拍、录音和多模态 Sense。 |
+| 记忆与排程 | Event、ProactiveUnit 和 Fact 分别表示事件、该事件的服务集合和具体动作。排程使用绝对时间、用户本地日期或有来源证明的相对时间。 |
+| 提醒与交付 | `direct` 直接提交 Outbox，`sense` 先感知再选渠道，`plan` 先由 Router 查看材料并决定后续动作。报告与附件默认私聊 owner，群交付需要明确批准。 |
+| ESP32 固件 | 板载屏幕显示状态。触控滑条可调音量并保存档位，KAIROS 字标随设备姿态倾斜。播报支持板端人声打断。 |
 
 ## 架构
 
-![Kairos 系统架构：入口、Router、MemoryGateway、Event → Unit → Fact 与投递出口](docs/architecture-cover.svg)
+![Kairos 系统架构，入口、Router、MemoryGateway、Event → Unit → Fact 与投递出口](docs/architecture-cover.svg)
 
-> 这张图可单独作为汇报封面。SVG 无损版：[architecture-cover.svg](docs/architecture-cover.svg)；
-> 16:9 PNG 版：[architecture-cover.png](docs/architecture-cover.png)。
-
-### 文字架构图
+架构图也可独立使用。 [SVG 版](docs/architecture-cover.svg) · [16:9 PNG 版](docs/architecture-cover.png)
 
 ```text
-入口
-  飞书 文字/文件            duet 全双工语音            ESP32 Sense/设备
-        │                         │                         │
-        ▼                         ▼                         ▼
-  kairos-inbox             duet adapter             device API / bridge
-        └─────────────────────────┼─────────────────────────┘
-                                  ▼
-                      Router · master session
-             理解 / 规划 / 工具编排 / 到期决策；不直接写 state
-                                  │
-        ┌─────────────────────────┼─────────────────────────┐
-        │                         │                         │
-        ▼                         ▼                         ▼
- kairos_memory_apply     kairos_device_sense      kairos_work_request
-        │                         │                         │
-        ▼                         ▼                         ▼
- MemoryGateway           ObservationStore          Ticket / Worker
- 唯一记忆写入口           证据，不生成 Fact                  │
-        │                  只被 observationIds 引用          ▼
-        ▼                                                ReportStore
- Event 1 ─ 1 Unit ─ 1..N Fact                             reportId + versions[]
-        │                         │                         │
-        └─────────────┬───────────┘                         │
-                      ▼                                     │
-              watchMemory（读 Fact.dueAt）                   │
-                ├─ direct ───────────────────────────────────┤
-                ├─ sense/plan ──▶ Router ──▶ 工具 ───────────┤
-                │                                           ▼
-                └──────────────────────────────▶ Delivery（audience → channel）
-                                                    ├─ 飞书 owner / 原会话 / 批准群
-                                                    ├─ duet 语音前台
-                                                    ├─ ESP32 TTS
-                                                    └─ 文件 / 报告 / Outbox
+飞书 / 微信 Inbox ──────────────┐
+Duet / ESP32 语音 → Observation ├──▶ Router · DSH master Session
+显式 Sense → Observation ───────┘            │
+                                            ▼
+                              MemoryGateway → Event → Unit → Fact
+                                                            │
+                                           watchMemory 检查 dueAt / availableAt
+                                      ┌─────────────────────┼──────────────────────┐
+                                      ▼                     ▼                      ▼
+                                    direct                 sense                  plan
+                                   直接通知         感知 → Router 选渠道      查找材料或建 Ticket
+                                      │                     │                      │
+                                      │                     │                 Worker / Report
+                                      └─────────────────────┴──────────────────────┘
+                                                            ▼
+                                          DSH Outbox → 飞书 / ESP32 / Duet / 文件
 ```
 
-读图要点：**入口只负责把信息交给 Router；Router 只通过 `kairos_memory_apply`
-写记忆；`watchMemory` 只负责到期调度；`Delivery` 只负责按 `audience` 选出口。**
-`ObservationStore` 和 `ReportStore` 都是辅助状态，不是记忆根。
+- **Event** 保存同一件事的标题、时间、参与人、事实与链接。Router 用稳定的 `eventKey` 合并改期和补充消息。
+- **ProactiveUnit** 与 Event 一对一，可为空。修改事件后，已有 Unit 进入 `stale`，到期执行和完工回投等待重审。Router 用稳定的 `serviceKey` 重建完整服务集合，或取消整个 Unit。
+- **Fact** 是一个可调度动作，`notify` 提醒，`ticket` 申请 Worker 执行。计划改期保留服务身份，实际投递内容变化时更新版本。取消或改期会撤回仍在队列里的旧版提醒。
+- **Observation** 保存画面或语音的结构化描述和本地媒体引用。Router 通过 `observationIds` 引用证据。`ReportStore` 按 `reportId` 维护报告版本。
+- **DSH** 负责准入、Session、任务分派与 Outbox 重试。Fact 的 `done` 表示 Kairos 已提交这一步处理。要确认通知发送或设备播完，查看 Outbox 和设备回执。
 
-### 一眼看懂
+### Router 写入口
 
-| 层 | 组件 | 职责 |
-|---|---|---|
-| 入口层 | 飞书 Source、duet adapter、ESP32 bridge/device API | 接住文字、语音、图像和设备事件；显式触发才采集 |
-| 编排层 | Router（master session） | 理解、规划、调用工具、做到期决策；不直接改 `state.json` |
-| 记忆层 | `MemoryGateway`、EventStore、UnitStore、FactStore、ObservationStore | 把“一件事”组织成 Event → Unit → Fact；Observation 只作证据 |
-| 行动层 | `watchMemory`、Ticket/Worker、ReportStore、Delivery | 到期、建单、报告版本、按 audience 选 Channel |
-| 支撑层 | `JsonState`、Availability、Principal、duet gateway、archive | 持久化、忙碌顺延、owner 私聊、语音网关、可回滚快照 |
+| 工具 | 作用 |
+| --- | --- |
+| `kairos_memory_apply` | 初始化或更新 Event，提交完整 `services`，由 Unit 生成 Fact。空列表可用于只记一件事，也可以撤销尚未完成的旧服务。 |
+| `kairos_event_upsert` | 写入事件并确保对应 Unit 存在，已有 Unit 进入重审状态。 |
+| `kairos_unit_rebuild` / `kairos_unit_cancel` | 重建或取消事件的整个服务集合。 |
+| `kairos_fact_link_event` | 将已有 Fact 归入 Event 和 Unit。历史裸 Fact 也在启动时幂等迁移。 |
+| `kairos_fact_deliver` | 到期决策后选择文字、语音或两者，也可附报告。 |
+| `kairos_work_request` | 为已有 Event/Unit 生成到期的 Ticket Fact，交给上游准入流程。 |
+| `kairos_availability_set` / `kairos_availability_next` | 写入忙碌起止时间，或计算下一个可用时刻。 |
 
-### 记忆模型对接接口
+上游扩展、模块入口与回归命令见 [开发交接](HANDOFF.md)。
 
-Router 不直接写 Event、Unit 或 Fact。所有记忆变化都先经过
-`MemoryGateway`，由它做同一个事务内的校验和写入：
+## 时间、忙碌与到期通知
 
-| 入口 | 底层操作 | 语义 |
-|---|---|---|
-| `kairos_memory_apply(event, services[])` | `MemoryGateway.apply()` | 正常写路径：upsert Event，services 可为空；有 services 时按 `serviceKey` 全量重建 Unit 下的 Fact |
-| `kairos_event_upsert(event)` | `MemoryGateway.upsertEvent()` | 只写事件时自动确保 Event 有且只有一个 Unit；已有 Unit 先标 stale |
-| `kairos_fact_link_event(factId, eventId)` | `MemoryGateway.linkFact()` | 迁移/修复旧 Fact，把已有动作收编到 Event/Unit，不重复建 Ticket |
-| 启动时自动执行 | `migrateMemoryInvariants()` | 幂等补齐空 Unit；给旧裸 Fact 生成 `task:<factId>` 合成 Event/Unit |
+Router 从原话提取时间意图，Kairos 代码负责计算。飞书桥读取消息自身的创建时刻，微信适配器可随原消息提供时间。ESP32 网关在话轮开始时记录时间，兼容的 Duet 网关在语音活动检测时记录时间并关联对应转写。Router 按条拿到来源 ID、时间和用户 IANA 时区。ASR 耗时、积压消息和重试都沿用原锚点。
 
-```text
-Router
-  │  kairos_memory_apply / event_upsert
-  ▼
-MemoryGateway（唯一写入口，原子校验）
-  ├─ Event  1 ── 1  ProactiveUnit（可为空 services）
-  │                         └─ 1 ── N  Fact（唯一可调度、可投递、可建 Ticket 的动作）
-  └─ Observation 只读证据：Sense / duet 先写 Observation，Router 在 Fact 上引用 observationIds
-```
+| 表达 | Router 工具参数 |
+| --- | --- |
+| 「五分钟后」 | `after_source`，填写 `minutes` 与该条消息或 Observation 的 `origin` |
+| 「明天 09:00」 | `source_calendar`，从来源的本地日期加 1 天，再换算指定钟点 |
+| 「2026 年 12 月 8 日上午九点」 | `calendar`，按给定或配置的用户时区计算 |
+| 「会前十分钟」 | 服务的 `dueIntent` 使用 `before_event`，以事件时间为准 |
+| 已知绝对时刻 | ISO 8601，包含 `Z` 或 UTC 偏移 |
 
-强不变量：
+Event 和服务分别通过 `timeIntent` 与 `dueIntent` 接收结构化时间。一条 09:55:01.507 发出的「五分钟后提醒我去喝水」，计划时间为同一时区的 10:00:01.507。持久化记录保留 UTC、用户时区和可核验的来源。缺少来源时刻或遇到夏令时钟点歧义时，需要先澄清再创建相应排程。
 
-1. **Event 是唯一记忆根**，每个 Event 必须有且只有一个 Unit。
-2. **Fact 必须属于 Unit**；正常路径只从 `MemoryGateway.apply` 的 services 生成。
-3. **Observation 不是记忆根**，只能作为 `observationIds` 证据；不能凭它直接生成 Fact。
-4. **到期只有一个调度器**：`watchMemory` 读 `Fact.dueAt`；`direct` 直接投递，
-   `sense`/`plan` 先让 Router 决策，不新增第二套 timer。
-5. **交付位置由 audience 决定**，Channel 只记录消息从哪里来；ticket/报告默认
-   `owner_private`，无 owner 绑定时 fail closed。
+事件发生时间为 `Event.time`，服务原定时间为 `Fact.dueAt`。普通服务遇到忙碌区间时，把可执行时间记到 `availableAt`，默认在忙碌结束后留 10 分钟。准点要求通过 `timing: hard` 表达，可直接按原定时间进入通知或决策流程。发送到可能排队的渠道时，自动文案带绝对时间，用户指定的逐字播报可用 `speechMode: verbatim`。
 
-### 行动闭环
+### 两条可复现的提醒路径
 
-```text
-watchMemory（dueAt / busy 顺延）
-  ├─ direct  ──────────────▶ Delivery（audience → channel）
-  ├─ sense   ──▶ Router ──▶ kairos_device_sense → Observation → kairos_fact_deliver
-  └─ plan    ──▶ Router ──▶ workspace / report / kairos_work_request → Ticket/Worker
-                                      ▼
-                                  ReportStore（reportId + versions[]）
-                                      ▼
-                                  Delivery（staging 后发文件）
-```
+1. **飞书普通文字提醒。** 在已放行的飞书会话发「五分钟后提醒我去喝水」。Router 创建普通优先级、`direct` 的提醒，到点由 Outbox 发回原飞书会话。可在面板检查 `dueAt`，在该会话核对实际消息。
+2. **ESP32 到期感知。** 确认设备在线，在 Router 说「一分钟后提醒我去彩排。到点先用 ESP32 感知，再让板子把提醒说出来」。到期后跟踪 `kairos_device_sense` 和 `kairos_fact_deliver`，检查采集的媒体和板端 `played` 回执。自主模式关闭时仍可执行这条按需链路。 [ESP32 演示与诊断](docs/ESP32-DEMO.md)
 
+### 会议报告从哪里来
 
-### duet 语音前台（可选）
+例如 14:00 收到「16:00 开评审，还缺报告」，Router 合并到同一 Event，给 Unit 安排提醒与材料服务。若材料服务原定 14:50、用户忙到 15:00，默认从 15:10 进入 `plan`。Router 用 `kairos_workspace_search` 找已完成文件，有合适材料就记录报告版本并投递。需要补做时，`kairos_work_request` 提交到 DSH，按 Source Policy/Eval 决定是否建 Ticket，Worker 完成后附件暂存到 `dataDir/work/kairos-results/<ticketId>` 并交给飞书桥。用户反馈可沿同一个 `reportId` 更新报告。 [三条演示路径](docs/DEMO-SCRIPT.md)
 
-duet 是浏览器/桌面上的全双工语音入口，不属于 Kairos bundle；它只负责“耳朵和嘴”，
-不替代 Kairos 的记忆、Router 和调度。
-
-- **运行前提**：duet 页面连接本地 voice-gateway（`127.0.0.1:3080`）。默认由
-  `kairos.cmd start` 一并拉起，配置项是 `voiceGatewayEnabled` / `voiceGatewayDir` /
-  `voiceGatewayPort`；`kairos.cmd status` 会显示 gateway 是否 ready。
-  若被显式关闭或进程异常退出，duet 会显示“语音服务不可用”；Kairos 的文字链路不受影响。
-
-- **入口路径**：`dsh-duet` 的麦克风/ASR → `dsh-duet-agent-adapter` 的 `duetAgent`
-  → adapter 的 `source.receive` → Kairos 的 `kairosVoice.accept`。
-- **先证据、后记忆**：`accept` 先把这句话写成 Observation（`dataDir/voice/` 下保存
-  转写文本，summary/transcript 入 ObservationStore），再用 `Sessions.prompt` 唤醒
-  Router；不会直接凭一句转写写 Fact。
-- **出口路径**：Router 调 `kairos_duet_say` → `duet` Channel → duet 前台朗读；
-  Fact 的 `channels` 里如果包含 `source: duet`，到期提醒也走同一条语音通道。
-- **`reply_to` 的边界**：duet 里对工单追问的回答走 adapter 的任务通道，不重复登记为
-  一条新的闲聊 Observation；普通直接说话才会进入 `kairosVoice.accept`。
-- **可选性**：没有安装 adapter 时，飞书、ESP32、文件 Outbox 都不受影响；
-  `kairos_duet_say` 会明确返回“duet 播报通道未就绪”，不会伪造语音回复。
-
-duet 只作为 profile 的 `insert` 插件，不放进 `dsh.profile.bundles`；adapter 通过
-`ctx.provide('duetAgent')` 提供前台服务，Kairos 通过 `ctx.provide('kairosVoice')`
-提供语音入口。两者都只做桥接，不新建第二套 Runtime。
-
-### 目录边界
-
-| 目录 | 内容 | 是否进 Git |
-|---|---|---|
-| `src/` | Host 插件、记忆、调度、Channel、工具 | 是 |
-| `client.js` | DSH 只读面板 | 是 |
-| `config/` | 可编辑 prompt、规则、工具说明 | 是 |
-| `firmware/` | ESP32 固件源码和说明 | 是 |
-| `scripts/` | 宿主启动、飞书 bridge、ESP32 bridge | 是 |
-| `tests/` | Node 单元/集成测试 | 是 |
-| `dataDir` | `state.json`、work、tts、voice、observations、logs、run | 否 |
-| `configDir` | 运行时可编辑配置副本；默认用仓库的 `config/` | 运行数据 |
-
-`dataDir` 和 `configDir` 都可以在 DSH 插件设置里指定。默认位置：
-
-- Windows data：`%LOCALAPPDATA%\Kairos\data`
-- Windows config：`%APPDATA%\Kairos\config`
-- macOS：`~/Library/Application Support/Kairos/{data,config}`
-- Linux：`$XDG_DATA_HOME/kairos` 和 `$XDG_CONFIG_HOME/kairos`
-
-当前开发机使用 `E:\Kairos\data` 和仓库内的 `E:\dsh-kairos\config`。
-
-## 记忆模型
-
-```text
-Event（唯一记忆根）
- ├── eventKey / title / time / participants / context
- ├── EventFact[]（事件内事实，可带 observationIds）
- ├── cues[]（时间/条件线索）
- ├── links[]（向前关联事件）
- └── revision
-
-ProactiveUnit（与 Event 一对一，允许空 services）
- ├── status: active | stale | cancelled
- ├── importance
- ├── revision
- └── services[]（serviceKey 稳定）
-      └── Fact（可调度动作）
-           ├── delivery = notify | ticket
-           ├── interruptionPolicy = direct | sense | plan
-           ├── dueAt
-           ├── channels[]
-           └── observationIds[]
-
-Observation（证据，不是记忆根）
- ├── sessionId / frames / audio
- ├── summary / transcript
- ├── model / confidence
- └── 只能被 Event/Fact 引用，不能自己生成 Fact
-```
-
-### 什么时候生成 Event
-
-Event 代表“一件事”。出现以下情况时由 Router 调 `kairos_memory_apply.event`
-（底层是 `kairos_event_upsert`）：
-
-- 用户明确提到一个有主题、时间或参与人的事件，例如“15:00 开会”“下周三评审”。
-- 一条消息需要被后续修改/取消/重审，例如改期、取消、补充材料。
-- 多条消息/已有 Fact 指向同一件事，需要收拢成一个根。
-- 即使暂时没有明确的主动服务，也会先生成一个**空 Unit 的 Event**；之后可以再补 services。
-
-Event 不是“每句话都建”。纯偏好、一次性事实、没有事件语义的材料，可以先作为
-Observation/临时上下文；需要长期跟进的才进入 Event。
-
-### 什么时候生成 Fact
-
-Fact 是唯一可调度、可投递、可建 Ticket 的动作单元。它只能通过两种路径产生：
-
-1. `kairos_memory_apply` 的 `services[]`：Router 一次提交完整服务列表，`MemoryGateway`
-   通过 Unit 生成/更新 Fact；这是正常写入口。
-2. `kairos_work_request`：到期服务需要 Worker 产出报告时，在同一个 Event/Unit 下新建
-   一个 ticket Fact；它不是裸 Fact。
-
-`delivery=notify` 表示提醒/通知；`delivery=ticket` 表示需要 Worker 工作。
-`dueAt` 决定 `watchMemory` 何时到期；`interruptionPolicy=direct` 直接发送，
-`sense`/`plan` 先交 Router 决策。没有 `dueAt` 的 Fact 是长期背景，不会被调度。
-
-### 什么时候生成 Observation
-
-Sense/observe/listen 产生 Observation；duet 的语音转写也先成为 Observation。
-Observation 带原始 artifact、summary/transcript、confidence 和 sessionId，只作为证据。
-Router 可以把它写进 EventFact/Fact 的 `observationIds`，但不能让 Observation 直接生成 Fact。
-
-### 写入规则（强不变量）
-
-1. **Router 是唯一记忆写入者**。模型本身不直接改 `state.json`。
-2. **Event 是唯一根**。没有 Event 的 Fact 会在启动迁移中生成 `task:<factId>` 合成 Event。
-3. **Event 必须有且只有一个 Unit**。`MemoryGateway.upsertEvent` 会自动建空 Unit；
-   已有 Unit 的事件更新时会先标 stale。
-4. **Fact 必须属于 Unit**。`Fact.unitId/eventId/serviceKey/generation` 是硬关联。
-5. **Unit 的服务是全量声明**。重建时未提交的旧服务取消；同 `serviceKey` 原地更新。
-6. **到期只有一个调度器**。`watchMemory` 负责 Fact 到期；`sense`/`plan` 只是把
-   “怎么发/要不要建单”推迟给 Router，不新增第二套 timer。
-7. **旧数据兼容**。启动时 `migrateMemoryInvariants` 幂等补齐 Unit、给裸 Fact 建合成
-   Event/Unit；`kairos_fact_record/update` 不再暴露给 Router，只留内部迁移使用。
-
-### 交付位置（audience）
-
-`channel` 记录“消息从哪来”，`audience` 决定“结果发到哪去”。Router 在创建 Unit service /
-Fact 时声明后者，代码在发送时解析：
-
-| audience | 用途 | 解析结果 |
-|---|---|---|
-| `origin_thread` | 普通回复、群内提醒 | 保留原会话 |
-| `owner_private` | 报告、Ticket 交付件、领导派的活 | 换成 owner 私聊（`ou_` open_id） |
-| `owner_approved_group` | 用户明确同意发群 | 保留已批准的 `oc_` 群 |
-
-默认策略：交付件（ticket / reportId / attachments）走 `owner_private`；普通回复走
-`origin_thread`；群任务不会自动把交付件发回群。没有配置 `feishuUserId` 或 `feishuChatId`
-时，私聊投递 fail closed，不会偷偷退回群。配置项见 `principalName` / `feishuUserId` /
-`feishuChatId`。
-
-## 会议调研报告：从消息到文件
-
-这是一个横跨 Event、Unit、Fact、Observation、Report 和 Worker 的完整用例。
-
-```text
-14:00 用户：16:00 开会，要汇报 DeepSeek Harness 工程实现
-  ↓
-Memory：Event(15:00 会议)
-  └── Unit
-       ├── reminder（纯提醒，硬 due → interruptionPolicy=sense）
-       └── report（主交付物，delivery=ticket）
-
-14:00–15:00 用户手工写入 busy 区间
-  ↓
-15:10（busyEnd + 10m）watchMemory 发现 reminder 到期
-  ↓
-Router：kairos_workspace_search 查 E:\kairos-test-workspace
-  ├── 已有报告 → kairos_report_record + kairos_fact_deliver(text/voice, reportId)
-  └── 没有材料 → kairos_work_request
-                    ↓
-             Ticket/Worker 生成报告
-                    ↓
-        ReportStore 登记版本（reportId + version）
-                    ↓
-        deliverCompleted 把附件 staging 到 data/work/kairos-results
-                    ↓
-        飞书文件回投；用户说“太长” → 基于 reportId 生成 v2
-```
-
-关键点：
-
-- busy 区间是全局 `AvailabilityStore`，不挂到某个 Event；面板可直接看到。
-- `kairos_work_request` 只允许从已有 Event/Unit 的到期 Fact 建单，避免裸 Fact。
-- 报告不是一次性文件：`ReportStore` 记录 `reportId`、`currentVersion` 和 `versions[]`，
-  用户反馈可以定位到同一份报告并追加新版本。
-- 附件先从 Worker 目录 staging 到 `dataDir/work/...` 再发送，避免 bridge 的文件根越界。
-- 任何一步失败都不会伪造“已完成”；没有材料就明确提醒或转 Worker。
-
-## 主要能力
-
-- Event 记忆、事件关联修改、向前 links 的有限跳检索。
-- 一个事件派生多个主动服务；`serviceKey` 稳定更新。
-- `interruptionPolicy=sense` 的提醒：先 Sense，再选 voice/text/both。
-- 飞书入站、文字/文件回投；ESP32 TTS；duet 全双工语音前台；文件 Outbox。
-- duet 的语音转写先入 Observation，再唤醒 Router；Router 用 `kairos_duet_say` 回答。
-- 显式 `kairos_device_observe` / `kairos_device_listen` / `kairos_device_sense`；
-  ESP32 bridge 由 Kairos supervisor 统一启停。
-- `audience` 交付策略：报告/交付件默认私聊 owner，普通回复回原会话，群发送需明确批准。
-- Qwen `qwen3-vl-plus` 多图理解、`qwen3-asr-flash` 音频转写；兼容 OpenAI ASR。
-- Ticket/Worker 完成回投；报告带 `reportId` 版本链，支持“太长”反馈生成新版本。
+`owner_private` 需要配置 owner 飞书 `open_id` 或已知的私聊 `chat_id`。`origin_thread` 用于普通提醒的原会话，`owner_approved_group` 用于明确批准的群交付。
 
 ## 快速开始
 
-现场演示可参考 [`docs/DEMO-SCRIPT.md`](docs/DEMO-SCRIPT.md)：包含检查清单、15 分钟节奏和两条主用例。
-
-1. 安装并构建 Host 插件：
+1. 准备 Node.js `^22.19 || >=24`、pnpm、DSH `>=0.2.1-alpha.2 <0.3.0` 和本机 `dsh-superagent`。在 Kairos 仓库根目录安装依赖并构建。
 
    ```powershell
-   cd E:\dsh-kairos
    pnpm install
    pnpm build
    ```
 
-2. 在 DSH profile 中启用 bundle，并设置 `dataDir`、`configDir` 和 Qwen 配置。
-   API key 只放环境变量：
+2. 将上游源码放到同级 `dsh-superagent-prototype` 目录，在该目录运行 `pnpm install` 和 `pnpm build`。首次安装时用 DSH 的 Web 模板创建独立的 `kairos` profile，再从 Kairos 仓库根目录安装两个本地 bundle。已有同名 profile 时，从安装 bundle 开始。 [上游源码与部署入口](https://github.com/deepseek-ai/dsh-superagent-prototype)
 
    ```powershell
-   setx KAIROS_VLM_API_KEY "..."
-   setx KAIROS_ASR_API_KEY "..."
+   # 仅在首次创建 kairos profile 时执行
+   dsh kairos --from-default-profile web --dump-config | Out-Null
+
+   $superagentPath = (Resolve-Path ..\dsh-superagent-prototype).Path
+   dsh plugin --profile kairos add "link:$superagentPath"
+   dsh plugin --profile kairos add "link:$((Get-Location).Path)"
    ```
 
-3. 启动/检查服务：
+   在 profile 的 `cordis.patch.yml` 中配置 Web 端口、SuperAgent 的 `stateDir`、Kairos 的 `dataDir`、`configDir`、`timeZone` 和模型。将 `scripts/kairos.config.json` 中的仓库、运行时、数据路径和端口改成本机值。接入飞书时给 `lark-cli` 配置 bot 并放行目标会话。验证主动工单时启用 `kairos-memory` 和对应的 Source Policy/Eval。 [profile 装配与联调](HANDOFF.md#构建与装配)
+
+3. Windows 从仓库根目录注册手动启动的计划任务，再启动服务。
 
    ```powershell
-   E:\dsh-kairos\scripts\kairos.cmd start
-   E:\dsh-kairos\scripts\kairos.cmd status
+   .\scripts\kairos.cmd install
+   .\scripts\kairos.cmd start
+   .\scripts\kairos.cmd status
    ```
 
-   `status` 会给出 3083 的带 token URL；token 每次重启会变化。
+   从 `status` 打印的本机入口打开 DSH，选中该 profile 的 Router 会话。`logs` 查看 supervisor 日志，`stop` 停止任务。更新 Host 后先构建，再重启加载新 bundle。
 
-4. 固件与 bridge：
+4. 如需 ESP32，先准备热点网关的证书和设备 token，再从固件的 `main/kairos_secrets.h.example` 创建本地 `main/kairos_secrets.h`。用 ESP-IDF 5.4.5 构建，确认板子串口再烧录。启动服务后，`/health` 的 `connected: true` 表示设备已握手。 [热点网关初始化](#首次接入-esp32) · [固件配置与烧录](firmware/lckfb-szpi-idf-minimal/README.md) · [板端复验](docs/ESP32-DEMO.md)
 
-   ```powershell
-   # 固件
-   . E:\Espressif\frameworks\esp-idf-v5.4.5\export.ps1
-   idf.py -C E:\dsh-kairos\firmware\lckfb-szpi-idf-minimal -B E:\Kairos\idf-minimal-build build
-   idf.py -C E:\dsh-kairos\firmware\lckfb-szpi-idf-minimal -B E:\Kairos\idf-minimal-build -p COM7 flash
-   ```
+### 首次接入 ESP32
 
-   ESP32 bridge 默认由 `kairos.cmd start` 一并拉起，配置在
-   `scripts/kairos.config.json` 的 `esp32BridgeEnabled`、`esp32DeviceUrl`、
-   `esp32BridgePort`；`kairos.cmd status` 会显示 `esp32Bridge: ready/unavailable`。
-   只有调试时才手工运行：
-
-   ```powershell
-   set KAIROS_DEVICE_URL=http://192.168.1.50:8080
-   set KAIROS_DATA_DIR=E:\Kairos\data
-   E:\dsh-kairos\scripts\esp32-idf-bridge.cmd
-   ```
-
-   设备 IP 可能因热点重新连接变化；启动失败时先检查
-   `E:\Kairos\data\logs\esp32-bridge.err.log` 与固件串口日志。
-
-## 配置
-
-Host 插件配置（`cordis.patch.yml` 或 DSH 设置）：
-
-| 键 | 默认 | 说明 |
-|---|---|---|
-| `dataDir` | 系统 data 目录 | 运行状态和原始 media；不要放代码 |
-| `configDir` | 系统 config 目录 | 可编辑 prompt/规则；默认指向仓库 `config/` |
-| `voiceMaxChars` | `60` | ESP32 语音摘要上限 |
-| `vlmUrl` | 空 | OpenAI-compatible 视觉端点 |
-| `vlmModel` | 空 | 例：`qwen3-vl-plus` |
-| `asrUrl` | 空 | ASR 端点；Qwen 用 `/v1` 基址 |
-| `asrModel` | 空 | 例：`qwen3-asr-flash` |
-| `workspaceDir` | 空 | Router 只读检索的工作区；建议单独目录 |
-| `principalName` | 空 | 单用户 agent 的显示名 |
-| `feishuUserId` | 空 | owner 的飞书 `ou_...`；私聊投递优先用它 |
-| `feishuChatId` | 空 | owner 私聊 chat id；没有 `ou_` 时的回退 |
-
-Qwen 示例：
-
-```yaml
-vlmUrl: https://maas.qianwenaiapi.com/compatible-mode/v1
-vlmModel: qwen3-vl-plus
-asrUrl: https://maas.qianwenaiapi.com/compatible-mode/v1
-asrModel: qwen3-asr-flash
-```
-
-密钥从 `KAIROS_VLM_API_KEY` / `KAIROS_ASR_API_KEY` 读取，不写入仓库。
-
-本地服务配置（`scripts/kairos.config.json`）：
-
-| 键 | 说明 |
-|---|---|
-| `serverPort` / `bridgePort` | Kairos Host（默认 3083）与飞书 bridge（默认 8788） |
-| `feishuAllowedChats` | 明确允许进入 Inbox 的飞书会话 `oc_...`；不是全群监听 |
-| `voiceGatewayEnabled` / `voiceGatewayPort` | duet 语音网关（默认 3080）；由 supervisor 一起启停 |
-| `esp32BridgeEnabled` | 是否由 Kairos 管理 ESP32 bridge |
-| `esp32DeviceUrl` / `esp32BridgePort` | 设备 HTTP 地址（如 `http://192.168.137.101:8080`）与本地 bridge 端口（8790） |
-| `esp32BridgePython` | bridge 使用的 Python 解释器（需有 `aioesphomeapi`） |
-
-设备 IP 可能随热点重连变化；这是唯一需要随环境修改的运行时地址。
-
-## 归档与回滚
-
-运行数据可整体归档到 `E:\Kairos\archive\kairos-<时间>-<标签>`，快照包含
-`data/`、宿主 `stateDir/`、`config/` 和 Kairos 相关 DSH sessions，并带
-SHA256 manifest。归档会短暂停止 Kairos，完成后自动重启；归档目录不要放进 Git。
+使用 Windows 的 2.4 GHz 热点，将 `esp32GatewayHost` 设为热点网卡的 IPv4 地址。首次部署时，用同一地址生成自签名证书，在配置中的 `dataDir/device-gateway/` 保存证书、私钥和随机 token。以下命令需要 OpenSSL 1.1.1 或更新版本，并从 Kairos 仓库根目录运行。
 
 ```powershell
-E:\dsh-kairos\scripts\kairos.cmd archive before-clean-test
-E:\dsh-kairos\scripts\kairos.cmd verify-archive E:\Kairos\archive\kairos-20261130-131600-verified-20261130
-E:\dsh-kairos\scripts\kairos.cmd restore E:\Kairos\archive\kairos-20261130-131600-verified-20261130
+$cfg = Get-Content .\scripts\kairos.config.json -Raw | ConvertFrom-Json
+$gatewayHost = $cfg.esp32GatewayHost
+$gatewayDir = Join-Path $cfg.dataDir 'device-gateway'
+$null = New-Item -ItemType Directory -Force -Path $gatewayDir
+openssl req -config NUL -x509 -newkey rsa:2048 -nodes -days 365 -sha256 `
+  -subj "/CN=$gatewayHost" -addext "subjectAltName=IP:$gatewayHost" `
+  -keyout (Join-Path $gatewayDir 'server.key.pem') `
+  -out (Join-Path $gatewayDir 'server.cert.pem')
+if ($LASTEXITCODE -ne 0) { throw '生成设备网关证书失败' }
+$tokenBytes = [byte[]]::new(32)
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($tokenBytes) } finally { $rng.Dispose() }
+[Convert]::ToBase64String($tokenBytes) |
+  Set-Content -Encoding ascii (Join-Path $gatewayDir 'device.token')
 ```
 
-`restore` 会先把当前 `data/`、宿主 `stateDir/`、`config/` 移到
-`pre-restore-<时间>` 隔离目录，再用快照恢复；失败时尝试移回隔离目录并重启服务。
-sessions 目前只归档、不自动恢复，避免覆盖正在使用的 DSH session。完整的
-归档范围、风险和回滚步骤见 [docs/MEMORY-ARCHIVE.md](docs/MEMORY-ARCHIVE.md)。
+板端配置填热点 SSID、密码、`wss://<热点 IP>:8791/device`，以及 `device.token` 和 `server.cert.pem` 的内容。WSS 端口使用 `esp32GatewayPort` 的实际配置。网关使用 `server.key.pem`，固件只需要公有的 PEM 证书。已有设备沿用已配置的证书与 token。
 
-## 设备 API
+### 配置入口
 
-最小固件（`:8080`）：
+| 位置 | 配置 |
+| --- | --- |
+| DSH 插件设置或 profile 的 `cordis.patch.yml` | `dataDir`、`configDir`、`timeZone`（默认 `Asia/Hong_Kong`）、`workspaceDir`、`voiceMaxChars`、`principalName`、`feishuUserId`、`feishuChatId` |
+| 同一插件设置 | `vlmUrl` / `vlmModel`、`asrUrl` / `asrModel`。视觉可用兼容端点，例如 `qwen3-vl-plus`，音频可用 `qwen3-asr-flash` 或兼容的转写端点。 |
+| `scripts/kairos.config.json` | `serverPort`（默认 3083）、`bridgePort`（8788）、`feishuAllowedChats`、`voiceGatewayEnabled` / `voiceGatewayDir` / `voiceGatewayPort`（3080）。 |
+| 同一 supervisor 配置 | `esp32BridgeEnabled`、`esp32BridgePort`（本机 HTTP 8790）、`esp32GatewayHost` / `esp32GatewayPort`（热点 WSS 8791），以及 `esp32TtsBackend`、`esp32QwenTtsRegion`、`esp32QwenTtsVoice`。 |
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/health` | 设备状态 |
-| GET | `/snapshot` | 320×240 BMP 快照 |
-| GET | `/record` | 5 秒 16 kHz mono WAV |
-| POST | `/audio` | 16 kHz/16-bit mono PCM，完整读取 body |
-| GET | `/tone` | 3 秒 440 Hz 测试音 |
+模型密钥由环境变量 `KAIROS_VLM_API_KEY`、`KAIROS_ASR_API_KEY`、`KAIROS_TTS_API_KEY` 提供。设备 token 与固定证书另存于 `dataDir/device-gateway/`。`dataDir` 保存状态、媒体与运行日志，`configDir` 保存可编辑的 prompt、工具说明和记忆规则。Windows 默认分别取 `%LOCALAPPDATA%\Kairos\data` 和 `%APPDATA%\Kairos\config`，可将后者指向仓库内的 `config/`。
 
-本地 bridge（`127.0.0.1:8790`）：
+### Duet 语音前台（可选）
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/health` | bridge 与设备 URL |
-| GET | `/snapshot` | 取图并转 JPEG |
-| POST | `/say` | 文本 → SAPI WAV → 设备 `/audio` |
-| POST | `/sense` | 并发 5 帧 + 5 秒音频，写入 `data/perceptions/sense-*` |
+Duet 的浏览器或桌面前台通过 DSH 语音代理连接本地 gateway。`dsh-duet` 与 adapter 装入同一个 Kairos profile，普通转写由 `kairosVoice.accept` 保存为 Observation 并排队唤醒 Router。Router 用 `kairos_duet_say` 经 Duet Channel 回复，也可把到期服务明确投给该 Channel。带 `reply_to` 的工单追问答复由 adapter 交给原 Ticket。
 
-Host 入口：
+Supervisor 通过兼容层为匹配的 Duet gateway 补充本地语音活动检测的时间锚点。网关版本不匹配或转写无法关联原话轮时，时间保留未知，其他语音能力仍可使用。 [Duet 时间接入](HANDOFF.md#从来源到时间)
 
-```text
-POST /kairos/api/esp32/event
-{"action":"sense"}
-```
+## ESP32 设备与语音
 
-## 工具
+ESP32-S3 通过 WSS 主动连接 Windows 热点上的设备网关。上电默认 `OFF / ONLINE`，GPIO0 短按切换自主交互。关闭自主模式时，主机仍可调用抓拍、录音和播报。播报期间的人声打断由板端 AFE 检测并停止播放，后续的 ASR、Router 回答和新一轮播报按话轮处理。
 
-| 工具 | 作用 |
-|---|---|
-| `kairos_memory_apply` | **唯一记忆写入口**：upsert Event + 完整 services，生成 Unit/Fact；services 可为空 |
-| `kairos_event_upsert/list` | 写/查 Event（会确保 Event 有 Unit） |
-| `kairos_fact_list/cancel` | 查/取消 Fact（受控维护） |
-| `kairos_fact_deliver` | `sense`/`plan` 决策后选择 text/voice/both，可附报告和 audience |
-| `kairos_fact_link_event` | 迁移/修复：把已有未关联 Fact 收编到 Event/Unit，不重复建 Ticket |
-| `kairos_unit_rebuild/cancel` | 受控维护：重建/取消已有 Event 的 Unit |
-| `kairos_device_sense` | 触发 5 秒多模态 Sense |
-| `kairos_device_observe` | 单帧快照 + VLM 描述 |
-| `kairos_device_listen` | 录音 + ASR |
-| `kairos_device_say` | 直接让 ESP32 说一句 |
-| `kairos_duet_say` | 让 duet 语音前台朗读一句回复 |
-| `kairos_observation_list/get` | 查 Observation 证据 |
-| `kairos_availability_set/list/next/cancel` | 全局忙碌区间与下一个可用时间 |
-| `kairos_workspace_search/read` | 只读工作区检索 |
-| `kairos_report_record/list` | 报告版本登记与查询 |
-| `kairos_work_request` | 把到期服务转成报告 Worker |
+- **屏幕与触控。** ST7789 状态页的 FT6336 滑条支持 0–100% 音量，首次使用默认 75%。松手后写入 NVS，重启恢复上次音量。QMI8658 驱动左上角白色 KAIROS 字标和绿底一起随设备姿态倾斜，放稳后回正。
+- **合成后端。** 默认 `windows` 使用本机 SAPI。配置 `qwen` 后由网关把 Qwen 实时音频转为 16 kHz 单声道 Opus 帧送上板。开播前合成失败可回退 SAPI，开始播放后沿用当前播放 ID 收尾。选择与凭据匹配的 `esp32QwenTtsRegion`，设置 `KAIROS_TTS_API_KEY`，重启后查看 `/health` 的 `ttsBackend`。 [Qwen 配置和复验](docs/ESP32-DEMO.md#qwen-实时合成对照)
+- **麦克风。** 默认 `MR` 为单麦加回声参考。可用 `-D KAIROS_DUAL_MIC=ON` 构建 `MMR` 对照固件，让两个板载麦克风和播放参考进入 AFE。新版双麦的误打断、漏打断和停声延迟仍待实机对照。 [MR / MMR 构建与验收](firmware/lckfb-szpi-idf-minimal/README.md#dual-microphone-comparison)
 
-`kairos_fact_record` / `kairos_fact_update` 不再暴露给 Router；它们只作为迁移和测试内部原语存在。
+已在默认 MR 真机上复验触控存档、字标方向、`OFF / ONLINE` 下按需感知与长播报并发，以及 ESP32 转写唤醒 Router 后向同一话轮播放回复。Qwen 合成已有一次独立真机回执。逐次证据和后续对照在 [阶段性总结](STAGE-SUMMARY.md) 和 [开发交接](HANDOFF.md)。
+
+### 本地接口
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET http://127.0.0.1:8790/health` | 查看网关、设备在线状态、外设能力及 TTS 后端。 |
+| 网关 `POST /say` | 发送文字播报，等待设备播放回执。 |
+| 网关 `POST /sense` | 一次按需采集，目标为 5 帧和 5 秒录音。 |
+| 网关 `POST /camera/snapshot`、`POST /listen` | 独立抓拍和录音。 |
+| DSH `POST /kairos/api/esp32/event` | 显式提交设备事件，如 `{"action":"sense"}`。 |
+| DSH `POST /kairos/api/esp32/utterance` | 网关带设备 token 提交话轮、源时间和 WAV，Host 保存转写证据后唤醒 Router。 |
 
 ## 开发与测试
 
+完整测试使用同级目录 `../dsh-superagent-prototype/src` 的真实上游 Engine。准备依赖后，在本仓库执行下面的检查。 [开发交接](HANDOFF.md#构建与装配)
+
 ```powershell
-pnpm typecheck
-pnpm test
-pnpm build
 pnpm check
+node --check client.js
+node --check scripts/feishu-bridge.mjs
+node --check scripts/wechat-bridge.mjs
+node --check scripts/esp32-device-gateway.mjs
 ```
 
-当前规模：34 个 Host 源文件、约 5,909 行；`client.js` 349 行；21 个测试文件、
-约 2,890 行、133 个测试；构建产物约 209.4 kB。版本历史和逐版本证据在
-[STAGE-SUMMARY.md](STAGE-SUMMARY.md)，未来方向在
-[docs/FUTURE-WORK.md](docs/FUTURE-WORK.md)。
+`pnpm check` 依次运行构建、类型检查和 Vitest。Host 入口为 `src/index.ts`，产物为 `lib/index.js`。`client.js` 是只读 DSH 面板；`config/` 是可编辑模板；`scripts/` 管理部署和桥接；`firmware/lckfb-szpi-idf-minimal/` 是板端源码。真实设备验收区分网关合成、音频下发、板端 `played` 和听到声音。持续音视频感知、唤醒词、长期声学稳定性和公网接入仍属后续工作。 [后续方向](docs/FUTURE-WORK.md)
 
-## 边界与后续
+### 归档与回滚
 
-- 最小固件是 demo 端点，不承担完整 UI；屏幕/触控/官方 BSP 另开工作。
-- 没有持续视频/音频、唤醒词或常驻监听。
-- 摄像头遮挡/黑图会作为 `no_content` 记录，不生成编造的 Observation。
-- 下一步：把 bridge 和固件完全脚本化、补设备侧自动化测试、评估官方 BSP 的新 I2C 迁移、再考虑多模态视觉检索与评测。
+切换配置或迁移状态前可打快照。归档会短暂停止服务，保存运行数据、宿主状态、配置与关联 Session 副本，生成可校验的 manifest。恢复时会隔离当前目录，再还原运行数据、宿主状态及配置，Session 副本留作单独检查。 [归档与回滚说明](docs/MEMORY-ARCHIVE.md)
+
+```powershell
+.\scripts\kairos.cmd archive before-migration
+.\scripts\kairos.cmd verify-archive "<snapshot-directory>"
+.\scripts\kairos.cmd restore "<snapshot-directory>"
+```

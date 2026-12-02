@@ -10,7 +10,10 @@ import { SettingsSchema, settingsPolicy } from '@upstream/policy.ts'
 import { Commands } from '@upstream/infra/commands.ts'
 import { sourceContextOf, type SourceContextDeps } from '@upstream/app/source-context.ts'
 import { FactStore, factDelivery, type Fact } from '../src/facts.ts'
-import { deliverCompleted, emitFact, factThreadKey, factTrigger, notifyFact, watchMemory } from '../src/source.ts'
+import { deliverCompleted, emitFact, factThreadKey, factTrigger, notifyFact, watchMemory, withdrawFactReminders } from '../src/source.ts'
+import { EventStore } from '../src/events.ts'
+import { MemoryGateway } from '../src/memory.ts'
+import { UnitStore } from '../src/units.ts'
 import { fileChannel } from '../src/channel.ts'
 import { memoryKind, MEMORY_HEALTH, MEMORY_KIND } from '../src/kind.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
@@ -36,7 +39,7 @@ function harness(options: { admission?: 'inferred' | 'ignore'; enabled?: boolean
   const outbox = {
     send: vi.fn((message: unknown) => { store.receipts.add(message as never) }),
     status: () => undefined,
-    withdraw: () => {},
+    withdraw: (id: string) => { store.receipts.withdraw(id) },
   }
   const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources),
     assessor, executor, outbox: outbox as never })
@@ -56,6 +59,40 @@ function gateOf(h: ReturnType<typeof harness>, fact: ReturnType<FactStore['recor
 }
 
 describe('memory Source', () => {
+  it('withdraws an old pending Outbox receipt and persists a distinct receipt after rescheduling', () => {
+    const h = harness()
+    const state = h.ctx.state as ConstructorParameters<typeof FactStore>[0]
+    const events = new EventStore(state)
+    const units = new UnitStore(state)
+    const now = new Date('2026-12-01T09:10:00Z')
+    const gateway = () => new MemoryGateway(events, units, new FactStore(state), {}, fact => withdrawFactReminders(fact, h.outbox))
+    const apply = (time: string, speechMode: 'auto' | 'verbatim' = 'auto') => gateway().apply({
+      now,
+      event: { eventKey: 'meeting', title: '评审会', time },
+      services: [{ serviceKey: 'reminder', subject: '评审会', text: '五分钟后有会', speech: '五分钟后有会',
+        speechMode, delivery: 'notify', dueIntent: { kind: 'before_event', minutes: 0 } }],
+    })
+    const first = apply('2026-12-01T17:09:20+08:00').facts[0]!
+    notifyFact(h.ctx, h.facts, first)
+    const staleId = 'kairos-reminder:' + first.id
+    expect(h.store.receipts.get(staleId)).toMatchObject({ status: 'pending', text: expect.stringContaining('17:09:20') })
+    const rescheduled = apply('2026-12-01T17:19:20+08:00').facts[0]!
+    expect(rescheduled).toMatchObject({ id: first.id, status: 'waiting', deliveryVersion: 1 })
+    expect(h.store.receipts.get(staleId)).toBeUndefined()
+    expect(h.facts.due(now.getTime())).toEqual([])
+    const restartedFacts = new FactStore(state)
+    const at = Date.parse('2026-12-01T09:19:20Z')
+    const due = restartedFacts.due(at)[0]!
+    notifyFact(h.ctx, restartedFacts, due)
+    notifyFact(h.ctx, restartedFacts, due)
+    const updatedId = staleId + ':v1'
+    expect(h.store.receipts.get(updatedId)).toMatchObject({ status: 'pending', text: expect.stringContaining('17:19:20') })
+    expect(h.store.receipts.get(updatedId)?.text).not.toContain('五分钟后')
+    expect(apply('2026-12-01T17:19:20+08:00').facts[0]).toMatchObject({ status: 'done', deliveryVersion: 1 })
+    gateway().apply({ event: { eventKey: 'meeting', title: '评审会' }, services: [], now })
+    expect(h.store.receipts.get(updatedId)).toBeUndefined()
+  })
+
   it('registers, claims its health entry, and observes one memory row', () => {
     const h = harness()
     expect(h.sources.kind(MEMORY_KIND)).toBe(memoryKind)

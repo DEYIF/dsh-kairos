@@ -1,12 +1,14 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { handleDeviceEvent, registerDeviceApi } from '../src/device-api.ts'
 import type { DeviceApiHost } from '../src/device-api.ts'
 import type { RuntimeLike } from '../src/contracts.ts'
 
 function webServer() {
-  const routes: Array<{ path: string }> = []
+  const routes: Parameters<DeviceApiHost['register']>[0][] = []
   const host = {
-    register(route: { kind: 'exact'; path: string }) {
+    register(route: Parameters<DeviceApiHost['register']>[0]) {
       routes.push(route)
       return () => {}
     },
@@ -27,6 +29,28 @@ describe('ESP32 device event API', () => {
     registerDeviceApi(host, runtime())
     expect(routes).toHaveLength(1)
     expect(routes[0]!.path).toBe('/kairos/api/esp32/event')
+  })
+
+  it('accepts utterances only from the authenticated device gateway', async () => {
+    const { host, routes } = webServer()
+    const utterance = vi.fn().mockResolvedValue({ status: 'accepted', observationId: 'observation-1' })
+    registerDeviceApi(host, runtime(), { gatewayToken: 'gateway-secret', utterance })
+    const route = routes.find(item => item.path === '/kairos/api/esp32/utterance')!
+    const body = { deviceId: 'board-1', requestId: 'turn-1', text: '你好' }
+    const request = (token: string, payload: unknown) => Object.assign(
+      Readable.from([JSON.stringify(payload)]),
+      { method: 'POST', headers: { 'x-kairos-token': token } },
+    ) as unknown as IncomingMessage
+    const response = { writeHead: vi.fn(), end: vi.fn() }
+    await route.handler(request('wrong-token', body), response as unknown as ServerResponse)
+    expect(response.writeHead).toHaveBeenLastCalledWith(401, expect.any(Object))
+    expect(utterance).not.toHaveBeenCalled()
+    await route.handler(request('gateway-secret', { ...body, text: '' }), response as unknown as ServerResponse)
+    expect(response.writeHead).toHaveBeenLastCalledWith(400, expect.any(Object))
+    expect(utterance).not.toHaveBeenCalled()
+    await route.handler(request('gateway-secret', body), response as unknown as ServerResponse)
+    expect(response.writeHead).toHaveBeenLastCalledWith(200, expect.any(Object))
+    expect(utterance).toHaveBeenCalledWith(body)
   })
 
   it('prompts the Router with a fixed prompt for a sense action', async () => {

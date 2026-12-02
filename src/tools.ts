@@ -5,7 +5,7 @@ import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { factChannels, primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
-import { listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
+import { listenOnEsp32, playOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import type { SenseOutcome } from './sense-service.ts'
 import { EventStore, relatedEvents } from './events.ts'
 import type { ObservationStore } from './observations.ts'
@@ -13,15 +13,20 @@ import type { PerceptionProvider } from './perception.ts'
 import { guardDelivery } from './safety.ts'
 import { applyToolPrompts } from './tool-prompts.ts'
 import { esp32Channel, resolveChannelPlan } from './delivery.ts'
+import { DUET_KIND } from './duet.ts'
 import type { ChannelTarget } from './delivery.ts'
 import { cancelUnit, rebuildUnit } from './unit-service.ts'
 import type { UnitServiceInput } from './unit-service.ts'
 import type { UnitServiceSnapshot, UnitStore } from './units.ts'
+import { unitAllowsDelivery } from './units.ts'
 import type { AvailabilityStore } from './availability.ts'
 import { searchWorkspace, readWorkspaceText } from './workspace.ts'
 import type { ReportStore } from './reports.ts'
-import { MemoryGateway } from './memory.ts'
+import { MemoryGateway, resolveEventTime } from './memory.ts'
 import type { DeliveryAudience, Principal } from './audience.ts'
+import { DEFAULT_TIME_ZONE, localDate, resolveTime, timeIntentSchema } from './time.ts'
+import type { TimeContext } from './time.ts'
+import type { Fact } from './facts.ts'
 
 export interface ToolExtras {
   availability?: AvailabilityStore
@@ -29,6 +34,9 @@ export interface ToolExtras {
   workspaceDir?: string
   dataDir?: string
   principal?: Principal
+  timeContext?: TimeContext
+  withdrawReminder?: (fact: Fact) => void
+  esp32Reply?: (observationId: string, text: string) => { ok: boolean; error?: string }
 }
 
 interface FactTool {
@@ -36,6 +44,16 @@ interface FactTool {
   description: string
   schema: z.ZodType
   execute(args: unknown, signal: AbortSignal | undefined): Promise<unknown>
+}
+
+function decisionIsCurrent(fact: Fact, version: number | undefined, units: UnitStore | undefined): boolean {
+  const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
+  const now = Date.now()
+  return (version ?? 0) === (fact.deliveryVersion ?? 0)
+    && unitAllowsDelivery(unit)
+    && (fact.status === 'due' || fact.status === 'waiting')
+    && fact.dueAt !== undefined && Date.parse(fact.dueAt) <= now
+    && (fact.availableAt === undefined || Date.parse(fact.availableAt) <= now)
 }
 
 const channelSchema = z.object({
@@ -77,12 +95,14 @@ const listSchema = z.object({
 
 const cancelSchema = z.object({
   id: z.string().min(1).describe('kairos_fact_list 返回的事实 ID'),
+  deliveryVersion: z.number().int().min(0).optional().describe('源于到期计划提示时，使用提示中的投递版本'),
 })
 
 const deviceSaySchema = z.object({
-  text: z.string().min(1).max(1000).describe('要朗读并显示在 ESP32 上的文字'),
-  display: z.string().max(160).optional().describe('屏幕短文本；省略时取 text 前 120 字'),
-  device: z.string().max(200).optional().describe('ESPHome 设备名或局域网地址；省略用桥接默认值'),
+  text: z.string().trim().min(1).max(600).describe('要用 ESP32 朗读的文字'),
+  display: z.string().max(160).optional().describe('兼容旧设备的屏幕短文本'),
+  device: z.string().max(200).optional().describe('设备 ID，省略用网关默认值'),
+  replyTo: z.string().min(1).max(80).optional().describe('回复刚由 ESP32 发起的语音时，填该次语音的 Observation ID'),
 }).strict()
 
 const deviceObserveSchema = z.object({
@@ -95,9 +115,10 @@ const deviceListenSchema = z.object({
 
 const deviceSenseSchema = z.object({
   reason: z.string().max(200).optional().describe('为什么现在要 Sense；只用于审计，不写记忆'),
+  device: z.string().min(1).max(80).optional().describe('目标设备 ID，省略用网关默认值'),
 }).strict()
 
-export type SenseRunner = (trigger: 'user' | 'router' | 'schedule') => Promise<SenseOutcome>
+export type SenseRunner = (trigger: 'user' | 'router' | 'schedule', device?: string) => Promise<SenseOutcome>
 
 const updateSchema = z.object({
   id: z.string().min(1).describe('要修改的事实 ID'),
@@ -119,6 +140,7 @@ const updateSchema = z.object({
 
 const factDeliverSchema = z.object({
   factId: z.string().min(1).describe('已到期、interruptionPolicy=sense 的 Fact ID'),
+  deliveryVersion: z.number().int().min(0).optional().describe('感知或计划决策提示中的投递版本'),
   mode: z.enum(['text', 'voice', 'both']).describe('text=只发文字渠道；voice=只发 ESP32 语音；both=两者都发'),
   audience: audienceSchema.optional().describe('文字结果的交付边界；交付件默认 owner_private，普通提醒默认 origin_thread'),
   reportId: z.string().optional().describe('要随文字消息发送的报告 ID；voice 模式不会发送文件'),
@@ -149,7 +171,8 @@ const eventLinkSchema = z.object({
 const eventUpsertSchema = z.object({
   eventKey: z.string().min(1).max(200).describe('稳定键，例如 meeting:2026-11-26T15:00+08:00；同一事件必须复用'),
   title: z.string().min(1).max(300).describe('事件标题，例如“与设计团队评审 Proactive Agent 方案”'),
-  time: z.string().optional().describe('事件时间的 ISO-8601；没有明确时间可省略'),
+  time: z.string().optional().describe('事件发生的 ISO-8601 时刻，含 Z 或 UTC 偏移；与 timeIntent 二选一'),
+  timeIntent: timeIntentSchema.optional(),
   participants: z.array(z.string()).optional().describe('参与人/相关人'),
   context: z.string().max(4000).optional().describe('背景、主题、承诺和当前状态'),
   facts: z.array(eventFactSchema).optional().describe('事件内的事实；不必拆成独立 Fact'),
@@ -160,6 +183,7 @@ const eventUpsertSchema = z.object({
 
 const eventListSchema = z.object({
   query: z.string().optional().describe('按语义/关键词查找相关事件；省略则按更新时间列出'),
+  onDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('按用户时区查询事件发生的本地日期 YYYY-MM-DD'),
   status: z.enum(['active', 'resolved', 'expired']).optional(),
   limit: z.number().int().min(1).max(50).default(8),
 })
@@ -176,9 +200,12 @@ const unitServiceSchema = z.object({
   kind: z.enum(['need', 'schedule', 'preference', 'note']).default('note'),
   subject: z.string().min(1).max(200).describe('子服务一句话目标'),
   text: z.string().min(1).max(4000).describe('子服务完整内容，含时间、交付物要求或提醒话术'),
-  speech: z.string().trim().min(1).max(120).optional().describe('纯提醒的语音短摘要（40–80 中文字）；省略时用 subject'),
+  speech: z.string().min(1).max(120).optional().describe('语音短摘要；用户要求逐字播报时与 speechMode=verbatim 同用'),
+  speechMode: z.enum(['auto', 'verbatim']).optional().describe('auto 按事件时间生成中性文案；verbatim 逐字朗读用户指定的 speech'),
   delivery: z.enum(['ticket', 'notify']).default('ticket').describe('notify=纯提醒；ticket=需要产出交付物的工作'),
-  dueAt: z.string().optional().describe('子服务到期 ISO-8601；省略表示只存长期记忆'),
+  dueAt: z.string().optional().describe('原定服务的 ISO-8601 时刻，含 Z 或 UTC 偏移；与 dueIntent 二选一'),
+  dueIntent: timeIntentSchema.optional(),
+  timing: z.enum(['flexible', 'hard']).optional().describe('flexible 忙碌时延至空闲并留 10 分钟；只有用户明确要求准点打断时用 hard'),
   channels: z.array(channelSchema).max(5).optional().describe('显式指定投递渠道；优先级最高'),
   targets: z.array(targetSchema).max(2).optional().describe('渠道意图：feishu / esp32'),
   importance: importanceSchema.optional(),
@@ -197,7 +224,7 @@ const memoryApplySchema = z.object({
 
 const unitRebuildSchema = z.object({
   eventId: z.string().min(1).describe('需要重审的事件 ID'),
-  services: z.array(unitServiceSchema).min(1).max(20).describe('该单元完整的新子服务列表；未提交的未完成服务会被取消'),
+  services: z.array(unitServiceSchema).max(20).describe('该单元完整的新子服务列表；空列表移除全部未完成服务'),
   importance: importanceSchema.optional().describe('整个单元的重要性，子服务可覆盖'),
   fallbackChannel: channelSchema.optional().describe('没有显式 channels 的子服务的默认会话；通常传当前飞书消息的 channel'),
 }).describe('用一个完整服务列表重建主动单元；先校验全部服务，失败时单元保持 stale')
@@ -256,12 +283,10 @@ export function tools(
           allowVoice: guard.delivery === 'notify',
         })
         const { targets: _targets, ...rest } = input
-        const adjustedDueAt = input.dueAt !== undefined && extras.availability !== undefined && (input.interruptionPolicy === 'sense' || input.interruptionPolicy === 'plan')
-          ? extras.availability.nextAvailableAt(input.dueAt)
-          : input.dueAt
+        const dueDetails = input.dueAt === undefined ? undefined : resolveTime(input.dueAt, extras.timeContext)
         const fact = store.record({
           ...rest,
-          ...(adjustedDueAt === undefined ? {} : { dueAt: adjustedDueAt }),
+          ...(dueDetails === undefined ? {} : { dueAt: dueDetails.at, dueDetails }),
           delivery: guard.delivery,
           ...(plan.channels.length === 0 ? {} : { channels: plan.channels, channel: plan.channels[0] }),
           channelSource: plan.source,
@@ -287,6 +312,11 @@ export function tools(
       schema: cancelSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof cancelSchema>
+        const previous = store.get(input.id)
+        if (input.deliveryVersion !== undefined && (previous?.deliveryVersion ?? 0) !== input.deliveryVersion) {
+          return { ok: false, error: '服务已重新排程，请使用最新的计划决策' }
+        }
+        if (previous !== undefined) extras.withdrawReminder?.(previous)
         const fact = store.cancel(input.id)
         return fact === undefined ? { ok: false, error: `没有找到事实 ${input.id}` } : { ok: true, fact }
       },
@@ -299,11 +329,11 @@ export function tools(
         const input = raw as z.infer<typeof factDeliverSchema>
         const fact = store.get(input.factId)
         if (fact === undefined) return { ok: false, error: `没有找到事实 ${input.factId}` }
-        if (fact.status === 'done' || fact.status === 'cancelled') {
-          return { ok: false, error: `事实 ${input.factId} 已经是 ${fact.status}` }
+        if (!decisionIsCurrent(fact, input.deliveryVersion, units)) {
+          return { ok: false, error: '提醒当前无法投递，请核对到期时间、状态和投递版本' }
         }
         const existing = factChannels(fact)
-        const textChannel = existing.find(channel => channel.source !== 'kairos-esp32')
+        const textChannel = existing.find(channel => channel.source !== 'kairos-esp32' && channel.source !== DUET_KIND)
         const voiceChannel = existing.find(channel => channel.source === 'kairos-esp32') ?? esp32Channel()
         const channels = input.mode === 'voice'
           ? [voiceChannel]
@@ -396,12 +426,20 @@ export function tools(
         description: '登记用户全局忙碌区间（不挂 Event/Unit）。用户说“14:00-16:00 开会/勿扰”时调用。',
         schema: z.object({
           title: z.string().trim().min(1).max(120),
-          startAt: z.string().min(1),
-          endAt: z.string().min(1),
+          startAt: z.union([z.string().min(1), timeIntentSchema]),
+          endAt: z.union([z.string().min(1), timeIntentSchema]),
         }),
         async execute(raw) {
-          const input = raw as { title: string; startAt: string; endAt: string }
-          return { ok: true, availability: availability.record(input) }
+          const input = raw as { title: string; startAt: Parameters<typeof resolveTime>[0]; endAt: Parameters<typeof resolveTime>[0] }
+          try {
+            const startDetails = resolveTime(input.startAt, extras.timeContext)
+            const endDetails = resolveTime(input.endAt, extras.timeContext)
+            return { ok: true, availability: availability.record({
+              title: input.title, startAt: startDetails.at, endAt: endDetails.at, startDetails, endDetails,
+            }) }
+          } catch (error) {
+            return { ok: false, error: String(error) }
+          }
         },
       },
       {
@@ -414,12 +452,17 @@ export function tools(
         name: 'kairos_availability_next',
         description: '确定性计算某个时刻之后的下一个可用时间；忙碌中会自动加 10 分钟缓冲。',
         schema: z.object({
-          from: z.string().optional(),
+          from: z.union([z.string().min(1), timeIntentSchema]).optional(),
           bufferMinutes: z.number().int().min(0).max(120).default(10),
         }),
         async execute(raw) {
-          const input = raw as { from?: string; bufferMinutes: number }
-          return { ok: true, nextAvailableAt: availability.nextAvailableAt(input.from, input.bufferMinutes * 60_000) }
+          const input = raw as { from?: Parameters<typeof resolveTime>[0]; bufferMinutes: number }
+          try {
+            const from = input.from === undefined ? undefined : resolveTime(input.from, extras.timeContext)
+            return { ok: true, nextAvailableAt: availability.nextAvailableAt(from?.at, input.bufferMinutes * 60_000) }
+          } catch (error) {
+            return { ok: false, error: String(error) }
+          }
         },
       },
       {
@@ -487,19 +530,22 @@ export function tools(
         description: '把一个已到期的提醒转成 Worker 任务（Ticket），用于生成/修改报告。必须先有 due fact；可选 reportId 表示这是新版本。',
         schema: z.object({
           factId: z.string().min(1),
+          deliveryVersion: z.number().int().min(0).optional().describe('到期计划提示中的投递版本'),
           subject: z.string().min(1).max(200),
           text: z.string().min(1).max(4000),
           reportId: z.string().optional(),
           audience: audienceSchema.optional(),
         }),
         async execute(raw) {
-          const input = raw as { factId: string; subject: string; text: string; reportId?: string; audience?: DeliveryAudience }
+          const input = raw as { factId: string; subject: string; text: string; reportId?: string; audience?: DeliveryAudience; deliveryVersion?: number }
           const previous = store.get(input.factId)
           if (previous === undefined) return { ok: false, error: '没有找到到期事实' }
+          if (!decisionIsCurrent(previous, input.deliveryVersion, units)) {
+            return { ok: false, error: '服务当前无法执行，请核对到期时间、状态和投递版本' }
+          }
           if (events !== undefined && previous.eventId === undefined) {
             return { ok: false, error: '该事实没有 Event 根；请先用 kairos_memory_apply 或 kairos_fact_link_event 把它归入 Event/Unit，再创建报告任务' }
           }
-          store.update(previous.id, { status: 'done' })
           const inherited = factChannels(previous)
           const fact = store.record({
             kind: 'need',
@@ -516,13 +562,14 @@ export function tools(
           })
           if (events !== undefined && units !== undefined && previous.eventId !== undefined) {
             try {
-              const gateway = new MemoryGateway(events, units, store)
+              const gateway = new MemoryGateway(events, units, store, extras.timeContext, extras.withdrawReminder)
               gateway.linkFact(fact.id, previous.eventId, `work-${fact.id.slice(0, 8)}`)
             } catch (error) {
               store.update(fact.id, { status: 'cancelled' })
               return { ok: false, error: `报告任务无法归入 Event/Unit：${String(error)}` }
             }
           }
+          store.update(previous.id, { status: 'done' })
           const linked = store.get(fact.id) ?? fact
           return { ok: true, fact: linked, message: '已创建报告任务；Worker 完成后结果会回到当前会话。' }
         },
@@ -530,7 +577,7 @@ export function tools(
     )
   }
   const memory = events !== undefined && units !== undefined
-    ? new MemoryGateway(events, units, store)
+    ? new MemoryGateway(events, units, store, extras.timeContext, extras.withdrawReminder)
     : undefined
   // Bare fact writes are not a Router capability. They remain internal migration primitives only; new memory must be
   // written through an Event and its Unit so every schedulable Fact has an aggregate root.
@@ -571,17 +618,20 @@ export function tools(
       schema: eventUpsertSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof eventUpsertSchema>
-        if (memory !== undefined) {
-          const result = memory.upsertEvent(input)
-          return {
-            ok: true,
-            event: result.event,
-            unit: result.unit,
-            ...(result.createdUnit ? { createdUnit: true } : { unitStaysPaused: true }),
+        try {
+          if (memory !== undefined) {
+            const result = memory.upsertEvent(input)
+            return {
+              ok: true,
+              event: result.event,
+              unit: result.unit,
+              ...(result.createdUnit ? { createdUnit: true } : { unitStaysPaused: true }),
+            }
           }
+          return { ok: true, event: events.upsert(resolveEventTime(input, extras.timeContext ?? {})) }
+        } catch (error) {
+          return { ok: false, error: String(error) }
         }
-        const event = events.upsert(input)
-        return { ok: true, event }
       },
     },
     {
@@ -590,11 +640,14 @@ export function tools(
       schema: eventListSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof eventListSchema>
+        const timeZone = extras.timeContext?.timeZone ?? DEFAULT_TIME_ZONE
+        const candidates = events.list().filter(event =>
+          (input.status === undefined || event.status === input.status)
+          && (input.onDate === undefined || (event.time !== undefined && localDate(event.time, timeZone) === input.onDate)))
         const found = input.query === undefined || input.query.trim() === ''
-          ? events.list()
-          : relatedEvents(events, [{ text: input.query }], input.limit)
-        const filtered = found.filter(event => input.status === undefined || event.status === input.status)
-        return { ok: true, events: filtered.slice(0, input.limit) }
+          ? candidates
+          : relatedEvents(events, [{ text: input.query, timeZone }], input.limit, candidates)
+        return { ok: true, events: found.slice(0, input.limit) }
       },
     },
     ...(units === undefined ? [] : [
@@ -677,6 +730,8 @@ export function tools(
             const result = rebuildUnit(store, units, {
               event,
               services: input.services,
+              timeContext: extras.timeContext,
+              withdrawReminder: extras.withdrawReminder,
               ...(input.importance === undefined ? {} : { importance: input.importance }),
               ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
             })
@@ -696,26 +751,29 @@ export function tools(
             ? units.get(input.unitId)
             : input.eventId !== undefined ? units.byEvent(input.eventId) : undefined
           if (unit === undefined) return { ok: false, error: '没有找到主动单元' }
-          const result = cancelUnit(store, units, unit.id)
+          const result = cancelUnit(store, units, unit.id, new Date(), extras.withdrawReminder)
           return result === undefined ? { ok: false, error: '主动单元不存在' } : { ok: true, unit: result.unit, cancelled: result.cancelled }
         },
       },
     ]),
     {
       name: 'kairos_device_say',
-      description: '让 ESP32 音箱朗读一段话，并在屏幕上显示短文本。用户明确要求在 ESP32/音箱/屏幕上播报，或需要把一条已确认的结果推到设备时调用。它只输出，不写记忆，不改变事实或 Ticket；不要用它代替普通回复。',
+      description: '让 ESP32 音箱朗读一段话。回复刚从 ESP32 发起的语音时必须填 replyTo，取该次语音的 Observation ID。用户明确要求主动在设备播报时可指定 device。只输出语音，不写记忆，不改变事实或 Ticket。',
       schema: deviceSaySchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceSaySchema>
-        const result = await sayOnEsp32({
+        if (input.replyTo !== undefined) {
+          const queued = extras.esp32Reply?.(input.replyTo, input.text)
+          if (queued === undefined) return { ok: false, error: 'ESP32 语音回复通道未注册' }
+          return queued.ok ? { ok: true, status: 'queued', message: '已提交到本次 ESP32 话轮' } : queued
+        }
+        const result = await playOnEsp32({
           id: `kairos-device:${Date.now()}`,
           text: input.text,
           ...(input.display === undefined ? {} : { display: input.display }),
           ...(input.device === undefined ? {} : { device: input.device }),
         })
-        return result === 'sent'
-          ? { ok: true, message: 'ESP32 播报已提交' }
-          : { ok: false, error: 'ESP32 bridge 找不到该设备或请求无效' }
+        return { ok: result.status === 'played', ...result }
       },
     },
     {
@@ -728,9 +786,9 @@ export function tools(
           return { ok: false, error: 'Sense 采集器未注册' }
         }
         try {
-          const outcome = await sense('router')
+          const outcome = await sense('router', input.device)
           return {
-            ok: true,
+            ok: outcome.status === 'ok' || outcome.status === 'partial' || outcome.status === 'no_content',
             ...(input.reason === undefined ? {} : { reason: input.reason }),
             session: outcome.session,
             observations: outcome.observations,
@@ -911,6 +969,19 @@ interface ToolContext {
   agents: { get(id: string): AgentLike | undefined }
 }
 
+/** DSH validates the returned value before rendering. Absent optional properties must be omitted. */
+function omitUndefinedProperties(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitUndefinedProperties)
+  if (value === null || typeof value !== 'object') return value
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return value
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, child]) => child !== undefined)
+      .map(([key, child]) => [key, omitUndefinedProperties(child)]),
+  )
+}
+
 /**
  * Registers the Router-only fact tools on the master agent. Scoped registrations stay visible through `restrict`, so the
  * upstream Router's tool allow-list does not need to change.
@@ -946,7 +1017,10 @@ export function registerFactTools(
           schema: { type: 'object', additionalProperties: true },
           render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
-        execute: (args: unknown, execution: { signal?: AbortSignal }) => spec.execute(spec.schema.parse(args), execution?.signal),
+        async execute(args: unknown, execution: { signal?: AbortSignal }) {
+          const result = await spec.execute(spec.schema.parse(args), execution?.signal)
+          return omitUndefinedProperties(result)
+        },
       }))
     }
   }

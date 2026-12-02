@@ -17,7 +17,7 @@ function message(overrides: Record<string, unknown> = {}) {
 
 describe('ESP32 output channel', () => {
   it('posts an announcement to the bridge', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, status: 'played' }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     await expect(esp32Kind.channel?.send({ commands: {} } as never, message() as never)).resolves.toBe('sent')
     expect(fetchMock).toHaveBeenCalledWith(ESP32_SEND_URL, expect.objectContaining({ method: 'POST' }))
@@ -30,7 +30,7 @@ describe('ESP32 output channel', () => {
   })
 
   it('uses a per-message bridge URL and token', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    const fetchMock = vi.fn(async () => new Response('{"status":"played"}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     await sayOnEsp32(
       { id: 'demo', text: 'hello' },
@@ -43,6 +43,24 @@ describe('ESP32 output channel', () => {
       }),
     )
     vi.unstubAllGlobals()
+  })
+
+  it('does not retry interrupted or uncertain playback and requires a device receipt for sent', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('{"status":"interrupted"}'))
+      .mockResolvedValueOnce(new Response('{"status":"failed","retryable":false}', { status: 502 }))
+      .mockResolvedValueOnce(new Response('{"status":"offline","retryable":true}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{"ok":true}'))
+    vi.stubGlobal('fetch', fetchMock)
+    const input = { id: 'demo', text: '你好' }
+    try {
+      await expect(sayOnEsp32(input)).resolves.toBe('gone')
+      await expect(sayOnEsp32(input)).resolves.toBe('gone')
+      await expect(sayOnEsp32(input)).rejects.toThrow('ESP32 playback offline')
+      await expect(sayOnEsp32(input)).rejects.toThrow('did not return a playback result')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('treats a missing device route as gone and propagates bridge failures', async () => {

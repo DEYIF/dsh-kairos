@@ -1,6 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
 
+export class EmptyTranscriptError extends Error {
+  constructor() { super('ASR returned no transcript') }
+}
+
 /** Small, transport-neutral contract so the plugin can be tested with a fake provider and later swap HTTP/local models. */
 export interface ImageFrameInput {
   path: string
@@ -265,7 +269,7 @@ export function createPerception(
         })
         if (!response.ok) throw new Error(`ASR request failed: ${response.status} ${await response.text()}`)
         const transcript = responseText(await response.json() as unknown).trim()
-        if (transcript === '') throw new Error('ASR returned no transcript')
+        if (transcript === '') throw new EmptyTranscriptError()
         return { transcript, model: asrModel }
       }
 
@@ -283,7 +287,7 @@ export function createPerception(
       const transcript = typeof payload.text === 'string'
         ? payload.text
         : typeof payload.transcript === 'string' ? payload.transcript : ''
-      if (transcript.trim() === '') throw new Error('ASR returned no transcript')
+      if (transcript.trim() === '') throw new EmptyTranscriptError()
       return {
         transcript: transcript.trim(),
         ...(typeof payload.language === 'string' ? { language: payload.language } : {}),

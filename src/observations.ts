@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { sourceTimestamp } from './source-time.ts'
 
 /**
  * One model-readable observation derived from a camera frame or a short audio clip.
@@ -19,7 +20,9 @@ export interface ObservationFrame {
 export interface Observation {
   id: string
   modality: ObservationModality
-  capturedAt: string
+  capturedAt?: string
+  /** The caller supplied an explicit capture time rather than a storage time. */
+  captureTimeKnown?: true
   createdAt: string
   device: string
   trigger?: string
@@ -117,7 +120,7 @@ export class ObservationStore {
     return this.state.keys(PREFIX)
       .map(key => this.state.get<Observation>(key))
       .filter((observation): observation is Observation => observation !== undefined)
-      .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || b.id.localeCompare(a.id))
+      .sort((a, b) => (b.capturedAt ?? b.createdAt).localeCompare(a.capturedAt ?? a.createdAt) || b.id.localeCompare(a.id))
       .slice(0, Math.max(1, limit))
   }
 
@@ -134,13 +137,12 @@ export class ObservationStore {
     if (input.artifactPath.trim().length === 0) throw new Error('artifactPath is required')
     if (input.artifactBytes < 0 || !Number.isFinite(input.artifactBytes)) throw new Error('artifactBytes must be non-negative')
     if (input.summary.trim().length === 0) throw new Error('summary is required')
-    const capturedAtDate = input.capturedAt === undefined ? now : new Date(input.capturedAt)
-    if (Number.isNaN(capturedAtDate.getTime())) throw new Error('capturedAt must be an ISO-8601 time')
-    const capturedAt = capturedAtDate.toISOString()
+    const capturedAt = sourceTimestamp(input.capturedAt)
+    if (input.capturedAt !== undefined && capturedAt === undefined) throw new Error('capturedAt must be an ISO-8601 time with an explicit offset')
     const observation: Observation = {
       id: randomUUID(),
       modality: input.modality,
-      capturedAt,
+      ...(capturedAt === undefined ? {} : { capturedAt, captureTimeKnown: true }),
       createdAt: now.toISOString(),
       device: clean(input.device ?? 'kairos-szpi', 80),
       ...(input.trigger === undefined ? {} : { trigger: clean(input.trigger, 300) }),
@@ -175,7 +177,7 @@ export class ObservationStore {
 /** Compact representation used in inbox context. Never include base64 or raw media bytes. */
 export function renderObservation(observation: Observation): string {
   const parts = [
-    `- id=${observation.id} modality=${observation.modality} capturedAt=${observation.capturedAt} device=${observation.device}`,
+    `- id=${observation.id} modality=${observation.modality} capturedAt=${observation.captureTimeKnown ? observation.capturedAt : 'unknown'} device=${observation.device}`,
     `  summary: ${observation.summary}`,
   ]
   if (observation.sessionId !== undefined) parts.push(`  session: ${observation.sessionId}`)

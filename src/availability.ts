@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { absoluteTime } from './time.ts'
+import type { ResolvedTime } from './time.ts'
 
 export type AvailabilityStatus = 'active' | 'cancelled'
 export type AvailabilitySource = 'manual' | 'calendar'
@@ -8,6 +10,8 @@ export interface Availability {
   title: string
   startAt: string
   endAt: string
+  startDetails?: ResolvedTime
+  endDetails?: ResolvedTime
   status: AvailabilityStatus
   source: AvailabilitySource
   createdAt: string
@@ -18,6 +22,8 @@ export interface AvailabilityInput {
   title: string
   startAt: string
   endAt: string
+  startDetails?: ResolvedTime
+  endDetails?: ResolvedTime
   source?: AvailabilitySource
 }
 
@@ -31,9 +37,11 @@ const PREFIX = 'kairos-memory:availability:'
 export const BUSY_BUFFER_MS = 10 * 60_000
 
 function timestamp(value: string, name: string): number {
-  const parsed = Date.parse(value)
-  if (!Number.isFinite(parsed)) throw new Error(`${name} 不是有效时间：${value}`)
-  return parsed
+  try {
+    return Date.parse(absoluteTime(value))
+  } catch (error) {
+    throw new Error(name + ' 须为有效的带时区时间', { cause: error })
+  }
 }
 
 export function isBusy(ranges: readonly Availability[], at: Date | string = new Date()): boolean {
@@ -50,17 +58,18 @@ export function nextAvailableAt(
   from: Date | string = new Date(),
   bufferMs = BUSY_BUFFER_MS,
 ): string {
-  let cursor = typeof from === 'string' ? timestamp(from, 'from') : from.getTime()
+  const cursor = typeof from === 'string' ? timestamp(from, 'from') : from.getTime()
+  let busyEnd: number | undefined
   const active = ranges
     .filter(range => range.status === 'active')
     .map(range => ({ start: Date.parse(range.startAt), end: Date.parse(range.endAt) }))
     .filter(range => Number.isFinite(range.start) && Number.isFinite(range.end) && range.end > cursor)
     .sort((a, b) => a.start - b.start)
   for (const range of active) {
-    if (range.start > cursor) break
-    if (range.end > cursor) cursor = range.end + bufferMs
+    if (range.start > (busyEnd === undefined ? cursor : busyEnd + bufferMs)) break
+    busyEnd = Math.max(busyEnd ?? cursor, range.end)
   }
-  return new Date(cursor).toISOString()
+  return new Date(busyEnd === undefined ? cursor : busyEnd + bufferMs).toISOString()
 }
 
 /** Busy periods are user-wide state; they deliberately do not belong to an Event or Unit. */
@@ -86,6 +95,8 @@ export class AvailabilityStore {
       title: input.title.trim(),
       startAt: new Date(start).toISOString(),
       endAt: new Date(end).toISOString(),
+      startDetails: input.startDetails,
+      endDetails: input.endDetails,
       status: 'active',
       source: input.source ?? 'manual',
       createdAt: stamp,

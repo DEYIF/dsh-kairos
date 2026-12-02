@@ -112,6 +112,22 @@ describe('Sense windows', () => {
     expect(outcome.session.error).toContain('VLM unavailable')
   })
 
+  it('keeps usable audio when the camera failed and preserves the device diagnostic', async () => {
+    const store = state()
+    const outcome = await runSense('router', rawSense({
+      device: 'board-1',
+      frames: [],
+      status: 'partial',
+      error: 'camera capture failed',
+    }), {
+      observations: new ObservationStore(store),
+      sessions: new PerceptionSessionStore(store),
+      perception: { transcribeAudio: async () => ({ transcript: '下午三点开会' }) },
+    })
+    expect(outcome.session).toMatchObject({ device: 'board-1', status: 'partial', error: 'camera capture failed' })
+    expect(outcome.observations).toMatchObject([{ device: 'board-1', modality: 'audio', transcript: '下午三点开会' }])
+  })
+
   it('exposes a Router-callable sense tool that returns the session and observations', async () => {
     const store = state()
     const facts = new FactStore(store)

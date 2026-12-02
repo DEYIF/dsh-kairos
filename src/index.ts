@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext } from './data.ts'
 import { FactStore } from './facts.ts'
@@ -8,7 +10,8 @@ import { EventStore } from './events.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
-import { ESP32_HEALTH, ESP32_KIND, esp32Kind, senseOnEsp32 } from './esp32-kind.ts'
+import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
+import { createEsp32Voice } from './esp32-voice.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
@@ -18,7 +21,9 @@ import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
 import { PerceptionSessionStore } from './perception-sessions.ts'
 import { runSense } from './sense-service.ts'
-import { watchMemory } from './source.ts'
+import { watchMemory, withdrawFactReminders } from './source.ts'
+import { findSourceTime } from './source-time.ts'
+import { DEFAULT_TIME_ZONE, isTimeZone } from './time.ts'
 import { registerFactTools } from './tools.ts'
 import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
@@ -41,6 +46,7 @@ export const Config = z.object({
   vlmModel: z.string().trim().default('').describe('视觉模型名；留空则不启用图像理解'),
   asrUrl: z.string().trim().default('').describe('音频转写地址（OpenAI-compatible transcriptions，或 Qwen chat-completions 的 /v1 基址）'),
   asrModel: z.string().trim().default('').describe('音频转写模型名；qwen3-asr-* 自动走 chat/completions；留空则不启用语音转写'),
+  timeZone: z.string().refine(isTimeZone, '需要有效的 IANA 时区').default(DEFAULT_TIME_ZONE).describe('用户 IANA 时区，例如 Asia/Hong_Kong'),
   principalName: z.string().trim().default('').describe('Owner display name for this Kairos installation'),
   feishuUserId: z.string().trim().default('').describe('Owner Feishu open_id (ou_...) for private delivery'),
   feishuChatId: z.string().trim().default('').describe('Owner private Feishu chat_id (oc_...) if it already exists'),
@@ -103,6 +109,10 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const reports = new ReportStore(state)
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
+  const timeContext = {
+    timeZone: options.timeZone,
+    findOrigin: (origin: Parameters<typeof findSourceTime>[2]) => findSourceTime(state, observations, origin),
+  }
   const sessions = new PerceptionSessionStore(state)
   const perception = createPerception({
     vlmUrl: options.vlmUrl,
@@ -110,6 +120,12 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     asrUrl: options.asrUrl,
     asrModel: options.asrModel,
   })
+  const esp32Voice = createEsp32Voice({
+    host, observations, dataDir, state, timeZone: options.timeZone,
+    ...(perception === undefined ? {} : { perception }),
+    notify: message => esp32.notify(message),
+  })
+  const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
 
   // The duplex voice front end: every transcript becomes evidence first, then a Router wake-up. Replies ride the same
   // `duet` Channel the adapter registers, so speech keeps one idempotent Outbox with the text channels.
@@ -129,6 +145,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     observations,
     dataDir,
     state,
+    timeZone: options.timeZone,
     notify: message => duetChannel()?.notify(message),
   })
   ctx.effect(() => {
@@ -145,13 +162,25 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void esp32.ready
-      .then(() => {
-        if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'ready', detail: 'ESP32 输出端点已注册' })
-      })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'error', detail: String(error) })
-      })
+    const monitor = async () => {
+      await esp32.ready
+      while (!controller.signal.aborted) {
+        const bridgeUrl = esp32Config()?.bridgeUrl
+        try {
+          const device = await readEsp32Health(bridgeUrl === undefined ? {} : { bridgeUrl })
+          if (controller.signal.aborted) return
+          esp32.report(ESP32_HEALTH, device.connected
+            ? { state: 'ready', detail: `${device.deviceId ?? 'ESP32'} 在线，主动感知与交互${device.autonomous ? '已开启' : '待机'}` }
+            : { state: 'starting', detail: '设备网关在线，等待 ESP32 连接' })
+        } catch (error) {
+          if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'error', detail: String(error) })
+        }
+        await delay(5_000, undefined, { signal: controller.signal })
+      }
+    }
+    void monitor().catch((error: unknown) => {
+      if (!controller.signal.aborted) esp32.report(ESP32_HEALTH, { state: 'error', detail: String(error) })
+    })
     return () => controller.abort()
   }, 'dsh-kairos: ESP32 output health')
 
@@ -169,7 +198,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
-    void watchInbox({ ctx: inbox, host, events, observations, facts, availability, principal, signal: controller.signal })
+    void watchInbox({ ctx: inbox, host, events, observations, facts, availability, principal, timeZone: options.timeZone, signal: controller.signal })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
@@ -185,9 +214,29 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     return () => controller.abort()
   }, 'dsh-kairos: Worker timebox')
 
-  const sense: SenseRunner = async trigger => {
-    const raw = await senseOnEsp32()
-    if (raw === 'gone') throw new Error('ESP32 bridge 找不到设备，或设备未开启 Sense 服务')
+  const sense: SenseRunner = async (trigger, requestedDevice) => {
+    const config = esp32Config()
+    const device = requestedDevice ?? config?.device
+    const id = `sense-${randomUUID()}`
+    const startedAt = new Date().toISOString()
+    const raw = await senseOnEsp32({
+      id,
+      ...(config?.bridgeUrl === undefined ? {} : { bridgeUrl: config.bridgeUrl }),
+      ...(device === undefined ? {} : { device }),
+    }).then(result => {
+      if (result === 'gone') throw new Error('ESP32 网关未提供 Sense 服务')
+      return result
+    }).catch((error: unknown) => ({
+      sessionId: id,
+      dir: '',
+      startedAt,
+      endedAt: new Date().toISOString(),
+      status: 'failed' as const,
+      frames: [],
+      audio: null,
+      ...(device === undefined ? {} : { device }),
+      error: String(error),
+    }))
     return runSense(trigger, raw, {
       observations,
       sessions,
@@ -195,9 +244,17 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     })
   }
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, { availability, reports, workspaceDir, dataDir, principal }), 'dsh-kairos: Router fact tools')
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, {
+    availability, reports, workspaceDir, dataDir, principal, timeContext,
+    withdrawReminder: fact => {
+      if (host.outbox !== undefined) withdrawFactReminders(fact, host.outbox)
+    },
+    esp32Reply: esp32Voice.reply,
+  }), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability), 'dsh-kairos: read-only panel API')
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
+    utterance: esp32Voice.utterance,
+    ...(process.env.KAIROS_DEVICE_GATEWAY_TOKEN === undefined ? {} : { gatewayToken: process.env.KAIROS_DEVICE_GATEWAY_TOKEN }),
     sense: async () => {
       const outcome = await sense('user')
       return {

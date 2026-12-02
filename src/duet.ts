@@ -2,8 +2,9 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { KeyValueState } from './data.ts'
-import type { ObservationStore } from './observations.ts'
+import type { Observation, ObservationStore } from './observations.ts'
 import type { OutboundMessage, RuntimeLike } from './contracts.ts'
+import { observationSourceTime, sourceTimeInstruction, sourceTimestamp } from './source-time.ts'
 
 /**
  * The duplex voice front end (`dsh-duet` + the `kairos-duet-adapter` bridge) hands every spoken sentence to Kairos.
@@ -17,6 +18,12 @@ export const DUET_THREAD = 'duet:local'
 
 const SEEN_PREFIX = 'kairos-voice:seen:'
 const MAX_TEXT = 8_000
+const capturedRequest = /^utt-cap-([1-9]\d{12})-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+
+interface SeenUtterance {
+  observationId: string
+  queued: boolean
+}
 
 /** One reply the Router wants spoken through the duplex Channel. */
 export interface DuetUtteranceInput {
@@ -48,6 +55,7 @@ export interface DuetVoiceDeps {
   observations: ObservationStore
   dataDir: string
   state: KeyValueState
+  timeZone?: string
   /** Delivers an OutboundMessage through the duet Channel; omitted when no Kairos Source can reach it. */
   notify?(message: OutboundMessage): void
   now?(): Date
@@ -66,14 +74,16 @@ function stamp(date: Date): string {
  * The Router sees this text, not the raw transcript: it must know that (a) a human spoke, (b) the evidence id to cite,
  * and (c) that replies are spoken, not typed.
  */
-function routerPrompt(text: string, observationId: string): string {
+function routerPrompt(observation: Observation, timeZone?: string): string {
+  const observationId = observation.id
+  const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
   return [
-    '【语音前台转述】用户刚对着麦克风说了一句话，自动转写如下（可能有个别错字）：',
-    '',
-    text,
+    '【语音前台转述】用户对着麦克风说了一句话，以下 text 是自动转写，可能有个别错字。',
+    sourceTimeInstruction(timeZone),
+    JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
     '',
     `这句话已经登记为 Observation（id=${observationId}）。请按 Kairos 的规则处理：`,
-    '1. 能长期复用的内容（需求、日程、偏好、笔记）必须先 upsert Event，再用 kairos_memory_apply 的 services 写入；在 observationIds 里带上这个 id。不要使用裸 Fact 工具。',
+    '1. 能长期复用的内容（需求、日程、偏好、笔记）用 kairos_memory_apply 写入 Event 和 services；在 observationIds 里带上这个 id。不要使用裸 Fact 工具。',
     '2. 需要产出材料或到点交付的事，也通过 kairos_memory_apply 的 service 设置 delivery="ticket"；只需提醒的用 delivery="notify"。',
     '3. 写记忆时把 service 的 channels 设为 [{"source":"duet","thread":"duet:local","address":{}}]，这样到点提醒和完工结果会自动从这个语音通道播出来。',
     '4. 要对用户说话时调用 kairos_duet_say，一到两句口语即可，不要朗读整段文字；不需要回应就不说。',
@@ -85,11 +95,11 @@ function routerPrompt(text: string, observationId: string): string {
 export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
   const now = deps.now ?? (() => new Date())
   const voiceDir = join(deps.dataDir, 'voice')
+  const pending = new Set<string>()
 
   /**
    * The duplex host expects a synchronous confirmation for `duet.agent.request`, so everything that must be true before
-   * we answer runs here: the artifact, the Observation, and the dedupe key. The Router wake-up is queued afterwards and
-   * the key is withdrawn if that wake-up fails, so a retried request is never swallowed.
+   * we answer runs here: the artifact, the Observation, and the dedupe key. A retry after queue failure reuses the same evidence.
    */
   function accept(input: DuetUtteranceInput): DuetUtteranceResult {
     const text = typeof input.text === 'string' ? input.text.trim().slice(0, MAX_TEXT) : ''
@@ -97,44 +107,52 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
     if (text.length === 0) return { status: 'ignored', requestId }
 
     const seenKey = `${SEEN_PREFIX}${requestId}`
-    const seen = deps.state.get<string>(seenKey)
-    if (seen !== undefined) return { status: 'duplicate', requestId, observationId: seen }
+    const seen = deps.state.get<string | SeenUtterance>(seenKey)
+    if (typeof seen === 'string') return { status: 'duplicate', requestId, observationId: seen }
+    if (seen?.queued || (seen !== undefined && pending.has(seenKey))) {
+      return { status: 'duplicate', requestId, observationId: seen.observationId }
+    }
 
-    const capturedAt = (() => {
-      const raw = input.at === undefined ? now() : new Date(input.at)
-      return Number.isNaN(raw.getTime()) ? now() : raw
-    })()
-
-    let observationId: string
+    let observation = seen === undefined ? undefined : deps.observations.get(seen.observationId)
     try {
-      mkdirSync(voiceDir, { recursive: true })
-      const artifactPath = join(voiceDir, `${stamp(capturedAt)}-${requestId}.txt`)
-      writeFileSync(artifactPath, `${text}\n`, 'utf8')
-      const observation = deps.observations.record({
-        modality: 'audio',
-        capturedAt: capturedAt.toISOString(),
-        device: 'duet',
-        trigger: 'voice',
-        sessionId: `duet-${capturedAt.toISOString().slice(0, 10)}`,
-        summary: text,
-        transcript: text,
-        artifactPath,
-        artifactBytes: Buffer.byteLength(text, 'utf8'),
-        contentType: 'text/plain; charset=utf-8',
-        tags: ['duet', 'voice'],
-      })
-      observationId = observation.id
+      if (observation === undefined) {
+        const gatewayTime = capturedRequest.exec(requestId)?.[1]
+        const capturedAt = sourceTimestamp(input.at) ?? (gatewayTime === undefined ? undefined : new Date(Number(gatewayTime)).toISOString())
+        const recordedAt = now()
+        const artifactPath = join(voiceDir, `${stamp(recordedAt)}-${requestId}.txt`)
+        mkdirSync(voiceDir, { recursive: true })
+        writeFileSync(artifactPath, `${text}\n`, 'utf8')
+        observation = deps.observations.record({
+          modality: 'audio',
+          capturedAt,
+          device: 'duet',
+          trigger: 'voice',
+          sessionId: `duet-${(capturedAt ?? recordedAt.toISOString()).slice(0, 10)}`,
+          summary: text,
+          transcript: text,
+          artifactPath,
+          artifactBytes: Buffer.byteLength(text, 'utf8'),
+          contentType: 'text/plain; charset=utf-8',
+          tags: ['duet', 'voice'],
+        }, recordedAt)
+        deps.state.set<SeenUtterance>(seenKey, { observationId: observation.id, queued: false })
+      }
     } catch {
       return { status: 'ignored', requestId }
     }
 
-    deps.state.set(seenKey, observationId)
-    void deps.host.sessions
-      .prompt(deps.host.masterId, requestId, routerPrompt(text, observationId), 'queue')
-      .catch(() => {
-        // The Router refused this wake-up; forget the key so the same request id can be retried.
-        if (deps.state.get<string>(seenKey) === observationId) deps.state.set(seenKey, undefined)
-      })
+    const observationId = observation.id
+    pending.add(seenKey)
+    void (async () => {
+      try {
+        await deps.host.sessions.prompt(deps.host.masterId, requestId, routerPrompt(observation, deps.timeZone), 'queue')
+        deps.state.set<SeenUtterance>(seenKey, { observationId, queued: true })
+      } catch {
+        // Keep evidence pending for the next delivery of the same request ID.
+      } finally {
+        pending.delete(seenKey)
+      }
+    })()
     return { status: 'accepted', requestId, observationId }
   }
 

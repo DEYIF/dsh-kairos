@@ -47,6 +47,9 @@
     "bridge:wechat": "node scripts/wechat-bridge.mjs"
   },
   "dependencies": {
+    "@js-temporal/polyfill": "0.5.1",
+    "opusscript": "0.1.1",
+    "ws": "^8.23.1",
     "zod": "^4.4.3"
   },
   "devDependencies": {

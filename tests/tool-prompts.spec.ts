@@ -3,7 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { RuntimeLike } from '../src/contracts.ts'
-import type { FactStore } from '../src/facts.ts'
+import { FactStore } from '../src/facts.ts'
+import { JsonState } from '../src/data.ts'
+import { EventStore } from '../src/events.ts'
+import { UnitStore } from '../src/units.ts'
 import { registerFactTools } from '../src/tools.ts'
 import {
   applyToolPrompts,
@@ -107,5 +110,42 @@ describe('tool description overrides', () => {
     expect(record.description).toBe('注册路径自定义说明。')
     expect(record.parameters.properties.limit.description).toBe('注册路径数量说明')
     dispose()
+  })
+
+  it('returns lossless JSON after applying and rebuilding a reminder through the Router tools', async () => {
+    const storage = new JsonState(join(state(), 'state.json'))
+    const registered = new Map<string, (input: unknown) => Promise<unknown>>()
+    const master = {
+      id: 'master',
+      ctx: { tools: { register(definition: { name: string; execute(input: unknown): Promise<unknown> }) {
+        registered.set(definition.name, definition.execute)
+        return () => {}
+      } } },
+    }
+    const dispose = registerFactTools(
+      { on: () => () => {}, agents: { get: () => master } },
+      { masterId: 'master' } as RuntimeLike,
+      new FactStore(storage), new EventStore(storage), undefined, new UnitStore(storage),
+    )
+    try {
+      const service = {
+        serviceKey: 'reminder', subject: '喝水', text: '提醒我去喝水',
+        delivery: 'notify', dueAt: '2026-12-02T02:00:01.507Z',
+      }
+      const apply = registered.get('kairos_memory_apply')!
+      const rebuild = registered.get('kairos_unit_rebuild')!
+      const applied = await apply({
+        event: { eventKey: 'reminder:water', title: '喝水' }, services: [service],
+      }) as { ok: boolean; event: { id: string }; facts: { id: string }[] }
+      const { dueAt: _oldDue, ...unscheduled } = service
+      const rebuilt = await rebuild({ eventId: applied.event.id, services: [unscheduled] })
+      for (const response of [applied, rebuilt]) {
+        expect(response).toMatchObject({ ok: true, facts: [{ id: applied.facts[0]?.id }] })
+        expect(JSON.parse(JSON.stringify(response))).toStrictEqual(response)
+      }
+      expect(rebuilt).toMatchObject({ facts: [{ status: 'stored' }] })
+    } finally {
+      dispose()
+    }
   })
 })

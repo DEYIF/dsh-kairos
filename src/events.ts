@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { absoluteTime, DEFAULT_TIME_ZONE, localDate } from './time.ts'
+import type { ResolvedTime } from './time.ts'
 
 export type EventStatus = 'active' | 'resolved' | 'expired'
 export type EventFactKind = 'schedule' | 'topic' | 'need' | 'preference' | 'note'
@@ -37,6 +39,7 @@ export interface EventMemory {
   eventKey: string
   title: string
   time?: string
+  timeDetails?: ResolvedTime
   participants: string[]
   context: string
   facts: EventFact[]
@@ -53,6 +56,7 @@ export interface EventInput {
   eventKey: string
   title: string
   time?: string
+  timeDetails?: ResolvedTime
   participants?: string[]
   context?: string
   facts?: { text: string; kind?: EventFactKind; status?: EventFactStatus; observationIds?: string[] }[]
@@ -140,9 +144,7 @@ export class EventStore {
     const at = now.toISOString()
     let time = existing?.time
     if (input.time !== undefined) {
-      const parsed = Date.parse(input.time)
-      if (Number.isNaN(parsed)) throw new Error('event time must be an ISO-8601 time')
-      time = new Date(parsed).toISOString()
+      time = absoluteTime(input.time)
     }
 
     const nextFacts = (input.facts ?? []).map(fact => ({
@@ -164,6 +166,7 @@ export class EventStore {
       eventKey: input.eventKey,
       title: input.title,
       ...(time === undefined ? {} : { time }),
+      timeDetails: input.time === undefined ? existing?.timeDetails : input.timeDetails,
       participants: input.participants ?? existing?.participants ?? [],
       context: input.context ?? existing?.context ?? '',
       facts,
@@ -199,6 +202,7 @@ export interface EventQuery {
   text: string
   at?: string
   sender?: string
+  timeZone?: string
 }
 
 function grams(text: string): Set<string> {
@@ -217,32 +221,38 @@ function overlap(query: Set<string>, text: string): number {
   return score
 }
 
-function sameDay(a?: string, b?: string): boolean {
+function sameDay(a: string | undefined, b: string | undefined, timeZone: string): boolean {
   if (a === undefined || b === undefined) return false
-  return a.slice(0, 10) === b.slice(0, 10)
+  const date = localDate(a, timeZone)
+  return date !== undefined && date === localDate(b, timeZone)
 }
 
 /**
  * Cheap, local retrieval: lexical overlap plus time/participant signals. The one-hop expansion mirrors the paper's
  * "retrieve an event, then its latest linked event" without requiring embeddings.
  */
-export function relatedEvents(store: EventStore, queries: readonly EventQuery[], limit = 8): EventMemory[] {
+export function relatedEvents(
+  store: EventStore,
+  queries: readonly EventQuery[],
+  limit = 8,
+  candidates = store.list(),
+): EventMemory[] {
   const queryText = queries.map(query => query.text).join('\n')
   const query = grams(queryText)
   const senders = new Set(queries.map(item => item.sender).filter((value): value is string => Boolean(value)))
-  const times = queries.map(item => item.at).filter((value): value is string => Boolean(value))
 
-  const scored = store.list().map(event => {
+  const scored = candidates.map(event => {
+    const zone = event.timeDetails?.timeZone ?? DEFAULT_TIME_ZONE
     let score = 0
     score += overlap(query, event.title) * 3
     score += overlap(query, event.context) * 2
     for (const fact of event.facts) score += overlap(query, fact.text) * 2
     for (const cue of event.cues) {
       score += overlap(query, cue.when ?? '') * 2
-      if (event.time !== undefined && cue.at !== undefined && sameDay(cue.at, event.time)) score += 1
+      if (sameDay(cue.at, event.time, zone)) score += 1
     }
     if (event.participants.some(person => senders.has(person))) score += 4
-    if (times.some(at => sameDay(at, event.time))) score += 3
+    if (queries.some(query => sameDay(query.at, event.time, query.timeZone ?? zone))) score += 3
     if (event.status === 'active') score += 1
     if (event.status === 'resolved') score -= 1
     return { event, score }
@@ -253,10 +263,11 @@ export function relatedEvents(store: EventStore, queries: readonly EventQuery[],
 
   // Follow one forward link of each selected event. Missing targets are ignored.
   const byId = new Map(selected.map(event => [event.id, event]))
+  const candidateIds = new Set(candidates.map(event => event.id))
   for (const event of selected) {
     for (const link of event.links) {
       const target = store.get(link.toEventId)
-      if (target && !byId.has(target.id) && selected.length < limit) {
+      if (target && candidateIds.has(target.id) && !byId.has(target.id) && selected.length < limit) {
         byId.set(target.id, target)
         selected.push(target)
       }

@@ -36,6 +36,13 @@ $voiceGatewayPidPath = Join-Path $runDir 'voice-gateway.pid'
 $esp32BridgeOut = Join-Path $logDir 'esp32-bridge.out.log'
 $esp32BridgeErr = Join-Path $logDir 'esp32-bridge.err.log'
 $esp32BridgePidPath = Join-Path $runDir 'esp32-bridge.pid'
+$esp32GatewayDir = Join-Path $dataDir 'device-gateway'
+$esp32GatewayToken = Join-Path $esp32GatewayDir 'device.token'
+$esp32GatewayCert = Join-Path $esp32GatewayDir 'server.cert.pem'
+$esp32GatewayKey = Join-Path $esp32GatewayDir 'server.key.pem'
+$esp32GatewayHost = [string]$cfg.esp32GatewayHost
+$esp32GatewayPort = 8791
+if ($cfg.esp32GatewayPort) { $esp32GatewayPort = [int]$cfg.esp32GatewayPort }
 $supervisorLog = Join-Path $logDir 'supervisor.log'
 
 $voiceGatewayEnabled = $false
@@ -68,7 +75,7 @@ if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePython' -and $cfg.esp32B
 $serverPattern = '--profile\s+kairos'
 $bridgePattern = 'feishu-bridge\.mjs'
 $voiceGatewayPattern = 'src[\\/]index\.mjs'
-$esp32BridgePattern = 'esp32-idf-bridge\.py'
+$esp32BridgePattern = 'esp32-(idf-bridge\.py|device-gateway\.mjs)'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
@@ -230,10 +237,11 @@ function Start-VoiceGatewayProcess {
   Rotate-Log $voiceGatewayOut
   Rotate-Log $voiceGatewayErr
   $previousKey = $env:QWEN_API_KEY
+  $captureLoader = ([System.Uri]::new((Join-Path $scriptDir 'duet-capture-loader.mjs'))).AbsoluteUri
   try {
     $env:QWEN_API_KEY = $key
     $process = Start-Process -FilePath ([string]$cfg.nodeExe) `
-      -ArgumentList @('src\index.mjs') `
+      -ArgumentList @('--import', $captureLoader, 'src\index.mjs') `
       -WorkingDirectory $voiceGatewayDir `
       -WindowStyle Hidden `
       -RedirectStandardOutput $voiceGatewayOut `
@@ -279,6 +287,67 @@ function Get-Esp32BridgePid {
 
 function Start-Esp32BridgeProcess {
   if (-not $esp32BridgeEnabled) { return $null }
+  if ($esp32GatewayHost) {
+    if (Test-Esp32BridgeReady) { return $null }
+    foreach ($path in @($esp32GatewayToken, $esp32GatewayCert, $esp32GatewayKey)) {
+      if (-not (Test-Path -LiteralPath $path)) {
+        Append-Log "esp32 gateway skipped: missing $path"
+        return $null
+      }
+    }
+    Rotate-Log $esp32BridgeOut
+    Rotate-Log $esp32BridgeErr
+    $entry = Join-Path $scriptDir 'esp32-device-gateway.mjs'
+    $arguments = @(
+      ('"{0}"' -f $entry),
+      '--host', $esp32GatewayHost,
+      '--ws-port', [string]$esp32GatewayPort,
+      '--port', [string]$esp32BridgePort,
+      '--data-dir', ('"{0}"' -f $dataDir),
+      '--token-file', ('"{0}"' -f $esp32GatewayToken),
+      '--tls-cert-file', ('"{0}"' -f $esp32GatewayCert),
+      '--tls-key-file', ('"{0}"' -f $esp32GatewayKey),
+      '--utterance-url', ('http://127.0.0.1:{0}/kairos/api/esp32/utterance' -f $cfg.serverPort)
+    )
+    $ttsBackend = [string]$cfg.esp32TtsBackend
+    if ($ttsBackend) {
+      $arguments += @('--tts-backend', ('"{0}"' -f $ttsBackend))
+    }
+    if ($ttsBackend -eq 'qwen') {
+      if ($cfg.esp32QwenTtsRegion) {
+        $arguments += @('--qwen-tts-region', ('"{0}"' -f $cfg.esp32QwenTtsRegion))
+      }
+      if ($cfg.esp32QwenTtsVoice) {
+        $arguments += @('--qwen-tts-voice', ('"{0}"' -f $cfg.esp32QwenTtsVoice))
+      }
+    }
+    $launch = @{
+      FilePath = [string]$cfg.nodeExe
+      ArgumentList = $arguments
+      WorkingDirectory = [string]$cfg.repoDir
+      WindowStyle = 'Hidden'
+      RedirectStandardOutput = $esp32BridgeOut
+      RedirectStandardError = $esp32BridgeErr
+      PassThru = $true
+    }
+    $previousTtsKey = $env:KAIROS_TTS_API_KEY
+    try {
+      if ($ttsBackend -eq 'qwen' -and -not $previousTtsKey) {
+        $userTtsKey = [Environment]::GetEnvironmentVariable('KAIROS_TTS_API_KEY', 'User')
+        if ($userTtsKey) { $env:KAIROS_TTS_API_KEY = $userTtsKey }
+      }
+      $process = Start-Process @launch
+    } finally {
+      if ($null -eq $previousTtsKey) {
+        Remove-Item Env:\KAIROS_TTS_API_KEY -ErrorAction SilentlyContinue
+      } else {
+        $env:KAIROS_TTS_API_KEY = $previousTtsKey
+      }
+    }
+    [System.IO.File]::WriteAllText($esp32BridgePidPath, [string]$process.Id, [Text.UTF8Encoding]::new($false))
+    Append-Log "esp32 gateway started pid=$($process.Id) host=$esp32GatewayHost port=$esp32GatewayPort"
+    return $process
+  }
   if ([string]::IsNullOrWhiteSpace($esp32DeviceUrl)) {
     Append-Log 'esp32 bridge skipped: esp32DeviceUrl is empty'
     return $null
@@ -358,7 +427,7 @@ function Start-ServerProcess {
   $previousPath = $env:PATH
   $previousDataDir = $env:KAIROS_DATA_DIR
   $previousConfigDir = $env:KAIROS_CONFIG_DIR
-  $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY')
+  $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_DEVICE_GATEWAY_TOKEN')
   $previousSecrets = @{}
   foreach ($name in $secretNames) {
     $previousSecrets[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -369,6 +438,9 @@ function Start-ServerProcess {
   }
   $gitUsrBin = 'D:\Git\usr\bin'
   try {
+    if ($esp32GatewayHost -and (Test-Path -LiteralPath $esp32GatewayToken)) {
+      $env:KAIROS_DEVICE_GATEWAY_TOKEN = (Get-Content -LiteralPath $esp32GatewayToken -Raw).Trim()
+    }
     $env:ELECTRON_RUN_AS_NODE = '1'
     $env:KAIROS_DATA_DIR = $dataDir
     $env:KAIROS_CONFIG_DIR = $configDir

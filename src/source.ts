@@ -14,6 +14,7 @@ import type { AvailabilityStore } from './availability.ts'
 import type { ReportStore } from './reports.ts'
 import type { Principal } from './audience.ts'
 import { isDeliverable, resolveDeliveryChannels } from './audience.ts'
+import { DEFAULT_TIME_ZONE } from './time.ts'
 
 export interface WatchOptions {
   ctx: SourceContextLike
@@ -62,7 +63,7 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: strin
     event: fact.eventId === undefined ? '' : `关联事件 id=${fact.eventId}；如事件已被更新/解决，请先核对再执行。`,
   })
   return {
-    id: `${MEMORY_KIND}:${fact.id}:${fact.updatedAt}`,
+    id: `${MEMORY_KIND}:${fact.id}:${fact.deliveryVersion ?? fact.updatedAt}`,
     source: MEMORY_KIND,
     threads: [thread],
     actor: { source: MEMORY_KIND, id: '' },
@@ -103,6 +104,8 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
     return 'filtered'
   }
   const result = await ctx.receive(factTrigger(ctx, fact, template))
+  const current = facts.get(fact.id)
+  if (current?.status === 'cancelled' || current?.deliveryVersion !== fact.deliveryVersion) return result
   if (result === 'stored' || result === 'duplicate') {
     facts.markEmitted(fact.id)
     describe(ctx, fact, result === 'duplicate' ? '已交给 Router（重复投递）' : '已交给 Router 评估')
@@ -115,20 +118,51 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
 
 const NOTIFIED_PREFIX = 'kairos-memory:notified:'
 
+function withoutRelativeLead(text: string): string {
+  return text.trim().replace(/^(?:再)?(?:[0-9一二两三四五六七八九十半百]+\s*(?:个)?(?:秒(?:钟)?|分(?:钟)?|小?时|天|周|个月)(?:以|之)?后|稍后|待会儿?|今天|明天|后天|下周)\s*[，,、：:]?\s*/, '')
+}
+
+function scheduledReminderText(fact: Fact, maxChars?: number): string | undefined {
+  const time = fact.eventTime ?? fact.dueDetails?.at
+  if (time === undefined || (fact.attachments?.length ?? 0) > 0) return undefined
+  const eventAt = new Date(time)
+  if (!Number.isFinite(eventAt.getTime())) return undefined
+  const when = new Intl.DateTimeFormat('zh-HK', {
+    timeZone: fact.dueDetails?.timeZone ?? DEFAULT_TIME_ZONE,
+    year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    ...(eventAt.getUTCSeconds() === 0 ? {} : { second: '2-digit' }), hourCycle: 'h23',
+  }).format(eventAt)
+  const suffix = `，时间 ${when}。`
+  const subject = withoutRelativeLead(fact.subject) || '日程'
+  const boundedSubject = maxChars === undefined ? subject : shortenSpeech(subject, Math.max(1, maxChars - 3 - Array.from(suffix).length))
+  return `提醒，${boundedSubject}${suffix}`
+}
+
 export function reminderText(fact: Fact): string {
+  const timed = scheduledReminderText(fact)
+  if (timed !== undefined) {
+    const details = withoutRelativeLead(fact.text)
+    return details === '' || details === withoutRelativeLead(fact.subject) ? timed : timed + '\n' + details
+  }
   const head = `提醒：${fact.subject}`
   return fact.text === fact.subject ? head : `${head}\n${fact.text}`
 }
 
 const VOICE_CHANNEL = 'kairos-esp32'
+const ESP32_NOTICE_TTL_MS = 5 * 60_000
 const DEFAULT_VOICE_MAX_CHARS = 60
 
 /** Voice gets one short sentence; text channels keep the full reminder. */
 export function speechText(fact: Fact, maxChars = DEFAULT_VOICE_MAX_CHARS): string {
-  const raw = (fact.speech?.trim() || fact.subject.trim()).replace(/\s+/g, ' ')
-  const chars = Array.from(raw)
-  if (chars.length <= maxChars) return raw
-  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`
+  if (fact.speechMode === 'verbatim' && fact.speech !== undefined) return fact.speech
+  const timed = scheduledReminderText(fact, maxChars)
+  return timed ?? shortenSpeech((fact.speech?.trim() || fact.subject.trim()).replace(/\s+/g, ' '), maxChars)
+}
+
+function shortenSpeech(text: string, maxChars: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  return chars.slice(0, Math.max(0, maxChars - 1)).join('') + '…'
 }
 
 function textForChannel(fact: Fact, channel: FactChannel, maxChars: number): string {
@@ -143,8 +177,17 @@ export type NotifyResult = 'sent' | 'failed' | 'skipped'
  * requests, so they do not enter Policy, Eval, attention, or the Ticket pipeline. The state key plus the stable message ID
  * make a restart or Outbox retry send at most one file.
  */
-function reminderStateKey(factId: string, channelIndex: number): string {
-  return channelIndex === 0 ? `${NOTIFIED_PREFIX}${factId}` : `${NOTIFIED_PREFIX}${factId}:${channelIndex}`
+function reminderKey(fact: Fact, channelIndex: number): string {
+  const version = fact.deliveryVersion === undefined ? '' : `:v${fact.deliveryVersion}`
+  return `${fact.id}${version}${channelIndex === 0 ? '' : `:${channelIndex}`}`
+}
+
+export function withdrawFactReminders(fact: Fact, outbox: NonNullable<RuntimeLike['outbox']>): void {
+  if (factDelivery(fact) !== 'notify') return
+  // Owner-private delivery can add one destination before the configured non-IM channels.
+  for (let index = 0; index <= factChannels(fact).length; index += 1) {
+    outbox.withdraw(`kairos-reminder:${reminderKey(fact, index)}`)
+  }
 }
 
 /**
@@ -167,21 +210,25 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
   let pending = 0
   let sent = 0
   for (const [index, channel] of targets.entries()) {
-    if (ctx.state.get<boolean>(reminderStateKey(current.id, index))) continue
+    const key = reminderKey(current, index)
+    if (ctx.state.get<boolean>(NOTIFIED_PREFIX + key)) continue
     pending += 1
     try {
       const attachments = (current.attachments ?? [])
         .filter(path => { try { return statSync(path).isFile() } catch { return false } })
         .slice(0, MAX_ATTACHMENTS)
         .map(path => ({ path, name: basename(path) }))
+      const expiresAt = channel.source === VOICE_CHANNEL && current.dueAt !== undefined
+        ? new Date(Date.now() + ESP32_NOTICE_TTL_MS).toISOString()
+        : undefined
       ctx.notify({
-        id: index === 0 ? `kairos-reminder:${current.id}` : `kairos-reminder:${current.id}:${index}`,
-        channel,
+        id: `kairos-reminder:${key}`,
+        channel: expiresAt === undefined ? channel : { ...channel, address: { ...channel.address, expiresAt } },
         text: textForChannel(current, channel, voiceMaxChars),
         kind: 'notice',
         ...(attachments.length === 0 ? {} : { attachments }),
       })
-      ctx.state.set(reminderStateKey(current.id, index), true)
+      ctx.state.set(NOTIFIED_PREFIX + key, true)
       sent += 1
     } catch (error) {
       facts.attempt(current.id)
@@ -332,6 +379,7 @@ export function planDecisionPrompt(fact: Fact, availability?: string, workspaceD
   return [
     '一条主动服务已经到期。现在不是直接提醒，而是做一次“提醒 / 生成交付物 / 跳过”的计划决策。',
     `事实 id=${fact.id}`,
+    `调用 kairos_fact_deliver、kairos_work_request 或 kairos_fact_cancel 时，传入 deliveryVersion=${fact.deliveryVersion ?? 0}`,
     `标题：${fact.subject}`,
     `完整内容：${fact.text}`,
     ...(availability === undefined ? [] : ['', '## 用户可用性', availability]),
@@ -351,6 +399,7 @@ export function deliveryDecisionPrompt(fact: Fact, availability?: string): strin
   return [
     '一条提醒已经到期，需要先判断当前环境，再决定用文字还是语音投递。',
     `事实 id=${fact.id}`,
+    `调用 kairos_fact_deliver 时，传入 deliveryVersion=${fact.deliveryVersion ?? 0}`,
     `标题：${fact.subject}`,
     `完整内容：${fact.text}`,
     `语音候选：${speechText(fact)}`,
@@ -358,17 +407,23 @@ export function deliveryDecisionPrompt(fact: Fact, availability?: string): strin
     '',
     '请调用 kairos_device_sense 做一次有边界的多模态观察，然后调用 kairos_fact_deliver 完成投递决策。',
     '快速策略：画面是会议室/多人或有人说话时，mode="text"；摄像头被遮挡、黑图、unknown 或明显独处且安静时，mode="voice"。',
-    '本次 demo 以摄像头遮挡 → 语音为默认回退，但不要编造没有看到的画面。',
+    '如果 Sense 返回 offline、disabled 或 interrupted，使用已有的已授权文字渠道；有语音和文字需求时，请按实际可用性选择。',
+    'no_content 表示这次采集没有语义内容。failed 表示采集失败，优先使用已有文字渠道。用本次观察判断环境，不要编造内容或引用旧观察冒充现场。',
     '不要直接回复用户；先完成投递决策。',
   ].join('\n')
 }
 
 function decisionKey(fact: Fact): string {
-  return `${DELIVERY_DECISION_PREFIX}${fact.id}:${fact.dueAt ?? fact.updatedAt}`
+  return DELIVERY_DECISION_PREFIX + factDecisionKey(fact)
 }
 
 function planKey(fact: Fact): string {
-  return `${DELIVERY_PLAN_PREFIX}${fact.id}:${fact.dueAt ?? fact.updatedAt}`
+  return DELIVERY_PLAN_PREFIX + factDecisionKey(fact)
+}
+
+function factDecisionKey(fact: Fact): string {
+  const time = fact.dueAt ?? fact.updatedAt
+  return fact.deliveryVersion === undefined ? `${fact.id}:${time}` : `${fact.id}:${time}:v${fact.deliveryVersion}`
 }
 
 async function promptPlanDecision(
@@ -383,7 +438,7 @@ async function promptPlanDecision(
   const promptedAt = ctx.state.get<number>(key)
   if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
   try {
-    await host.sessions.prompt(host.masterId, `kairos-plan:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, planDecisionPrompt(fact, availability, workspaceDir, reports), 'queue')
+    await host.sessions.prompt(host.masterId, 'kairos-plan:' + factDecisionKey(fact), planDecisionPrompt(fact, availability, workspaceDir, reports), 'queue')
     ctx.state.set(key, Date.now())
     describe(ctx, fact, '等待 Router 选择提醒、建单或跳过')
     return true
@@ -403,7 +458,7 @@ async function promptDeliveryDecision(
   const promptedAt = ctx.state.get<number>(key)
   if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
   try {
-    await host.sessions.prompt(host.masterId, `kairos-delivery:${fact.id}:${fact.dueAt ?? fact.updatedAt}`, deliveryDecisionPrompt(fact, availability), 'queue')
+    await host.sessions.prompt(host.masterId, 'kairos-delivery:' + factDecisionKey(fact), deliveryDecisionPrompt(fact, availability), 'queue')
     ctx.state.set(key, Date.now())
     describe(ctx, fact, '等待 Router 感知并选择投递渠道')
     return true
@@ -416,8 +471,13 @@ async function promptDeliveryDecision(
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return }
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
   })
 }
 
@@ -425,23 +485,38 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
   await ctx.ready
   while (!signal.aborted) {
     try {
-      if (availability !== undefined && availability.busy().length > 0) {
-        ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `用户忙碌，提醒延后至 ${availability.nextAvailableAt()}` })
-        await delay(intervalMs, signal)
-        continue
-      }
       if (!ctx.configured()) {
         ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '等待部署配置（dataDir）' })
       } else if (ctx.config<Record<string, never>>(MEMORY_KIND) === undefined) {
         ctx.report(MEMORY_HEALTH, { state: 'starting', detail: '记忆 Source 未启用' })
       } else {
-        const all = facts.list()
-        const due = facts.due()
         const ticketTemplate = await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'ticket')
-        for (const fact of due) {
+        const now = new Date()
+        const busy = (availability?.busy(now).length ?? 0) > 0
+        const all = facts.list()
+        const due = facts.due(now.getTime(), availability === undefined)
+        for (const candidate of due) {
           if (signal.aborted) break
+          const fact = facts.get(candidate.id)
+          if (fact === undefined || fact.updatedAt !== candidate.updatedAt
+            || fact.deliveryVersion !== candidate.deliveryVersion || fact.status !== candidate.status) continue
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
+          if (fact.timing !== 'hard' && availability !== undefined && fact.dueAt !== undefined) {
+            const fromDue = availability.nextAvailableAt(fact.dueAt)
+            const previous = fact.deferredFrom === undefined ? fromDue : availability.nextAvailableAt(fact.deferredFrom)
+            const fromNow = busy ? availability.nextAvailableAt(now) : undefined
+            const planned = previous > fromDue ? previous : fromDue
+            const defersAgain = fromNow !== undefined && fromNow > planned
+            const availableAt = defersAgain ? fromNow : planned
+            if (Date.parse(availableAt) > now.getTime()) {
+              if (availableAt !== fact.availableAt) {
+                facts.update(fact.id, { availableAt, ...(defersAgain ? { deferredFrom: now.toISOString() } : {}) }, now)
+              }
+              continue
+            }
+            if (fact.availableAt !== undefined && fact.availableAt !== availableAt) facts.update(fact.id, { availableAt: null }, now)
+          }
           if (factDelivery(fact) === 'notify') {
             if (fact.interruptionPolicy === 'sense' && host !== undefined) {
               await promptDeliveryDecision(ctx, host, fact, availability?.render())
@@ -453,7 +528,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           } else await emitFact(ctx, facts, fact, ticketTemplate)
         }
         for (const fact of facts.list().filter(item => item.status === 'done')) {
-          if (signal.aborted) break
+          if (signal.aborted || busy) break
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
           deliverCompleted(ctx, fact, reports, dataDir, principal)

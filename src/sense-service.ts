@@ -45,30 +45,32 @@ export async function runSense(
   deps: SenseDependencies,
 ): Promise<SenseOutcome> {
   const frames = framesOf(sense)
-  const hasVisibleFrame = frames.some(frame => frame.likelyBlank !== true)
-  const audio = sense.audio
+  const stopped = sense.status === 'disabled' || sense.status === 'offline' || sense.status === 'interrupted'
+  const visibleFrames = stopped ? [] : frames.filter(frame => frame.likelyBlank !== true)
+  const hasVisibleFrame = visibleFrames.length > 0
+  const audio = stopped ? null : sense.audio
   const hasAudio = usableAudio(audio)
   const observations: Observation[] = []
-  const errors: string[] = []
+  const errors = sense.error === undefined ? [] : [sense.error]
 
   if (hasVisibleFrame && deps.perception !== undefined) {
     try {
       const analysis = deps.perception.describeImages !== undefined
-        ? await deps.perception.describeImages({ frames: frames.map(frame => ({
+        ? await deps.perception.describeImages({ frames: visibleFrames.map(frame => ({
           path: frame.path,
           contentType: frame.contentType,
           ...(frame.capturedAt === undefined ? {} : { capturedAt: frame.capturedAt }),
         })) })
         : await deps.perception.describeImage?.({
-          path: frames.find(frame => frame.likelyBlank !== true)?.path ?? frames[0]!.path,
-          contentType: frames.find(frame => frame.likelyBlank !== true)?.contentType ?? frames[0]!.contentType,
+          path: visibleFrames[0]!.path,
+          contentType: visibleFrames[0]!.contentType,
         })
       if (analysis !== undefined) {
-        const first = frames[0]!
+        const first = visibleFrames[0]!
         observations.push(deps.observations.record({
           modality: 'image',
           capturedAt: first.capturedAt,
-          device: 'kairos-szpi',
+          ...(sense.device === undefined ? {} : { device: sense.device }),
           trigger,
           sessionId: sense.sessionId,
           summary: analysis.summary,
@@ -99,7 +101,7 @@ export async function runSense(
       observations.push(deps.observations.record({
         modality: 'audio',
         capturedAt: sense.startedAt,
-        device: 'kairos-szpi',
+        ...(sense.device === undefined ? {} : { device: sense.device }),
         trigger,
         sessionId: sense.sessionId,
         summary,
@@ -120,22 +122,26 @@ export async function runSense(
   }
 
   const hasUsableContent = hasVisibleFrame || hasAudio
-  const status: PerceptionSession['status'] = observations.length === 0
-    ? hasUsableContent ? 'partial' : 'no_content'
-    : observations.length === (hasVisibleFrame && hasAudio ? 2 : 1) ? 'ok' : 'partial'
+  let status: PerceptionSession['status'] = sense.status
+  if (!stopped) {
+    if (!hasUsableContent) status = sense.status === 'failed' || errors.length > 0 ? 'failed' : 'no_content'
+    else if (sense.status !== 'ok' || errors.length > 0 || observations.length !== Number(hasVisibleFrame) + Number(hasAudio)) status = 'partial'
+    else status = 'ok'
+  }
   const session = deps.sessions.record({
     id: sense.sessionId,
     trigger,
     startedAt: sense.startedAt,
     endedAt: sense.endedAt,
+    ...(sense.device === undefined ? {} : { device: sense.device }),
     status,
-    frames,
-    ...(sense.audio === null ? {} : {
+    frames: stopped ? [] : frames,
+    ...(audio === null ? {} : {
       audio: {
-        path: sense.audio.path,
-        bytes: sense.audio.bytes,
-        durationMs: sense.audio.durationMs,
-        sampleRate: sense.audio.sampleRate,
+        path: audio.path,
+        bytes: audio.bytes,
+        durationMs: audio.durationMs,
+        sampleRate: audio.sampleRate,
       },
     }),
     observationIds: observations.map(observation => observation.id),
@@ -143,7 +149,7 @@ export async function runSense(
   })
 
   const message = observations.length === 0
-    ? '这次 Sense 没有产生可用的语义观察；原始文件已保存，但没有编造记忆。'
-    : `Sense 完成：${observations.length} 条观察已保存为证据，等待 Router 判断是否写入记忆。`
+    ? `这次 Sense 的状态为 ${status}，没有产生可用的语义观察，也没有编造记忆。`
+    : `Sense 状态为 ${status}，${observations.length} 条观察已保存为证据，等待 Router 判断是否写入记忆。`
   return { session, observations, status, message }
 }

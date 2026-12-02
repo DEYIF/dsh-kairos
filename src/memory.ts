@@ -1,8 +1,21 @@
 import type { EventInput, EventMemory, EventStore } from './events.ts'
-import type { FactStore } from './facts.ts'
+import type { Fact, FactStore } from './facts.ts'
 import type { UnitServiceInput, RebuildUnitInput } from './unit-service.ts'
-import { rebuildUnit } from './unit-service.ts'
+import { rebuildUnit, resolveServiceTime } from './unit-service.ts'
 import type { ProactiveUnit, UnitServiceSnapshot, UnitStore } from './units.ts'
+import { absoluteTime, resolveTime, timeInput } from './time.ts'
+import type { TimeContext, TimeIntent } from './time.ts'
+
+type TimedEventInput = EventInput & { timeIntent?: TimeIntent }
+
+export function resolveEventTime(input: TimedEventInput, context: TimeContext): EventInput {
+  const { timeIntent, ...event } = input
+  const requested = timeInput(event.time, timeIntent)
+  const cues = event.cues?.map(cue => cue.at === undefined ? cue : { ...cue, at: absoluteTime(cue.at) })
+  if (requested === undefined) return { ...event, cues }
+  const timeDetails = resolveTime(requested, context)
+  return { ...event, cues, time: timeDetails.at, timeDetails }
+}
 
 /**
  * The only Router-facing write path for new memory.
@@ -11,7 +24,7 @@ import type { ProactiveUnit, UnitServiceSnapshot, UnitStore } from './units.ts'
  * Every scheduled/actionable Fact is created by rebuilding that Unit, never by a standalone fact tool.
  */
 export interface MemoryApplyInput {
-  event: EventInput
+  event: TimedEventInput
   services?: readonly UnitServiceInput[]
   fallbackChannel?: RebuildUnitInput['fallbackChannel']
   importance?: RebuildUnitInput['importance']
@@ -54,13 +67,19 @@ export class MemoryGateway {
     private readonly events: EventStore,
     private readonly units: UnitStore,
     private readonly facts: FactStore,
+    private readonly timeContext: TimeContext = {},
+    private readonly withdrawReminder?: (fact: Fact) => void,
   ) {}
 
   /**
    * Upsert only the Event envelope. Existing services are left untouched and marked stale for review; a new Event gets
    * an empty active Unit, which is the "nothing to do yet" representation.
    */
-  upsertEvent(input: EventInput, now = new Date()): { event: EventMemory; unit: ProactiveUnit; createdUnit: boolean } {
+  upsertEvent(input: TimedEventInput, now = new Date()): { event: EventMemory; unit: ProactiveUnit; createdUnit: boolean } {
+    return this.writeEvent(resolveEventTime(input, this.timeContext), now)
+  }
+
+  private writeEvent(input: EventInput, now: Date): { event: EventMemory; unit: ProactiveUnit; createdUnit: boolean } {
     const event = this.events.upsert(input, now)
     const existing = this.units.byEvent(event.id)
     if (existing !== undefined) {
@@ -80,23 +99,21 @@ export class MemoryGateway {
   /** Upsert Event + atomically-shaped complete Unit service set. Empty services are allowed and leave an empty Unit. */
   apply(input: MemoryApplyInput): MemoryApplyResult {
     const now = input.now ?? new Date()
-    const { event } = this.upsertEvent(input.event, now)
+    const normalized = resolveEventTime(input.event, this.timeContext)
+    const existing = this.events.findByKey(normalized.eventKey)
+    const timeZone = normalized.timeDetails?.timeZone ?? existing?.timeDetails?.timeZone ?? this.timeContext.timeZone
+    const services = (input.services ?? []).map(service => resolveServiceTime(
+      service, { ...this.timeContext, timeZone }, normalized.time ?? existing?.time,
+    ))
+    const { event } = this.writeEvent(normalized, now)
     const unit = this.units.byEvent(event.id)
     if (unit === undefined) throw new Error('event unit was not created')
-    if (input.services === undefined || input.services.length === 0) {
-      const active = this.units.activate(unit.id, {
-        eventRevision: event.revision,
-        title: event.title,
-        importance: input.importance ?? unit.importance,
-        services: [],
-      }, now)
-      return { event, unit: active ?? unit, facts: [], cancelled: [] }
-    }
     const rebuilt = rebuildUnit(this.facts, this.units, {
       event,
-      services: input.services,
+      services,
+      withdrawReminder: this.withdrawReminder,
       ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
-      ...(input.importance === undefined ? {} : { importance: input.importance }),
+      importance: input.importance ?? unit.importance,
       now,
     })
     return { event, unit: rebuilt.unit, facts: rebuilt.facts, cancelled: rebuilt.cancelled }

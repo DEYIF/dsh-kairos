@@ -1,10 +1,13 @@
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createDuetVoice, DUET_KIND, DUET_THREAD, registerDuetTools } from '../src/duet.ts'
 import { ObservationStore } from '../src/observations.ts'
 import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
+import { DuetCaptureTime, capturedDuetRequestId } from '../scripts/duet-capture-time.mjs'
+import { findSourceTime } from '../src/source-time.ts'
 
 class MemoryState {
   private readonly values = new Map<string, unknown>()
@@ -50,6 +53,7 @@ function harness(options: { promptsFail?: boolean } = {}): Harness {
     observations,
     dataDir,
     state,
+    timeZone: 'America/Los_Angeles',
     notify: message => notified.push(message),
     now: () => new Date('2026-11-30T10:00:00.000Z'),
   })
@@ -76,6 +80,8 @@ describe('duet voice front end', () => {
     expect(h.prompts[0]!.text).toContain('语音前台转述')
     expect(h.prompts[0]!.text).toContain(`id=${observation.id}`)
     expect(h.prompts[0]!.text).toContain('kairos_duet_say')
+    expect(observation.capturedAt).toBeUndefined()
+    expect(h.prompts[0]!.text).toContain('"capturedAt":null')
   })
 
   it('answers a replayed request id without recording twice', () => {
@@ -96,17 +102,110 @@ describe('duet voice front end', () => {
     expect(h.prompts).toHaveLength(0)
   })
 
-  it('keeps the observation but frees the request id when the Router wake-up fails', async () => {
+  it('requeues the same evidence and capture time when the Router wake-up fails', async () => {
     const h = harness({ promptsFail: true })
-    const result = h.voice.accept({ text: '明天上午十点给我打电话', requestId: 'req-4' })
+    const result = h.voice.accept({ text: '明天上午十点给我打电话', requestId: 'req-4', at: '2026-11-30T15:55:00+08:00' })
 
     expect(result.status).toBe('accepted')
     expect(h.observations.list(5)).toHaveLength(1)
     await Promise.resolve()
     await Promise.resolve()
-    expect(h.state.get('kairos-voice:seen:req-4')).toBeUndefined()
-    // A retry after the failure must be able to record again.
-    expect(h.voice.accept({ text: '明天上午十点给我打电话', requestId: 'req-4' }).status).toBe('accepted')
+    expect(h.state.get('kairos-voice:seen:req-4')).toMatchObject({ queued: false, observationId: result.observationId })
+    const retry = h.voice.accept({ text: '明天上午十点给我打电话', requestId: 'req-4' })
+    expect(retry).toEqual(result)
+    expect(h.observations.list(5)).toHaveLength(1)
+    expect(findSourceTime(h.state, h.observations, { kind: 'observation', id: result.observationId! })).toBe('2026-11-30T07:55:00.000Z')
+  })
+
+  it('correlates each delayed transcription to its own capture even when results arrive out of order', () => {
+    const h = harness()
+    const clock = new DuetCaptureTime()
+    const first = Date.parse('2026-11-30T09:05:20.000Z')
+    clock.commit(first)
+    clock.event({ type: 'input_audio_buffer.committed', item_id: 'first' }, true)
+    clock.commit(first + 5_000)
+    clock.event({ type: 'input_audio_buffer.committed', item_id: 'second' }, true)
+
+    const finish = (id: string, text: string) => {
+      const at = clock.event({ type: 'conversation.item.input_audio_transcription.completed', item_id: id }, true)
+      const requestId = capturedDuetRequestId(at)
+      return h.voice.accept({ text, requestId })
+    }
+    const second = finish('second', '十分钟后发消息')
+    const original = finish('first', '五分钟后开会')
+    expect(h.observations.get(second.observationId!)?.capturedAt).toBe('2026-11-30T09:05:25.000Z')
+    expect(h.observations.get(original.observationId!)?.capturedAt).toBe('2026-11-30T09:05:20.000Z')
+    expect(h.prompts[1]!.text).toContain('userTimeZone="America/Los_Angeles"')
+    expect(h.prompts[1]!.text).toContain('"capturedAt":"2026-11-30T09:05:20.000Z"')
+  })
+
+  it('keeps capture time unknown when manual audio acknowledgements cannot be matched', () => {
+    const clock = new DuetCaptureTime()
+    clock.commit(1_800_000_000_000)
+    clock.commit(1_800_000_005_000)
+    clock.event({ type: 'input_audio_buffer.committed', item_id: 'unknown' }, true)
+    const time = clock.event({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'unknown' }, true)
+    expect(time).toBeUndefined()
+    expect(capturedDuetRequestId(time)).toBeUndefined()
+  })
+
+  it('loads capture support for the matching gateway and starts unmatched layouts without capture support', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kairos-duet-loader-'))
+    const bridge = join(root, 'src', 'bridge.mjs')
+    const loader = new URL('../scripts/duet-capture-loader.mjs', import.meta.url).href
+    // Minimal source shape for the deployment gateway. An unrecognized layout must still be loadable.
+    const matchingSource = [
+      "import { LocalVad } from './vad.mjs'",
+      'class Bridge {',
+      '  constructor() {',
+      '    this.vad = new LocalVad()',
+      '    this.utterance = null',
+      '    this.startupTimer = null',
+      '    this.callSeq = 1',
+      '    this.qwen = { commitAudio() {} }',
+      '  }',
+      '  onQwenEvent(event) {',
+      '    switch (event.type) {',
+      "      case 'input_audio_buffer.speech_started': return",
+      "      case 'conversation.item.input_audio_transcription.completed': return this.forwardUtterance(text)",
+      '    }',
+      '  }',
+      '  onVadEvent(event) {',
+      "    if (event.type === 'speech-end') {",
+      '      this.utterance = null',
+      '      this.qwen.commitAudio()',
+      '    }',
+      '  }',
+      '  forwardUtterance(text) {',
+      '    const requestId = `utt-${Date.now().toString(36)}-${this.callSeq}`',
+      '    console.log(requestId)',
+      '  }',
+      '}',
+      "const text = '五分钟后开会'",
+      'const bridge = new Bridge()',
+      'bridge.utterance = { at: 1796115860000 }',
+      "bridge.onVadEvent({ type: 'speech-end' })",
+      "bridge.onQwenEvent({ type: 'input_audio_buffer.committed', item_id: 'turn' })",
+      "bridge.onQwenEvent({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'turn' })",
+    ].join('\n')
+    try {
+      mkdirSync(join(root, 'src'))
+      writeFileSync(join(root, 'src', 'vad.mjs'), 'export class LocalVad {}')
+      writeFileSync(bridge, matchingSource)
+      const run = () => spawnSync(process.execPath, ['--import', loader, bridge], { cwd: root, encoding: 'utf8' })
+      const matched = run()
+      expect(matched.status).toBe(0)
+      expect(matched.stdout).toMatch(/utt-cap-1796115860000-/)
+      expect(readFileSync(bridge, 'utf8')).toBe(matchingSource)
+
+      writeFileSync(bridge, 'console.log("gateway running")')
+      const unmatched = run()
+      expect(unmatched.status).toBe(0)
+      expect(unmatched.stdout).toContain('gateway running')
+      expect(unmatched.stderr).toContain('does not match capture-time compatibility')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('queues spoken replies on the duet Channel', () => {

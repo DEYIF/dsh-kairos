@@ -83,7 +83,7 @@ function normalize(event) {
     id,
     conversation,
     sender: event.sender_id ?? '',
-    at: isoTime(event.create_time ?? event.timestamp),
+    capturedAt: isoTime(event.create_time) ?? null,
     text,
     chat_type: event.chat_type,
     message_type: event.message_type,

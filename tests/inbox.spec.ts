@@ -6,6 +6,8 @@ import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, wa
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
 import { INBOX_HEALTH, INBOX_KIND, type InboxConfig } from '../src/inbox-kind.ts'
+import { findSourceTime } from '../src/source-time.ts'
+import { isoTime, writeInboxMessage } from '../scripts/inbox-file.mjs'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
@@ -115,6 +117,46 @@ describe('chat inbox', () => {
 
     controller.abort()
     await watching
+  })
+
+  it('preserves per-message source times across delayed batches and queue retries', async () => {
+    const root = temp()
+    await writeInboxMessage(root, 'feishu', { id: 'm1', text: '五分钟后开会', capturedAt: isoTime(Date.parse('2026-12-01T09:04:20Z')) })
+    await writeInboxMessage(root, 'wechat', { id: 'm2', text: '明天开会', capturedAt: isoTime('2026-12-01T23:57:30+08:00') })
+    await writeInboxMessage(root, 'wechat', { id: 'm3', text: '晚点开会', capturedAt: isoTime('2026-12-01T18:00:00') ?? null })
+    await writeInboxMessage(root, 'wechat', { id: 'legacy', text: '五分钟后开会', at: '2026-12-01T09:30:00.000Z' })
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    const origin = (id: string) => ({ kind: 'message' as const, id })
+    const source = (id: string) => findSourceTime(ctx.state as never, undefined, origin(id))
+    const prompt = vi.fn(async () => {})
+    prompt.mockImplementationOnce(async () => {
+      expect(source('feishu:m1')).toBe('2026-12-01T09:04:20.000Z')
+      writeFileSync(join(root, 'feishu', 'm1.json'), JSON.stringify({ id: 'm1', text: '五分钟后开会', capturedAt: '2026-12-01T09:30:00Z' }))
+      throw new Error('Router unavailable')
+    })
+    const controller = new AbortController()
+    const watching = watchInbox({
+      ctx: ctx as never,
+      host: { masterId: 'master', sessions: { prompt } } as never,
+      timeZone: 'Asia/Hong_Kong',
+      signal: controller.signal,
+      intervalMs: 10,
+    })
+    try {
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(2))
+      const text = prompt.mock.calls[1]?.[2] as string
+      expect(text).toContain('userTimeZone="Asia/Hong_Kong"')
+      expect(text).toContain('"id":"feishu:m1","capturedAt":"2026-12-01T09:04:20.000Z"')
+      expect(text).toContain('"id":"wechat:m2","capturedAt":"2026-12-01T15:57:30.000Z"')
+      expect(text).toContain('"id":"wechat:m3","capturedAt":null')
+      expect(text).toContain('"id":"wechat:legacy","capturedAt":null')
+      expect(source('feishu:m1')).toBe('2026-12-01T09:04:20.000Z')
+      expect(source('wechat:m3')).toBeUndefined()
+      expect(source('wechat:legacy')).toBeUndefined()
+    } finally {
+      controller.abort()
+      await watching
+    }
   })
 
   it('loads the editable prompt and includes related events', async () => {

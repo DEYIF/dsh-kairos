@@ -1,6 +1,7 @@
 import type { ObservationFrame } from './observations.ts'
+import type { Esp32SenseStatus } from './esp32-kind.ts'
 
-export type PerceptionStatus = 'ok' | 'partial' | 'no_content' | 'failed'
+export type PerceptionStatus = Esp32SenseStatus
 export type PerceptionTrigger = 'user' | 'router' | 'schedule'
 
 export interface PerceptionAudio {

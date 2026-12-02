@@ -1,7 +1,10 @@
+import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { RuntimeLike } from './contracts.ts'
+import { esp32UtteranceSchema, type Esp32UtteranceInput } from './esp32-voice.ts'
 
 const DEVICE_EVENT_PATH = '/kairos/api/esp32/event'
+const DEVICE_UTTERANCE_PATH = '/kairos/api/esp32/utterance'
 const MAX_BODY_BYTES = 8 * 1024
 const DEVICE_PROMPT = [
   '用户刚刚在 ESP32 的屏幕上按下了主动感知按钮。',
@@ -30,6 +33,8 @@ export interface DeviceSenseSummary {
 
 export interface DeviceEventOptions {
   sense?: () => Promise<DeviceSenseSummary>
+  utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string }>
+  gatewayToken?: string
 }
 
 function sensePrompt(summary: DeviceSenseSummary): string {
@@ -96,16 +101,16 @@ export async function handleDeviceEvent(
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<DeviceEventBody> {
+async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     total += buffer.length
-    if (total > MAX_BODY_BYTES) throw new Error('body too large')
+    if (total > maxBytes) throw new Error('body too large')
     chunks.push(buffer)
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as DeviceEventBody
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
 }
 
 async function writeResponse(res: ServerResponse, response: Response): Promise<void> {
@@ -115,19 +120,21 @@ async function writeResponse(res: ServerResponse, response: Response): Promise<v
   res.end(Buffer.from(await response.arrayBuffer()))
 }
 
-/**
- * The ESP32 is a local device, so this endpoint deliberately accepts only a tiny, fixed action
- * vocabulary. It never forwards arbitrary device text into the Router prompt.
- *
- * It must use a WebRoute handler rather than a WebResourceRoute: DSH answers non-GET/HEAD
- * methods on resource routes with 405 before the route callback runs.
- */
+function authorized(req: IncomingMessage, expected: string | undefined): boolean {
+  const supplied = req.headers['x-kairos-token'] ?? req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1]
+  if (typeof supplied !== 'string' || !expected) return false
+  const actualBytes = Buffer.from(supplied)
+  const expectedBytes = Buffer.from(expected)
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
+}
+
+/** DSH exact routes support POST and forward completed device events to the Router. */
 export function registerDeviceApi(
   webServer: DeviceApiHost,
   host: RuntimeLike,
   options: DeviceEventOptions = {},
 ): () => void {
-  return webServer.register({
+  const disposeEvent = webServer.register({
     kind: 'exact',
     path: DEVICE_EVENT_PATH,
     handler: async (req, res) => {
@@ -137,7 +144,9 @@ export function registerDeviceApi(
       }
       let body: DeviceEventBody
       try {
-        body = await readBody(req)
+        const value = await readBody(req)
+        if (typeof value !== 'object' || value === null) throw new Error('expected a JSON object')
+        body = value as DeviceEventBody
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         await writeResponse(res, json({ error: message }, message === 'body too large' ? 413 : 400))
@@ -151,4 +160,42 @@ export function registerDeviceApi(
       }
     },
   })
+  const utterance = options.utterance
+  if (utterance === undefined) return disposeEvent
+  const disposeUtterance = webServer.register({
+    kind: 'exact',
+    path: DEVICE_UTTERANCE_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        await writeResponse(res, json({ error: 'method not allowed' }, 405))
+        return
+      }
+      if (!authorized(req, options.gatewayToken)) {
+        await writeResponse(res, json({ error: 'unauthorized device gateway' }, 401))
+        return
+      }
+      let body: unknown
+      try {
+        body = await readBody(req, 32 * 1024)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        await writeResponse(res, json({ error: message }, message === 'body too large' ? 413 : 400))
+        return
+      }
+      const input = esp32UtteranceSchema.safeParse(body)
+      if (!input.success) {
+        await writeResponse(res, json({ error: 'invalid device utterance' }, 400))
+        return
+      }
+      try {
+        await writeResponse(res, json(await utterance(input.data)))
+      } catch (error) {
+        await writeResponse(res, json({ error: error instanceof Error ? error.message : String(error) }, 502))
+      }
+    },
+  })
+  return () => {
+    disposeUtterance()
+    disposeEvent()
+  }
 }

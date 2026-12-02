@@ -22,16 +22,17 @@ export async function writeInboxMessage(inbox, source, message) {
   }
 }
 
-export function isoTime(value, fallback = new Date()) {
-  if (typeof value === 'number' && Number.isFinite(value)) {
+export function isoTime(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
     const ms = value > 10_000_000_000 ? value : value * 1_000
-    return new Date(ms).toISOString()
+    const instant = new Date(ms)
+    return Number.isNaN(instant.getTime()) ? undefined : instant.toISOString()
   }
-  if (typeof value === 'string' && value.trim() !== '') {
-    const asNumber = Number(value)
-    if (Number.isFinite(asNumber) && value.trim().match(/^\d+$/)) return isoTime(asNumber, fallback)
-    const parsed = Date.parse(value)
-    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString()
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^\d+$/.test(trimmed)) return isoTime(Number(trimmed))
+    // Keep an explicit offset and let the host's shared parser validate the date and normalize it to UTC.
+    if (/T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) return trimmed
   }
-  return fallback.toISOString()
+  return undefined
 }

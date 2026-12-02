@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DeliveryAudience } from './audience.ts'
+import { absoluteTime } from './time.ts'
+import type { ResolvedTime } from './time.ts'
 
 export type FactKind = 'need' | 'schedule' | 'preference' | 'note'
 /** `stored` is long-lived knowledge with no due time; the other states are reminders and their lifecycle. */
@@ -54,6 +56,14 @@ export interface Fact {
   /** `sense` asks the Router for a delivery decision before the reminder is sent. */
   interruptionPolicy?: FactInterruptionPolicy
   dueAt?: string
+  dueDetails?: ResolvedTime
+  availableAt?: string
+  deferredFrom?: string
+  eventTime?: string
+  speechMode?: 'auto' | 'verbatim'
+  timing?: 'hard' | 'flexible'
+  deliveryVersion?: number
+  deliveryDefinition?: string
   createdAt: string
   updatedAt: string
   lastEmittedAt?: string
@@ -84,6 +94,11 @@ export interface FactInput {
   channelReason?: string
   interruptionPolicy?: FactInterruptionPolicy
   dueAt?: string
+  dueDetails?: ResolvedTime
+  eventTime?: string
+  speechMode?: 'auto' | 'verbatim'
+  timing?: 'hard' | 'flexible'
+  deliveryDefinition?: string
   evidence?: string
 }
 
@@ -140,8 +155,7 @@ export class FactStore {
   }
 
   record(input: FactInput, now = new Date()): Fact {
-    const due = input.dueAt === undefined ? undefined : Date.parse(input.dueAt)
-    if (due !== undefined && Number.isNaN(due)) throw new Error('dueAt must be an ISO-8601 time')
+    const due = input.dueAt === undefined ? undefined : Date.parse(absoluteTime(input.dueAt))
     const channels = uniqueChannels([
       ...(input.channel === undefined ? [] : [input.channel]),
       ...(input.channels ?? []),
@@ -171,6 +185,11 @@ export class FactStore {
       interruptionPolicy: input.interruptionPolicy ?? 'direct',
       status: due === undefined ? 'stored' : due <= now.getTime() ? 'due' : 'waiting',
       ...(due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
+      dueDetails: input.dueDetails,
+      eventTime: input.eventTime,
+      speechMode: input.speechMode,
+      timing: input.timing,
+      deliveryDefinition: input.deliveryDefinition,
       createdAt: at,
       updatedAt: at,
       attempts: 0,
@@ -185,19 +204,27 @@ export class FactStore {
     kind?: FactKind
     subject?: string
     text?: string
-    speech?: string
+    speech?: string | null
     /** `null` clears the due time (used when a unit rebuild removes a scheduled service). */
     dueAt?: string | null
+    dueDetails?: ResolvedTime | null
+    availableAt?: string | null
+    deferredFrom?: string | null
+    eventTime?: string | null
+    speechMode?: Fact['speechMode']
+    timing?: Fact['timing']
+    deliveryVersion?: number
+    deliveryDefinition?: string
     status?: FactStatus
     delivery?: FactDelivery
     eventId?: string
     evidence?: string
-    observationIds?: string[]
-    attachments?: string[]
-    reportId?: string
+    observationIds?: string[] | null
+    attachments?: string[] | null
+    reportId?: string | null
     channel?: FactChannel
     channels?: FactChannel[]
-    audience?: DeliveryAudience
+    audience?: DeliveryAudience | null
     unitId?: string
     serviceKey?: string
     generation?: number
@@ -205,12 +232,11 @@ export class FactStore {
     channelSource?: 'explicit' | 'policy'
     channelReason?: string
     interruptionPolicy?: FactInterruptionPolicy
-  }): Fact | undefined {
+  }, now = new Date()): Fact | undefined {
     const fact = this.get(id)
     if (!fact) return undefined
     const clearingDue = patch.dueAt === null
-    const due = patch.dueAt === undefined || patch.dueAt === null ? undefined : Date.parse(patch.dueAt)
-    if (due !== undefined && Number.isNaN(due)) throw new Error('dueAt must be an ISO-8601 time')
+    const due = patch.dueAt === undefined || patch.dueAt === null ? undefined : Date.parse(absoluteTime(patch.dueAt))
     const replacingChannels = patch.channel !== undefined || patch.channels !== undefined
     const channels = replacingChannels
       ? uniqueChannels([
@@ -224,27 +250,35 @@ export class FactStore {
       ...(patch.kind === undefined ? {} : { kind: patch.kind }),
       ...(patch.subject === undefined ? {} : { subject: patch.subject }),
       ...(patch.text === undefined ? {} : { text: patch.text }),
-      ...(patch.speech === undefined ? {} : { speech: patch.speech }),
+      ...(patch.speech === undefined ? {} : { speech: patch.speech ?? undefined }),
       ...(clearingDue ? { dueAt: undefined } : due === undefined ? {} : { dueAt: new Date(due).toISOString() }),
       ...(patch.status === undefined ? {} : { status: patch.status }),
       ...(clearingDue && patch.status === undefined
         ? { status: 'stored' }
         : due !== undefined && patch.status === undefined
-          ? { status: due <= Date.now() ? 'due' : 'waiting' }
+          ? { status: due <= now.getTime() ? 'due' : 'waiting' }
           : {}),
+      ...(patch.dueDetails === undefined ? {} : { dueDetails: patch.dueDetails ?? undefined }),
+      ...(patch.availableAt === undefined ? {} : { availableAt: patch.availableAt ?? undefined }),
+      ...(patch.deferredFrom === undefined ? {} : { deferredFrom: patch.deferredFrom ?? undefined }),
+      ...(patch.eventTime === undefined ? {} : { eventTime: patch.eventTime ?? undefined }),
+      ...(patch.speechMode === undefined ? {} : { speechMode: patch.speechMode }),
+      ...(patch.timing === undefined ? {} : { timing: patch.timing }),
+      ...(patch.deliveryVersion === undefined ? {} : { deliveryVersion: patch.deliveryVersion, lastAttemptAt: undefined }),
+      ...(patch.deliveryDefinition === undefined ? {} : { deliveryDefinition: patch.deliveryDefinition }),
       ...(patch.delivery === undefined ? {} : { delivery: patch.delivery }),
       ...(patch.eventId === undefined ? {} : { eventId: patch.eventId }),
       ...(patch.evidence === undefined ? {} : { evidence: patch.evidence }),
-      ...(patch.observationIds === undefined ? {} : { observationIds: [...new Set(patch.observationIds)] }),
-      ...(patch.attachments === undefined ? {} : { attachments: [...new Set(patch.attachments)] }),
-      ...(patch.reportId === undefined ? {} : { reportId: patch.reportId }),
+      ...(patch.observationIds === undefined ? {} : { observationIds: patch.observationIds === null ? undefined : [...new Set(patch.observationIds)] }),
+      ...(patch.attachments === undefined ? {} : { attachments: patch.attachments === null ? undefined : [...new Set(patch.attachments)] }),
+      ...(patch.reportId === undefined ? {} : { reportId: patch.reportId ?? undefined }),
       ...(replacingChannels
         ? {
           ...(primary === undefined ? { channel: undefined } : { channel: primary }),
           ...(channels === undefined || channels.length === 0 ? { channels: undefined } : { channels }),
         }
         : {}),
-      ...(patch.audience === undefined ? {} : { audience: patch.audience }),
+      ...(patch.audience === undefined ? {} : { audience: patch.audience ?? undefined }),
       ...(patch.unitId === undefined ? {} : { unitId: patch.unitId }),
       ...(patch.serviceKey === undefined ? {} : { serviceKey: patch.serviceKey }),
       ...(patch.generation === undefined ? {} : { generation: patch.generation }),
@@ -252,7 +286,7 @@ export class FactStore {
       ...(patch.channelSource === undefined ? {} : { channelSource: patch.channelSource }),
       ...(patch.channelReason === undefined ? {} : { channelReason: patch.channelReason }),
       ...(patch.interruptionPolicy === undefined ? {} : { interruptionPolicy: patch.interruptionPolicy }),
-      updatedAt: new Date().toISOString(),
+      updatedAt: now.toISOString(),
     }
     this.state.set(this.key(id), next)
     return next
@@ -267,10 +301,12 @@ export class FactStore {
   }
 
   /** Facts that should become candidates now, skipping a recent filtered attempt so a blocked admission does not retry every poll. */
-  due(now = Date.now()): Fact[] {
+  due(now = Date.now(), checkAvailability = true): Fact[] {
     return this.list().filter(fact => {
       if (fact.dueAt === undefined) return false
-      if (fact.status !== 'due' && !(fact.status === 'waiting' && Date.parse(fact.dueAt) <= now)) return false
+      if (fact.status !== 'due' && fact.status !== 'waiting') return false
+      if (!(Date.parse(fact.dueAt) <= now)) return false
+      if (checkAvailability && fact.availableAt !== undefined && Date.parse(fact.availableAt) > now) return false
       return fact.lastAttemptAt === undefined || now - Date.parse(fact.lastAttemptAt) >= RETRY_AFTER_MS
     })
   }

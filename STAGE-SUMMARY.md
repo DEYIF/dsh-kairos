@@ -1,4 +1,77 @@
-# dsh-kairos 阶段性总结（M1.5 / v23）
+# dsh-kairos 阶段性总结
+
+## 2026-12-01 至 12-02 宿主与实战派 S3 联调
+
+本节记录 `main @ be6d680` 加本轮工作区改动的结果。时间按 Asia/Hong_Kong 表示，日志后缀 `Z` 为 UTC。部署入口、迁移和操作步骤以 [HANDOFF.md](HANDOFF.md) 与 [ESP32 演示手册](docs/ESP32-DEMO.md) 为准。
+
+### 本阶段的能力和证据
+
+| 能力 | 验证结果 | 待验证范围 |
+| --- | --- | --- |
+| 来源时间与排程 | 固定时钟、真实 ESP32 Router、真实飞书一次性提醒通过。宿主最新 `pnpm check` 通过构建、类型检查及 23 个测试文件的 159 项测试。 | 飞书序列化补丁后的新消息整段复跑、真实微信适配器、Duet 浏览器轮次的完整实测。 |
+| 设备与主动提醒 | 单麦默认固件基于 ESP-IDF 5.4.5，COM8 应用分区已烧录。`OFF / ONLINE` 可接受 Sense 和给定播报。一次性短提醒有 SQLite Outbox `sent` 及设备完整回执。 | 长时间稳定性、无线网络切换、连续感知。 |
+| 触控、姿态与语音打断 | 用户确认触控、NVS 恢复、Logo 两轴方向和回中，网关确认自主模式关闭。单麦真人插话、转写、Router 回复和音频回送通过。 | 实际开口到扬声器停声的声学 P95。 |
+| 双麦与 Qwen | MMR 实机确认双麦 AEC/语音增强和 Sense，最新合并镜像构建通过。Qwen 临时网关的已授权线上 TTS 与真实板端播放通过。 | MMR 在最新节奏和 VAD 门限下的同条件声学对照。Qwen 和 SAPI 同文案首声、音色、插话的实测。 |
+
+### 公共时间、排程版本与飞书提醒
+
+1. ESP32 网关以接收新话轮起点的宿主时钟固定采集锚点，并把它交给转写和 Observation。Duet 通过 supervisor 启动 Node loader，在匹配的已安装网关中把本地 VAD 采集起点对齐 Qwen 话轮 ID，并经适配链路交给宿主。飞书使用原事件消息时间，微信适配器保留调用方提供的来源时间。Inbox 批次按消息分别提供 `origin.kind/id` 与来源时间。延迟转写、排队或重试仍引用原锚点。入口保留未知时间，来源不明的相对排程需要先澄清。Duet loader 遇到不匹配的上游版本会降级为未知，升级后先用乱序转写用例复核。 [时间锚点](src/source-time.ts) · [Duet 兼容入口](scripts/duet-capture-loader.mjs)
+2. Router 以 `timeIntent` 写事件，以 `dueIntent` 写服务。解析器支持含 `Z` 或 UTC 偏移的 `absolute`、指定本地日期钟点的 `calendar`、按来源本地日期偏移的 `source_calendar`、按来源分钟计算的 `after_source`、提早于事件的 `before_event`。值持久化为 UTC，保留 IANA 时区、意图与可核验锚点。默认用户时区是 `Asia/Hong_Kong`。绝对时刻按 ISO-8601 校验，DST 重复和跳过的钟点要求确认偏移。本地日期查询按用户时区。固定时钟样例将 17:04:20 的「五分钟后有会」解析为 17:09:20，覆盖跨午夜、迟到来源、夏令时和锚点缺失。 [解析与校验](src/time.ts)
+3. `Event.time` 是事件时间，`Fact.dueAt` 是原计划时刻，`availableAt` 保存忙碌延期的可投递时间。普通服务走可用性规则，忙碌结束后加 10 分钟。明确准点的 `timing=hard` 可在忙碌时按时进入投递或感知判断。`kairos_availability_set/next` 与 watcher 复用规则。定时自动文案使用绝对时刻，在排队、重试后仍可读。用户要求逐字播报时使用 `speechMode=verbatim`。既有记录保留，改期复用验证过的锚点。 [可用性策略](src/availability.ts) · [到期与投递](src/source.ts)
+4. `Event → Unit → Fact` 继续作为写入结构。重建按稳定 `serviceKey` 复用 Fact ID，实际计划变化递增 `deliveryVersion`，已发送的提醒改期后可产生新投递。空服务列表会取消被移除的未完成服务并尝试撤回其排队通知。旧版本由 SuperAgent Outbox 处理撤回，Router 到期决策提交时还会校验投递版本。已经离开队列的外部投递可能已送达。审查异常或改期时，用 Fact ID、投递版本、渠道序号和 Outbox 状态定位。 [服务重建](src/unit-service.ts) · [记忆写入](src/memory.ts)
+5. 普通喝水提醒按 `notify + direct` 到期发送原会话。明确要求感知或会议、考试等硬时点提醒的策略可走 `notify + sense`，先让 Router 依据 Sense 决定用文字或语音。`timing=hard` 控制是否在忙碌中照常执行，`interruptionPolicy` 控制执行前是否感知，两个字段独立。工作交付走 `plan` 或 `ticket`，完成件默认回到 owner 私聊。 [Inbox 提取规则](config/prompts/inbox.md) · [发布配置](config/kairos-memory-rules.md)
+
+12 月 2 日真实飞书喝水消息的原时刻为 **09:55:01.507**，按来源加五分钟得 **10:00:01.507**。Event `2f811694…` 对应实际 Unit `16318587…`，Fact `4adb5653-c271-42d5-8b96-965131f9595e` 的 v2 Outbox 为 `sent`。首次联调中 `kairos_memory_apply` 与 `kairos_unit_rebuild` 已完成持久化，返回对象含值为 `undefined` 的属性，在 DSH 的 JSON 结果边界报 `INVALID_TOOL_OUTPUT`。先核对 Event、Unit、Fact 与 Outbox，再决定是否重放。代码在 Router 工具注册边界递归去掉普通对象的 `undefined` 属性，回归同时验证两个工具的返回结果 JSON 往返一致，修复后已重启实际 Host。真实的 `sent` 来自已有这条消息，补丁后仍待发一条全新飞书消息复验。 [工具结果边界](src/tools.ts) · [序列化回归](tests/tool-prompts.spec.ts)
+
+### ESP32 播报卡顿、误打断和真机回归
+
+**12 月 1 日。** 在 COM8 的 CH340K 串口读出 `0x10000` 的原应用区前 2 MiB，镜像校验和与内嵌哈希均有效。先刷可选 MMR，测试后恢复 MR。应用烧录保留原分区表与 NVS。MMR 串口显示 `2MIC_V250113`、双麦加一路回采、`AEC(SR_LOW_COST) → SE(BSS) → VAD(WebRTC)`，五帧和五秒音频成功，两次播报均在 48 帧触发 VAD 停播。MR 完成五张 320×240 JPEG、五秒 16 kHz 单声道 WAV 和 84,160 个播放采样，另一次长提醒在 248 帧触发 VAD 停播，对应 Outbox `dropped`。数值分析找到重复的短时能量突增，缺少对照可确定声源。ESP32 一次性短提醒按采集时间加五分钟登记和投递，板端播完 33,920 个采样，SQLite Outbox 为 `sent`。在相同请求 ID 的重试中，网关返回已有结果。原应用与串口存档在 `E:\Kairos\archive\esp32-com8-20261201-224940`。
+
+**12 月 2 日工位复现。** 用户确认安静环境中可听见持续的锯齿式卡顿，旧网关的一轮长播报约 2.7 秒即被误停。旧网关每帧重新等待 20 ms，Windows 实测定时器平均 **31.17 ms**，P95 约 **32.15 ms**。板端 TX DMA 只有 4×10 ms，播放队列可能无新数据，已播放的 DMA 缓冲会被清零。即使设备最终写入的采样数完整，听感仍可能出现断续。SAPI 和 Qwen 共用的节奏改为预送 6 个 20 ms 帧、以单调时钟推进样本期限、限制补发突发量。现场听同一段长文案，用户确认锯齿声消失并听完末句。该轮回执 844 帧、270,080 个采样。合入板端改动后重播同一文案，网关记录的最大发送间隔为 33 ms。 [网关播放循环](scripts/esp32-device-gateway.mjs)
+
+**短脉冲误打断。** 用户将音量调到 0%，另一次仍在开播初期约 6 帧处触发 VAD。单纯可听扬声器回声无法解释全部现象，电气瞬态与其它输入仍待区分。板端原来要求连续两个有效 AFE 帧，MR/MMR 本次实测的输出帧均为 512 个采样即 32 ms。更新后只有累计连续 96 ms 的有效 PCM 才能打断正在播放的声音，切换播放 ID 或退出采集会清除累计，保留 250 ms 预录与空闲状态下的原检测策略。串口记录检测时的播报相对时刻、估算声起、连续时长和峰值 RMS。最终组合回归从 `OFF / ONLINE` 完成五帧和五秒音频，板端忽略一次 64 ms、两帧、峰值 RMS 226 的短脉冲，随后播完 **327,360** 个采样。 [板端会话与日志](firmware/lckfb-szpi-idf-minimal/main/device_session.c) · [VAD 累计逻辑](firmware/lckfb-szpi-idf-minimal/main/device_voice_gate.h)
+
+**真人插话和回送。** 修正送帧节奏后，真人插话停播，ASR 识别「请用语音回复：现场收到」，Router 对原话轮回送的语音完整播放 29,440 个采样。合入 96 ms 门限与 Logo 后复测，真人再次插话成功，ASR 识别「请用语音回复复测通过」，旧播放回执 `interrupted`，新录音 3.66 秒，同一设备的 Router 回复完整播放 28,800 个采样。最后一次只调整姿态轴后，在播放与 Sense 并发中验证了短脉冲过滤。真人声学停声时延仍需外部录音对照。
+
+### 一次对话的约九秒来自哪里
+
+以下是 12 月 2 日 09:43 的 `desk-final-voice-20261202T014302720Z`。起点用网关收到 `speech.start` 的日志时间，输出终点用板端 `play.started` 的估算时刻。以 `speech.start` 为零时点可跨宿主日志、文件和 Router 历史对齐。板端回执对音频进入 DMA 提供证据，实际开口与首声需要独立声学时间戳。
+
+| 阶段 | 本地时间或增量 | 可核对的证据 |
+| --- | --- | --- |
+| 网关收到打断话轮起点 | 09:43:09.031 | `speech.start`，旧播放随后报告 `interrupted`。 |
+| 板端话轮结束并在网关形成 WAV | 09:43:13.854，+4.823 s | WAV 文件时间。区间含说话、尾静音及设备到网关处理，录音编码时长 3.66 s。 |
+| ASR 转写进入 Observation | 09:43:14.895，+1.041 s | Observation 创建时刻。 |
+| Router 接入到决定回复 | 09:43:14.906 → 09:43:17.254，2.348 s | 入队至工具调用，排队约 2 ms。 |
+| SAPI 请求至板端首包确认 | 约 09:43:18，715 ms | `play.started` 的网关统计，回复最终播完 28,800 个采样。 |
+
+09:36 的另一轮从打断事件到预计首声约 9.3 秒，其中 Router 阶段 3.179 秒。这些是单轮分解。**开口到旧播放实际停声的目标是 P95 300 ms，仍待使用外部麦克风做多轮统计。** 优化对话体感时尤其应看话轮收尾、ASR 与 Router，而一次播放的首包和播完可分别使用 `play.started`、`play.done`。
+
+### 板端控制、默认音频配置与 Qwen
+
+- **控制闭环。** FT6336（`0x38`）、QMI8658（`0x6A`）、音频 codec、PCA9557 和相机共用 GPIO1/2 上的新版 I²C。滑条拖动直接调 ES8311，首次默认 75%，0% 明确调用数字静音。松手由内部 RAM 栈的任务写 NVS。用户现场确认操作与保存，先恢复 61%，最终镜像从 NVS 恢复 70%。短按 GPIO0 在 `ON / ONLINE` 和 `OFF / ONLINE` 间切换，`OFF` 仍接受显式 Sense 与播报。
+- **姿态与屏幕。** ST7789 保持 SPI Mode 3、逐笔片选、分条 DMA 传输。根据用户反馈，左上角使用白色 KAIROS 字样、与音量条同色的绿底，字样和底板一起做透视旋转。修正横竖轴映射后，现场确认前后、左右方向与板子一致，静止可回中。状态文字和滑条固定。FT6336 的触点映射与 LCD 显示方向分别处理，改其一时复验另一条链路。 [固件说明](firmware/lckfb-szpi-idf-minimal/README.md)
+- **MR 是现场默认。** ESP-SR 2.0.1 的 VC 路径采用单麦 MR。板厂连接为 MIC1、MIC2 接物理麦克风，MIC3 接 DAC 参考。四时隙 Philips TDM 是 MIC1、MIC3、MIC2、MIC4。`KAIROS_DUAL_MIC=ON` 保留线时钟与四时隙，从收到的三路重排为 MIC1、MIC2、MIC3 后送 SR 的 MMR AFE，开启 AEC 与语音增强。旧 MMR 的实际播放结果与修复后的 MR 属于不同时间点的测试，当前无法据此决定双麦收益。两版 ESP-IDF 5.4.5 构建均完成，默认部署 MR。 [固件音频配置](firmware/lckfb-szpi-idf-minimal/main/device_hw.c)
+- **Qwen 具备线上路径，常驻继续用 SAPI。** 流式候选为 `qwen3-tts-flash-realtime`。网关接收 16 kHz 单声道 PCM，按 20 ms 转为 Opus，控制起播缓冲与队列。板端打断会尽快终止 TTS 并丢弃旧轮的迟到音频。只有播放派发前的失败回退 SAPI。模拟设备和模拟上游覆盖 PCM 分块、短尾帧、断流、取消与幂等回执。随后使用匹配授权地区的千问 AI 平台接入点启动临时网关，真实板端回执完整播出 24,000 个采样，退出后恢复常驻网关和 Windows SAPI。Qwen 音色与打断时延的现场对照待做。 [实时 TTS 实现](scripts/qwen-realtime-tts.mjs) · [接入与复验](docs/ESP32-DEMO.md)
+
+### 下一位可以直接核查的入口
+
+| 入口 | 本阶段的核查重点 |
+| --- | --- |
+| `scripts\kairos.cmd status`、`3083/kairos/api/overview` | 先核对 `kairos` profile 与当前 DSH 端口。3083 工具调试用 orchestrator master Session。更新宿主代码后执行构建并重启 supervisor。平台可手动常驻，早期文档里的文件目录与旧端口对应历史环境。 |
+| `http://127.0.0.1:8790/health` | `ok` 表示网关存活。`connected`、`bootId`、`autonomous`、`camera/audio/display/opus` 描述当前板端。2026-12-02 最终姿态校正的 MR 板端恢复 70%，默认 `OFF / ONLINE`。 |
+| `E:\Kairos\data\logs\esp32-bridge.out.log`、同目录 `esp32-bridge.err.log` | 按请求 ID 对齐合成、首包、投递、板端回执与话轮。Supervisor 重启可能轮转日志。保留需要跨重启比较的时间窗。 |
+| `E:\Kairos\archive\esp32-com8-20261201-224940` | `mr-serial.log` 与 `mmr-serial.log` 属于 12 月 1 日。`mr-paced-voice-logo-serial.log` 是 12 月 2 日首次合并版，`mr-axis-final-serial.log` 是最后姿态校正版。 |
+| `E:\Kairos\kairos-device-v2-build` 和 `E:\Kairos\kairos-device-mmr-build` | 分别是 MR 和 MMR 构建目录。一次并行全量构建在 IDF 的 LCD 组件遭遇 GCC 内部崩溃，`ninja -j 4` 重试完成。板端日志在 115200，烧录前核对实战派 CH340K 为 COM8，应用区为 `0x10000`。 |
+| `E:\Kairos\data\state.json` 和 `E:\dsh-kairos-state\orchestrator.sqlite` | 先区分 Kairos 的 Event、Unit、Fact 和 DSH 的 Ticket/Outbox，核对实际状态后再重试工具或投递。HTTP 接口的认证和 profile 状态见交接。 |
+
+12 月 1 日的离线阶段依次通过 157、158 项项目测试，本阶段补上真实飞书用例触发的工具结果序列化回归后为 **159 项**。此前 142 项、历史快照 126 项等数字对应各自版本。当前未验收范围包括真实微信客户端、持续感知、双麦收益和真实声学 P95。
+
+---
+
+## 历史快照（截至 2026-11-30）
+
+以下旧记录保留 v9–v24 的开发路线、真实证据和当时的部署路径。裸 Fact 工具、ESPHome 端点、早期文件目录、默认回群和旧测试数均按各自基线阅读。当前行为见上面的 12 月阶段记录与 [HANDOFF.md](HANDOFF.md)。
 
 > 日期：2026-11-30
 > v24 关键变化：统一记忆不变量 **Event → Unit（一对一，可为空）→ Fact**；新增 `kairos_memory_apply` 作为 Router 唯一记忆写入口，隐藏裸 Fact 写工具；`kairos_work_request` 只能从已有 Event/Unit 的到期 Fact 建单；启动时幂等迁移裸 Fact。当前 33 个 Host 源文件 5,757 行、20 个测试文件 2,802 行/126 tests、build 202.87 kB。

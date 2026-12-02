@@ -15,6 +15,8 @@ import { resolveChannelPlan } from './delivery.ts'
 import type { ProactiveUnit, UnitServiceSnapshot } from './units.ts'
 import type { UnitStore } from './units.ts'
 import { guardDelivery } from './safety.ts'
+import { resolveTime, timeInput } from './time.ts'
+import type { ResolvedTime, TimeContext, TimeIntent } from './time.ts'
 
 export const MAX_UNIT_SERVICES = 20
 
@@ -24,8 +26,12 @@ export interface UnitServiceInput {
   subject: string
   text: string
   speech?: string
+  speechMode?: Fact['speechMode']
+  timing?: Fact['timing']
   delivery?: FactDelivery
   dueAt?: string
+  dueIntent?: TimeIntent
+  dueDetails?: ResolvedTime
   /** Direct advanced channel selection; takes precedence over targets. */
   channels?: FactChannel[]
   /** Router-facing channel intent. */
@@ -43,6 +49,8 @@ export interface RebuildUnitInput {
   fallbackChannel?: FactChannel
   importance?: FactImportance
   now?: Date
+  timeContext?: TimeContext
+  withdrawReminder?: (fact: Fact) => void
 }
 
 export interface RebuildUnitResult {
@@ -61,12 +69,20 @@ interface PreparedService {
   delivery: FactDelivery
   dueAt?: string
   dueTime?: number
+  dueDetails?: ResolvedTime
   generation: number
   importance: FactImportance
   interruptionPolicy: FactInterruptionPolicy
   audience?: DeliveryAudience
   channelPlan: ReturnType<typeof resolveChannelPlan>
   observationIds?: string[]
+}
+
+export function resolveServiceTime(service: UnitServiceInput, context: TimeContext, eventAt?: string): UnitServiceInput {
+  const requested = timeInput(service.dueAt, service.dueIntent)
+  if (requested === undefined || service.dueDetails !== undefined) return service
+  const dueDetails = resolveTime(requested, context, eventAt)
+  return { ...service, dueAt: dueDetails.at, dueIntent: undefined, dueDetails }
 }
 
 function cleanKey(value: string): string {
@@ -78,10 +94,11 @@ function prepare(
   fallbackChannel: FactChannel | undefined,
   generation: number,
 ): PreparedService[] {
-  if (input.services.length === 0) throw new Error('a proactive unit needs at least one service')
   if (input.services.length > MAX_UNIT_SERVICES) throw new Error(`a proactive unit has at most ${MAX_UNIT_SERVICES} services`)
   const seen = new Set<string>()
-  return input.services.map((service, index) => {
+  return input.services.map((raw, index) => {
+    const context = { ...input.timeContext, timeZone: input.event.timeDetails?.timeZone ?? input.timeContext?.timeZone }
+    const service = resolveServiceTime(raw, context, input.event.time)
     const serviceKey = cleanKey(service.serviceKey)
     if (serviceKey === '') throw new Error(`service ${index + 1} has an empty serviceKey`)
     if (seen.has(serviceKey)) throw new Error(`duplicate serviceKey: ${serviceKey}`)
@@ -109,9 +126,12 @@ function prepare(
       kind: service.kind ?? 'note',
       subject: service.subject.trim(),
       text,
-      ...(service.speech === undefined || service.speech.trim() === '' ? {} : { speech: service.speech.trim() }),
+      ...(service.speech === undefined || service.speech.trim() === '' ? {} : {
+        speech: service.speechMode === 'verbatim' ? service.speech : service.speech.trim(),
+      }),
       delivery: guard.delivery,
       ...(dueTime === undefined ? {} : { dueAt: new Date(dueTime).toISOString(), dueTime }),
+      dueDetails: service.dueDetails,
       generation,
       importance,
       interruptionPolicy: service.interruptionPolicy ?? 'direct',
@@ -122,21 +142,33 @@ function prepare(
   })
 }
 
-function statusFor(prepared: PreparedService, existing: Fact | undefined, now: Date): FactStatus {
-  const sameDue = (existing?.dueAt ?? undefined) === prepared.dueAt
-  const sameContent = existing !== undefined
+function sameDelivery(prepared: PreparedService, existing: Fact, eventTime: string | undefined): boolean {
+  const channels = existing.channels ?? (existing.channel === undefined ? [] : [existing.channel])
+  return existing.dueAt === prepared.dueAt
     && existing.subject === prepared.subject
     && existing.text === prepared.text
     && existing.speech === prepared.speech
     && existing.delivery === prepared.delivery
     && existing.interruptionPolicy === prepared.interruptionPolicy
     && existing.audience === prepared.audience
-    && JSON.stringify(existing.observationIds ?? []) === JSON.stringify(prepared.observationIds ?? [])
-  // A completed service is historical only while its definition is unchanged. A real content/time change means the
-  // event was revised, so the unit must form that action again instead of silently keeping the old deliverable.
-  if (existing?.status === 'done' && sameDue && sameContent) return 'done'
+    && (existing.timing ?? 'flexible') === (prepared.input.timing ?? 'flexible')
+    && (existing.speechMode ?? 'auto') === (prepared.input.speechMode ?? 'auto')
+    && (prepared.delivery !== 'notify' || existing.eventTime === eventTime || (
+      existing.eventTime === undefined && existing.dueDetails === undefined && existing.dueAt === prepared.dueAt))
+    && JSON.stringify(channels) === JSON.stringify(prepared.channelPlan.channels)
+}
+
+function statusFor(prepared: PreparedService, now: Date): FactStatus {
   if (prepared.dueTime === undefined) return 'stored'
   return prepared.dueTime <= now.getTime() ? 'due' : 'waiting'
+}
+
+function deliveryDefinition(service: PreparedService, eventTime?: string): string {
+  return JSON.stringify([
+    service.delivery, service.subject, service.text, service.speech, service.audience, service.dueAt,
+    service.interruptionPolicy, service.input.timing ?? 'flexible', service.input.speechMode ?? 'auto',
+    service.delivery === 'notify' ? eventTime : undefined, service.channelPlan.channels,
+  ])
 }
 
 /**
@@ -173,12 +205,21 @@ export function rebuildUnit(
       const generation = existing?.generation ?? service.generation
       const channels = service.channelPlan.channels
       const channel = channels[0]
+      const eventTime = service.dueAt === undefined ? undefined : input.event.time
+      const timing = service.input.timing ?? 'flexible'
+      const speechMode = service.input.speechMode ?? 'auto'
+      const definition = deliveryDefinition(service, eventTime)
       const factsPatch = {
         subject: service.subject,
         text: service.text,
-        ...(service.speech === undefined ? {} : { speech: service.speech }),
+        speech: service.speech ?? null,
         delivery: service.delivery,
         dueAt: service.dueAt ?? null,
+        dueDetails: service.dueDetails ?? null,
+        eventTime: eventTime ?? null,
+        timing,
+        speechMode,
+        deliveryDefinition: definition,
         eventId: input.event.id,
         unitId: unit.id,
         serviceKey: service.serviceKey,
@@ -200,6 +241,11 @@ export function rebuildUnit(
           ...(service.speech === undefined ? {} : { speech: service.speech }),
           delivery: service.delivery,
           ...(service.dueAt === undefined ? {} : { dueAt: service.dueAt }),
+          dueDetails: service.dueDetails,
+          eventTime,
+          timing,
+          speechMode,
+          deliveryDefinition: definition,
           eventId: input.event.id,
           unitId: unit.id,
           serviceKey: service.serviceKey,
@@ -214,15 +260,43 @@ export function rebuildUnit(
           channelReason: service.channelPlan.reason,
         }, now))
       } else {
-        const status = statusFor(service, existing, now)
-        written.push(store.update(existing.id, { ...factsPatch, status }) ?? existing)
+        const previous = existingUnit?.services.find(snapshot => snapshot.factId === existing.id)
+        const priorDefinition = previous === undefined ? existing : {
+          ...existing,
+          interruptionPolicy: previous.interruptionPolicy,
+          channels: previous.channels ?? [],
+          audience: previous.audience,
+        }
+        const changed = existing.status === 'cancelled' || (existing.deliveryDefinition === undefined
+          ? !sameDelivery(service, priorDefinition, eventTime)
+          : existing.deliveryDefinition !== definition)
+        if (changed) input.withdrawReminder?.(existing)
+        const status = !changed && existing.status === 'done' ? 'done' : statusFor(service, now)
+        const version = changed ? {
+          deliveryVersion: (existing.deliveryVersion ?? 0) + 1,
+          availableAt: null,
+          deferredFrom: null,
+          // Keep the previously selected audience unless the new service explicitly supplies one.
+          audience: service.audience ?? existing.audience,
+          observationIds: service.observationIds ?? null,
+          ...(existing.delivery === 'notify' ? { attachments: null, reportId: null } : {}),
+        } : {}
+        const decision = changed ? {} : {
+          interruptionPolicy: existing.interruptionPolicy,
+          channel: existing.channel,
+          channels: existing.channels ?? [],
+          audience: existing.audience,
+        }
+        written.push(store.update(existing.id, { ...factsPatch, ...decision, ...version, status }, now) ?? existing)
       }
     }
 
     const submitted = new Set(prepared.map(service => service.serviceKey))
     for (const fact of existingFacts) {
       if (fact.serviceKey === undefined || submitted.has(fact.serviceKey)) continue
-      if (fact.status === 'done' || fact.status === 'cancelled') continue
+      if (fact.status === 'cancelled') continue
+      input.withdrawReminder?.(fact)
+      if (fact.status === 'done') continue
       const next = store.cancel(fact.id)
       if (next !== undefined) cancelled.push(next)
     }
@@ -258,13 +332,16 @@ export function cancelUnit(
   units: UnitStore,
   unitId: string,
   now = new Date(),
+  withdrawReminder?: (fact: Fact) => void,
 ): { unit: ProactiveUnit; cancelled: Fact[] } | undefined {
   const unit = units.get(unitId)
   if (unit === undefined) return undefined
   const cancelled: Fact[] = []
   for (const fact of store.list()) {
     if (fact.unitId !== unitId) continue
-    if (fact.status === 'done' || fact.status === 'cancelled') continue
+    if (fact.status === 'cancelled') continue
+    withdrawReminder?.(fact)
+    if (fact.status === 'done') continue
     const next = store.cancel(fact.id)
     if (next !== undefined) cancelled.push(next)
   }

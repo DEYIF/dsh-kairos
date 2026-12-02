@@ -63,7 +63,7 @@ describe('event memory', () => {
     const updated = store.update(created.id, { title: '已更新', status: 'resolved' })
     expect(updated?.title).toBe('已更新')
     expect(updated?.status).toBe('resolved')
-    expect(() => store.upsert({ eventKey: 'bad', title: '坏时间', time: 'not-a-date' })).toThrow('event time must be an ISO-8601 time')
+    expect(() => store.upsert({ eventKey: 'bad', title: '坏时间', time: 'not-a-date' })).toThrow('ISO-8601')
   })
 })
 

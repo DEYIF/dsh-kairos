@@ -3,7 +3,7 @@ import type { ChannelLink, OutboundMessage, SourceChannel, SourceKindLike } from
 
 export const ESP32_KIND = 'kairos-esp32'
 export const ESP32_HEALTH = 'kairos-esp32'
-/** Loopback endpoint exposed by scripts/esp32-bridge.py. */
+/** Local command endpoint used by Kairos. */
 export const ESP32_SEND_URL = 'http://127.0.0.1:8790/say'
 
 const esp32Schema = z.object({
@@ -18,6 +18,22 @@ export interface Esp32Say {
   text: string
   device?: string
   display?: string
+  turnId?: string
+  expiresAt?: string
+}
+
+export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'expired' | 'stale' | 'failed'
+export type Esp32SenseStatus = 'ok' | 'partial' | 'no_content' | 'failed' | 'disabled' | 'offline' | 'interrupted'
+
+interface BridgeOptions {
+  bridgeUrl?: string
+  token?: string
+}
+
+export interface Esp32Health {
+  connected: boolean
+  autonomous: boolean
+  deviceId?: string
 }
 
 export interface Esp32Snapshot {
@@ -50,33 +66,78 @@ export interface Esp32Sense {
   dir: string
   startedAt: string
   endedAt: string
-  status: 'ok' | 'partial' | 'no_content'
+  status: Esp32SenseStatus
+  device?: string
   frames: Esp32SenseFrame[]
   audio: Esp32Listen | null
+  error?: string
 }
 
-/**
- * Sends one announcement to the ESP32 bridge. The bridge renders TTS and calls
- * the ESPHome native API; this function only knows the HTTP contract, so it is
- * also usable from tests without a board.
- */
-export async function sayOnEsp32(
-  input: Esp32Say,
-  options: { bridgeUrl?: string; token?: string } = {},
-): Promise<'sent' | 'gone'> {
-  const url = options.bridgeUrl ?? ESP32_SEND_URL
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
-    },
-    body: JSON.stringify(input),
-    signal: AbortSignal.timeout(20_000),
+function bridgeEndpoint(path: string, bridgeUrl = ESP32_SEND_URL): string {
+  return bridgeUrl.replace(/\/say$/, path)
+}
+
+function bridgeHeaders(token: string | undefined): Record<string, string> {
+  return { 'content-type': 'application/json', ...(token === undefined ? {} : { 'x-kairos-token': token }) }
+}
+
+export async function readEsp32Health(options: BridgeOptions = {}): Promise<Esp32Health> {
+  const response = await fetch(bridgeEndpoint('/health', options.bridgeUrl), {
+    headers: bridgeHeaders(options.token),
+    signal: AbortSignal.timeout(3_000),
   })
-  if (response.status === 400 || response.status === 404) return 'gone'
-  if (!response.ok) throw new Error(`ESP32 bridge send failed: ${response.status} ${await response.text()}`)
-  return 'sent'
+  if (!response.ok) throw new Error(`ESP32 gateway health HTTP ${response.status}`)
+  const body = await response.json() as Partial<Esp32Health>
+  if (typeof body?.connected !== 'boolean' || typeof body.autonomous !== 'boolean') {
+    throw new Error('ESP32 gateway health payload is missing device state')
+  }
+  return body as Esp32Health
+}
+
+/** Wait for the device's playback result, including an intentional interruption. */
+export async function playOnEsp32(
+  input: Esp32Say,
+  options: BridgeOptions = {},
+): Promise<{ status: Esp32PlaybackStatus; detail?: string; retryable?: boolean }> {
+  if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.now()) return { status: 'expired' }
+  const response = await fetch(bridgeEndpoint('/say', options.bridgeUrl), {
+    method: 'POST',
+    headers: bridgeHeaders(options.token),
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(90_000),
+  })
+  const raw = await response.text()
+  let body: { status?: string; detail?: string; error?: string; retryable?: boolean } | undefined
+  try { body = JSON.parse(raw) as typeof body } catch { /* proxy errors need not be JSON */ }
+  const detail = body?.detail ?? body?.error
+  switch (body?.status) {
+    case 'played':
+      if (response.ok) return { status: 'played' }
+      break
+    case 'interrupted':
+    case 'disabled':
+    case 'offline':
+    case 'expired':
+    case 'stale':
+    case 'failed':
+      return {
+        status: body.status,
+        ...(typeof detail === 'string' ? { detail } : {}),
+        ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
+      }
+  }
+  if (response.status === 400 || response.status === 404) return { status: 'stale' }
+  if (!response.ok) throw new Error(`ESP32 bridge send failed: ${response.status} ${raw}`)
+  throw new Error('ESP32 gateway did not return a playback result')
+}
+
+export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): Promise<'sent' | 'gone'> {
+  const result = await playOnEsp32(input, options)
+  if (result.status === 'played') return 'sent'
+  if (result.retryable !== false && (result.status === 'failed' || (result.status === 'offline' && input.turnId === undefined))) {
+    throw new Error(`ESP32 playback ${result.status}${result.detail === undefined ? '' : `: ${result.detail}`}`)
+  }
+  return 'gone'
 }
 
 /** Ask the bridge for one camera frame; the bridge owns the device URL and local file. */
@@ -147,22 +208,33 @@ export async function listenOnEsp32(
 
 /** One bounded Sense window: five frames and one short audio clip, captured by the bridge. */
 export async function senseOnEsp32(
-  options: { bridgeUrl?: string; token?: string } = {},
+  options: BridgeOptions & { device?: string; id?: string } = {},
 ): Promise<Esp32Sense | 'gone'> {
-  const base = options.bridgeUrl ?? ESP32_SEND_URL
-  const url = base.replace(/\/say$/, '/sense')
-  const response = await fetch(url, {
+  const response = await fetch(bridgeEndpoint('/sense', options.bridgeUrl), {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
-    },
-    body: '{}',
+    headers: bridgeHeaders(options.token),
+    body: JSON.stringify({ device: options.device, id: options.id }),
     signal: AbortSignal.timeout(30_000),
   })
   if (response.status === 400 || response.status === 404) return 'gone'
-  if (!response.ok) throw new Error(`ESP32 sense failed: ${response.status} ${await response.text()}`)
-  const body = await response.json() as Partial<Esp32Sense>
+  const body = await response.json() as Partial<Esp32Sense> & { deviceId?: string }
+  const device = body.deviceId ?? body.device ?? options.device
+  const status = body.status
+  if (status === 'offline' || status === 'disabled' || status === 'interrupted') {
+    const now = new Date().toISOString()
+    return {
+      sessionId: body.sessionId ?? options.id ?? `sense-${Date.now()}`,
+      dir: body.dir ?? '',
+      startedAt: body.startedAt ?? now,
+      endedAt: body.endedAt ?? now,
+      status,
+      frames: [],
+      audio: null,
+      ...(typeof device === 'string' ? { device } : {}),
+      ...(typeof body.error === 'string' ? { error: body.error } : {}),
+    }
+  }
+  if (!response.ok) throw new Error(`ESP32 sense failed: ${response.status} ${body.error ?? ''}`.trim())
   if (
     typeof body.sessionId !== 'string'
     || typeof body.startedAt !== 'string'
@@ -179,15 +251,14 @@ export async function senseOnEsp32(
     capturedAt: String((frame as Partial<Esp32SenseFrame>).capturedAt ?? body.startedAt),
     likelyBlank: (frame as Partial<Esp32SenseFrame>).likelyBlank === true,
   })).filter(frame => frame.path.length > 0)
-  if (frames.length === 0) throw new Error('ESP32 sense returned no frames')
   return {
     sessionId: body.sessionId,
     dir: String(body.dir ?? ''),
     startedAt: body.startedAt,
     endedAt: body.endedAt,
-    status: body.status === 'ok' || body.status === 'partial' || body.status === 'no_content'
-      ? body.status
-      : 'partial',
+    status: status === 'ok' || status === 'partial' || status === 'no_content' ? status : 'failed',
+    ...(typeof device === 'string' ? { device } : {}),
+    ...(typeof body.error === 'string' ? { error: body.error } : {}),
     frames,
     audio: body.audio === null || body.audio === undefined
       ? null
@@ -215,6 +286,8 @@ const channel: SourceChannel<Esp32Config> = {
         id: message.id,
         text: message.text,
         ...(device === undefined ? {} : { device }),
+        ...(address.turnId === undefined ? {} : { turnId: address.turnId }),
+        ...(address.expiresAt === undefined ? {} : { expiresAt: address.expiresAt }),
       },
       {
         ...(bridgeUrl === undefined ? {} : { bridgeUrl }),

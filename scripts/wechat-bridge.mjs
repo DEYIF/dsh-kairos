@@ -40,7 +40,7 @@ function normalize(body) {
     id,
     conversation: String(body.conversation ?? body.chat_id ?? body.room ?? ''),
     sender: String(body.sender ?? body.from ?? body.sender_id ?? ''),
-    at: isoTime(body.at ?? body.create_time ?? body.timestamp),
+    capturedAt: isoTime(body.at ?? body.create_time ?? body.timestamp) ?? null,
     text: text.trim(),
     message_type: body.message_type ?? 'text',
   }

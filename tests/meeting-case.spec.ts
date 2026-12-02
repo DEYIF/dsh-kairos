@@ -7,7 +7,10 @@ import type { RuntimeLike, SourceContextLike } from '../src/contracts.ts'
 import { FactStore } from '../src/facts.ts'
 import type { Fact } from '../src/facts.ts'
 import { ReportStore } from '../src/reports.ts'
-import { deliverCompleted, watchMemory } from '../src/source.ts'
+import { deliverCompleted, speechText, watchMemory } from '../src/source.ts'
+import { EventStore } from '../src/events.ts'
+import { UnitStore } from '../src/units.ts'
+import { resolveTime } from '../src/time.ts'
 import { readWorkspaceText, searchWorkspace } from '../src/workspace.ts'
 import { tools } from '../src/tools.ts'
 
@@ -49,6 +52,82 @@ describe('availability', () => {
     expect(store.render(new Date('2026-12-01T14:30:00.000Z'))).toContain('项目讨论会')
     store.cancel(busy.id)
     expect(store.busy('2026-12-01T14:30:00.000Z')).toHaveLength(0)
+  })
+
+  it('keeps the buffer after an interval that starts during the previous buffer', () => {
+    const store = new AvailabilityStore(state())
+    store.record({ title: '会议', startAt: '2026-12-01T14:00:00Z', endAt: '2026-12-01T14:20:00Z' })
+    store.record({ title: '问答', startAt: '2026-12-01T14:22:00Z', endAt: '2026-12-01T14:25:00Z' })
+    expect(store.nextAvailableAt('2026-12-01T14:10:00Z')).toBe('2026-12-01T14:35:00.000Z')
+  })
+})
+
+describe('shared scheduling intents', () => {
+  const origin = { kind: 'observation', id: 'original-speech' } as const
+  const timeContext = {
+    timeZone: 'Asia/Hong_Kong',
+    findOrigin: (reference: { id: string }) => reference.id === origin.id ? '2026-12-01T17:04:20+08:00' : undefined,
+  }
+
+  it('runs the Router schema with a late utterance, preserves separate event and reminder times and refuses unknown anchors', async () => {
+    const values = state()
+    const facts = new FactStore(values)
+    const events = new EventStore(values)
+    const units = new UnitStore(values)
+    const availability = new AvailabilityStore(values)
+    const registry = tools(facts, events, units, undefined, undefined, undefined, { timeContext, availability })
+    const run = (name: string, input: unknown) => {
+      const tool = registry.find(item => item.name === name)!
+      return tool.execute(tool.schema.parse(input), undefined)
+    }
+    vi.setSystemTime(new Date('2026-12-01T09:13:00Z'))
+    try {
+      const eventInput = {
+        eventKey: 'meeting', title: '评审会', timeIntent: { kind: 'after_source', minutes: 5, origin },
+      }
+      const service = { serviceKey: 'prep', subject: '评审会', text: '五分钟后有会', speech: '五分钟后有会',
+        dueIntent: { kind: 'before_event', minutes: 2 }, delivery: 'notify' }
+      expect(await run('kairos_memory_apply', { event: eventInput, services: [service] })).toMatchObject({ ok: true })
+      const event = events.list()[0]!
+      const [fact] = facts.list()
+      expect(event).toMatchObject({ time: '2026-12-01T09:09:20.000Z',
+        timeDetails: { anchorAt: '2026-12-01T09:04:20.000Z', timeZone: 'Asia/Hong_Kong', intent: { origin } } })
+      expect(fact).toMatchObject({ dueAt: '2026-12-01T09:07:20.000Z', status: 'due' })
+      expect(speechText(fact!)).toContain('17:09:20')
+      expect(speechText(fact!)).not.toContain('五分钟后')
+      expect(speechText({ ...fact!, speechMode: 'verbatim' })).toBe('五分钟后有会')
+
+      expect(await run('kairos_memory_apply', { event: { ...eventInput,
+        timeIntent: { kind: 'after_source', minutes: 5, origin: { ...origin, id: 'missing' } } }, services: [service],
+      })).toMatchObject({ ok: false, error: expect.stringContaining('缺少可核验') })
+      expect(events.get(event.id)?.revision).toBe(event.revision)
+      expect(facts.list()).toHaveLength(1)
+
+      const startAt = { kind: 'after_source', minutes: 0, origin }
+      expect(await run('kairos_availability_set', { title: '忙碌', startAt, endAt: '2026-12-01T17:15:00+08:00' }))
+        .toMatchObject({ ok: true })
+      expect(await run('kairos_availability_next', { from: startAt }))
+        .toEqual({ ok: true, nextAvailableAt: '2026-12-01T09:25:00.000Z' })
+      expect(await run('kairos_event_upsert', {
+        eventKey: 'midnight', title: '跨日通话', time: '2026-12-02T00:10:00+08:00',
+      })).toMatchObject({ ok: true })
+      expect(await run('kairos_event_list', { onDate: '2026-12-02' }))
+        .toMatchObject({ events: [{ eventKey: 'midnight', time: '2026-12-01T16:10:00.000Z' }] })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('resolves local dates across midnight and rejects missing and repeated DST hours', () => {
+    const calendar = { kind: 'source_calendar', days: 1, localTime: '00:10', origin } as const
+    expect(resolveTime(calendar, timeContext).at).toBe('2026-12-01T16:10:00.000Z')
+    expect(resolveTime(calendar, { ...timeContext, timeZone: 'America/Los_Angeles' }).at).toBe('2026-12-02T08:10:00.000Z')
+    const spring = { kind: 'calendar', date: '2026-03-08', localTime: '02:30', timeZone: 'America/New_York' } as const
+    expect(() => resolveTime(spring)).toThrow('歧义')
+    expect(() => resolveTime({ ...spring, date: '2026-11-01', localTime: '01:30' })).toThrow('歧义')
+    expect(resolveTime('2026-11-01T01:30:00-05:00').at).toBe('2026-11-01T06:30:00.000Z')
+    expect(() => resolveTime('2026-02-30T10:30:00Z')).toThrow('ISO-8601')
+    expect(() => resolveTime('2026-12-01T17:04:20')).toThrow('ISO-8601')
   })
 })
 
@@ -106,6 +185,34 @@ describe('plan delivery gate', () => {
     } as unknown as Pick<RuntimeLike, 'masterId' | 'sessions'>
     return { values, facts, ctx, host, sent, prompts }
   }
+
+  it('keeps the original due time, honors a hard deadline and releases a flexible reminder when busy is cancelled', async () => {
+    const h = harness()
+    const availability = new AvailabilityStore(h.values)
+    const busy = availability.record({
+      title: '在开会', startAt: '2026-12-01T09:00:00Z', endAt: '2026-12-01T09:30:00Z',
+    })
+    const now = new Date('2026-12-01T09:10:00Z')
+    const dueAt = '2026-12-01T09:09:20.000Z'
+    const flexible = h.facts.record({ subject: '普通提醒', text: '带资料', delivery: 'notify', dueAt, timing: 'flexible' }, now)
+    const hard = h.facts.record({ subject: '准点提醒', text: '带电脑', delivery: 'notify', dueAt, timing: 'hard' }, now)
+    const controller = new AbortController()
+    vi.setSystemTime(now)
+    const watcher = watchMemory({ ctx: h.ctx, facts: h.facts, signal: controller.signal, availability, intervalMs: 5 })
+    try {
+      await vi.waitFor(() => {
+        expect(h.facts.get(flexible.id)).toMatchObject({ dueAt, availableAt: '2026-12-01T09:40:00.000Z', status: 'due' })
+        expect(h.facts.get(hard.id)?.status).toBe('done')
+      })
+      availability.cancel(busy.id, now)
+      await vi.waitFor(() => expect(h.facts.get(flexible.id)?.status).toBe('done'))
+      expect(h.sent).toHaveLength(2)
+    } finally {
+      controller.abort()
+      await watcher
+      vi.useRealTimers()
+    }
+  })
 
   it('asks the Router to plan when a plan fact is due', async () => {
     const h = harness()
