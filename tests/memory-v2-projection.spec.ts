@@ -1,0 +1,179 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
+import type { SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
+import { projectScopedEvidence } from '../src/memory-v2/projection.ts'
+import type { ScopedEvidenceProjectionInput, ScopedEvidenceProjectionPolicy } from '../src/memory-v2/projection.ts'
+import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import type { SemanticEpisode } from '../src/memory-v2/semantics.ts'
+import { MemoryStore } from '../src/memory-v2/store.ts'
+import type { Evidence, Scope } from '../src/memory-v2/types.ts'
+
+const now = Date.parse('2026-12-02T05:00:00Z')
+const open = new Set<MemoryStore>()
+afterEach(() => {
+  for (const db of open) db.close()
+  open.clear()
+})
+
+function setup(scopeId: string, kind: Scope['kind'], people: string[], purpose: string) {
+  const store = new MemoryStore(':memory:')
+  open.add(store)
+  const runtime = new MemoryRuntime(store, 'active')
+  store.putScope({ id: scopeId, kind, timeZone: 'Asia/Hong_Kong' })
+  for (const id of people) store.putPerson({ scopeId, id, displayName: id })
+  const [owner] = people
+  if (!owner) throw new Error('Missing owner')
+  store.appendEvidence({ scopeId, id: 'confirmation', externalId: 'confirmation', sourceKey: 'settings', kind: 'message', receivedAt: now })
+  for (const id of people) {
+    store.putGrant({ scopeId, id: 'remember-' + id, grantedByPersonId: owner, subjectPersonId: id,
+      granteeRef: 'kairos', operation: 'remember', purpose, confirmationEvidenceId: 'confirmation', validFrom: now - 1 })
+  }
+  return runtime
+}
+
+function grantChannel(runtime: MemoryRuntime, policy: ScopedEvidenceProjectionPolicy, recipient: string, source: string) {
+  runtime.store.putGrant({
+    scopeId: policy.scopeId, id: 'delivery', grantedByPersonId: recipient, subjectPersonId: recipient,
+    granteeRef: 'kairos', operation: 'deliver', purpose: policy.purpose, confirmationEvidenceId: 'confirmation',
+    validFrom: now - 1, restrictions: { channels: ['private'], sourceKeys: [source] },
+  })
+}
+
+function model(candidate: SemanticExtractionResult) {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+    choices: [{ message: { content: JSON.stringify(candidate) } }],
+  }))
+  return { extract: createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake', fetchImpl }), fetchImpl }
+}
+
+const homePolicy: ScopedEvidenceProjectionPolicy = {
+  scopeId: 'home',
+  timeZone: 'Asia/Hong_Kong',
+  purpose: 'household',
+  sourceKeys: ['room-audio', 'room-camera', 'study-app'],
+  acceptFacts: true,
+}
+
+function episode(at: number, id = 'study'): SemanticEpisode {
+  return { id, scope_id: 'home', event_at: at, actor: { person_id: 'child', certainty: 'confirmed' } }
+}
+
+const ambientBasis: ScopedEvidenceProjectionInput = {
+  kind: 'asr', mode: 'ambient', subjectPersonIds: ['adult', 'child'], now, episode: episode(now),
+  evidence: {
+    scopeId: 'home', id: 'basis', externalId: 'room-utterance-1', sourceKey: 'room-audio', kind: 'audio',
+    occurredFrom: now, occurredTo: now + 1, receivedAt: now,
+    payload: { transcript: '苗苗，做作业时手机如果在放短视频，就先把作业写完。' },
+    participants: [{ ref: 'speaker', relation: 'speaker', personId: 'adult' },
+      { ref: 'listener', relation: 'addressee', personId: 'child' }],
+  },
+}
+
+const ambientIntent: SemanticExtractionResult = {
+  intents: [{
+    evidenceIds: ['basis'], actor: { personId: 'child' }, recipientPersonId: 'child',
+    when: [{ key: 'activity', value: 'homework' }, { key: 'phone_activity', value: 'short_video' }],
+    exceptions: [], time: null, message: '先把作业做完。',
+  }],
+  facts: [],
+}
+
+async function observe(runtime: MemoryRuntime, source: string, id: string, key: string, value: string, episodeId = 'study') {
+  const at = now + 100
+  const kind = source === 'room-camera' ? 'vlm' : 'connector'
+  const evidence: Evidence = {
+    scopeId: 'home', id, externalId: id, sourceKey: source, kind,
+    occurredFrom: at, occurredTo: at + 1, receivedAt: at,
+    payload: kind === 'vlm' ? { summary: '孩子正在摊开的作业本上写字。' } : { text: '短视频播放器开始播放。' },
+  }
+  const output = model({ intents: [], facts: [{ evidenceIds: [id], personId: 'child', key, value, truth: true, origin: 'observed' }] })
+  return projectScopedEvidence(runtime, output.extract, {
+    evidence, kind, mode: 'ambient', subjectPersonIds: ['child'], now: at, episode: episode(at, episodeId),
+  }, homePolicy)
+}
+
+describe('evidence projection', () => {
+  it.each([false, true])('projects an overheard obligation and uses two independent observations with opt-in %s', async enabled => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    grantChannel(runtime, homePolicy, 'child', 'room-audio')
+    const configured: ScopedEvidenceProjectionPolicy = {
+      ...homePolicy,
+      ambientReminders: enabled ? { channelsBySpeakerAndRecipient: { adult: { child: 'private' } } } : undefined,
+    }
+    const output = model(ambientIntent)
+    const result = await projectScopedEvidence(runtime, output.extract, ambientBasis, configured)
+    expect(result.status).toBe('projected')
+    const intent = result.intents[0]!
+    expect(intent.state).toBe(enabled ? 'active' : 'proposed')
+    expect(runtime.getIntent('home', intent.id)?.rule.source).toBe(enabled ? 'ambient_claim' : undefined)
+    expect(runtime.getIntent('home', intent.id)?.episodeId).toBe(enabled ? 'study' : undefined)
+    expect(runtime.listActions('home')).toEqual([])
+
+    expect((await observe(runtime, 'room-camera', 'wrong-episode', 'activity', 'homework', 'other')).decisions).toEqual([])
+    const camera = await observe(runtime, 'room-camera', 'camera-1', 'activity', 'homework')
+    expect(camera.claims[0]).toMatchObject({ subjectPersonId: 'child', predicate: 'activity', origin: 'observed' })
+    expect(runtime.listActions('home')).toEqual([])
+    const app = await observe(runtime, 'study-app', 'app-1', 'phone_activity', 'short_video')
+    expect(app.decisions.map(decision => decision.kind)).toEqual(enabled ? ['deliver'] : [])
+    expect(runtime.listActions('home').map(item => item.action.recipientId)).toEqual(enabled ? ['child'] : [])
+    expect((await projectScopedEvidence(runtime, output.extract, ambientBasis, configured)).status).toBe('duplicate')
+    expect(output.fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {
+    const runtime = setup('office', 'workspace', ['operator'], 'operations')
+    const policy: ScopedEvidenceProjectionPolicy = {
+      scopeId: 'office', timeZone: 'Asia/Hong_Kong', purpose: 'operations', sourceKeys: ['work-chat'], acceptFacts: true,
+      addressedReminders: { channelsByRecipient: { operator: 'private' } },
+    }
+    grantChannel(runtime, policy, 'operator', 'work-chat')
+    const eventAt = now - 60_000
+    const dueAt = eventAt + 120_000
+    const output = model({
+      intents: [{
+        evidenceIds: ['chat'], actor: null, recipientPersonId: 'operator', when: [], exceptions: [],
+        time: { kind: 'after_source', minutes: 2, origin: { kind: 'message', id: 'chat' } }, message: '复查包裹标签。',
+      }],
+      facts: [{ evidenceIds: ['chat'], personId: 'operator', key: 'packing_completed', value: true, truth: true, origin: 'reported' }],
+    })
+    const result = await projectScopedEvidence(runtime, output.extract, {
+      kind: 'message', mode: 'addressed_to_agent', requesterPersonId: 'operator', subjectPersonIds: ['operator'], now,
+      evidence: {
+        scopeId: 'office', id: 'chat', externalId: 'ext', sourceKey: 'work-chat', kind: 'message',
+        occurredFrom: eventAt, occurredTo: eventAt + 1, receivedAt: now,
+        payload: { text: '包裹已装好，Kairos，两分钟后提醒我复查标签。' },
+      },
+    }, policy)
+    expect(result.claims[0]?.perspectivePersonId).toBe('operator')
+    const active = runtime.getIntent('office', result.intents[0]!.id)
+    expect(active?.rule.due_at).toBe(dueAt)
+    expect(runtime.evaluateDue(dueAt - 1)).toEqual([])
+    expect(runtime.evaluateDue(dueAt).map(decision => decision.kind)).toEqual(['deliver'])
+    expect(runtime.listActions('office')[0]?.action.text).toBe('复查包裹标签。')
+  })
+
+  it('denies unauthorized excerpts before inference and refuses replay with a changed route', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const output = model(ambientIntent)
+    const wrongScope = { ...homePolicy, scopeId: 'office' }
+    expect((await projectScopedEvidence(runtime, output.extract, ambientBasis, wrongScope)).status).toBe('denied')
+    expect((await projectScopedEvidence(runtime, output.extract, { ...ambientBasis, subjectPersonIds: ['adult'] }, homePolicy)).status).toBe('denied')
+    expect(output.fetchImpl).not.toHaveBeenCalled()
+    expect(runtime.store.getEvidence('home', 'basis')).toBeUndefined()
+
+    await projectScopedEvidence(runtime, output.extract, ambientBasis, homePolicy)
+    expect((await projectScopedEvidence(runtime, output.extract, { ...ambientBasis, mode: 'addressed_to_agent' }, homePolicy)).status)
+      .toBe('denied')
+  })
+
+  it('checks ongoing remember grants again when the extractor completes', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const output = await projectScopedEvidence(runtime, async () => {
+      runtime.store.revokeGrant('home', 'remember-child', now + 1)
+      return ambientIntent
+    }, ambientBasis, { ...homePolicy, clock: () => now + 1 })
+    expect(output.status).toBe('denied')
+    expect(runtime.store.listClaims('home')).toEqual([])
+    expect(runtime.listActions('home')).toEqual([])
+  })
+})

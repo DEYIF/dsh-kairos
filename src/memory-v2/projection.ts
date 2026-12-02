@@ -1,0 +1,421 @@
+import { createHash } from 'node:crypto'
+import { resolveTime } from '../time.ts'
+import type { TimeOrigin } from '../time.ts'
+import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
+import type { MemoryRuntime, NoticeIntent } from './runtime.ts'
+import type { SemanticDecision, SemanticEpisode, SemanticEvidence } from './semantics.ts'
+import type { Claim, Evidence, Grant, Person } from './types.ts'
+
+type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
+type CandidateIntent = SemanticExtractionResult['intents'][number]
+type CandidateFact = SemanticExtractionResult['facts'][number]
+
+export interface ScopedEvidenceProjectionInput {
+  evidence: Evidence
+  kind: ExtractionEvidence['kind']
+  /** Supplied by the authenticated adapter using the interaction route. */
+  mode: 'addressed_to_agent' | 'ambient'
+  /** All people whose data can appear in the excerpt. */
+  subjectPersonIds: readonly string[]
+  requesterPersonId?: string
+  addresseePersonId?: string
+  episode?: SemanticEpisode
+  timeOrigin?: TimeOrigin
+  now: number
+}
+
+export interface ScopedEvidenceProjectionPolicy {
+  scopeId: string
+  timeZone: string
+  purpose: string
+  sourceKeys: readonly string[]
+  acceptFacts: boolean
+  addressedReminders?: { channelsByRecipient: Readonly<Record<string, string>> }
+  ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
+  rolesByPerson?: Readonly<Record<string, readonly string[]>>
+  /** Clock used to recheck expiry after waiting for the extractor. */
+  clock?: () => number
+}
+
+export interface ProjectedIntent {
+  id: string
+  state: 'proposed' | 'active'
+  candidate: CandidateIntent
+}
+
+export interface ScopedEvidenceProjectionResult {
+  status: 'projected' | 'duplicate' | 'denied' | 'empty'
+  claims: Claim[]
+  intents: ProjectedIntent[]
+  decisions: SemanticDecision[]
+}
+
+interface PredicateContext {
+  sourceKey: string
+  kind: ExtractionEvidence['kind']
+  subjectIds: string[]
+  keys: string[]
+}
+
+interface Basis {
+  evidence: Evidence
+  people: Person[]
+  speaker?: string
+  addressee?: string
+}
+
+const excerptLimit = 4000
+const schema = `
+  CREATE TABLE IF NOT EXISTS v2_evidence_projection (
+    scope_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    basis_key TEXT NOT NULL,
+    intents_json TEXT CHECK(json_valid(intents_json)),
+    PRIMARY KEY (scope_id, evidence_id, purpose),
+    FOREIGN KEY (scope_id, evidence_id) REFERENCES memory_evidence(scope_id, id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_projection_predicates (
+    scope_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+    PRIMARY KEY (scope_id, evidence_id, purpose),
+    FOREIGN KEY (scope_id, evidence_id, purpose) REFERENCES v2_evidence_projection(scope_id, evidence_id, purpose)
+  ) STRICT;
+`
+
+/** Applies a trusted source's excerpt to one scope and checks grants before inference and before committing. */
+export async function projectScopedEvidence(
+  runtime: MemoryRuntime,
+  extractor: SemanticExtractor,
+  input: ScopedEvidenceProjectionInput,
+  policy: ScopedEvidenceProjectionPolicy,
+): Promise<ScopedEvidenceProjectionResult> {
+  const { store } = runtime
+  if (input.evidence.scopeId !== policy.scopeId || !policy.sourceKeys.includes(input.evidence.sourceKey)
+    || (input.episode && input.episode.scope_id !== policy.scopeId)
+    || !Number.isSafeInteger(input.now)) return empty('denied')
+  store.db.exec(schema)
+  const admission = store.transaction(() => {
+    if (!authorize(runtime, input, policy, input.evidence, input.now)) return { status: 'denied' } as const
+    const { evidence } = store.appendEvidence(input.evidence)
+    const basis = authorize(runtime, input, policy, evidence, input.now)
+    if (!basis) return { status: 'denied' } as const
+
+    const excerpt = evidenceText(evidence, input.kind)
+    if (!excerpt) return { status: 'empty' } as const
+    const origin = input.timeOrigin ?? { kind: input.kind === 'message' ? 'message' : 'observation', id: evidence.id }
+    const episode = trustedEpisode(input, policy, basis)
+    const basisKey = digest(input.mode, input.kind, basis.speaker, basis.addressee, basis.people.map(person => person.id), origin, episode)
+    const stored = readProjection(runtime, evidence.id, policy)
+    if (stored && stored.basis_key !== basisKey) return { status: 'denied' } as const
+    if (stored && stored.intents_json !== null) return { status: 'duplicate' } as const
+    store.db.prepare('INSERT INTO v2_evidence_projection VALUES (?, ?, ?, ?, NULL) ON CONFLICT DO NOTHING')
+      .run(policy.scopeId, evidence.id, policy.purpose, basisKey)
+    return { status: 'ready', basis, excerpt, origin, episode, basisKey } as const
+  })
+  if (admission.status !== 'ready') return empty(admission.status)
+
+  const { basis, excerpt, origin, episode, basisKey } = admission
+  const knownPeople = new Set(basis.people.map(person => person.id))
+  const result = await extractor({
+    scopeId: policy.scopeId,
+    timeZone: policy.timeZone,
+    evidence: [{
+      id: basis.evidence.id,
+      kind: input.kind,
+      text: excerpt,
+      occurredAt: basis.evidence.occurredFrom,
+      timeOrigin: origin,
+      speakerPersonId: basis.speaker,
+      addresseePersonId: basis.addressee,
+    }],
+    people: basis.people.map(person => ({
+      id: person.id,
+      name: person.displayName,
+      roles: [...(ownValue(policy.rolesByPerson, person.id) ?? [])],
+    })),
+    predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now),
+  })
+
+  return store.transaction(() => {
+    const now = Math.max(input.now, policy.clock?.() ?? input.now)
+    if (!Number.isSafeInteger(now) || !authorize(runtime, input, policy, basis.evidence, now)) return empty('denied')
+    const stored = readProjection(runtime, basis.evidence.id, policy)
+    if (stored?.basis_key !== basisKey) return empty('denied')
+    if (stored.intents_json !== null) return empty('duplicate')
+
+    const claims: Claim[] = []
+    const accepted = new Map<string, CandidateFact>()
+    if (policy.acceptFacts) {
+      for (const fact of result.facts) {
+        if (!citesBasis(fact, basis) || (fact.personId !== null && !knownPeople.has(fact.personId))) continue
+        const id = 'claim:' + digest(policy.purpose, basis.evidence.id, fact.personId, fact.key, fact.value, fact.truth, fact.origin)
+        if (accepted.has(id)) continue
+        accepted.set(id, fact)
+        const origin = fact.origin === 'observed' && !isObservation(input.kind) ? 'reported' : fact.origin
+        claims.push(store.putClaim({
+          id,
+          scopeId: policy.scopeId,
+          revision: 1,
+          subjectPersonId: fact.personId ?? undefined,
+          perspectivePersonId: origin === 'reported' ? basis.speaker : undefined,
+          predicate: fact.key,
+          value: fact.value,
+          origin,
+          state: 'asserted',
+          recordedAt: now,
+          validFrom: basis.evidence.occurredFrom,
+          validTo: isObservation(input.kind) ? basis.evidence.occurredTo : undefined,
+          evidence: [{ evidenceId: basis.evidence.id, stance: fact.truth ? 'supports' : 'contradicts' }],
+        }))
+      }
+    }
+
+    const intents = new Map<string, ProjectedIntent>()
+    for (const candidate of result.intents) {
+      if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
+      const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
+      if (intents.has(id)) continue
+      const notice = activeNotice(runtime, input, policy, basis, candidate, origin, episode, id, now)
+      if (notice) runtime.putIntent(notice)
+      intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
+    }
+
+    const facts: SemanticEvidence['facts'] = episode && isObservation(input.kind)
+      ? [...accepted.values()].filter(fact =>
+        fact.origin === 'observed' && fact.personId !== null && fact.personId === episode.actor?.person_id,
+      ).map(({ key, value, truth }) => ({ key, value, truth }))
+      : []
+    let decisions: SemanticDecision[] = []
+    if (episode && facts.length) decisions = runtime.recordObservation(basis.evidence, episode, facts, now)
+    else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
+      decisions = runtime.evaluateEpisode(episode, now)
+    }
+    const committed: ScopedEvidenceProjectionResult = { status: 'projected', claims, intents: [...intents.values()], decisions }
+    store.db.prepare(`UPDATE v2_evidence_projection SET intents_json = ?
+      WHERE scope_id = ? AND evidence_id = ? AND purpose = ?`)
+      .run(JSON.stringify(committed.intents), policy.scopeId, basis.evidence.id, policy.purpose)
+    const context: PredicateContext = {
+      sourceKey: basis.evidence.sourceKey,
+      kind: input.kind,
+      subjectIds: [...knownPeople],
+      keys: [...new Set([
+        ...claims.map(claim => claim.predicate),
+        ...committed.intents.filter(intent => intent.state === 'active')
+          .flatMap(({ candidate }) => [...candidate.when, ...candidate.exceptions.flat()]).map(predicate => predicate.key),
+      ])],
+    }
+    if (context.keys.length) {
+      store.db.prepare('INSERT INTO v2_projection_predicates VALUES (?, ?, ?, ?)')
+        .run(policy.scopeId, basis.evidence.id, policy.purpose, JSON.stringify(context))
+    }
+    return committed
+  })
+}
+
+function empty(status: ScopedEvidenceProjectionResult['status']): ScopedEvidenceProjectionResult {
+  return { status, claims: [], intents: [], decisions: [] }
+}
+
+function digest(...items: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(items)).digest('hex')
+}
+
+function readProjection(runtime: MemoryRuntime, evidenceId: string, policy: ScopedEvidenceProjectionPolicy) {
+  return runtime.store.db.prepare(`SELECT basis_key, intents_json FROM v2_evidence_projection
+    WHERE scope_id = ? AND evidence_id = ? AND purpose = ?`)
+    .get(policy.scopeId, evidenceId, policy.purpose) as { basis_key: string; intents_json: string | null } | undefined
+}
+
+function priorPredicateKeys(
+  runtime: MemoryRuntime,
+  policy: ScopedEvidenceProjectionPolicy,
+  subjects: ReadonlySet<string>,
+  now: number,
+): string[] {
+  const active = runtime.store.listGrants(policy.scopeId, now)
+  const rows = runtime.store.db.prepare(`SELECT context_json FROM v2_projection_predicates
+    WHERE scope_id = ? AND purpose = ? ORDER BY rowid DESC LIMIT 60`)
+    .all(policy.scopeId, policy.purpose) as Array<{ context_json: string }>
+  const keys = new Set<string>()
+  for (const row of rows) {
+    const context = JSON.parse(row.context_json) as PredicateContext
+    if (!policy.sourceKeys.includes(context.sourceKey) || !context.subjectIds.some(id => subjects.has(id))) continue
+    if (!context.subjectIds.every(id => active.some(grant =>
+      matchesRemember(grant, id, policy.purpose, context.sourceKey, context.kind),
+    ))) continue
+    for (const key of context.keys) keys.add(key)
+  }
+  return [...keys].slice(0, 60)
+}
+
+function participant(evidence: Evidence, relation: 'speaker' | 'addressee', declared?: string): string | false | undefined {
+  const ids = new Set(evidence.participants?.filter(item => item.relation === relation).map(item => item.personId).filter(Boolean) ?? [])
+  if (declared && ids.size > 0 && (ids.size !== 1 || !ids.has(declared))) return false
+  return declared ?? (ids.size === 1 ? [...ids][0] : undefined)
+}
+
+function authorize(
+  runtime: MemoryRuntime,
+  input: ScopedEvidenceProjectionInput,
+  policy: ScopedEvidenceProjectionPolicy,
+  evidence: Evidence,
+  now: number,
+): Basis | undefined {
+  if (evidence.scopeId !== policy.scopeId || !policy.sourceKeys.includes(evidence.sourceKey)
+    || new Set(input.subjectPersonIds).size !== input.subjectPersonIds.length
+    || !input.subjectPersonIds.length || input.subjectPersonIds.length > 40) return
+
+  const subjectIds = new Set(input.subjectPersonIds)
+  const speaker = participant(evidence, 'speaker', input.requesterPersonId)
+  const addressee = participant(evidence, 'addressee', input.addresseePersonId)
+  if (speaker === false || addressee === false || (speaker && !subjectIds.has(speaker)) || (addressee && !subjectIds.has(addressee))) return
+  if (evidence.participants?.some(part => part.personId
+    ? !subjectIds.has(part.personId)
+    : part.relation === 'speaker' || part.relation === 'data_subject')) return
+  if (input.episode?.actor?.person_id && !subjectIds.has(input.episode.actor.person_id)) return
+
+  const active = runtime.store.listGrants(policy.scopeId, now)
+  const people: Person[] = []
+  for (const id of [...subjectIds].sort()) {
+    const person = runtime.store.getPerson(policy.scopeId, id)
+    if (!person || !active.some(grant => matchesRemember(grant, id, policy.purpose, evidence.sourceKey, input.kind))) return
+    people.push(person)
+  }
+  return { evidence, people, speaker, addressee }
+}
+
+function ownValue<T>(map: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return map && Object.hasOwn(map, key) ? map[key] : undefined
+}
+
+function restrictions(grant: Grant) {
+  const value = grant.restrictions
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+}
+
+function matchesRemember(grant: Grant, subject: string, purpose: string, sourceKey: string, kind: string): boolean {
+  if (grant.subjectPersonId !== subject || grant.granteeRef !== 'kairos' || grant.purpose !== purpose
+    || grant.operation !== 'remember' || grant.revokedAt !== undefined) return false
+  const limits = restrictions(grant)
+  if (grant.restrictions !== undefined && !limits) return false
+  return Object.entries(limits ?? {}).every(([key, value]) => {
+    if (!Array.isArray(value)) return false
+    if (key === 'sourceKeys') return value.includes(sourceKey)
+    if (key === 'kinds') return value.includes(kind)
+    return false
+  })
+}
+
+function matchesDelivery(grant: Grant, recipient: string, channel: string, purpose: string, sourceKey: string, ambient: boolean): boolean {
+  if (grant.subjectPersonId !== recipient || grant.granteeRef !== 'kairos' || grant.purpose !== purpose
+    || grant.operation !== 'deliver' || grant.revokedAt !== undefined) return false
+  const limits = restrictions(grant)
+  if (!limits || !Array.isArray(limits.channels) || !limits.channels.includes(channel)) return false
+  if (Object.keys(limits).some(key => key !== 'channels' && key !== 'sourceKeys')) return false
+  return limits.sourceKeys === undefined ? !ambient : Array.isArray(limits.sourceKeys) && limits.sourceKeys.includes(sourceKey)
+}
+
+function evidenceText(evidence: Evidence, kind: ExtractionEvidence['kind']): string {
+  const payload = evidence.payload
+  const key = kind === 'asr' ? 'transcript' : kind === 'vlm' ? 'summary' : 'text'
+  const content = typeof payload === 'string' ? payload
+    : payload && typeof payload === 'object' && !Array.isArray(payload) ? payload[key] : undefined
+  return typeof content === 'string' ? content.trim().slice(0, excerptLimit) : ''
+}
+
+function trustedEpisode(input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis): SemanticEpisode | undefined {
+  const { episode } = input
+  const person = episode?.actor?.person_id
+  if (!episode || episode.event_at !== basis.evidence.occurredFrom || !person || episode.actor?.certainty !== 'confirmed') return
+  return { ...episode, actor: { person_id: person, certainty: 'confirmed', roles: ownValue(policy.rolesByPerson, person) } }
+}
+
+function isObservation(kind: ExtractionEvidence['kind']): boolean {
+  return kind === 'vlm' || kind === 'connector'
+}
+
+function citesBasis(candidate: { evidenceIds: string[] }, basis: Basis): boolean {
+  return candidate.evidenceIds.length === 1 && candidate.evidenceIds[0] === basis.evidence.id
+}
+
+function validCandidatePeople(candidate: CandidateIntent, known: Set<string>, policy: ScopedEvidenceProjectionPolicy): boolean {
+  const actor = candidate.actor
+  if (candidate.recipientPersonId !== null && !known.has(candidate.recipientPersonId)) return false
+  if (actor?.personId && !known.has(actor.personId)) return false
+  const role = actor?.role
+  if (role && ![...known].some(id => ownValue(policy.rolesByPerson, id)?.includes(role))) return false
+  return true
+}
+
+function activeNotice(
+  runtime: MemoryRuntime,
+  input: ScopedEvidenceProjectionInput,
+  policy: ScopedEvidenceProjectionPolicy,
+  basis: Basis,
+  candidate: CandidateIntent,
+  origin: TimeOrigin,
+  episode: SemanticEpisode | undefined,
+  id: string,
+  now: number,
+): NoticeIntent | undefined {
+  const recipient = candidate.recipientPersonId
+  if (!recipient || !basis.speaker || (input.kind !== 'message' && input.kind !== 'asr')) return
+  const ambient = input.mode === 'ambient'
+  const role = candidate.actor?.role
+  const participantRoles = ownValue(policy.rolesByPerson, recipient) ?? []
+  const targetsRecipient = candidate.actor?.personId
+    ? candidate.actor.personId === recipient && (!role || participantRoles.includes(role))
+    : role !== undefined && participantRoles.includes(role)
+  if (ambient && (episode?.actor?.person_id !== recipient || basis.addressee !== recipient || !targetsRecipient || !candidate.when.length)) return
+  const recipientChannels = ambient
+    ? ownValue(policy.ambientReminders?.channelsBySpeakerAndRecipient, basis.speaker)
+    : policy.addressedReminders?.channelsByRecipient
+  const channel = ownValue(recipientChannels, recipient)
+  if (typeof channel !== 'string' || !channel.trim()) return
+  if (!runtime.store.listGrants(policy.scopeId, now).some(grant =>
+    matchesDelivery(grant, recipient, channel, policy.purpose, basis.evidence.sourceKey, ambient),
+  )) return
+
+  let dueAt: number | undefined
+  if (candidate.time) {
+    try {
+      const candidateOrigin = 'origin' in candidate.time ? candidate.time.origin : undefined
+      if (candidateOrigin && (candidateOrigin.id !== origin.id || candidateOrigin.kind !== origin.kind)) return
+      dueAt = Date.parse(resolveTime(candidate.time, {
+        timeZone: policy.timeZone,
+        findOrigin: ref => ref.kind === origin.kind && ref.id === origin.id && basis.evidence.occurredFrom !== undefined
+          ? new Date(basis.evidence.occurredFrom).toISOString()
+          : undefined,
+      }).at)
+    } catch {
+      return
+    }
+  }
+  if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return
+
+  return {
+    rule: {
+      scope_id: policy.scopeId,
+      id,
+      source: ambient ? 'ambient_claim' : 'explicit_request',
+      actor: ambient ? { person_id: recipient } : candidate.actor === null ? undefined : {
+        person_id: candidate.actor.personId, role: candidate.actor.role,
+      },
+      when: candidate.when,
+      exceptions: candidate.exceptions,
+      due_at: dueAt,
+      valid_from: ambient ? basis.evidence.occurredFrom : undefined,
+    },
+    basisEvidenceId: basis.evidence.id,
+    episodeId: ambient ? episode?.id : undefined,
+    recipientId: recipient,
+    purpose: policy.purpose,
+    text: candidate.message,
+    channel,
+    revision: 1,
+    state: 'active',
+  }
+}

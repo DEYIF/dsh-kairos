@@ -1,0 +1,190 @@
+import { createHash } from 'node:crypto'
+import type { EventMemory, EventStore } from '../events.ts'
+import type { Fact, FactStore } from '../facts.ts'
+import type { Observation, ObservationStore } from '../observations.ts'
+import { sourceTimestamp } from '../source-time.ts'
+import type { MemoryStore } from './store.ts'
+import type { Claim, JsonValue, Scope } from './types.ts'
+
+export interface LegacyMemorySources {
+  events: Pick<EventStore, 'list'>
+  facts: Pick<FactStore, 'list'>
+  observations: Pick<ObservationStore, 'list'>
+}
+
+export interface LegacyImportResult {
+  observationsInserted: number
+  eventRevisions: number
+  factRevisions: number
+}
+
+type LegacyKind = 'observation' | 'event' | 'fact'
+type LegacyMemoryValue = { [key: string]: JsonValue }
+
+export function legacyMemoryId(kind: LegacyKind, originalId: string): string {
+  return `legacy:${kind}:${originalId}`
+}
+
+/** Imports the current v1 snapshot into the legacy owner's scope, committing each complete record independently. */
+export function importLegacyMemory(
+  store: MemoryStore,
+  scope: Scope,
+  sources: LegacyMemorySources,
+  now = Date.now(),
+): LegacyImportResult {
+  if (!Number.isSafeInteger(now) || Math.abs(now) > 8_640_000_000_000_000) throw new RangeError('Invalid import time')
+  store.putScope(scope)
+  const result: LegacyImportResult = { observationsInserted: 0, eventRevisions: 0, factRevisions: 0 }
+  for (const observation of sources.observations.list(Number.MAX_SAFE_INTEGER)) {
+    if (importObservation(store, scope.id, observation, now)) result.observationsInserted++
+  }
+  for (const event of sources.events.list()) {
+    const parents = (event.facts ?? []).flatMap(fact => fact.observationIds ?? []).map(id => legacyMemoryId('observation', id))
+    if (importClaim(store, scope.id, 'event', event.id, eventValue(event), parents, now)) result.eventRevisions++
+  }
+  for (const fact of sources.facts.list()) {
+    const parents = (fact.observationIds ?? []).map(id => legacyMemoryId('observation', id))
+    const eventEvidence = eventEvidenceForFact(store, scope.id, fact)
+    if (eventEvidence) parents.push(eventEvidence)
+    if (importClaim(store, scope.id, 'fact', fact.id, factValue(fact), parents, now)) result.factRevisions++
+  }
+  return result
+}
+
+function eventEvidenceForFact(store: MemoryStore, scopeId: string, fact: Fact): string | undefined {
+  const factTime = epoch(fact.updatedAt) ?? epoch(fact.createdAt)
+  if (!fact.eventId || factTime === undefined) return
+  const id = legacyMemoryId('event', fact.eventId)
+  let event = store.getClaim(scopeId, id)
+  while (event) {
+    const evidenceId = event.evidence[0]?.evidenceId
+    const sourceTime = evidenceId && store.getEvidence(scopeId, evidenceId)?.occurredFrom
+    if (typeof sourceTime === 'number' && sourceTime <= factTime) return evidenceId
+    event = event.revision > 1 ? store.getClaim(scopeId, id, event.revision - 1) : undefined
+  }
+}
+
+function importObservation(store: MemoryStore, scopeId: string, observation: Observation, now: number): boolean {
+  const id = legacyMemoryId('observation', observation.id)
+  const occurredAt = observation.captureTimeKnown ? epoch(observation.capturedAt) : undefined
+  const receivedAt = epoch(observation.createdAt) ?? occurredAt ?? now
+  const value = jsonObject({
+    originalId: observation.id,
+    device: observation.device,
+    modality: observation.modality,
+    sessionId: observation.sessionId,
+    trigger: observation.trigger,
+    summary: observation.summary,
+    transcript: observation.transcript,
+    createdAt: observation.createdAt,
+    capturedAt: observation.capturedAt,
+    captureTimeKnown: observation.captureTimeKnown,
+    model: observation.model,
+    confidence: observation.confidence,
+    tags: observation.tags,
+    changes: observation.changes,
+    entities: observation.entities,
+    uncertain: observation.uncertain,
+    durationMs: observation.durationMs,
+  })
+  return store.appendEvidence({
+    scopeId, id, sourceKey: 'legacy:observation', externalId: observation.id,
+    kind: `legacy.${observation.modality}`, receivedAt, ...interval(occurredAt),
+    timeQuality: occurredAt === undefined ? 'unknown' : 'source', payload: value,
+  }).status === 'inserted'
+}
+
+function importClaim(
+  store: MemoryStore,
+  scopeId: string,
+  kind: 'event' | 'fact',
+  originalId: string,
+  value: LegacyMemoryValue,
+  candidates: string[],
+  now: number,
+): boolean {
+  return store.transaction(() => {
+    const id = legacyMemoryId(kind, originalId)
+    const previous = store.getClaim(scopeId, id)
+    const updatedAt = epoch(value.updatedAt) ?? epoch(value.createdAt)
+    if (isOlderSnapshot(kind, value, updatedAt, previous)) return false
+
+    const parentIds = [...new Set(candidates)].filter(candidate => store.getEvidence(scopeId, candidate)).sort()
+    const part = createHash('sha256').update(JSON.stringify(canonical({ value, parentIds }))).digest('hex')
+    const record = store.appendEvidence({
+      scopeId,
+      id: `${id}@${part}`,
+      sourceKey: `legacy:${kind}`,
+      externalId: originalId,
+      part,
+      kind: `legacy.${kind}`,
+      receivedAt: updatedAt ?? now,
+      ...interval(updatedAt),
+      timeQuality: updatedAt === undefined ? 'unknown' : 'source',
+      payload: value,
+      parentIds,
+    })
+    if (record.status === 'duplicate') return false
+    store.putClaim({
+      scopeId, id, revision: (previous?.revision ?? 0) + 1, predicate: `legacy.${kind}`, value, origin: 'imported',
+      state: kind === 'fact' && value.status === 'cancelled' ? 'retracted' : 'asserted',
+      recordedAt: Math.max(updatedAt ?? now, previous?.recordedAt ?? -Infinity),
+      evidence: [{ evidenceId: record.evidence.id, stance: 'supports' }],
+    })
+    return true
+  })
+}
+
+function isOlderSnapshot(
+  kind: 'event' | 'fact',
+  incoming: LegacyMemoryValue,
+  updatedAt: number | undefined,
+  previous: Claim | undefined,
+): boolean {
+  const last = previous?.value
+  if (!last || typeof last !== 'object' || Array.isArray(last)) return false
+  if (kind === 'event' && typeof incoming.sourceRevision === 'number' && typeof last.sourceRevision === 'number'
+    && incoming.sourceRevision !== last.sourceRevision) return incoming.sourceRevision < last.sourceRevision
+  const lastUpdate = epoch(last.updatedAt) ?? epoch(last.createdAt)
+  return updatedAt !== undefined && lastUpdate !== undefined && updatedAt < lastUpdate
+}
+
+function eventValue(event: EventMemory): LegacyMemoryValue {
+  return jsonObject({
+    originalId: event.id, eventKey: event.eventKey, title: event.title, sourceRevision: event.revision,
+    time: event.time, timeDetails: event.timeDetails, context: event.context, participants: event.participants,
+    facts: event.facts, cues: event.cues, links: event.links, status: event.status,
+    createdAt: event.createdAt, updatedAt: event.updatedAt,
+  })
+}
+
+function factValue(fact: Fact): LegacyMemoryValue {
+  return jsonObject({
+    originalId: fact.id, kind: fact.kind, subject: fact.subject, text: fact.text, evidence: fact.evidence,
+    status: fact.status, dueAt: fact.dueAt, dueDetails: fact.dueDetails, eventTime: fact.eventTime,
+    observationIds: fact.observationIds, eventId: fact.eventId, unitId: fact.unitId, serviceKey: fact.serviceKey,
+    generation: fact.generation, reportId: fact.reportId, importance: fact.importance, deliveryVersion: fact.deliveryVersion,
+    attempts: fact.attempts, emissions: fact.emissions, lastEmittedAt: fact.lastEmittedAt,
+    createdAt: fact.createdAt, updatedAt: fact.updatedAt,
+  })
+}
+
+function epoch(value: unknown): number | undefined {
+  const stamp = sourceTimestamp(value)
+  return stamp === undefined ? undefined : Date.parse(stamp)
+}
+
+function interval(at: number | undefined): { occurredFrom?: number; occurredTo?: number } {
+  return at === undefined || at === 8_640_000_000_000_000 ? {} : { occurredFrom: at, occurredTo: at + 1 }
+}
+
+function jsonObject(object: Record<string, unknown>): LegacyMemoryValue {
+  return JSON.parse(JSON.stringify(object)) as LegacyMemoryValue
+}
+
+function canonical(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (value === null || typeof value !== 'object') return value
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, entry]) => [key, canonical(entry)]))
+}

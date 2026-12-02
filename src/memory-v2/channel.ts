@@ -1,0 +1,83 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { z } from 'zod'
+import type { SourceContextLike, SourceKindLike } from '../contracts.ts'
+import type { NoticeAction } from './runtime.ts'
+
+export const NOTICE_KIND = 'kairos-action'
+export const LOCAL_NOTICE_CHANNEL = 'local-file'
+const actionId = /^kairos-v2:[a-f0-9]{64}$/u
+
+export interface NoticeController {
+  validateDelivery(id: string, routeId: string, text: string, now: number): NoticeAction | undefined
+  markDelivered(id: string): void
+}
+
+/** A transport must treat a repeated approved action ID as the same delivery. */
+export type NoticeTransport = (action: NoticeAction) => Promise<'sent' | 'gone'>
+
+function routeFrom(address: Record<string, string>): string | undefined {
+  const { routeId } = address
+  return Object.keys(address).length === 1 && routeId && actionId.test(routeId) ? routeId : undefined
+}
+
+/** Registers an outbound-only Source. The runtime resolves the opaque route at send time. */
+export function createNoticeChannel(controller: NoticeController, transport: NoticeTransport, now = Date.now): SourceKindLike {
+  const title = { zh: 'Kairos 主动提醒', en: 'Kairos proactive notices' }
+  return {
+    kind: NOTICE_KIND,
+    title,
+    description: { zh: '投递经 Kairos 授权的主动提醒', en: 'Delivers proactive notices authorized by Kairos' },
+    schema: z.object({}),
+    fields: [],
+    health: [],
+    scope: () => ({ listened: false, reason: 'outbound_only' }),
+    channel: {
+      allowed(address) { return routeFrom(address) !== undefined },
+      async send(_host, message) {
+        const routeId = routeFrom(message.channel.address)
+        if (message.channel.source !== NOTICE_KIND || message.kind !== 'notice' || routeId !== message.id
+          || message.channel.thread !== routeId || message.ticketId !== undefined || message.attachments?.length) return 'gone'
+
+        const action = controller.validateDelivery(message.id, routeId, message.text, now())
+        if (!action) return 'gone'
+        const result = await transport(action)
+        if (result === 'sent') controller.markDelivered(action.id)
+        return result
+      },
+      link() { return { url: '', label: title } },
+    },
+  }
+}
+
+export function submitNotice(ctx: Pick<SourceContextLike, 'notify'>, action: NoticeAction): 'submitted' {
+  ctx.notify({ id: action.id, kind: 'notice', text: action.text,
+    channel: { source: NOTICE_KIND, thread: action.id, address: { routeId: action.id } },
+  })
+  return 'submitted'
+}
+
+/** Local test sink with atomic publication and idempotency across process restarts. */
+export function createLocalNoticeTransport(dir: string): NoticeTransport {
+  return async action => {
+    if (action.channel !== LOCAL_NOTICE_CHANNEL) return 'gone'
+    const name = createHash('sha256').update(action.id).digest('hex')
+    const destination = join(dir, `${name}.json`)
+    const payload = `${JSON.stringify({ id: action.id, scopeId: action.scopeId, recipientId: action.recipientId, text: action.text })}\n`
+    mkdirSync(dir, { recursive: true })
+    const temporary = join(dir, `.${randomUUID()}.tmp`)
+    try {
+      writeFileSync(temporary, payload, { flag: 'wx', mode: 0o600 })
+      try {
+        linkSync(temporary, destination)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        if (readFileSync(destination, 'utf8') !== payload) return 'gone'
+      }
+      return 'sent'
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+  }
+}

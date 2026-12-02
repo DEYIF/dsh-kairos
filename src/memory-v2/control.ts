@@ -1,0 +1,152 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { z } from 'zod'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { DeviceApiHost } from '../device-api.ts'
+import { isTimeZone, timeOriginSchema } from '../time.ts'
+import type { SemanticExtractor } from './extractor.ts'
+import { importLegacyMemory } from './legacy.ts'
+import { projectScopedEvidence } from './projection.ts'
+import type { MemoryRuntime } from './runtime.ts'
+
+const path = '/kairos/api/memory-v2'
+const id = z.string().min(1).max(200)
+const instant = z.number().int().nonnegative()
+const scalar = z.union([z.string().max(2000), z.number(), z.boolean()])
+const predicate = z.object({ key: id, value: scalar, exclusive: z.boolean().optional() })
+const scope = z.object({ id, kind: z.enum(['personal', 'household', 'workspace']), timeZone: z.string().refine(isTimeZone) })
+const episode = z.object({
+  id, scope_id: id, event_at: instant,
+  actor: z.object({
+    person_id: id.optional(), roles: z.array(id).max(20).optional(),
+    certainty: z.enum(['confirmed', 'ambiguous']).optional(),
+  }).optional(),
+})
+const channelMap = z.record(id, z.literal('local-file'))
+const evidence = z.object({
+  scopeId: id, id, sourceKey: id, externalId: id, kind: id,
+  receivedAt: instant, occurredFrom: instant.optional(), occurredTo: instant.optional(),
+  part: id.optional(), timeQuality: id.optional(), payload: z.json().optional(),
+  parentIds: z.array(id).max(100).optional(),
+  participants: z.array(z.object({
+    ref: id, relation: z.enum(['speaker', 'addressee', 'mentioned', 'data_subject']), personId: id.optional(),
+  })).max(100).optional(),
+})
+const commands = z.discriminatedUnion('command', [
+  z.object({ command: z.literal('scope'), input: scope }),
+  z.object({ command: z.literal('person'), input: z.object({ scopeId: id, id, displayName: id.optional() }) }),
+  z.object({ command: z.literal('evidence'), input: evidence }),
+  z.object({ command: z.literal('grant'), input: z.object({
+    scopeId: id, id, grantedByPersonId: id, subjectPersonId: id, granteeRef: id, purpose: id,
+    operation: z.enum(['capture', 'remember', 'read', 'deliver']), confirmationEvidenceId: id,
+    validFrom: instant, validTo: instant.optional(),
+    restrictions: z.json().optional(),
+  }) }),
+  z.object({ command: z.literal('revoke'), scopeId: id, id }),
+  z.object({ command: z.literal('claim'), input: z.object({
+    scopeId: id, id, revision: z.number().int().positive(), subjectPersonId: id.optional(), perspectivePersonId: id.optional(),
+    predicate: id, value: z.json(), origin: z.enum(['observed', 'reported', 'inferred', 'imported']),
+    state: z.enum(['asserted', 'corroborated', 'disputed', 'retracted']), recordedAt: instant,
+    validFrom: instant.optional(), validTo: instant.optional(),
+    evidence: z.array(z.object({ evidenceId: id, stance: z.enum(['supports', 'contradicts']) })).min(1).max(100),
+  }) }),
+  z.object({ command: z.literal('intent'), input: z.object({
+    rule: z.object({
+      id, scope_id: id, source: z.enum(['ambient_claim', 'explicit_request']),
+      actor: z.object({ person_id: id.optional(), role: id.optional() }).optional(),
+      when: z.array(predicate).max(30).optional(),
+      exceptions: z.array(z.array(predicate).min(1).max(30)).max(30).optional(),
+      due_at: instant.optional(), valid_from: instant.optional(), valid_until: instant.optional(),
+      max_evidence_age_ms: z.number().int().positive().optional(),
+    }),
+    basisEvidenceId: id, recipientId: id, purpose: id, text: z.string().min(1).max(3500),
+    channel: id, revision: z.number().int().positive(), state: z.enum(['active', 'paused', 'canceled']),
+  }) }),
+  z.object({ command: z.literal('observe'), input: evidence, episode,
+    facts: z.array(z.object({ key: id, value: scalar, truth: z.boolean().optional() })).max(100) }),
+  z.object({ command: z.literal('project'), input: z.object({
+    evidence, kind: z.enum(['message', 'asr', 'vlm', 'connector']), mode: z.enum(['ambient', 'addressed_to_agent']),
+    subjectPersonIds: z.array(id).min(1).max(40), requesterPersonId: id.optional(), addresseePersonId: id.optional(),
+    episode: episode.optional(), timeOrigin: timeOriginSchema.optional(),
+  }), policy: z.object({
+    scopeId: id, timeZone: z.string().refine(isTimeZone), purpose: id, sourceKeys: z.array(id).min(1).max(40),
+    acceptFacts: z.boolean(), addressedReminders: z.object({ channelsByRecipient: channelMap }).optional(),
+    ambientReminders: z.object({ channelsBySpeakerAndRecipient: z.record(id, channelMap) }).optional(),
+    rolesByPerson: z.record(id, z.array(id).max(20)).optional(),
+  }) }),
+  z.object({ command: z.literal('import-legacy'), input: scope }),
+  z.object({ command: z.literal('actions'), scopeId: id }),
+  z.object({ command: z.literal('claims'), scopeId: id }),
+])
+
+function digest(value: string): Buffer { return createHash('sha256').update(value).digest() }
+
+async function boundedJson(request: IncomingMessage): Promise<unknown> {
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let total = 0
+  let text = ''
+  for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    total += chunk.byteLength
+    if (total > 128 * 1024) throw new Error('Body is too large')
+    text += decoder.decode(chunk, { stream: true })
+  }
+  return JSON.parse(text + decoder.decode()) as unknown
+}
+
+export interface MemoryControlOptions {
+  extractor?: SemanticExtractor
+  legacy?: Parameters<typeof importLegacyMemory>[2]
+}
+
+function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
+  switch (input.command) {
+    case 'scope': return runtime.store.putScope(input.input)
+    case 'person': return runtime.store.putPerson(input.input)
+    case 'evidence': return runtime.store.appendEvidence(input.input)
+    case 'grant': return runtime.store.putGrant(input.input)
+    case 'revoke': return runtime.store.revokeGrant(input.scopeId, input.id, Date.now())
+    case 'claim': return runtime.store.putClaim(input.input)
+    case 'intent': runtime.putIntent(input.input); return { id: input.input.rule.id }
+    case 'observe': return runtime.recordObservation(input.input, input.episode, input.facts, Date.now())
+    case 'project': {
+      if (!options.extractor) throw new Error('Semantic extractor is not configured on this host')
+      return projectScopedEvidence(runtime, options.extractor, { ...input.input, now: Date.now() }, {
+        ...input.policy, clock: Date.now,
+      })
+    }
+    case 'import-legacy': {
+      if (!options.legacy) throw new Error('Legacy sources are unavailable')
+      return importLegacyMemory(runtime.store, input.input, options.legacy)
+    }
+    case 'actions': return runtime.listActions(input.scopeId)
+    case 'claims': return runtime.store.listClaims(input.scopeId)
+  }
+}
+
+/** The development profile's administrative API. Connector identities use separate credentials. */
+function send(response: ServerResponse, body: unknown, status = 200): void {
+  response.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8' })
+  response.end(JSON.stringify(body))
+}
+
+export function registerMemoryControl(web: DeviceApiHost, runtime: MemoryRuntime, token: string, options: MemoryControlOptions): () => void {
+  const expected = digest(token)
+  return web.register({
+    kind: 'exact', path,
+    async handler(request, response) {
+      const supplied = request.headers['x-kairos-control-token']
+      if (typeof supplied !== 'string' || !timingSafeEqual(expected, digest(supplied))) {
+        send(response, { error: 'Unauthorized' }, 401)
+        return
+      }
+      if (request.method === 'GET') return send(response, { mode: runtime.mode })
+      if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
+      try {
+        const input = commands.parse(await boundedJson(request))
+        send(response, { result: (await execute(runtime, input, options)) ?? null })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid command'
+        send(response, { error: message }, 400)
+      }
+    },
+  })
+}

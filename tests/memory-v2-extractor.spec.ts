@@ -1,0 +1,98 @@
+import { describe, expect, it, vi } from 'vitest'
+import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
+import type { SemanticExtractionInput, SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
+import { resolveTime } from '../src/time.ts'
+
+const input: SemanticExtractionInput = {
+  scopeId: 'private-household',
+  timeZone: 'Asia/Hong_Kong',
+  evidence: [
+    {
+      id: 'voice-1',
+      kind: 'asr',
+      text: '五分钟后，如果林林还没吃饭，就提醒我去厨房。已经在吃就不要提醒。',
+      timeOrigin: { kind: 'observation', id: 'source-1' },
+      speakerPersonId: 'parent',
+    },
+    { id: 'vision-1', kind: 'vlm', text: '餐桌前坐着一人，画面没有拍到餐具。' },
+  ],
+  people: [{ id: 'parent', name: '家长' }, { id: 'child', name: '林林', roles: ['child'] }],
+  predicateKeys: ['meal_status'],
+}
+
+const propose: SemanticExtractionResult = {
+  intents: [{
+    evidenceIds: ['voice-1'],
+    actor: { personId: 'child', role: 'child' },
+    recipientPersonId: 'parent',
+    when: [{ key: 'meal_status', value: 'not_started', exclusive: true }],
+    exceptions: [[{ key: 'meal_status', value: 'eating', exclusive: true }]],
+    time: { kind: 'after_source', minutes: 5, origin: { kind: 'observation', id: 'source-1' } },
+    message: '去厨房看看',
+  }],
+  facts: [{
+    evidenceIds: ['vision-1'],
+    personId: null,
+    key: 'position',
+    value: 'at_table',
+    truth: true,
+    origin: 'observed',
+  }],
+}
+
+function completion(candidate: unknown) {
+  return Response.json({ choices: [{ message: { content: JSON.stringify(candidate) } }] })
+}
+
+describe('semantic extraction', () => {
+  it('sends text and authorized context and validates generic facts, intent conditions, and source-relative timing', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      expect(String(url)).toBe('https://example.test/v1/chat/completions')
+      expect(init?.redirect).toBe('error')
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer test-key')
+      const body = JSON.parse(String(init?.body))
+      expect(body.model).toBe('fake-model')
+      expect(body.response_format).toEqual({ type: 'json_object' })
+      expect(body.messages[0].role).toBe('system')
+      expect(JSON.parse(body.messages[1].content)).toEqual({
+        timeZone: input.timeZone,
+        evidence: input.evidence,
+        people: input.people,
+        predicateKeys: input.predicateKeys,
+      })
+      return completion(propose)
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1/', model: 'fake-model', apiKey: 'test-key', fetchImpl })
+    const result = await extract(input)
+    expect(result).toEqual(propose)
+    const time = result.intents[0]?.time
+    expect(time && resolveTime(time, {
+      findOrigin: origin => origin.id === 'source-1' ? '2026-12-02T15:00:00+08:00' : undefined,
+    }).at).toBe('2026-12-02T07:05:00.000Z')
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('rejects outputs that cite new people, unrelated evidence, or unapproved origins', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1/chat/completions', model: 'fake-model', fetchImpl })
+    const original = propose.intents[0]!
+    fetchImpl.mockResolvedValueOnce(completion({ ...propose, intents: [{ ...original, recipientPersonId: 'stranger' }] }))
+    await expect(extract(input)).rejects.toThrow('unknown actor, recipient, or role')
+    fetchImpl.mockResolvedValueOnce(completion({ ...propose, intents: [{ ...original, evidenceIds: ['foreign-evidence'] }] }))
+    await expect(extract(input)).rejects.toThrow('unavailable or duplicate evidence')
+    fetchImpl.mockResolvedValueOnce(completion({ ...propose, intents: [{ ...original, evidenceIds: ['vision-1'] }] }))
+    await expect(extract(input)).rejects.toThrow('unavailable time origin')
+  })
+
+  it('rejects permission fields and reports model failures without surfacing the response body', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1/chat/completions', model: 'fake-model', fetchImpl })
+    fetchImpl.mockResolvedValueOnce(completion({
+      ...propose,
+      intents: [{ ...propose.intents[0], authorization: 'allowed' }],
+    }))
+    await expect(extract(input)).rejects.toThrow('violates the candidate schema')
+    fetchImpl.mockResolvedValueOnce(new Response('raw private data', { status: 429 }))
+    await expect(extract(input)).rejects.toThrow(/^Semantic extraction failed \(HTTP 429\)$/)
+  })
+})

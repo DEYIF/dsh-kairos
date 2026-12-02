@@ -29,6 +29,8 @@ import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { migrateMemoryInvariants } from './memory.ts'
+import { startMemoryHost } from './memory-v2/host.ts'
+import { createSemanticExtractor } from './memory-v2/extractor.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { Principal } from './audience.ts'
@@ -40,6 +42,10 @@ export const inject = ['orchestrator', 'agents', 'webServer']
 export const Config = z.object({
   dataDir: z.string().trim().default('').describe('Kairos 数据目录；留空使用系统用户数据目录'),
   configDir: z.string().trim().default('').describe('Kairos 配置目录；留空使用系统用户配置目录'),
+  deviceEnabled: z.boolean().default(true).describe('启用 ESP32 进出站、感知和网关健康检查'),
+  memoryV2Mode: z.enum(['legacy', 'shadow', 'active']).default('legacy').describe('SQLite 记忆与主动服务模式'),
+  memoryV2ModelUrl: z.string().trim().default('').describe('语义提取模型地址'),
+  memoryV2ModelName: z.string().trim().default('').describe('语义提取模型名'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
   workspaceDir: z.string().trim().default('').describe('只读工作区根目录；留空则不启用工作区检索'),
   vlmUrl: z.string().trim().default('').describe('视觉模型地址（OpenAI-compatible chat completions，或 /v1 基址）'),
@@ -85,21 +91,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
   ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
-  ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
+  if (options.deviceEnabled) ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
 
   // DSH's deployment stateDir belongs to the host and cannot be changed by a plugin setting. Kairos therefore keeps
   // its own state and runtime files under dataDir, while the old source state is copied once for compatibility.
   const memoryBase: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const inboxBase: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
   const agendaBase: SourceContextLike = host.context({ kind: AGENDA_KIND, health: agendaKind.health })
-  const esp32Base: SourceContextLike = host.context({ kind: ESP32_KIND, health: esp32Kind.health })
+  const esp32Base = options.deviceEnabled ? host.context({ kind: ESP32_KIND, health: esp32Kind.health }) : undefined
   const state = new JsonState(join(dataDir, 'state.json'))
   migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir, configDir)
-  migrateLegacyState([memoryBase.state, inboxBase.state, agendaBase.state, esp32Base.state], state)
+  migrateLegacyState([memoryBase.state, inboxBase.state, agendaBase.state, ...(esp32Base ? [esp32Base.state] : [])], state)
   const source = scopedContext(memoryBase, dataDir, state, configDir)
   const inbox = scopedContext(inboxBase, dataDir, state, configDir)
   const agenda = scopedContext(agendaBase, dataDir, state, configDir)
-  const esp32 = scopedContext(esp32Base, dataDir, state, configDir)
+  const esp32 = esp32Base && scopedContext(esp32Base, dataDir, state, configDir)
 
   const facts = new FactStore(state)
   const events = new EventStore(state)
@@ -109,6 +115,16 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const reports = new ReportStore(state)
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
+  const memoryV2Mode = options.memoryV2Mode
+  if (memoryV2Mode !== 'legacy') ctx.effect(() => {
+    const extractor = options.memoryV2ModelUrl && options.memoryV2ModelName
+      ? createSemanticExtractor({ endpoint: options.memoryV2ModelUrl, model: options.memoryV2ModelName,
+        apiKey: process.env.KAIROS_MEMORY_V2_MODEL_API_KEY }) : undefined
+    return startMemoryHost(host, ctx.webServer, {
+      dataDir, mode: memoryV2Mode, controlToken: process.env.KAIROS_MEMORY_V2_CONTROL_TOKEN,
+      extractor, legacy: { events, facts, observations },
+    })
+  }, 'dsh-kairos: memory v2')
   const timeContext = {
     timeZone: options.timeZone,
     findOrigin: (origin: Parameters<typeof findSourceTime>[2]) => findSourceTime(state, observations, origin),
@@ -123,9 +139,9 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const esp32Voice = createEsp32Voice({
     host, observations, dataDir, state, timeZone: options.timeZone,
     ...(perception === undefined ? {} : { perception }),
-    notify: message => esp32.notify(message),
+    notify: message => esp32?.notify(message),
   })
-  const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
+  const esp32Config = (): Esp32Config | undefined => esp32?.config<Esp32Config>(ESP32_KIND)
 
   // The duplex voice front end: every transcript becomes evidence first, then a Router wake-up. Replies ride the same
   // `duet` Channel the adapter registers, so speech keeps one idempotent Outbox with the text channels.
@@ -160,7 +176,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   }, 'dsh-kairos: duet voice front end')
   ctx.effect(() => registerDuetTools(ctx, host, duetVoice), 'dsh-kairos: duet voice tools')
 
-  ctx.effect(() => {
+  if (esp32) ctx.effect(() => {
     const controller = new AbortController()
     const monitor = async () => {
       await esp32.ready
@@ -244,15 +260,15 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     })
   }
 
-  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, {
+  ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, esp32 ? sense : undefined, {
     availability, reports, workspaceDir, dataDir, principal, timeContext,
     withdrawReminder: fact => {
       if (host.outbox !== undefined) withdrawFactReminders(fact, host.outbox)
     },
-    esp32Reply: esp32Voice.reply,
+    ...(esp32 ? { esp32Reply: esp32Voice.reply } : {}),
   }), 'dsh-kairos: Router fact tools')
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability), 'dsh-kairos: read-only panel API')
-  ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
+  if (esp32) ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     utterance: esp32Voice.utterance,
     ...(process.env.KAIROS_DEVICE_GATEWAY_TOKEN === undefined ? {} : { gatewayToken: process.env.KAIROS_DEVICE_GATEWAY_TOKEN }),
     sense: async () => {
