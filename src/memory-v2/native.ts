@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
 import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchesPredicateAlias, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
 import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
-import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
+import { canRememberEvidence, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics.ts'
 import { noticeChannel as channel } from './terminal-routes.ts'
@@ -908,8 +909,36 @@ export class NativeIngress {
     }
   }
 
+  rebindRepairedPersonalConditions(
+    intent: NoticeIntent, original: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] },
+    repairedWhen: SemanticPredicate[], sourceKey: string, now: number,
+  ): SemanticPredicate[] | undefined {
+    const { scope_id: scopeId, source, actor } = intent.rule
+    const { purpose, recipientId, channel } = intent
+    if (source !== 'explicit_request' || actor?.person_id !== recipientId) return
+    const rows = this.runtime.store.db.prepare(
+      "SELECT payload FROM v2_native_binding WHERE source IN ('inbox','room-dialogue','duet','esp32-voice')",
+    ).all() as Array<{ payload: string }>
+    const bindings = rows.map(row => JSON.parse(row.payload) as NativeBinding).filter(binding =>
+      binding.scopeId === scopeId && binding.purpose === purpose && binding.sourceKey === sourceKey
+      && own(binding.addressedReminders, recipientId) === channel
+      && (binding.devicePersonId === recipientId || Object.values(binding.peopleBySender ?? {}).includes(recipientId)),
+    )
+    const [binding] = bindings
+    if (!binding || bindings.length !== 1) return
+    const old = this.bindStandingConditions(binding, original, recipientId, now)
+    if (!old || !isDeepStrictEqual(old.when, intent.rule.when ?? [])
+      || !isDeepStrictEqual(old.exceptions, intent.rule.exceptions ?? [])) return
+    const mustBind = new Set(repairedWhen.filter(predicate =>
+      !original.when.some(previous => isDeepStrictEqual(previous, predicate)),
+    ))
+    return this.bindStandingConditions(binding, { when: repairedWhen, exceptions: original.exceptions },
+      recipientId, now, mustBind)?.when
+  }
+
   private bindStandingConditions(binding: NativeBinding,
-    candidate: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] }, personId: string, now: number) {
+    candidate: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] }, personId: string, now: number,
+    mustBind?: ReadonlySet<SemanticPredicate>) {
     const grants = this.runtime.store.listGrants(binding.scopeId, now)
     const rows = this.runtime.store.db.prepare("SELECT payload,revision FROM v2_native_binding WHERE source IN ('connector','esp32-sense')")
       .all() as BindingRow[]
@@ -947,7 +976,7 @@ export class NativeIngress {
         const typed = bindConnectorPredicate(predicate, typedMatches.filter(match => allowed(connectors.get(match.endpointId)!.source, 'connector')))
         if (!typed) return
         bound.set(predicate, [typed])
-      }
+      } else if (mustBind?.has(predicate)) return
     }
     const bind = (predicate: SemanticPredicate) => bound.get(predicate) ?? [predicate]
     return { when: candidate.when.flatMap(bind), exceptions: candidate.exceptions.map(group => group.flatMap(bind)) }

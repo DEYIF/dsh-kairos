@@ -40,6 +40,7 @@ export interface MemberIntentSummary {
   id: string
   revision: number
   state: NoticeIntent['state']
+  prerequisiteReview?: NoticeIntent['prerequisiteReview']
   source: NoticeIntent['rule']['source']
   recipientPersonId: string
   channel: string
@@ -166,6 +167,7 @@ function intentSummaries(runtime: MemoryRuntime, scopeId: string, people: Readon
     const showRule = available && (intent.state === 'active' || intent.state === 'paused')
     return { id, source, dueAt, validFrom, validUntil, title, revision: intent.revision, state: intent.state,
       recipientPersonId: intent.recipientId, channel: intent.channel,
+      ...(intent.prerequisiteReview && { prerequisiteReview: intent.prerequisiteReview }),
       ...(evidence && { evidence }),
       ...(showRule && {
         actor: intentActor(intent.rule.actor?.person_id, intent.rule.actor?.role, people),

@@ -30,6 +30,7 @@ import { RoomMemoryRecall } from './room-recall.ts'
 import { playOnEsp32 } from '../esp32-kind.ts'
 import { FeishuMemoryRecall, type FeishuMemberRequest, type FeishuRecallDelivery } from './feishu-recall.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
+import { reconcilePersonalStandingPrerequisites } from './standing-reconciliation.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -119,7 +120,12 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const calendarReady = calendar && Promise.withResolvers<boolean>()
   const captureSchedules = options.mode === 'active' && native && options.captureVision
     ? new CaptureSchedules(runtime, native, options.captureVision, Date.now, sourceAccess) : undefined
-  if (options.mode === 'active') runtime.recover()
+  if (options.mode === 'active') {
+    runtime.recover()
+    for (const id of reconcilePersonalStandingPrerequisites(runtime, native)) {
+      try { withdrawOutbox?.(id) } catch { console.error('Kairos could not withdraw the previous personal reminder') }
+    }
+  }
   const local = createLocalNoticeTransport(join(dir, 'deliveries'), action => reportDelivery?.attachment(action))
   const feishu = options.feishu && createFeishuNoticeTransport({
     workDir: join(options.dataDir, 'work'), endpoint: options.feishu.url, token: options.feishu.token,

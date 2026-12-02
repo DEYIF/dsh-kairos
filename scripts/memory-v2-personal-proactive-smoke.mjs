@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -13,10 +13,11 @@ const modelName = process.env.KAIROS_DEV_MODEL_NAME ?? 'qwen3-4b-instruct-2507-q
 assert(modelUrl.protocol === 'http:' && modelUrl.hostname === '127.0.0.1' && modelUrl.port
   && !modelUrl.username && !modelUrl.password && modelName.trim(), 'Use a dedicated loopback semantic model.')
 const args = process.argv.slice(2)
-const colloquial = args.length === 1 && args[0] === '--colloquial'
+const upgrade = args.length === 1 && args[0] === '--upgrade'
+const colloquial = upgrade || (args.length === 1 && args[0] === '--colloquial')
 const withAudio = args.length === 2 && args[0] === '--audio'
 assert(args.length === 0 || colloquial || withAudio,
-  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--colloquial | --audio <synthetic-wav>]')
+  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--colloquial | --upgrade | --audio <synthetic-wav>]')
 const wav = withAudio ? await readFile(args[1]) : undefined
 const asrUrl = wav && new URL(process.env.KAIROS_DEV_ASR_URL ?? 'http://127.0.0.1:19097/v1')
 const asrName = process.env.KAIROS_DEV_ASR_NAME ?? 'whisper-base'
@@ -27,6 +28,8 @@ if (wav) {
 const runId = randomUUID().slice(0, 8)
 const runtimeName = 'personal-proactive-' + runId
 const dir = resolve('.tmp-dsh', runtimeName)
+const memoryPath = join(dir, 'data', 'memory-v2', 'kairos.sqlite')
+const dshPath = join(dir, 'superagent', 'orchestrator.sqlite')
 const port = 3184
 const base = 'http://127.0.0.1:' + port
 const api = '/kairos/api/memory-v2'
@@ -92,6 +95,51 @@ function post(path, body, headers) {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8_000),
     body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers },
   })
+}
+
+const hashId = (prefix, parts) => prefix + createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+
+/** Recreate the prior rain-only rule and receipt keys inside a stopped synthetic profile. */
+function stageOldPrerequisite(intent, pending, episodeId) {
+  const fixture = new DatabaseSync(memoryPath)
+  const { scope_id: scopeId, id: currentId } = intent.rule
+  try {
+    fixture.prepare('ATTACH DATABASE ? AS dsh').run(dshPath)
+    fixture.exec('BEGIN IMMEDIATE')
+    const projection = fixture.prepare('SELECT intents_json FROM v2_evidence_projection WHERE scope_id=? AND evidence_id=? AND purpose=?')
+      .get(scopeId, intent.basisEvidenceId, purpose)
+    const [stored] = JSON.parse(projection.intents_json)
+    assert.equal(stored.id, currentId)
+    assert.equal(stored.state, 'active')
+    const when = stored.candidate.when.filter(item => item.value.includes('下雨'))
+    assert.equal(when.length, 1)
+    const candidate = { ...stored.candidate, when }
+    const id = hashId('intent:', [intent.basisEvidenceId, purpose, candidate])
+    assert.notEqual(id, currentId)
+    const actionId = hashId('kairos-v2:', [scopeId, id, episodeId, intent.recipientId, intent.channel])
+    const oldWhen = intent.rule.when.filter(item => item.connector?.key === rain.key)
+    assert.equal(oldWhen.length, 1)
+    const old = { ...intent, rule: { ...intent.rule, id, when: oldWhen } }
+    const action = { ...pending.action, id: actionId, intentId: id }
+    const change = (sql, ...params) => assert.equal(fixture.prepare(sql).run(...params).changes, 1)
+    change('UPDATE v2_evidence_projection SET intents_json=? WHERE scope_id=? AND evidence_id=? AND purpose=?',
+      JSON.stringify([{ ...stored, id, candidate }]), scopeId, intent.basisEvidenceId, purpose)
+    change('UPDATE v2_notice_intent SET id=?, payload=? WHERE scope_id=? AND id=?', id, JSON.stringify(old), scopeId, currentId)
+    assert(fixture.prepare('UPDATE v2_notice_decision SET intent_id=? WHERE scope_id=? AND intent_id=? AND occurrence_id=?')
+      .run(id, scopeId, currentId, episodeId).changes > 0)
+    change('UPDATE v2_notice_action SET id=?, intent_id=?, payload=? WHERE id=? AND status=?',
+      actionId, id, JSON.stringify(action), pending.action.id, 'submitted')
+    change(`UPDATE dsh.outbox SET id=?,value=json_set(value,'$.id',?,'$.channel.thread',?,'$.channel.address.routeId',?)
+      WHERE id=? AND json_extract(value,'$.status')='pending'`, actionId, actionId, actionId, actionId, pending.action.id)
+    change("UPDATE dsh.effect SET key=? WHERE kind='reply' AND key=?", actionId, pending.action.id)
+    fixture.exec('COMMIT')
+    return { id, actionId }
+  } catch (error) {
+    if (fixture.isTransaction) fixture.exec('ROLLBACK')
+    throw error
+  } finally {
+    fixture.close()
+  }
 }
 
 let memory
@@ -187,10 +235,55 @@ try {
     assert.equal(spool.created, true)
   }
 
-  memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
-  dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
-  const intents = memory.prepare('SELECT payload FROM v2_notice_intent WHERE scope_id = ? AND state = ?')
-  const intent = await waitFor(() => intents.get(primary.scopeId, 'active'), 'real model personal standing reminder').then(row => JSON.parse(row.payload))
+  function openDatabases() {
+    memory = new DatabaseSync(memoryPath, { readOnly: true })
+    dsh = new DatabaseSync(dshPath, { readOnly: true })
+  }
+  function receipt(id) {
+    return dsh.prepare("SELECT json_extract(value, '$.status') AS status FROM outbox WHERE id=?").get(id)?.status
+  }
+  async function pauseExecutor(paused) {
+    const response = await post('/orchestrator/api/executor/pause', { paused }, { 'x-orchestrator-request': '1' })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { paused })
+  }
+  openDatabases()
+  let intent = await waitFor(() => memory.prepare("SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'")
+    .get(primary.scopeId), 'real model personal standing reminder').then(row => JSON.parse(row.payload))
+  let restored
+  if (upgrade) {
+    await pauseExecutor(true)
+    const activityId = 'pre-upgrade-pending'
+    const episodeId = await start(primary, activityId)
+    assert.deepEqual(await publish(primary.entryToken, 'before-upgrade-entryway', departure, true), { status: 'recorded' })
+    assert.deepEqual(await publish(primary.weatherToken, 'before-upgrade-rain', rain, true), { status: 'recorded' })
+    const pending = await waitFor(async () => (await command('actions', { scopeId: primary.scopeId }))
+      .find(item => item.status === 'submitted' && receipt(item.action.id) === 'pending'), 'actual pending DSH receipt')
+    assert.equal(pending.action.intentId, intent.rule.id)
+    memory.close()
+    memory = undefined
+    dsh.close()
+    dsh = undefined
+    await launch('Stop')
+    started = false
+    restored = stageOldPrerequisite(intent, pending, episodeId)
+    await launch('Start')
+    started = true
+    openDatabases()
+    const repaired = memory.prepare('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?').get(primary.scopeId, restored.id)
+    intent = JSON.parse(repaired.payload)
+    assert.equal(intent.rule.id, restored.id)
+    assert.equal(intent.revision, pending.action.revision + 1)
+    assert.equal(intent.prerequisiteReview, 'repaired')
+    assert.equal(intent.state, 'active')
+    restored.action = (await command('actions', { scopeId: primary.scopeId })).find(item => item.action.id === restored.actionId)
+    assert.equal(restored.action?.status, 'canceled')
+    assert.equal(receipt(restored.actionId), undefined)
+    assert.equal(dsh.prepare("SELECT 1 FROM effect WHERE kind='reply' AND key=?").get(restored.actionId), undefined)
+    const closed = await sourcePost('activity', primary.entryToken, { operation: 'end', activityId, endedAt: Date.now() })
+    assert.deepEqual(closed, { status: 'closed', episodeId })
+    await pauseExecutor(false)
+  }
   const origins = memory.prepare('SELECT source_key AS sourceKey, kind, occurred_from AS occurredAt, payload_json AS payload FROM memory_evidence WHERE scope_id = ? AND id = ?')
   const basis = origins.get(primary.scopeId, intent.basisEvidenceId)
   assert.equal(basis.sourceKey, requestSourceKey)
@@ -204,7 +297,7 @@ try {
   assert.deepEqual(intent.rule.when.map(({ connector }) => [connector?.endpointId, connector?.key, connector?.value]).sort(),
     [[primary.entryway.endpointId, departure.key, departure.value], [primary.weather.endpointId, rain.key, rain.value]].sort())
   assert.deepEqual(intent.rule.exceptions, [])
-  assert.deepEqual(intents.all(other.scopeId, 'active'), [])
+  assert.deepEqual(memory.prepare("SELECT id FROM v2_notice_intent WHERE scope_id=? AND state='active'").all(other.scopeId), [])
   assert.match(intent.text, umbrella)
 
   async function start(scope, activityId) {
@@ -213,7 +306,8 @@ try {
     return result.episodeId
   }
   async function silence(scope) {
-    assert.deepEqual(await command('actions', { scopeId: scope.scopeId }), [])
+    assert.deepEqual(await command('actions', { scopeId: scope.scopeId }),
+      restored && scope.scopeId === primary.scopeId ? [restored.action] : [])
   }
   const latest = memory.prepare('SELECT payload FROM v2_notice_decision WHERE scope_id = ? AND occurrence_id = ? ORDER BY sequence DESC LIMIT 1')
   const decision = (scope, episodeId) => {
@@ -268,11 +362,13 @@ try {
   assert.deepEqual(JSON.parse(await readFile(join(deliveryPath, files[0]), 'utf8')), {
     id: action.action.id, scopeId: primary.scopeId, recipientId: person, text: intent.text,
   })
-  assert.deepEqual(await command('actions', { scopeId: primary.scopeId }), [action])
+  assert.deepEqual(await command('actions', { scopeId: primary.scopeId }), restored ? [restored.action, action] : [action])
   await silence(other)
   console.log(JSON.stringify({ scopeId: primary.scopeId, otherScopeId: other.scopeId, model: modelName,
     request: transcript ?? requestText, input: wav ? 'room-audio' : 'private-inbox', ...(wav && { asr: asrName }),
     intentId: intent.rule.id, actionId: action.action.id, inputs, outbox: 'sent',
+    ...(restored && { upgrade: { revision: intent.revision, prerequisiteReview: intent.prerequisiteReview,
+      previousPending: restored.actionId, previousReceipt: 'withdrawn' } }),
     controls: { rainOnly: beforeEntryway.reason, otherScope: 'quiet', missingEvidence: 'evidence_missing', dry: 'condition_refuted' } }, null, 2))
 } finally {
   dsh?.close()

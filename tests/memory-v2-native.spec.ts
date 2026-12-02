@@ -14,6 +14,41 @@ import { runSense } from '../src/sense-service.ts'
 let store: MemoryStore | undefined
 afterEach(() => { store?.close() })
 
+it('rebinds a recovered personal condition only through an unambiguous current authorized source', () => {
+  const { db, ingress, grant, now } = setup(async () => ({ intents: [], facts: [] }))
+  const common = { scopeId: 'home', purpose: 'assist', timeZone: 'Asia/Hong_Kong' }
+  const requestSource = {
+    ...common, source: 'inbox' as const, endpointId: 'private-chat', sourceKey: 'direct-request',
+    peopleBySender: { sender: 'actor' }, addressedReminders: { actor: 'local-file' },
+  }
+  ingress.bind(requestSource)
+  ingress.bind({ ...common, source: 'connector', endpointId: 'door', sourceKey: 'door-state', devicePersonId: 'actor',
+    predicateCatalog: [{ key: 'door.departing', value: true, aliases: ['准备开门'] }],
+  })
+  const old = { key: 'condition', value: '拿好订单' }
+  const recovered = { key: 'condition', value: '准备开门' }
+  const original = { when: [old], exceptions: [] }
+  const intent = {
+    rule: { scope_id: 'home', id: 'standing', source: 'explicit_request' as const, actor: { person_id: 'actor' }, when: [old] },
+    basisEvidenceId: 'basis', recipientId: 'actor', purpose: 'assist', text: '提醒我拿包',
+    channel: 'local-file', revision: 2, state: 'paused' as const,
+  }
+  const rebind = (when = [recovered, old], current = intent) =>
+    ingress.rebindRepairedPersonalConditions(current, original, when, requestSource.sourceKey, now)
+  expect(rebind()).toBeUndefined()
+
+  db.putGrant({ ...grant, id: 'typed-door', restrictions: { sourceKeys: ['door-state'], kinds: ['connector'] } })
+  expect(rebind()).toEqual([
+    { ...recovered, connector: { key: 'door.departing', value: true, endpointId: 'door', sourceKey: 'door-state', bindingRevision: 1 } },
+    old,
+  ])
+  expect(rebind([{ key: 'condition', value: '找好车钥匙' }, old])).toBeUndefined()
+  expect(rebind([recovered, old], { ...intent, rule: { ...intent.rule, when: [recovered] } })).toBeUndefined()
+
+  ingress.bind({ ...requestSource, endpointId: 'second-private-chat' })
+  expect(rebind()).toBeUndefined()
+})
+
 it('admits a directly addressed room request for its authorized speaker without assigning the room activity', async () => {
   const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
   const { db, ingress, now } = setup(extractor)

@@ -19,6 +19,7 @@ export interface NoticeIntent {
   channel: string
   revision: number
   state: 'active' | 'paused' | 'canceled'
+  prerequisiteReview?: 'repaired' | 'required'
   report?: ReportActionRef
   terminal?: TerminalRef
 }
@@ -169,6 +170,10 @@ export class MemoryRuntime {
       if (!this.store.getEvidence(scopeId, intent.basisEvidenceId)) throw new Error('Unknown intent basis evidence')
       if (!this.store.getPerson(scopeId, intent.recipientId)) throw new Error('Unknown intent recipient')
       const current = this.getIntent(scopeId, id)
+      if ((intent.state === 'active' && intent.prerequisiteReview === 'required')
+        || (current?.prerequisiteReview === 'required' && intent.prerequisiteReview !== 'required')) {
+        throw new IntentStateConflictError('The reminder prerequisites require review')
+      }
       if (current && intent.revision <= current.revision) {
         if (JSON.stringify(current) === JSON.stringify(intent)) return
         throw new Error('Stale intent revision')
@@ -240,6 +245,9 @@ export class MemoryRuntime {
       if (current.revision !== expectedRevision || (current.state === 'canceled' && current.state !== state)) {
         throw new IntentStateConflictError('The reminder state has changed')
       }
+      if (current.prerequisiteReview === 'required' && state === 'active') {
+        throw new IntentStateConflictError('The reminder prerequisites require review')
+      }
       if (current.state === state) return { id, revision: current.revision, state, withdrawnActionIds: [] }
       const withdrawnActionIds = this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
         WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
@@ -248,6 +256,27 @@ export class MemoryRuntime {
       const revision = current.revision + 1
       this.putIntent({ ...current, state, revision })
       return { id, revision, state, withdrawnActionIds }
+    })
+  }
+
+  /** Applies a source-reconciled condition set, or pauses an unrepairable standing personal rule. */
+  reconcilePersonalPrerequisites(scopeId: string, id: string, expectedRevision: number,
+    when?: readonly SemanticPredicate[]): string[] {
+    return this.store.transaction(() => {
+      const current = this.getIntent(scopeId, id)
+      if (!current || current.revision !== expectedRevision || current.prerequisiteReview
+        || current.state === 'canceled' || current.report || current.rule.source !== 'explicit_request'
+        || current.rule.actor?.person_id !== current.recipientId || current.episodeId !== undefined
+        || current.rule.due_at !== undefined || !current.rule.when?.length || when?.length === 0) return []
+
+      const intent: NoticeIntent = {
+        ...current, revision: current.revision + 1,
+        ...(when ? { rule: { ...current.rule, when }, prerequisiteReview: 'repaired' as const }
+          : { state: 'paused' as const, prerequisiteReview: 'required' as const }),
+      }
+      this.store.db.prepare('UPDATE v2_notice_intent SET revision=?, state=?, payload=? WHERE scope_id=? AND id=?')
+        .run(intent.revision, intent.state, JSON.stringify(intent), scopeId, id)
+      return this.withdrawPendingRevisionActions(scopeId, id, current.revision)
     })
   }
 
@@ -269,12 +298,15 @@ export class MemoryRuntime {
       }
       this.store.db.prepare('UPDATE v2_notice_intent SET revision=?, payload=? WHERE scope_id=? AND id=?')
         .run(intent.revision, JSON.stringify(intent), scopeId, id)
-      const withdrawnActionIds = this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
-        WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
-          AND status IN ('queued','dispatching','submitted','unknown') AND json_extract(payload,'$.revision')<=?
-        RETURNING id`).all(scopeId, id, current.revision).map(row => String(row.id))
-      return { intent, withdrawnActionIds }
+      return { intent, withdrawnActionIds: this.withdrawPendingRevisionActions(scopeId, id, current.revision) }
     })
+  }
+
+  private withdrawPendingRevisionActions(scopeId: string, id: string, revision: number): string[] {
+    return this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+      WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
+        AND status IN ('queued','dispatching','submitted','unknown') AND json_extract(payload,'$.revision')<=?
+      RETURNING id`).all(scopeId, id, revision).map(row => String(row.id))
   }
 
   /** A trusted end event is final for this occurrence. Duplicate and later end events are idempotent. */
@@ -513,7 +545,8 @@ export class MemoryRuntime {
   }
 
   private allowed(intent: NoticeIntent, now: number): boolean {
-    if (this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
+    if (intent.prerequisiteReview === 'required'
+      || this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
     if (this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
       .get(intent.rule.scope_id, intent.purpose, intent.recipientId, intent.rule.id)) return false
     if (intent.channel !== 'local-file'

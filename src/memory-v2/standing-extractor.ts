@@ -290,9 +290,10 @@ function explicitAmbientConditions(speech: string, rule: z.infer<typeof ruleSche
   return positive.some(condition => citesText(condition, activity)) ? positive : [activity, ...positive]
 }
 
-function explicitSelfConditions(speech: string, rule: z.infer<typeof ruleSchema>): string[] | undefined {
+function explicitSelfConditions(speech: string,
+  rule: Pick<z.infer<typeof ruleSchema>, 'actionQuote' | 'conditions'> & { standingQuote?: string }): string[] | undefined {
   const clauses = speechClauses(speech).filter(clause =>
-    explicitRecurringClause(clause) && citesText(clause, rule.standingQuote) && citesText(clause, rule.actionQuote),
+    explicitRecurringClause(clause) && (!rule.standingQuote || citesText(clause, rule.standingQuote)) && citesText(clause, rule.actionQuote),
   )
   if (clauses.length !== 1) return rule.conditions
   const clause = clauses[0]!
@@ -323,6 +324,14 @@ function explicitSelfConditions(speech: string, rule: z.infer<typeof ruleSchema>
     const withoutSpeaker = span.replace(/^(?:我|本人)\s*|^i\s+/iu, '')
     return rule.conditions.includes(withoutSpeaker) ? withoutSpeaker : span
   }))]
+}
+
+/** Older projections kept the action and condition excerpts but omitted the recurrence quote. */
+export function missingPersonalPrerequisites(text: string, action: string, conditions: string[]): string[] | undefined {
+  const speech = unquotedText(text)
+  if (conditions.some(condition => !citesText(speech, condition))) return
+  const grounded = explicitSelfConditions(speech, { actionQuote: action, conditions })
+  if (grounded?.some(condition => !conditions.includes(condition))) return grounded
 }
 
 /** Converts cited propositions to a candidate. Projection applies the existing activation and grant checks. */

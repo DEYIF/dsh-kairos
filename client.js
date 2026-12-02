@@ -643,6 +643,7 @@ window.__ModuleLoader__.load({
       validFrom: ['生效时间', 'Effective from'], conditional: ['按情境触发', 'Triggered by context'],
       ambient_claim: ['情境约定', 'Contextual agreement'], explicit_request: ['明确请求', 'Explicit request'],
       intentActive: ['已启用', 'Enabled'], paused: ['已暂停', 'Paused'],
+      prerequisiteReviewRequired: ['触发条件待复核', 'Trigger conditions need review'],
       pauseIntent: ['暂停提醒', 'Pause reminder'], resumeIntent: ['恢复提醒', 'Resume reminder'], cancelIntent: ['取消提醒', 'Cancel reminder'],
       pausePrompt: ['暂停后，这条提醒将等待你恢复。', 'This reminder will stay paused until you resume it.'],
       resumePrompt: ['恢复这条提醒的自动评估。', 'Resume automatic evaluation for this reminder.'],
@@ -799,12 +800,15 @@ window.__ModuleLoader__.load({
     }
 
     function IntentCard({ item, memberName, timeZone, onChange, t }) {
-      const choices = item.state === 'active' ? ['paused', 'canceled'] : item.state === 'paused' ? ['active', 'canceled'] : []
+      const needsReview = item.state === 'paused' && item.prerequisiteReview === 'required'
+      const stateLabel = needsReview ? 'prerequisiteReviewRequired' : item.state === 'active' ? 'intentActive' : item.state
+      const choices = item.state === 'active' ? ['paused', 'canceled']
+        : item.state === 'paused' ? (needsReview ? ['canceled'] : ['active', 'canceled']) : []
       return h('article', { style: v2Card },
         h('div', { style: v2Row },
           h('strong', { style: { overflowWrap: 'anywhere' } }, item.title || item.id),
           h('span', { style: { ...v2Meta, color: item.state === 'paused' ? COLORS.warning : COLORS.secondary } },
-            v2Label(t, item.state === 'active' ? 'intentActive' : item.state)),
+            v2Label(t, stateLabel)),
         ),
         h('div', { style: { ...v2Meta, marginTop: '5px' } },
           [memberName(item.recipientPersonId), v2Label(t, item.channel),

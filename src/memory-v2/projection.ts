@@ -239,7 +239,7 @@ export async function projectScopedEvidence(
     const intents = new Map<string, ProjectedIntent>()
     for (const candidate of result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
-      const id = 'intent:' + digest(basis.evidence.id, policy.purpose, candidate)
+      const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
       const needsReview = result.standingReviewRequired !== undefined && (candidate.appliesTo === 'future_episodes'
         || (result.standingReviewRequired === 'conditional' && candidate.when.length > 0))
@@ -296,6 +296,10 @@ function empty(status: ScopedEvidenceProjectionResult['status']): ScopedEvidence
 
 function digest(...items: unknown[]): string {
   return createHash('sha256').update(JSON.stringify(items)).digest('hex')
+}
+
+export function projectedIntentId(evidenceId: string, purpose: string, candidate: CandidateIntent): string {
+  return 'intent:' + digest(evidenceId, purpose, candidate)
 }
 
 function readProjection(runtime: MemoryRuntime, evidenceId: string, policy: ScopedEvidenceProjectionPolicy) {

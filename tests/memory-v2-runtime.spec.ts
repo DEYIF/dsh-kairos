@@ -353,4 +353,95 @@ describe('memory v2 persistent runtime', () => {
     expect(runtime.reviseStandingExceptions('home', 'study', 4, 'talk', exceptions)).toBeUndefined()
     expect(runtime.getIntent('home', 'study')).toMatchObject({ revision: 4, state: 'canceled', basisEvidenceId: 'follow-up' })
   })
+
+  it('repairs only a standing personal rule and retires its pre-terminal actions', async () => {
+    const runtime = setup()
+    const required = { key: 'doorway', value: 'ready' }
+    const added = { key: 'supplies', value: 'packed' }
+    runtime.putIntent({ rule: {
+      id: 'pack', scope_id: 'home', source: 'explicit_request', actor: { person_id: 'child' },
+      when: [required], valid_until: now + 10_000,
+    }, basisEvidenceId: 'talk', recipientId: 'child', purpose: 'household-assistance',
+    text: 'Carry the kit.', channel: 'local-file', revision: 1, state: 'active' })
+    const prior = runtime.getIntent('home', 'pack')!
+    const occurrences = ['submitted', 'sent', 'sending', 'uncertain', 'unknown', 'dispatching', 'queued']
+    for (const occurrence of occurrences) {
+      observe(runtime, episode(occurrence), 'doorway', [required])
+      observe(runtime, episode(occurrence), 'motion', [required])
+    }
+    const [submitted, sent, sending, uncertain, unknown, dispatching, queued] =
+      runtime.listActions('home').map(({ action }) => action.id) as [string, string, string, string, string, string, string]
+    for (let index = 0; index < 4; index++) await runtime.dispatchNext(() => 'submitted', now)
+    await runtime.dispatchNext(() => 'unknown', now)
+    runtime.markDelivered(sent)
+    expect(runtime.beginDelivery(sending)).toBe(true)
+    expect(runtime.beginDelivery(uncertain)).toBe(true)
+    runtime.markUnknown(uncertain)
+    const handoff = Promise.withResolvers<'submitted'>()
+    const pending = runtime.dispatchNext(() => handoff.promise, now)
+
+    expect(runtime.reconcilePersonalPrerequisites('home', 'pack', 2, [required, added])).toEqual([])
+    expect(runtime.reconcilePersonalPrerequisites('home', 'pack', 1, [])).toEqual([])
+    const retired = runtime.reconcilePersonalPrerequisites('home', 'pack', 1, [required, added])
+    expect(retired.sort()).toEqual([submitted, unknown, dispatching, queued].sort())
+    expect(runtime.getIntent('home', 'pack')).toEqual({
+      ...prior, revision: 2, prerequisiteReview: 'repaired', rule: { ...prior.rule, when: [required, added] },
+    })
+    expect(runtime.reconcilePersonalPrerequisites('home', 'pack', 2)).toEqual([])
+    handoff.resolve('submitted')
+    await pending
+    expect(runtime.listActions('home').map(({ status }) => status))
+      .toEqual(['canceled', 'sent', 'sending', 'unknown', 'canceled', 'canceled', 'canceled'])
+    expect(runtime.validateDelivery(submitted, submitted, prior.text, now + 1)).toBeUndefined()
+
+    const fresh = episode('after-repair')
+    observe(runtime, fresh, 'doorway', [required])
+    expect(observe(runtime, fresh, 'motion', [required])).toMatchObject([{ reason: 'evidence_missing' }])
+    expect(observe(runtime, fresh, 'supply-check', [added])).toMatchObject([{ reason: 'conditions_supported' }])
+    expect(runtime.listActions('home').at(-1)).toMatchObject({ action: { revision: 2 }, status: 'queued' })
+  })
+
+  it('persists required review across restart and keeps repaired pauses and recipient mute', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-prerequisites-'))
+    const path = join(directory, 'memory.sqlite')
+    let runtime = setup('active', path)
+    try {
+      const rule = { scope_id: 'home', source: 'explicit_request' as const, actor: { person_id: 'child' },
+        when: [{ key: 'doorway', value: 'ready' }] }
+      const common = { basisEvidenceId: 'talk', recipientId: 'child', purpose: 'household-assistance',
+        text: 'Carry the kit.', channel: 'local-file', revision: 1 }
+      runtime.putIntent({ ...common, rule: { ...rule, id: 'repair' }, state: 'paused' })
+      runtime.putIntent({ ...common, rule: { ...rule, id: 'review' }, state: 'active' })
+      runtime.putIntent({ ...common, rule: { id: 'clock', scope_id: 'home', source: 'explicit_request', due_at: now }, state: 'active' })
+      runtime.setRecipientNoticeMuted('home', 'repair', 'child', 'household-assistance', true, now)
+      const beforeReview = runtime.getIntent('home', 'review')!
+      observe(runtime, episode('before-review'), 'doorway', rule.when)
+      observe(runtime, episode('before-review'), 'motion', rule.when)
+      const pending = runtime.listActions('home')[0]!
+      expect(runtime.reconcilePersonalPrerequisites('home', 'repair', 1, rule.when)).toEqual([])
+      expect(runtime.reconcilePersonalPrerequisites('home', 'review', 1)).toEqual([pending.action.id])
+      expect(runtime.reconcilePersonalPrerequisites('home', 'clock', 1)).toEqual([])
+      expect(runtime.getIntent('home', 'clock')).toMatchObject({ revision: 1, state: 'active' })
+
+      runtime.store.close()
+      db = new MemoryStore(path)
+      runtime = new MemoryRuntime(db, 'active')
+      expect(runtime.getIntent('home', 'review')).toEqual({
+        ...beforeReview, state: 'paused', revision: 2, prerequisiteReview: 'required',
+      })
+      expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+      expect(runtime.reconcilePersonalPrerequisites('home', 'review', 2, rule.when)).toEqual([])
+      expect(() => runtime.setIntentState('home', 'review', 2, 'active')).toThrow(/prerequisites require review/)
+      expect(() => runtime.putIntent({ ...beforeReview, revision: 3 })).toThrow(/prerequisites require review/)
+      expect(runtime.setIntentState('home', 'review', 2, 'canceled')).toMatchObject({ revision: 3, state: 'canceled' })
+      expect(runtime.listRecipientNotices('home', 'child', 'household-assistance')).toEqual(expect.arrayContaining([
+        { muted: true, intent: expect.objectContaining({ revision: 2, state: 'paused', prerequisiteReview: 'repaired' }) },
+      ]))
+      expect(runtime.setIntentState('home', 'repair', 2, 'active')).toMatchObject({ revision: 3, state: 'active' })
+    } finally {
+      runtime.store.close()
+      db = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })
