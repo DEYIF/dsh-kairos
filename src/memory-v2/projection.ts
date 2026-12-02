@@ -45,10 +45,19 @@ export interface ScopedEvidenceProjectionPolicy {
   active?: () => boolean
 }
 
+export const proposalActivationReasons = [
+  'review_required', 'interaction_unverified', 'party_mismatch', 'conditions_missing',
+  'standing_window_unavailable', 'standing_window_expired', 'episode_unverified',
+  'channel_unavailable', 'delivery_not_authorized', 'time_unresolved', 'time_outside_window', 'condition_binding_unavailable',
+] as const
+
+export type ProposalActivationReason = (typeof proposalActivationReasons)[number]
+
 export interface ProjectedIntent {
   id: string
   state: 'proposed' | 'active'
   candidate: CandidateIntent
+  reason?: ProposalActivationReason
 }
 
 export interface ScopedEvidenceProjectionResult {
@@ -220,10 +229,14 @@ export async function projectScopedEvidence(
       if (intents.has(id)) continue
       const needsReview = result.standingReviewRequired !== undefined && (candidate.appliesTo === 'future_episodes'
         || (result.standingReviewRequired === 'conditional' && candidate.when.length > 0))
-      const notice = needsReview ? undefined : activeNotice(runtime, input, policy, basis, basisAccess,
+      const activation = needsReview ? 'review_required' : activeNotice(runtime, input, policy, basis, basisAccess,
         candidate, origin, episode, id, now, result.compiledStanding === true)
-      if (notice) runtime.putIntent(notice)
-      intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
+      if (typeof activation === 'string') {
+        intents.set(id, { id, state: 'proposed', candidate, reason: activation })
+      } else {
+        runtime.putIntent(activation)
+        intents.set(id, { id, state: 'active', candidate })
+      }
     }
 
     const facts: SemanticEvidence['facts'] = episode && isObservation(input.kind) && result.observationGrounding !== 'no_conditions'
@@ -400,40 +413,45 @@ function activeNotice(
   id: string,
   now: number,
   compiledStanding: boolean,
-): NoticeIntent | undefined {
+): NoticeIntent | ProposalActivationReason {
   const recipient = candidate.recipientPersonId
-  if (!recipient || !basis.speaker || (input.kind !== 'message' && input.kind !== 'asr')) return
+  if (!basis.speaker || (input.kind !== 'message' && input.kind !== 'asr')) return 'interaction_unverified'
+  if (!recipient) return 'party_mismatch'
   const ambient = input.mode === 'ambient'
   const role = candidate.actor?.role
   const participantRoles = ownValue(policy.rolesByPerson, recipient) ?? []
   const targetsRecipient = candidate.actor?.personId
     ? candidate.actor.personId === recipient && (!role || participantRoles.includes(role))
     : role !== undefined && participantRoles.includes(role)
-  if (ambient && (basis.addressee !== recipient || !targetsRecipient || !candidate.when.length)) return
+  if (ambient && (basis.addressee !== recipient || !targetsRecipient)) return 'party_mismatch'
+  if (ambient && !candidate.when.length) return 'conditions_missing'
   const acrossEpisodes = ambient && candidate.appliesTo === 'future_episodes'
   let validUntil: number | undefined
   if (acrossEpisodes) {
     const start = basis.evidence.occurredFrom
     const window = policy.futureEpisodeWindowMs
-    if (start === undefined || start > now || window === undefined || !Number.isSafeInteger(window) || window <= 0) return
+    if (start === undefined || start > now || window === undefined || !Number.isSafeInteger(window) || window <= 0) {
+      return 'standing_window_unavailable'
+    }
     validUntil = start + window
-    if (!Number.isSafeInteger(validUntil) || validUntil <= now) return
-  } else if (ambient && episode?.actor?.person_id !== recipient) return
+    if (!Number.isSafeInteger(validUntil)) return 'standing_window_unavailable'
+    if (validUntil <= now) return 'standing_window_expired'
+  } else if (ambient && episode?.actor?.person_id !== recipient) return 'episode_unverified'
   const recipientChannels = ambient
     ? ownValue(policy.ambientReminders?.channelsBySpeakerAndRecipient, basis.speaker)
     : policy.addressedReminders?.channelsByRecipient
   const channel = ownValue(recipientChannels, recipient)
-  if (typeof channel !== 'string' || !channel.trim()) return
+  if (typeof channel !== 'string' || !channel.trim()) return 'channel_unavailable'
   const terminal = runtime.terminalFor(policy.scopeId, recipient, channel)
   if (!runtime.store.listGrants(policy.scopeId, now).some(grant =>
     matchesDelivery(grant, recipient, channel, policy.purpose, basis.evidence.sourceKey, ambient, terminal?.id),
-  )) return
+  )) return 'delivery_not_authorized'
 
   let dueAt: number | undefined
   if (candidate.time) {
     try {
       const candidateOrigin = 'origin' in candidate.time ? candidate.time.origin : undefined
-      if (candidateOrigin && (candidateOrigin.id !== origin.id || candidateOrigin.kind !== origin.kind)) return
+      if (candidateOrigin && (candidateOrigin.id !== origin.id || candidateOrigin.kind !== origin.kind)) return 'time_unresolved'
       dueAt = Date.parse(resolveTime(candidate.time, {
         timeZone: policy.timeZone,
         findOrigin: ref => ref.kind === origin.kind && ref.id === origin.id && basis.evidence.occurredFrom !== undefined
@@ -441,17 +459,17 @@ function activeNotice(
           : undefined,
       }).at)
     } catch {
-      return
+      return 'time_unresolved'
     }
   }
-  if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return
-  if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return
+  if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return 'conditions_missing'
+  if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return 'time_outside_window'
 
   let conditions: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } = candidate
   if (compiledStanding && policy.bindStandingConditions) {
-    if (recipient !== (ambient ? basis.addressee : basis.speaker) || candidate.actor?.personId !== recipient) return
+    if (recipient !== (ambient ? basis.addressee : basis.speaker) || candidate.actor?.personId !== recipient) return 'party_mismatch'
     const bound = policy.bindStandingConditions(candidate, recipient, now)
-    if (!bound) return
+    if (!bound) return 'condition_binding_unavailable'
     conditions = bound
   }
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { memberPanelControls } from './memory-v2-member-panel-controls-smoke.mjs'
 
 async function browserSession(base, devDir, waitFor) {
@@ -159,6 +160,7 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
   const proposer = 'fixture-member'
   const proposalEvidenceId = 'panel-proposal-basis'
   const proposalText = '我打算喝水，过会儿想起来就好。'
+  const proposalPrivateMarker = 'SYNTHETIC PRIVATE PROPOSAL PAYLOAD'
   const sourceKey = 'panel-rule-fixture'
   await command('person', { input: { scopeId, id: proposer } })
   await command('grant', { input: {
@@ -169,7 +171,8 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
   const { intents: [candidate], status: projectionStatus } = await command('project', {
     input: {
       evidence: { scopeId, id: proposalEvidenceId, externalId: proposalEvidenceId, sourceKey, kind: 'message',
-        occurredFrom: authoredAt, occurredTo: authoredAt + 1, receivedAt: now, payload: { text: proposalText },
+        occurredFrom: authoredAt, occurredTo: authoredAt + 1, receivedAt: now,
+        payload: { text: proposalText, privateMarker: proposalPrivateMarker },
         participants: [{ ref: proposer, personId: proposer, relation: 'speaker' }] },
       kind: 'message', mode: 'ambient', subjectPersonIds: [proposer], timeOrigin: { kind: 'message', id: proposalEvidenceId },
     },
@@ -177,6 +180,23 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
   })
   assert.equal(projectionStatus, 'projected')
   assert.equal(candidate?.state, 'proposed')
+  assert.equal(candidate.reason, 'party_mismatch', 'The ambient message has a speaker but no verified addressee')
+
+  const db = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  try {
+    const row = db.prepare(`
+      SELECT projection.intents_json AS intentsJson, evidence.payload_json AS payloadJson
+      FROM v2_evidence_projection AS projection
+      JOIN memory_evidence AS evidence ON evidence.scope_id = projection.scope_id AND evidence.id = projection.evidence_id
+      WHERE projection.scope_id = ? AND projection.evidence_id = ? AND projection.purpose = ?
+    `).get(scopeId, proposalEvidenceId, rulePurpose)
+    assert(row, 'The scoped projection and its original evidence must be persisted')
+    const [{ id, state, reason }] = JSON.parse(row.intentsJson)
+    assert.deepEqual({ id, state, reason }, { id: candidate.id, state: 'proposed', reason: 'party_mismatch' })
+    assert.equal(JSON.parse(row.payloadJson).privateMarker, proposalPrivateMarker)
+  } finally {
+    db.close()
+  }
 
   const view = await query({ command: 'overview', scopeId })
   const activeRule = view.intents.find(item => item.id === activeRuleId)
@@ -188,14 +208,17 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
     occurredFrom: authoredAt, occurredTo: authoredAt + 1 })
   const proposal = view.proposals.find(item => item.id === candidate.id)
   assert.equal(proposal.state, 'proposed')
-  assert.equal(proposal.reason, 'not_activated')
+  assert.equal(proposal.reason, 'party_mismatch')
   assert.equal(proposal.recipientPersonId, proposer)
   assert.deepEqual(proposal.evidence, { id: proposalEvidenceId, status: 'available', kind: 'message',
     occurredFrom: authoredAt, occurredTo: authoredAt + 1 })
   assert(!view.intents.some(item => item.id === proposal.id))
   assert(!view.actions.some(item => item.action.intentId === proposal.id || item.action.intentId === activeRuleId))
-  assert(!JSON.stringify(view).includes(rawContent))
-  assert(!JSON.stringify(view).includes(proposalText))
+  const serializedView = JSON.stringify(view)
+  assert(!serializedView.includes(rawContent))
+  assert(!serializedView.includes(proposalText))
+  assert(!serializedView.includes(proposalPrivateMarker))
+  assert(!Object.hasOwn(proposal, 'candidate'), 'Owner overview should only return the proposal summary')
 
   const outside = await query({ command: 'overview', scopeId: controlScope })
   assert(!outside.intents.some(item => item.id === activeRuleId))
@@ -216,5 +239,6 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
   console.log(JSON.stringify({ scopeId, actionId, browserAuthentication: 'session-cookie',
     legacyOverview: 'available', scopes: scopes.scopes.length, crossScopeExplanation: null,
     rejectedMutations: 3, corrected: true, withdrawn: true, sentReceiptPreserved: true, controls,
-    ruleReview: { activeRuleId, proposalId: proposal.id, scopeIsolated: true, memberCredentialDenied: true } }, null, 2))
+    ruleReview: { activeRuleId, proposalId: proposal.id, proposalReason: proposal.reason, diagnosticsPersisted: true,
+      privatePayloadOmitted: true, scopeIsolated: true, memberCredentialDenied: true } }, null, 2))
 }

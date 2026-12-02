@@ -136,6 +136,7 @@ describe('evidence projection', () => {
     expect(result.status).toBe('projected')
     const intent = result.intents[0]!
     expect(intent.state).toBe(enabled ? 'active' : 'proposed')
+    expect(intent.reason).toBe(enabled ? undefined : 'channel_unavailable')
     expect(runtime.getIntent('home', intent.id)?.rule.source).toBe(enabled ? 'ambient_claim' : undefined)
     expect(runtime.getIntent('home', intent.id)?.episodeId).toBe(enabled ? 'study' : undefined)
     expect(runtime.listActions('home')).toEqual([])
@@ -210,7 +211,9 @@ describe('evidence projection', () => {
         ? { ...standingBasis, evidence: { ...standingBasis.evidence, occurredFrom: undefined, occurredTo: undefined } }
         : { ...standingBasis, now: condition === 'expired_source' ? now + 10 * 60_000 : standingBasis.now }
       const result = await projectScopedEvidence(runtime, model(standingAgreement).extract, input, configured)
-      expect(result.intents[0]?.state).toBe('proposed')
+      expect(result.intents[0]).toMatchObject({ state: 'proposed',
+        reason: condition === 'expired_source' ? 'standing_window_expired' : 'standing_window_unavailable',
+      })
       expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
     },
   )
@@ -238,7 +241,7 @@ describe('evidence projection', () => {
     grantChannel(runtime, policy, 'child', 'room-audio')
     const result = await projectScopedEvidence(runtime,
       async () => ({ ...standingAgreement, standingReviewRequired: 'conditional' }), standingBasis, policy)
-    expect(result.intents).toMatchObject([{ state: 'proposed' }])
+    expect(result.intents).toMatchObject([{ state: 'proposed', reason: 'review_required' }])
     expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
     expect(runtime.listActions('home')).toEqual([])
   })
@@ -257,11 +260,34 @@ describe('evidence projection', () => {
     const result = await projectScopedEvidence(runtime, extract, {
       ...ambientBasis, evidence: { ...ambientBasis.evidence, payload: { transcript: '苗苗，今天这次写作业的时候不要玩手机。' } },
     }, policy)
-    expect(result.intents).toMatchObject([{ state: 'active' }, { state: 'proposed' }])
+    expect(result.intents).toMatchObject([{ state: 'active' }, { state: 'proposed', reason: 'review_required' }])
     expect(runtime.getIntent('home', result.intents[0]!.id)?.episodeId).toBe('study')
     expect(runtime.getIntent('home', result.intents[1]!.id)).toBeUndefined()
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
+
+  it.each(['delivery_not_authorized', 'condition_binding_unavailable', 'party_mismatch', 'episode_unverified'] as const)(
+    'persists the actual proposal gate %s while leaving delivery unavailable',
+    async expected => {
+      const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+      const policy = { ...standingPolicy(86_400_000), bindStandingConditions: () => undefined }
+      if (expected !== 'delivery_not_authorized') grantChannel(runtime, policy, 'child', 'room-audio')
+      const input = expected === 'episode_unverified' ? { ...ambientBasis, episode: undefined } : standingBasis
+      const output = expected === 'episode_unverified' ? ambientIntent
+        : expected === 'party_mismatch' ? { ...standingAgreement,
+          intents: [{ ...standingAgreement.intents[0]!, actor: { personId: 'adult' } }],
+        } : standingAgreement
+      const result = await projectScopedEvidence(runtime, async () => ({
+        ...output, compiledStanding: true,
+      }), input, policy)
+      expect(result.intents[0]).toMatchObject({ state: 'proposed', reason: expected })
+      const row = runtime.store.db.prepare('SELECT intents_json FROM v2_evidence_projection WHERE scope_id=? AND evidence_id=?')
+        .get('home', input.evidence.id)
+      expect(JSON.parse(String(row?.intents_json))).toEqual(result.intents)
+      expect(runtime.getIntent('home', result.intents[0]!.id)).toBeUndefined()
+      expect(runtime.listActions('home')).toEqual([])
+    },
+  )
 
   it('only supplies exact predicate hints for the verified actor and currently authorized agreement', async () => {
     const runtime = setup('home', 'household', ['adult', 'child', 'sibling'], 'household')

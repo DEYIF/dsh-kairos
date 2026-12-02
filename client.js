@@ -616,6 +616,18 @@ window.__ModuleLoader__.load({
       exceptionAny: ['满足任一组例外时保持静默', 'Any matching exception group silences the reminder'],
       ruleAnd: ['且', 'and'], ruleRedacted: ['部分内容已隐藏', 'Details hidden'],
       ruleActor: ['行为涉及', 'Applies to'], not_activated: ['尚未激活', 'Pending review'],
+      review_required: ['约定原话待核对', 'The agreement wording needs review'],
+      interaction_unverified: ['对话来源、说话人或收件人待核验', 'The source, speaker, or recipient needs verification'],
+      party_mismatch: ['适用成员与已核验的对话参与者不匹配', 'The member does not match the verified participants'],
+      conditions_missing: ['缺少可执行的触发条件', 'The trigger conditions are incomplete'],
+      standing_window_unavailable: ['长期约定的生效时段待确认', 'The effective window needs confirmation'],
+      standing_window_expired: ['长期约定的生效时段已结束', 'The effective window has expired'],
+      episode_unverified: ['当前活动及参与成员待核验', 'The current activity and participant need verification'],
+      channel_unavailable: ['尚未配置适用的提醒渠道', 'A reminder channel has not been configured'],
+      delivery_not_authorized: ['投递授权或终端当前不可用', 'Delivery authorization or terminal is unavailable'],
+      time_unresolved: ['提醒时间或引用的时间点待核验', 'The reminder time or its reference needs verification'],
+      time_outside_window: ['提醒时间超出约定的生效时段', 'The reminder time is outside the effective window'],
+      condition_binding_unavailable: ['触发条件缺少可核验的来源绑定', 'The conditions lack a verified source binding'],
       current_episode: ['本次活动', 'Current activity'], future_episodes: ['未来同类活动', 'Future matching activities'],
       refresh: ['刷新', 'Refresh'], loading: ['正在读取记忆…', 'Loading memory…'], empty: ['暂无记录', 'No records yet'],
       noScopes: ['暂无可用的记忆作用域。', 'No memory scopes are available.'],
@@ -812,11 +824,13 @@ window.__ModuleLoader__.load({
     }
 
     function ProposalCard({ item, memberName, timeZone, t }) {
+      const reason = item.reason !== 'not_activated' && Object.hasOwn(memoryLabels, item.reason) ? t(item.reason) : undefined
       return h('article', { style: v2Card },
         h('div', { style: v2Row },
           h('strong', { style: { overflowWrap: 'anywhere' } }, item.title || t('not_activated')),
-          item.title ? h('span', { style: { ...v2Meta, color: COLORS.warning } }, v2Label(t, item.reason)) : null,
+          item.title ? h('span', { style: { ...v2Meta, color: COLORS.warning } }, t('not_activated')) : null,
         ),
+        reason ? h('p', { style: { ...v2Meta, margin: '5px 0' } }, reason) : null,
         h('div', { style: v2Meta }, [item.recipientPersonId && memberName(item.recipientPersonId),
           item.appliesTo && v2Label(t, item.appliesTo)].filter(Boolean).join(' · ')),
         h(RuleDetails, { item, memberName, timeZone, t }),

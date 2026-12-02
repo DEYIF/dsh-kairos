@@ -1,5 +1,5 @@
 import { explainAction, type ActionExplanation } from './explain.ts'
-import type { ProjectedIntent } from './projection.ts'
+import { proposalActivationReasons, type ProjectedIntent, type ProposalActivationReason } from './projection.ts'
 import type { MemoryRuntime, NoticeIntent } from './runtime.ts'
 import type { SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, ClaimEvidence, Person, Scope } from './types.ts'
@@ -67,7 +67,7 @@ export interface MemberIntentPredicate {
 export interface MemberProposalSummary {
   id: string
   state: 'proposed'
-  reason: 'not_activated'
+  reason: ProposalActivationReason | 'not_activated'
   title?: string
   actor?: MemberIntentActor
   recipientPersonId?: string
@@ -197,12 +197,12 @@ function proposalSummaries(runtime: MemoryRuntime, scopeId: string, people: Read
   `).all(scopeId, proposalLimit) as unknown as Array<{ evidenceId: string; intent: string }>
   return rows.flatMap(({ evidenceId, intent }) => {
     const evidence = intentEvidence(runtime, scopeId, evidenceId)
-    const { id, candidate } = JSON.parse(intent) as ProjectedIntent
+    const { id, candidate, reason } = JSON.parse(intent) as ProjectedIntent
     if (evidence?.status !== 'available') return []
     const { appliesTo } = candidate
     const recipientPersonId = candidate.recipientPersonId && people.has(candidate.recipientPersonId)
       ? candidate.recipientPersonId : undefined
-    return [{ id, state: 'proposed', reason: 'not_activated',
+    return [{ id, state: 'proposed', reason: reason && proposalActivationReasons.includes(reason) ? reason : 'not_activated',
       title: safePreview(candidate.message, 160), actor: intentActor(candidate.actor?.personId, candidate.actor?.role, people),
       recipientPersonId, appliesTo, evidence, conditions: intentPredicates(candidate.when),
       exceptions: intentExceptions(candidate.exceptions),

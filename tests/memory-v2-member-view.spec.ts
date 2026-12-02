@@ -177,7 +177,7 @@ describe('member memory view', () => {
     const active = await project('home', 'already-active', '已启用的约定', 5000)
     expect(active.state).toBe('active')
     const result = buildMemberMemoryView(runtime, 'home')
-    expect(result.proposals).toEqual([{ id: proposed.id, state: 'proposed', reason: 'not_activated',
+    expect(result.proposals).toEqual([{ id: proposed.id, state: 'proposed', reason: 'standing_window_unavailable',
       title: '提醒继续做功课', actor: { personId: 'member' }, recipientPersonId: 'member', appliesTo: 'future_episodes',
       conditions: [{ key: 'condition', value: '做功课' }, { key: 'condition', value: '看视频' }],
       exceptions: [[{ key: 'condition', value: '课程视频' }]],
@@ -185,6 +185,9 @@ describe('member memory view', () => {
     }])
     expect(JSON.stringify(result.proposals)).not.toMatch(new RegExp('provider-|fixture-dialogue|' + privateProposal.id))
     expect(JSON.stringify(result.proposals)).not.toContain(raw)
+    runtime.store.db.prepare(`UPDATE v2_evidence_projection SET intents_json=json_remove(intents_json, '$[0].reason')
+      WHERE scope_id=? AND evidence_id=?`).run('home', 'proposal')
+    expect(buildMemberMemoryView(runtime, 'home').proposals[0]?.reason).toBe('not_activated')
     runtime.store.withdrawEvidence('home', 'proposal', now + 1)
     expect(buildMemberMemoryView(runtime, 'home').proposals).toEqual([])
   })
