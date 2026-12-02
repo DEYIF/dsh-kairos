@@ -359,7 +359,8 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
           if (!event.facts.every(fact => allowed.some(field => field.key === fact.key && field.values.includes(fact.value)))) {
             return 'unsupported'
           }
-          return native.recordStructuredConnector({ ...event, endpointId: route.endpointId })
+          const activity = access.authorizeObservedActivity(token)
+          return native.recordStructuredConnector({ ...event, endpointId: route.endpointId }, Date.now(), activity)
         })
         if (!status) return send(response, { error: 'Unauthorized' }, 401)
         if (status === 'unsupported') return send(response, { error: 'Structured connector value is not enrolled' }, 400)

@@ -20,7 +20,8 @@ const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
-  '--structured-connector', '--bound-connector', '--family-bound-connector', '--room-audio', '--room-speaker']
+  '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
+  '--room-audio', '--room-speaker']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -34,7 +35,8 @@ const withCorrection = args.includes('--correction')
 const withMemberPanel = args.includes('--member-panel')
 const withStructuredConnector = args.includes('--structured-connector')
 const withBoundConnector = args.includes('--bound-connector')
-const withFamilyBoundConnector = args.includes('--family-bound-connector')
+const withObservedActivity = args.includes('--family-observed-activity')
+const withFamilyBoundConnector = args.includes('--family-bound-connector') || withObservedActivity
 const withHoldout = args.includes('--holdout') || withStructuredConnector || withBoundConnector
 assert(!args.some(arg => standaloneModes.includes(arg)) || args.length === 1,
   'Run each standalone mode as its own local-fixture scenario.')
@@ -302,7 +304,8 @@ async function smoke() {
     roomAudio: roomAudioFixture ? { base, fixture: roomAudioFixture, speaker: roomSpeaker } : undefined })
   if (withCorrection) return correctionSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
   if (withMemberPanel) return memberPanelSmoke({ base, command, devDir, runId, waitFor, verifyOutbox })
-  if (withFamilyBoundConnector) return familyBoundSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests })
+  if (withFamilyBoundConnector) return familyBoundSmoke({ base, command, devDir, runId, waitFor, verifyOutbox,
+    observedRequests, observedActivity: withObservedActivity })
   if (withHoldout) return holdoutSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     structured: withStructuredConnector, boundConnector: withBoundConnector, inbox: { chat, sender, write: writeInbox } })
   if (terminalFixture) return terminalSmoke({ command, devDir, deviceId, runId, waitFor, terminalFixture })

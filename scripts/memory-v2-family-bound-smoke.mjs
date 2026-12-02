@@ -18,6 +18,7 @@ const namesakePhone = { source: 'connector', endpointId: 'namesake-phone', sourc
 const homework = { key: 'condition', value: '写作业' }
 const phoneUse = { key: 'condition', value: '在玩手机' }
 const phoneState = { key: 'digital.phone.recreation', value: true }
+const deskSession = { key: 'focus.session', value: true }
 const agreement = '小宇，以后你写作业的时候如果在玩手机，就先把作业写完再玩。'
 const notice = '先把作业写完再玩'
 const deskText = '书桌观察显示这位已确认的参与者正在写作业。'
@@ -42,8 +43,9 @@ export function familyBoundCandidates(evidence, people) {
     personId: actor, origin: 'observed', truth: true })) }
 }
 
-export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests }) {
-  const scopeId = 'family-bound-' + runId
+export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, observedRequests, observedActivity }) {
+  const scenario = observedActivity ? 'family-observed-activity' : 'family-bound-connector'
+  const scopeId = (observedActivity ? 'family-observed-' : 'family-bound-') + runId
   const spokenAt = Date.now() - 60_000
   const memory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   const shared = { scopeId, timeZone, purpose }
@@ -89,25 +91,72 @@ export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, 
     return excerpt.id
   }
 
-  async function recordPhone(credential, externalId, truth) {
+  async function record(credential, externalId, fact, truth, expected = 'recorded') {
     const before = observedRequests.length
     const capturedAt = Date.now()
     const payload = { externalId, capturedFrom: stamp(capturedAt - 1), capturedTo: stamp(capturedAt),
-      validUntil: stamp(capturedAt + 60_000), facts: [{ ...phoneState, truth }] }
-    assert.equal((await post('connector-evidence', credential.token, payload)).status, 'recorded')
-    assert.equal(observedRequests.length, before, 'Structured phone reports should skip model extraction.')
+      validUntil: stamp(capturedAt + 60_000), facts: [{ ...fact, truth }] }
+    assert.equal((await post('connector-evidence', credential.token, payload)).status, expected, externalId)
+    assert.equal(observedRequests.length, before, 'Structured reports should skip model extraction.')
     return payload
   }
 
-  async function open(credential, activityId) {
+  function recordPhone(credential, externalId, truth, expected) {
+    return record(credential, externalId, phoneState, truth, expected)
+  }
+
+  function currentActivity(endpoint) {
+    const row = memory.prepare('SELECT payload FROM v2_native_activity WHERE source=? AND endpoint_id=?')
+      .get(endpoint.source, endpoint.endpointId)
+    return row && JSON.parse(row.payload)
+  }
+
+  async function open(credential, activityId, endpoint, actor, phoneEndpoints) {
+    if (observedActivity) {
+      const observed = await record(credential, activityId + '-active', deskSession, true)
+      const active = currentActivity(endpoint)
+      assert.equal(active?.actorId, actor)
+      assert.equal(active?.startsAt, Date.parse(observed.capturedFrom))
+      assert.equal(active?.connectorOwner, endpoint.endpointId)
+      for (const phone of phoneEndpoints) assert.equal(currentActivity(phone)?.episodeId, active.episodeId)
+      return active.episodeId
+    }
     const opened = await post('activity', credential.token, { operation: 'start', activityId, startedAt: Date.now() })
     assert.equal(opened.status, 'opened')
     return opened.episodeId
   }
 
-  async function close(credential, activityId) {
+  async function close(credential, activityId, endpoint, phoneEndpoints) {
+    if (observedActivity) {
+      const episodeId = currentActivity(endpoint).episodeId
+      const observed = await record(credential, activityId + '-inactive', deskSession, false)
+      for (const member of [endpoint, ...phoneEndpoints]) assert.equal(currentActivity(member), undefined)
+      const closed = memory.prepare('SELECT ended_at FROM v2_episode_closure WHERE scope_id=? AND episode_id=?')
+        .get(scopeId, episodeId)
+      assert.equal(closed?.ended_at, Date.parse(observed.capturedFrom))
+      return observed
+    }
     const closed = await post('activity', credential.token, { operation: 'end', activityId, endedAt: Date.now() })
     assert.equal(closed.status, 'closed')
+  }
+
+  function deskPermissions(actorId, phoneEndpoints) {
+    const activity = { actorId, endpoints: phoneEndpoints.map(endpoints), maxDurationMs: 60_000 }
+    return observedActivity
+      ? { activity: { ...activity, observed: deskSession }, evidence: [{ key: deskSession.key, values: [deskSession.value] }] }
+      : { activity }
+  }
+
+  async function sentFor(episodeId, intentId) {
+    const delivered = await waitFor(async () => {
+      const row = memory.prepare('SELECT id FROM v2_notice_action WHERE scope_id=? AND occurrence_id=? AND status=?')
+        .get(scopeId, episodeId, 'sent')
+      if (row) return (await actions()).find(item => item.action.id === row.id && item.status === 'sent')
+    }, 'household reminder delivery')
+    assert.equal(delivered.action.intentId, intentId)
+    assert.equal(delivered.action.recipientId, xiaoyu)
+    verifyOutbox(delivered.action.id)
+    return delivered
   }
 
   try {
@@ -135,8 +184,10 @@ export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, 
       await command('native-bind', { input: { ...shared, ...endpoint, devicePersonId: actor, predicateCatalog: catalog } })
     }
     const room = await issue(roomEndpoint, { speakerKey: 'voice-mother', addresseeKey: 'voice-xiaoyu' })
-    const desk = await issue(deskEndpoint, { activity: { actorId: xiaoyu, endpoints: [ownPhone, otherPhone].map(endpoints), maxDurationMs: 60_000 } })
-    const otherDesk = await issue(namesakeDesk, { activity: { actorId: namesake, endpoints: [endpoints(namesakePhone)], maxDurationMs: 60_000 } })
+    const mainPhones = [ownPhone, otherPhone]
+    const namesakePhones = [namesakePhone]
+    const desk = await issue(deskEndpoint, deskPermissions(xiaoyu, mainPhones))
+    const otherDesk = await issue(namesakeDesk, deskPermissions(namesake, namesakePhones))
     const typedEvidence = { evidence: [{ key: phoneState.key, values: [phoneState.value] }] }
     const approvedPhone = await issue(ownPhone, typedEvidence)
     const wrongPhone = await issue(otherPhone, typedEvidence)
@@ -158,14 +209,19 @@ export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, 
       bindingRevision: 1, ...phoneState })
     assert.deepEqual(saved.rule.when.find(item => item.value === homework.value), homework)
 
-    const unrelated = await open(otherDesk, 'same-name-child')
+    if (observedActivity) {
+      await recordPhone(approvedPhone, 'phone-before-desk-active', true, 'ignored')
+      assert.equal(currentActivity(deskEndpoint), undefined)
+      assert.deepEqual(await actions(), [])
+    }
+    const unrelated = await open(otherDesk, 'same-name-child', namesakeDesk, namesake, namesakePhones)
     await textual(otherDesk, deskText, 'same-name-desk')
     await recordPhone(otherMemberPhone, 'same-name-phone', true)
     assert.equal(decisionFor(unrelated)?.reason, 'actor_mismatch')
     assert.deepEqual(await actions(), [])
-    await close(otherDesk, 'same-name-child')
+    await close(otherDesk, 'same-name-child', namesakeDesk, namesakePhones)
 
-    const episodeId = await open(desk, 'xiaoyu-study')
+    const episodeId = await open(desk, 'xiaoyu-study', deskEndpoint, xiaoyu, mainPhones)
     const visual = await textual(desk, deskText, 'xiaoyu-desk')
     assert.equal(decisionFor(episodeId)?.reason, 'evidence_missing')
     assert.deepEqual(await actions(), [])
@@ -176,27 +232,60 @@ export async function familyBoundSmoke({ base, command, devDir, runId, waitFor, 
     assert.equal(decisionFor(episodeId)?.reason, 'evidence_missing')
     assert.deepEqual(await actions(), [])
 
+    const inactivePhone = observedActivity ? await recordPhone(approvedPhone, 'approved-phone-idle', false) : undefined
+    if (inactivePhone) {
+      assert.equal(decisionFor(episodeId)?.reason, 'condition_refuted')
+      assert.deepEqual(await actions(), [])
+    }
     const acceptedPhoneState = await recordPhone(approvedPhone, 'approved-phone-for-xiaoyu', true)
+    if (inactivePhone) assert(Date.parse(acceptedPhoneState.capturedFrom) > Date.parse(inactivePhone.capturedFrom))
     const approved = decisionFor(episodeId)
     assert.equal(approved?.reason, 'conditions_supported')
     assert.equal(approved.evidence_ids.length, 2)
     assert(approved.evidence_ids.includes(visual))
     assert(!approved.evidence_ids.includes(textEvidence))
-    const delivered = await waitFor(async () => (await actions()).find(item => item.status === 'sent'), 'household reminder delivery')
-    assert.equal(delivered.action.intentId, rule.id)
-    assert.equal(delivered.action.recipientId, xiaoyu)
-    verifyOutbox(delivered.action.id)
+    const delivered = await sentFor(episodeId, rule.id)
     assert.equal((await post('connector-evidence', approvedPhone.token, acceptedPhoneState)).status, 'duplicate')
     assert.deepEqual(await actions(), [delivered])
 
+    const expectedActions = [delivered]
+    const episodeIds = [episodeId]
+    if (observedActivity) {
+      const closed = await close(desk, 'xiaoyu-study', deskEndpoint, mainPhones)
+      await recordPhone(approvedPhone, 'phone-after-desk-inactive', true, 'ignored')
+      assert.deepEqual(await actions(), expectedActions)
+
+      const nextEpisode = await open(desk, 'xiaoyu-next-study', deskEndpoint, xiaoyu, mainPhones)
+      assert.notEqual(nextEpisode, episodeId)
+      assert.equal((await post('connector-evidence', desk.token, closed)).status, 'duplicate')
+      assert.equal(currentActivity(deskEndpoint)?.episodeId, nextEpisode)
+      const nextPhone = await recordPhone(approvedPhone, 'approved-phone-next-study', true)
+      assert(Date.parse(nextPhone.capturedFrom) > Date.parse(closed.capturedFrom))
+      assert.equal(decisionFor(nextEpisode)?.reason, 'evidence_missing')
+      assert.deepEqual(await actions(), expectedActions)
+      const nextVisual = await textual(desk, deskText, 'xiaoyu-next-desk')
+      const nextDecision = decisionFor(nextEpisode)
+      assert.equal(nextDecision?.reason, 'conditions_supported')
+      assert.equal(nextDecision.evidence_ids.length, 2)
+      assert(nextDecision.evidence_ids.includes(nextVisual))
+      assert(!nextDecision.evidence_ids.some(id => approved.evidence_ids.includes(id)))
+      const nextDelivery = await sentFor(nextEpisode, rule.id)
+      assert.notEqual(nextDelivery.action.id, delivered.action.id)
+      expectedActions.push(nextDelivery)
+      episodeIds.push(nextEpisode)
+      await close(desk, 'xiaoyu-next-study', deskEndpoint, mainPhones)
+    }
+
     const deliveries = join(devDir, 'data', 'memory-v2', 'deliveries')
     const files = (await readdir(deliveries)).filter(name => name.endsWith('.json'))
-    assert.equal(files.length, 1)
-    assert.deepEqual(JSON.parse(await readFile(join(deliveries, files[0]), 'utf8')),
-      { id: delivered.action.id, scopeId, recipientId: xiaoyu, text: notice })
-    assert.equal(observedRequests.length, 4)
-    console.log(JSON.stringify({ scopeId, scenario: 'family-bound-connector', recipient: xiaoyu,
+    const receipts = await Promise.all(files.map(async file => JSON.parse(await readFile(join(deliveries, file), 'utf8'))))
+    assert.deepEqual(receipts.sort((a, b) => a.id.localeCompare(b.id)), expectedActions.map(
+      ({ action }) => ({ id: action.id, scopeId, recipientId: xiaoyu, text: notice }),
+    ).sort((a, b) => a.id.localeCompare(b.id)))
+    assert.equal(observedRequests.length, observedActivity ? 5 : 4)
+    console.log(JSON.stringify({ scopeId, scenario, recipient: xiaoyu,
       sameNameMember: 'quiet', wrongEndpoint: 'quiet', phoneText: 'quiet', outbox: 'sent',
+      ...(observedActivity && { episodeIds, actions: expectedActions.map(({ action }) => action.id), lifecycle: 'structured-evidence' }),
       actionId: delivered.action.id, evidence: approved.evidence_ids, modelCalls: observedRequests.length }, null, 2))
   } finally {
     memory.close()

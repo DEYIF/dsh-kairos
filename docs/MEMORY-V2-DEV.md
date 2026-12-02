@@ -119,6 +119,31 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 管理员可为已登记的连接器签发带 `activity` 能力的来源凭据，绑定成员、参与活动的其他来源和最长活动时长。连接器使用该凭据向 `POST /kairos/api/memory-v2/activity` 发送 `start` 或 `end`，提交稳定的 `activityId` 和原始事件时刻。批准范围中的来源自动归入这次活动。结束或超时会关闭活动，系统会撤回依赖它的待发提醒。
 
+连接器也可以用已登记的结构化状态自动开启活动。为 `source-credential-issue` 的连接器凭据配置 `activity.observed`，并在同一个凭据的 `evidence` 列出完全相同的键和值。下面是已登记专注会话来源的配置片段。
+
+~~~json
+{
+  "source": "connector",
+  "endpointId": "study-session",
+  "activity": {
+    "actorId": "child",
+    "endpoints": [
+      { "source": "esp32-sense", "endpointId": "desk-camera" },
+      { "source": "connector", "endpointId": "child-phone" }
+    ],
+    "maxDurationMs": 1800000,
+    "observed": { "key": "focus.session", "value": true }
+  },
+  "evidence": [{ "key": "focus.session", "values": [true] }]
+}
+~~~
+
+连接器按原始采集时间将结构化事实送到 `/connector-evidence`。如事实是 `{"key":"focus.session","value":true,"truth":true}`，Kairos 在同一事务中开启活动并记录证据。后续为真时沿用该活动。将同一键和值的 `truth` 上报为 `false` 会结束活动，之后新的真值才可开启下一次。原始时间较早的更新以及重复事件不能改变较新的活动。达到最长时长时活动关闭，持续的真值不会自行打开下一次。这个凭据的活动控制由该字段决定。
+
+活动使用已登记的成员、用途和端点版本，活动来源需要在采集时和处理时获得记忆授权。报告的 `validUntil` 决定该报告能否被采用及其作为证据的期限，活动窗口由 `maxDurationMs` 约束。活动开始后，各来源仍须符合各自的记忆、采集及投递要求。ESP32 定时取帧使用独立的采集计划。
+
+`node scripts/memory-v2-native-smoke.mjs --family-observed-activity` 在独立 DSH 中用同一条家庭约定跑两次活动。每次由结构化来源开启和结束，分别验证手机条件为假、仅有单路观察、旧结束事件重放和两次独立投递。该回放使用合成输入与模型替身，投递经过实际 DSH Outbox。另以本地 Qwen3-4B 复验自然家庭约定、合成视觉摘要和带凭据的结构化状态，正例产生一条待发提醒，活动结束后取消。
+
 ### 结构化数字证据
 
 能直接给出类型和值的连接器可以通过 `POST /kairos/api/memory-v2/connector-evidence` 提交事实。签发连接器凭据时，在 `source-credential-issue` 的 `input` 里提供 `evidence`，列出允许的键和具体值。例如天气连接器用 `[{"key":"weather.rain_soon","values":[true]}]`。提交时用 `x-kairos-source-token`，请求体形状如下。

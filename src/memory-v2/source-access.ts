@@ -7,6 +7,7 @@ const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const typedFactKey = z.string().trim().min(1).max(120)
 const typedFactValue = z.union([z.boolean(), z.number(), z.string().trim().min(1).max(400)])
+const activityPredicate = z.strictObject({ key: typedFactKey, value: typedFactValue })
 const typedEvidencePermission = z.array(z.strictObject({ key: typedFactKey,
   values: z.array(typedFactValue).min(1).max(20) })).min(1).max(24)
   .refine(items => new Set(items.map(item => item.key)).size === items.length)
@@ -20,7 +21,8 @@ const roomAudio = z.strictObject({
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,
-    activity: connectorActivitySetupSchema.omit({ endpointId: true }).optional(), evidence: typedEvidencePermission.optional() }),
+    activity: connectorActivitySetupSchema.omit({ endpointId: true }).extend({ observed: activityPredicate.optional() }).optional(),
+    evidence: typedEvidencePermission.optional() }),
   z.strictObject({ source: z.literal('room-dialogue'), endpointId: key, speakerKey: key, addresseeKey: key,
     audio: roomAudio.optional() }),
 ])
@@ -29,6 +31,7 @@ export const sourceCredentialIdSchema = z.uuid()
 export type SourceCredentialRoute = z.infer<typeof sourceCredentialIssueSchema>
 export type ExternalIngressSource = SourceCredentialRoute['source']
 type ActivitySetup = z.infer<typeof connectorActivitySetupSchema>
+type ActivityPermission = ConnectorActivityPlan & { observed?: z.infer<typeof activityPredicate> }
 
 export interface SourceBindingSnapshot {
   revision: number
@@ -124,10 +127,16 @@ export class SourceAccess {
       if (!roomPairIsEnrolled(route, binding)) {
         throw new Error('Room source access requires two distinct enrolled principals')
       }
-      const activity = route.source === 'connector' && route.activity
-      if (activity && !this.resolveActivityPlan) throw new Error('Connector activity control is unavailable')
-      const plan = activity ? this.resolveActivityPlan!({ ...activity, endpointId: route.endpointId }) : undefined
-      return this.insert(route, binding.revision, now, plan)
+      if (route.source === 'connector' && route.activity) {
+        const { observed, ...setup } = route.activity
+        if (!this.resolveActivityPlan) throw new Error('Connector activity control is unavailable')
+        if (observed && !route.evidence?.some(field => field.key === observed.key && field.values.includes(observed.value))) {
+          throw new Error('Observed activity requires the exact typed connector value to be enrolled')
+        }
+        const plan = this.resolveActivityPlan({ ...setup, endpointId: route.endpointId })
+        return this.insert(route, binding.revision, now, observed ? { ...plan, observed } : plan)
+      }
+      return this.insert(route, binding.revision, now)
     })
   }
 
@@ -139,7 +148,7 @@ export class SourceAccess {
       const route = current && this.currentRoute(current)
       if (!current || !route) return
       const activity = this.store.db.prepare('SELECT plan_json FROM v2_source_activity_permission WHERE credential_id=?').get(id)
-      const plan = typeof activity?.plan_json === 'string' ? JSON.parse(activity.plan_json) as ConnectorActivityPlan : undefined
+      const plan = typeof activity?.plan_json === 'string' ? JSON.parse(activity.plan_json) as ActivityPermission : undefined
       const issued = this.insert(route, current.binding_revision, now, plan)
       this.revoke(id, now)
       return issued
@@ -178,11 +187,23 @@ export class SourceAccess {
   }
 
   authorizeActivity(token: string): ConnectorActivityPlan | undefined {
+    const permission = this.activityPermission(token)
+    if (permission && !permission.observed) return permission
+  }
+
+  authorizeObservedActivity(token: string) {
+    const permission = this.activityPermission(token)
+    if (!permission?.observed) return
+    const { observed: predicate, ...plan } = permission
+    return { plan, predicate }
+  }
+
+  private activityPermission(token: string): ActivityPermission | undefined {
     if (!this.authorize(token, 'connector')) return
     const row = this.store.db.prepare(`SELECT permission.plan_json FROM v2_source_activity_permission AS permission
       JOIN v2_source_credential AS credential ON credential.id=permission.credential_id
       WHERE credential.token_digest=? AND credential.revoked_at IS NULL`).get(digest(token))
-    if (typeof row?.plan_json === 'string') return JSON.parse(row.plan_json) as ConnectorActivityPlan
+    if (typeof row?.plan_json === 'string') return JSON.parse(row.plan_json) as ActivityPermission
   }
 
   withActivityCredential<T>(token: string, callback: (plan: ConnectorActivityPlan) => T): T | undefined {
@@ -194,7 +215,7 @@ export class SourceAccess {
   }
 
   private insert(route: SourceCredentialRoute, bindingRevision: number, now: number,
-    activity?: ConnectorActivityPlan): IssuedSourceCredential {
+    activity?: ActivityPermission): IssuedSourceCredential {
     const id = randomUUID()
     const token = 'kairos-src-' + randomBytes(32).toString('base64url')
     this.store.db.prepare(`

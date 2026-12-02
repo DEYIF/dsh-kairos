@@ -371,6 +371,88 @@ function connectorLifecycleSetup(extractor: SemanticExtractor, path = ':memory:'
   return { db, runtime, ingress, now, plan, common, owner, camera }
 }
 
+it('starts and ends an episode from ordered scoped structured observations', async () => {
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    key: 'work.activity', value: 'writing', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] })
+  const { db, runtime, ingress, now, plan, camera, owner } = connectorLifecycleSetup(extractor)
+  const predicate = { key: 'focus.state', value: true }
+  const send = (externalId: string, from: number, truth: boolean, receivedAt = now, validUntil?: number) => ingress.recordStructuredConnector({
+    endpointId: owner.endpointId, externalId, capturedFrom: new Date(from).toISOString(),
+    facts: [{ ...predicate, truth }], ...(validUntil === undefined ? {} : { validUntil: new Date(validUntil).toISOString() }),
+  }, receivedAt, { plan, predicate })
+  runtime.putIntent({
+    rule: { scope_id: 'home', id: 'task', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [predicate, { key: 'work.activity', value: 'writing' }] },
+    basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: '保持专注。',
+    channel: 'local-file', revision: 1, state: 'active',
+  })
+  expect(send('before-permission', now - 1_001, true)).toBe('ignored')
+  expect(send('on', now - 10, true)).toBe('recorded')
+  expect(send('on', now - 10, true)).toBe('duplicate')
+  const first = ingress.captureTarget('home', camera.endpointId, now)
+  expect(first).toMatchObject({ actorId: 'child', endsAt: now - 10 + plan.maxDurationMs })
+  expect(ingress.captureTarget('elsewhere', camera.endpointId, now)).toBeUndefined()
+  expect(ingress.enqueue({ ...camera, externalId: 'first-image', kind: 'vlm', mode: 'ambient',
+    text: 'The enrolled person is writing.', capturedFrom: new Date(now).toISOString() }, now)).toBe(true)
+  ingress.tick(now)
+  await ingress.idle()
+  expect(runtime.listActions('home')).toMatchObject([{ status: 'queued', action: { recipientId: 'child' } }])
+
+  expect(send('still-on', now + 1, true, now + 2)).toBe('recorded')
+  expect(ingress.captureTarget('home', camera.endpointId, now + 2)).toEqual(first)
+  expect(send('expired-off', now + 3, false, now + 5, now + 4)).toBe('ignored')
+  expect(ingress.captureTarget('home', camera.endpointId, now + 5)).toEqual(first)
+  const beforeClose = db.db.prepare('SELECT COUNT(*) AS count FROM v2_semantic_observation').get()?.count
+  expect(send('off', now + 6, false, now + 6)).toBe('recorded')
+  expect(send('off', now + 6, false, now + 7)).toBe('duplicate')
+  expect(db.db.prepare('SELECT COUNT(*) AS count FROM v2_semantic_observation').get()?.count).toBe(beforeClose)
+  expect(ingress.captureTarget('home', camera.endpointId, now + 6)).toBeUndefined()
+  expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+  expect(send('on-again', now + 9, true, now + 9)).toBe('recorded')
+  const second = ingress.captureTarget('home', camera.endpointId, now + 9)
+  expect(second?.episodeId).toBeDefined()
+  expect(second?.episodeId).not.toBe(first?.episodeId)
+  expect(send('late-off', now + 8, false, now + 10)).toBe('ignored')
+  expect(ingress.captureTarget('home', camera.endpointId, now + 10)).toEqual(second)
+})
+
+it('waits for a newer off state to rearm an expired observed episode across restart', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-observed-activity-'))
+  const path = join(directory, 'memory.sqlite')
+  try {
+    const extractor: SemanticExtractor = async () => ({ intents: [], facts: [] })
+    const { db, ingress, now, plan, camera, owner } = connectorLifecycleSetup(extractor, path)
+    const predicate = { key: 'session.focused', value: 'active' }
+    const send = (native: NativeIngress, externalId: string, at: number, truth: boolean, receivedAt = at) => native.recordStructuredConnector({
+      endpointId: owner.endpointId, externalId, capturedFrom: new Date(at).toISOString(), facts: [{ ...predicate, truth }],
+    }, receivedAt, { plan, predicate })
+    expect(send(ingress, 'original', now, true)).toBe('recorded')
+    const first = ingress.captureTarget('home', camera.endpointId, now)
+    const expiry = now + plan.maxDurationMs
+    ingress.tick(expiry)
+    db.close()
+
+    const reopened = store = new MemoryStore(path)
+    const after = new NativeIngress(new MemoryRuntime(reopened, 'active'), extractor)
+    expect(send(after, 'original', now, true, expiry)).toBe('duplicate')
+    expect(send(after, 'sustained', expiry + 3, true)).toBe('ignored')
+    expect(send(after, 'out-of-order-off', expiry + 2, false, expiry + 4)).toBe('ignored')
+    expect(send(after, 'still-sustained', expiry + 4, true)).toBe('ignored')
+    expect(after.captureTarget('home', camera.endpointId, expiry + 4)).toBeUndefined()
+    expect(send(after, 'off', expiry + 5, false)).toBe('recorded')
+    expect(send(after, 'new-on', expiry + 6, true)).toBe('recorded')
+    expect(after.captureTarget('home', camera.endpointId, expiry + 6)?.episodeId).not.toBe(first?.episodeId)
+  } finally {
+    store?.close()
+    store = undefined
+    for (const file of ['memory.sqlite', 'memory.sqlite-journal', 'memory.sqlite-wal', 'memory.sqlite-shm']) {
+      rmSync(join(directory, file), { force: true })
+    }
+    rmdirSync(directory)
+  }
+})
+
 it('opens a bounded connector-owned episode, combines both enrolled inputs, and withdraws its queued reminder on end', async () => {
   const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => ({ intents: [], facts: [{
     key: 'activity', value: 'homework', origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],

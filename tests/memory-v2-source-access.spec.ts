@@ -57,6 +57,39 @@ describe('external source access', () => {
     expect(access.authorizeActivity(replacement.token)).toBeUndefined()
     expect(access.authorize(ordinary.token, 'connector')).toEqual(connector)
   })
+
+  it('keeps observed activity scoped to an approved typed value through rotation and revocation', () => {
+    const db = store = new MemoryStore(':memory:')
+    const timeZone = 'Asia/Hong_Kong'
+    const scopeId = 'household'
+    db.putScope({ id: scopeId, kind: 'household', timeZone })
+    db.putPerson({ scopeId, id: 'participant' })
+    const native = new NativeIngress(new MemoryRuntime(db, 'active'), async () => ({ facts: [], intents: [] }))
+    const shared = { scopeId, timeZone, purpose: 'focus', devicePersonId: 'participant' }
+    native.bind({ ...shared, ...connector, sourceKey: 'focus-session' })
+    native.bind({ ...shared, source: 'esp32-sense', endpointId: 'desk-sensor', sourceKey: 'desk-vision' })
+    const access = new SourceAccess(db, (source, endpointId) => native.credentialBinding(source, endpointId),
+      input => native.resolveConnectorActivityPlan(input))
+    const observed = { key: 'session.active', value: true }
+    const activity = { actorId: shared.devicePersonId, endpoints: [{ source: 'esp32-sense' as const, endpointId: 'desk-sensor' }],
+      maxDurationMs: 30_000, observed }
+    expect(() => access.issue({ ...connector, activity })).toThrow(/exact typed connector value/)
+    expect(() => access.issue({ ...connector, activity, evidence: [{ key: observed.key, values: [false] }] }))
+      .toThrow(/exact typed connector value/)
+    const allowed = access.issue({ ...connector, activity, evidence: [{ key: observed.key, values: [true] }] })
+    const routed = access.authorizeObservedActivity(allowed.token)
+    expect(routed).toMatchObject({ plan: { scopeId, actorId: shared.devicePersonId, endpointId: connector.endpointId },
+      predicate: observed })
+    expect(access.authorizeActivity(allowed.token)).toBeUndefined()
+
+    const replacement = access.rotate(allowed.id)!
+    expect(access.authorizeObservedActivity(allowed.token)).toBeUndefined()
+    expect(access.authorizeObservedActivity(replacement.token)).toEqual(routed)
+    expect(access.authorizeActivity(replacement.token)).toBeUndefined()
+    expect(access.revoke(replacement.id)).toBe(true)
+    expect(access.authorizeObservedActivity(replacement.token)).toBeUndefined()
+  })
+
   it('requires enrolled endpoints and a fixed room pair and rejects neighboring privileges', () => {
     const db = store = new MemoryStore(':memory:')
     const access = new SourceAccess(db, bindings().resolve)
