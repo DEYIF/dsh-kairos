@@ -212,9 +212,10 @@ export async function listenOnEsp32(
 
 /** One bounded Sense window: five frames and one short audio clip, captured by the bridge. */
 export async function senseOnEsp32(
-  options: BridgeOptions & { device?: string; id?: string } = {},
+  options: BridgeOptions & { device?: string; id?: string; captureMode?: 'scheduled-vision' } = {},
 ): Promise<Esp32Sense | 'gone'> {
-  const response = await fetch(bridgeEndpoint('/sense', options.bridgeUrl), {
+  const endpoint = options.captureMode === 'scheduled-vision' ? '/sense/vision' : '/sense'
+  const response = await fetch(bridgeEndpoint(endpoint, options.bridgeUrl), {
     method: 'POST',
     headers: bridgeHeaders(options.token),
     body: JSON.stringify({ device: options.device, id: options.id }),
@@ -252,7 +253,8 @@ export async function senseOnEsp32(
     path: String((frame as Partial<Esp32SenseFrame>).path ?? ''),
     bytes: Number((frame as Partial<Esp32SenseFrame>).bytes ?? 0),
     contentType: String((frame as Partial<Esp32SenseFrame>).contentType ?? 'image/jpeg'),
-    capturedAt: String((frame as Partial<Esp32SenseFrame>).capturedAt ?? body.startedAt),
+    capturedAt: String((frame as Partial<Esp32SenseFrame>).capturedAt
+      ?? (options.captureMode === 'scheduled-vision' ? '' : body.startedAt)),
     likelyBlank: (frame as Partial<Esp32SenseFrame>).likelyBlank === true,
   })).filter(frame => frame.path.length > 0)
   return {

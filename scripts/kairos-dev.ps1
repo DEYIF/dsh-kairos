@@ -1,3 +1,32 @@
+<#
+.SYNOPSIS
+Starts an isolated Kairos development profile.
+
+.EXAMPLE
+pwsh -File scripts/kairos-dev.ps1 -Port 3184 -RuntimeName board-lab -DeviceGateway
+
+Starts the real ESP32 gateway on HTTP 127.0.0.1:18790 and WSS
+127.0.0.1:18791 for local verification. It generates a WSS certificate with
+OpenSSL on the first start and keeps it under the named runtime.
+
+.NOTES
+For a dedicated board, start the profile with -GatewayBind set to the computer's
+IPv4 address reachable by that board over Wi-Fi. Firmware's ignored
+main/kairos_secrets.h has the dedicated network credentials and a WSS URL
+of wss://<GatewayBind>:<GatewayWssPort>/device. Set its
+KAIROS_DEVICE_GATEWAY_TOKEN and KAIROS_DEVICE_GATEWAY_CERT from device.token
+and server.cert.pem under .tmp-dsh/<RuntimeName>/data/device-gateway/<GatewayBind>.
+The private key is used by the local gateway. Both the board firmware and any
+firewall rule must match the chosen WSS address and port.
+Use -Action Status or -Action Stop with the same -RuntimeName. Offline health
+means no device session has been established. Add -DevicePerception and set
+KAIROS_DEV_ASR_URL and KAIROS_DEV_ASR_NAME for audio transcription, or
+KAIROS_DEV_VLM_URL and KAIROS_DEV_VLM_NAME for image understanding. Both accept
+HTTPS or loopback HTTP. Set KAIROS_DEV_ASR_API_KEY or KAIROS_DEV_VLM_API_KEY if
+the corresponding endpoint requires authentication. Semantic projection uses
+the separate Memory V2 model configuration.
+#>
+
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
@@ -11,6 +40,14 @@ param(
   [int] $MemoryFixturePort,
   [switch] $DeviceFixture,
   [switch] $TerminalFixture,
+  [switch] $DeviceGateway,
+  [ValidatePattern('^([0-9]{1,3}\.){3}[0-9]{1,3}$')]
+  [string] $GatewayBind = '127.0.0.1',
+  [ValidateRange(1024, 65535)]
+  [int] $GatewayHttpPort = 18790,
+  [ValidateRange(1024, 65535)]
+  [int] $GatewayWssPort = 18791,
+  [switch] $DevicePerception,
   [switch] $RealModel,
   [string] $DshInstallDir = 'D:\deepseekharness',
   [string] $SuperagentDir = 'E:\dsh-superagent-prototype'
@@ -31,6 +68,11 @@ $hostStateDir = Join-Path $devDir 'superagent'
 $hostLockDir = "$hostStateDir.lock"
 $hostFixtureDir = Join-Path $devDir 'superagent-bundle'
 $runtimeFile = Join-Path $runDir 'server.json'
+$gatewayRuntimeFile = Join-Path $runDir 'gateway.json'
+$gatewayPairingDir = Join-Path $dataDir "device-gateway/$GatewayBind"
+$gatewayTokenPath = Join-Path $gatewayPairingDir 'device.token'
+$gatewayCertPath = Join-Path $gatewayPairingDir 'server.cert.pem'
+$gatewayKeyPath = Join-Path $gatewayPairingDir 'server.key.pem'
 $patchPath = Join-Path $runDir 'profile.patch.yml'
 $controlTokenPath = Join-Path $runDir 'memory-v2-control.token'
 $deviceTokenPath = Join-Path $runDir 'esp32-fixture.token'
@@ -40,11 +82,12 @@ $electron = Join-Path $DshInstallDir 'DeepSeek Harness.exe'
 $cli = Join-Path $DshInstallDir 'resources/runtime/cli/bin/dsh.cmd'
 $cliEntry = Join-Path $DshInstallDir 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
 
-function Get-DevProcess {
-  if (-not (Test-Path -LiteralPath $runtimeFile)) { return }
-  $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
-  $process = Get-Process -Id $runtime.pid -ErrorAction SilentlyContinue
-  if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $runtime.startedAt) { return $process }
+. (Join-Path $PSScriptRoot 'kairos-dev-gateway.ps1')
+
+$deviceBridgeUrl = if ($DeviceGateway) {
+  "http://127.0.0.1:$GatewayHttpPort/say"
+} elseif ($DeviceFixture) {
+  "http://127.0.0.1:$MemoryFixturePort/say"
 }
 
 function Invoke-DevCli([string[]] $CliArgs) {
@@ -63,6 +106,23 @@ function Initialize-Token([string] $TokenPath) {
     $token = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     [System.IO.File]::WriteAllText($TokenPath, $token)
   }
+}
+
+function Get-DevModelConfig([string] $EnvironmentPrefix, [switch] $Optional) {
+  $urlVariable = "${EnvironmentPrefix}_URL"
+  $nameVariable = "${EnvironmentPrefix}_NAME"
+  $url = [Environment]::GetEnvironmentVariable($urlVariable)
+  $name = [Environment]::GetEnvironmentVariable($nameVariable)
+  if ($Optional -and [string]::IsNullOrWhiteSpace($url) -and [string]::IsNullOrWhiteSpace($name)) { return }
+
+  [uri] $uri = $null
+  if (-not [uri]::TryCreate($url, [UriKind]::Absolute, [ref] $uri) -or
+      $uri.UserInfo -or $uri.Fragment -or
+      ($uri.Scheme -ne 'https' -and ($uri.Scheme -ne 'http' -or -not $uri.IsLoopback)) -or
+      [string]::IsNullOrWhiteSpace($name)) {
+    throw "Set $urlVariable to a dedicated HTTPS or loopback HTTP endpoint and $nameVariable to its model."
+  }
+  return @{ Url = $uri.AbsoluteUri; Name = $name.Trim() }
 }
 
 function Initialize-OfflineHost([string] $Upstream) {
@@ -139,23 +199,28 @@ function Initialize-DevProfile {
   $workPath = $workDir.Replace('\', '/') | ConvertTo-Json -Compress
   $hostPath = ('//?/' + $hostStateDir.Replace('\', '/')) | ConvertTo-Json -Compress
   $modelPatch = if ($RealModel) {
-    [uri] $modelUri = $null
-    if (-not [uri]::TryCreate($env:KAIROS_DEV_MODEL_URL, [UriKind]::Absolute, [ref] $modelUri) -or
-        $modelUri.UserInfo -or $modelUri.Fragment -or
-        ($modelUri.Scheme -ne 'https' -and ($modelUri.Scheme -ne 'http' -or -not $modelUri.IsLoopback)) -or
-        [string]::IsNullOrWhiteSpace($env:KAIROS_DEV_MODEL_NAME)) {
-      throw 'Set KAIROS_DEV_MODEL_URL to a dedicated HTTPS or loopback HTTP endpoint and KAIROS_DEV_MODEL_NAME to its model.'
-    }
-    $modelUrl = $modelUri.AbsoluteUri | ConvertTo-Json -Compress
-    $modelName = $env:KAIROS_DEV_MODEL_NAME | ConvertTo-Json -Compress
+    $modelUrl = $memoryModel.Url | ConvertTo-Json -Compress
+    $modelName = $memoryModel.Name | ConvertTo-Json -Compress
     "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName"
   } elseif ($MemoryFixturePort) {
     "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
   } else { '' }
+  $perceptionPatch = @(
+    if ($vlmModel) {
+      "    vlmUrl: $($vlmModel.Url | ConvertTo-Json -Compress)"
+      "    vlmModel: $($vlmModel.Name | ConvertTo-Json -Compress)"
+    }
+    if ($asrModel) {
+      "    asrUrl: $($asrModel.Url | ConvertTo-Json -Compress)"
+      "    asrModel: $($asrModel.Name | ConvertTo-Json -Compress)"
+    }
+  ) -join "`n"
   $terminalPatch = if ($TerminalFixture) {
     "    memoryV2FeishuBridgeUrl: 'http://127.0.0.1:$MemoryFixturePort/send'`n    memoryV2Esp32BridgeUrl: 'http://127.0.0.1:$MemoryFixturePort/say'"
+  } elseif ($DeviceGateway) {
+    "    memoryV2Esp32BridgeUrl: '$deviceBridgeUrl'"
   } else { '' }
-  $deviceEnabled = $DeviceFixture.IsPresent.ToString().ToLowerInvariant()
+  $deviceEnabled = ($DeviceFixture -or $DeviceGateway).ToString().ToLowerInvariant()
   @"
 - id: webserver
   config:
@@ -176,19 +241,22 @@ function Initialize-DevProfile {
     deviceEnabled: $deviceEnabled
     memoryV2Mode: active
 $modelPatch
+$perceptionPatch
 $terminalPatch
 "@ | Set-Content -LiteralPath $patchPath -Encoding utf8
 }
 
-$running = Get-DevProcess
+$running = Get-OwnedProcess $runtimeFile
+$runningGateway = Get-OwnedProcess $gatewayRuntimeFile
 if ($Action -eq 'Stop') {
-  if ($running) {
-    Stop-Process -Id $running.Id
-    $running.WaitForExit()
-  }
+  Stop-OwnedProcess $runningGateway
+  Stop-OwnedProcess $running
   return
 }
 
+if ($Action -eq 'Start' -and $DeviceGateway -and $running -and -not $runningGateway) {
+  throw 'Use a fresh -RuntimeName or stop this profile before enabling its development ESP32 gateway.'
+}
 if ($Action -eq 'Status' -or $running) {
   if ($running) {
     $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
@@ -196,9 +264,13 @@ if ($Action -eq 'Status' -or $running) {
   } else {
     Write-Output 'Kairos Dev is stopped.'
   }
+  Write-GatewayStatus $runningGateway
   return
 }
 
+if ($runningGateway) {
+  throw 'Stop the gateway owned by this runtime before restarting the dev host.'
+}
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
   throw "Port $Port is already in use."
 }
@@ -207,6 +279,29 @@ if ($DeviceFixture -and -not $MemoryFixturePort) {
 }
 if ($TerminalFixture -and (-not $DeviceFixture -or $RealModel)) {
   throw 'Use -DeviceFixture and -MemoryFixturePort with -TerminalFixture.'
+}
+if ($DeviceGateway) {
+  if ($DeviceFixture -or $TerminalFixture) {
+    throw 'Choose -DeviceGateway or the simulated device fixture.'
+  }
+  $gatewayPorts = @($Port, $GatewayHttpPort, $GatewayWssPort)
+  if (($gatewayPorts | Select-Object -Unique).Count -ne 3 -or
+      ($gatewayPorts | Where-Object { $_ -in @(3080, 3083, 8788, 8790, 8791) })) {
+    throw 'Select three distinct development ports outside the production Kairos ports.'
+  }
+  if (Get-NetTCPConnection -LocalPort $GatewayHttpPort,$GatewayWssPort -State Listen -ErrorAction SilentlyContinue) {
+    throw 'A development ESP32 gateway port is already in use.'
+  }
+  if (-not (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $GatewayBind -AddressState Preferred -ErrorAction SilentlyContinue)) {
+    throw 'Select a local IPv4 address for -GatewayBind.'
+  }
+}
+
+$memoryModel = if ($RealModel) { Get-DevModelConfig 'KAIROS_DEV_MODEL' }
+$vlmModel = if ($DevicePerception) { Get-DevModelConfig 'KAIROS_DEV_VLM' -Optional }
+$asrModel = if ($DevicePerception) { Get-DevModelConfig 'KAIROS_DEV_ASR' -Optional }
+if ($DevicePerception -and -not ($vlmModel -or $asrModel)) {
+  throw 'Set the dedicated VLM or ASR URL and name when using -DevicePerception.'
 }
 
 Initialize-DevProfile
@@ -218,46 +313,58 @@ while (Test-Path -LiteralPath $hostLockDir) {
   if ([DateTime]::UtcNow -ge $lockDeadline) { throw 'The isolated host state is still in use.' }
   Start-Sleep -Milliseconds 300
 }
-$processParams = @{
-  FilePath = $electron
-  ArgumentList = @('--expose-internals', ('"{0}"' -f $cliEntry), '--profile', $profile, '--patch', ('"{0}"' -f $patchPath), '--no-open')
-  WorkingDirectory = $workDir
-  WindowStyle = 'Hidden'
-  PassThru = $true
-  RedirectStandardOutput = Join-Path $runDir 'server.out.log'
-  RedirectStandardError = Join-Path $runDir 'server.err.log'
-  Environment = @{
-    ELECTRON_RUN_AS_NODE = '1'
-    DSH_HOME = $dshHome
-    KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $null }
-    KAIROS_ESP32_BRIDGE_URL = if ($DeviceFixture) { "http://127.0.0.1:$MemoryFixturePort/say" } else { $null }
-    KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
-    KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
-    KAIROS_MEMORY_V2_FEISHU_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($feishuTerminalTokenPath).Trim() } else { $null }
-    KAIROS_MEMORY_V2_ESP32_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($esp32TerminalTokenPath).Trim() } else { $null }
-    GH_TOKEN = $null
-    GITHUB_TOKEN = $null
-    GH_ENTERPRISE_TOKEN = $null
-    GITHUB_ENTERPRISE_TOKEN = $null
-    GH_CONFIG_DIR = Join-Path $devDir 'github-cli'
-  }
-}
-$process = Start-Process @processParams
-@{ pid = $process.Id; startedAt = $process.StartTime.ToUniversalTime().Ticks; port = $Port } |
-  ConvertTo-Json | Set-Content -LiteralPath $runtimeFile -Encoding utf8
-$readyDeadline = [DateTime]::UtcNow.AddSeconds(20)
-do {
-  $process.Refresh()
-  if ($process.HasExited) { break }
-  try {
-    $overview = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/kairos/api/overview" -TimeoutSec 2
-    $listener = Get-NetTCPConnection -LocalPort $Port -LocalAddress '127.0.0.1' -State Listen -ErrorAction SilentlyContinue
-    if ($overview.stateDir -eq $dataDir -and $listener.OwningProcess -eq $process.Id) {
-      Write-Output "Kairos Dev ready at http://127.0.0.1:$Port (PID $($process.Id), data $dataDir)"
-      return
+$process = $null
+$gatewayProcess = $null
+try {
+  if ($DeviceGateway) { $gatewayProcess = Start-DevGateway }
+  $physicalDeviceToken = if ($DeviceGateway) { [System.IO.File]::ReadAllText($gatewayTokenPath).Trim() }
+  $processParams = @{
+    FilePath = $electron
+    ArgumentList = @('--expose-internals', ('"{0}"' -f $cliEntry), '--profile', $profile, '--patch', ('"{0}"' -f $patchPath), '--no-open')
+    WorkingDirectory = $workDir
+    WindowStyle = 'Hidden'
+    PassThru = $true
+    RedirectStandardOutput = Join-Path $runDir 'server.out.log'
+    RedirectStandardError = Join-Path $runDir 'server.err.log'
+    Environment = @{
+      ELECTRON_RUN_AS_NODE = '1'
+      DSH_HOME = $dshHome
+      KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $physicalDeviceToken }
+      KAIROS_ESP32_BRIDGE_URL = $deviceBridgeUrl
+      KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
+      KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
+      KAIROS_MEMORY_V2_FEISHU_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($feishuTerminalTokenPath).Trim() } else { $null }
+      KAIROS_MEMORY_V2_ESP32_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($esp32TerminalTokenPath).Trim() } else { $physicalDeviceToken }
+      KAIROS_ASR_API_KEY = if ($asrModel) { $env:KAIROS_DEV_ASR_API_KEY } else { $null }
+      KAIROS_VLM_API_KEY = if ($vlmModel) { $env:KAIROS_DEV_VLM_API_KEY } else { $null }
+      GH_TOKEN = $null
+      GITHUB_TOKEN = $null
+      GH_ENTERPRISE_TOKEN = $null
+      GITHUB_ENTERPRISE_TOKEN = $null
+      GH_CONFIG_DIR = Join-Path $devDir 'github-cli'
     }
-  } catch { }
-  Start-Sleep -Milliseconds 300
-} while ([DateTime]::UtcNow -lt $readyDeadline)
-if (!$process.HasExited) { Stop-Process -Id $process.Id }
-throw "Kairos Dev failed its readiness check. Check $(Join-Path $runDir 'server.err.log')."
+  }
+  $process = Start-Process @processParams
+  @{ pid = $process.Id; startedAt = $process.StartTime.ToUniversalTime().Ticks; port = $Port } |
+    ConvertTo-Json | Set-Content -LiteralPath $runtimeFile -Encoding utf8
+  $readyDeadline = [DateTime]::UtcNow.AddSeconds(20)
+  do {
+    $process.Refresh()
+    if ($process.HasExited) { break }
+    try {
+      $overview = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/kairos/api/overview" -TimeoutSec 2
+      $listener = Get-NetTCPConnection -LocalPort $Port -LocalAddress '127.0.0.1' -State Listen -ErrorAction SilentlyContinue
+      if ($overview.stateDir -eq $dataDir -and $listener.OwningProcess -eq $process.Id) {
+        Write-Output "Kairos Dev ready at http://127.0.0.1:$Port (PID $($process.Id), data $dataDir)"
+        Write-GatewayStatus $gatewayProcess
+        return
+      }
+    } catch { }
+    Start-Sleep -Milliseconds 300
+  } while ([DateTime]::UtcNow -lt $readyDeadline)
+  throw "Kairos Dev failed its readiness check. Check $(Join-Path $runDir 'server.err.log')."
+} catch {
+  Stop-OwnedProcess $gatewayProcess
+  Stop-OwnedProcess $process
+  throw
+}

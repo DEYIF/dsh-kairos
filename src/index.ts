@@ -30,6 +30,7 @@ import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { migrateMemoryInvariants } from './memory.ts'
 import { startMemoryHost } from './memory-v2/host.ts'
+import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
 import { watchWorkers } from './workers.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
@@ -117,12 +118,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const reports = new ReportStore(state)
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
+  const perception = createPerception({
+    vlmUrl: options.vlmUrl,
+    vlmModel: options.vlmModel,
+    asrUrl: options.asrUrl,
+    asrModel: options.asrModel,
+  })
   const memoryV2Mode = options.memoryV2Mode
   let memoryHost: ReturnType<typeof startMemoryHost> | undefined
   if (memoryV2Mode !== 'legacy') ctx.effect(() => {
     const extractor = options.memoryV2ModelUrl && options.memoryV2ModelName
       ? createSemanticExtractor({ endpoint: options.memoryV2ModelUrl, model: options.memoryV2ModelName,
         apiKey: process.env.KAIROS_MEMORY_V2_MODEL_API_KEY }) : undefined
+    const configuredEsp32 = options.memoryV2Esp32BridgeUrl && options.deviceEnabled ? {
+      url: options.memoryV2Esp32BridgeUrl, token: process.env.KAIROS_MEMORY_V2_ESP32_TOKEN,
+    } : undefined
     memoryHost = startMemoryHost(host, ctx.webServer, {
       dataDir, mode: memoryV2Mode, controlToken: process.env.KAIROS_MEMORY_V2_CONTROL_TOKEN,
       extractor, legacy: { events, facts, observations },
@@ -131,9 +141,9 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       feishu: options.memoryV2FeishuBridgeUrl ? {
         url: options.memoryV2FeishuBridgeUrl, token: process.env.KAIROS_MEMORY_V2_FEISHU_TOKEN,
       } : undefined,
-      esp32: options.memoryV2Esp32BridgeUrl && options.deviceEnabled ? {
-        url: options.memoryV2Esp32BridgeUrl, token: process.env.KAIROS_MEMORY_V2_ESP32_TOKEN,
-      } : undefined,
+      esp32: configuredEsp32,
+      captureVision: configuredEsp32 && perception && (perception.describeImage || perception.describeImages)
+        ? createScheduledVision(perception, configuredEsp32) : undefined,
     })
     return () => {
       memoryHost?.dispose()
@@ -151,12 +161,6 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     findOrigin: (origin: Parameters<typeof findSourceTime>[2]) => findSourceTime(state, observations, origin),
   }
   const sessions = new PerceptionSessionStore(state)
-  const perception = createPerception({
-    vlmUrl: options.vlmUrl,
-    vlmModel: options.vlmModel,
-    asrUrl: options.asrUrl,
-    asrModel: options.asrModel,
-  })
   const esp32Voice = createEsp32Voice({
     host, observations, dataDir, state, timeZone: options.timeZone,
     onObservation,

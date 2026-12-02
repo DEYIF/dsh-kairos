@@ -744,6 +744,17 @@ export async function createDeviceGateway({
         })
         return
       }
+      if (req.method === 'POST' && req.url === '/sense/vision') {
+        const body = await requestBody(req)
+        const deviceId = body.deviceId ?? body.device
+        if (!name(deviceId) || deviceId === 'local' || deviceId === 'kairos-szpi') {
+          throw new GatewayError('Scheduled vision requires the exact device ID', 400, 'failed', false)
+        }
+        const session = getActive(deviceId)
+        if (!session.autonomous) throw new GatewayError('ESP32 autonomous capture is disabled', 409, 'disabled', false)
+        json(res, 200, await sense(body, 1, 0))
+        return
+      }
       if (req.method === 'POST' && req.url === '/sense') {
         json(res, 200, await sense(await requestBody(req), 5, 5))
         return

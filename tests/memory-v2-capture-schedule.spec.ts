@@ -1,0 +1,83 @@
+import { expect, it, vi } from 'vitest'
+import { CaptureSchedules } from '../src/memory-v2/capture-schedule.ts'
+import { createScheduledVision } from '../src/memory-v2/scheduled-vision.ts'
+import { NativeIngress } from '../src/memory-v2/native.ts'
+import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import { MemoryStore } from '../src/memory-v2/store.ts'
+import type { Esp32Sense } from '../src/esp32-kind.ts'
+
+it('captures a verified activity through the V2 native queue and stops projecting after revoke', async () => {
+  const store = new MemoryStore(':memory:')
+  try {
+    let now = 1_800_000_000_000
+    const runtime = new MemoryRuntime(store, 'active')
+    const extract = vi.fn(async input => ({ intents: [], facts: [{
+      key: 'activity', value: 'studying', truth: true, origin: 'observed' as const,
+      personId: 'member', evidenceIds: [input.evidence[0].id],
+    }] }))
+    const ingress = new NativeIngress(runtime, extract)
+    const at = () => now
+    const task = { scopeId: 'family', endpointId: 'board-id', grantId: 'camera-use',
+      startsAt: now, endsAt: now + 60_000, intervalMs: 5_000,
+    }
+    store.putScope({ id: 'family', timeZone: 'Asia/Hong_Kong', kind: 'household' })
+    store.putPerson({ scopeId: 'family', id: 'member' })
+    store.appendEvidence({ scopeId: 'family', id: 'confirm', kind: 'confirmation', sourceKey: 'setup', externalId: '1', receivedAt: now })
+    ingress.bind({ source: 'esp32-sense', endpointId: 'board-id', sourceKey: 'desk',
+      scopeId: 'family', purpose: 'study-help', timeZone: 'Asia/Hong_Kong', devicePersonId: 'member',
+    })
+    ingress.setActivity({ source: 'esp32-sense', endpointId: 'board-id', episodeId: 'study',
+      startsAt: now, endsAt: task.endsAt, actorId: 'member',
+    })
+    const baseGrant = { scopeId: 'family', subjectPersonId: 'member', grantedByPersonId: 'member',
+      purpose: 'study-help', granteeRef: 'kairos', confirmationEvidenceId: 'confirm', validFrom: now,
+      restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] },
+    }
+    const sense = vi.fn(async (): Promise<Esp32Sense> => ({
+      sessionId: 'first', dir: '', startedAt: new Date(now).toISOString(), endedAt: new Date(now + 1).toISOString(),
+      status: 'ok', device: 'board-id', audio: null, frames: [{
+        path: 'test.jpg', bytes: 321, contentType: 'image/jpeg', capturedAt: new Date(now).toISOString(), likelyBlank: false,
+      }],
+    }))
+    const describeImage = vi.fn(async () => ({ summary: 'One person is working at a desk.' }))
+    const capture = createScheduledVision({ describeImage }, { url: 'http://127.0.0.1:18790/say', token: 'local-example' }, sense)
+    let schedules = new CaptureSchedules(runtime, ingress, capture, at)
+    expect(() => schedules.arm(task)).toThrow('source authorization')
+    store.putGrant({ ...baseGrant, id: task.grantId, operation: 'capture' })
+    store.putGrant({ ...baseGrant, id: 'desk-evidence', operation: 'remember' })
+    const id = schedules.arm(task)
+    schedules.tick()
+    await schedules.idle()
+    expect(schedules.status('family', id)).toMatchObject({ attempts: 1, result: 'queued' })
+    expect(sense).toHaveBeenCalledWith(expect.objectContaining({ captureMode: 'scheduled-vision', device: 'board-id' }))
+    ingress.tick(now)
+    await ingress.idle()
+    // Registered source, purpose and activity resolve the captured member; camera text supplies only facts.
+    expect(extract).toHaveBeenCalledOnce()
+    expect(extract.mock.calls[0]?.[0].people[0]?.id).toBe('member')
+
+    schedules = new CaptureSchedules(runtime, ingress, capture, at)
+    schedules.tick()
+    await schedules.idle()
+    expect(sense).toHaveBeenCalledOnce()
+    now += task.intervalMs
+    sense.mockImplementationOnce(async () => {
+      store.revokeGrant('family', task.grantId, now)
+      return {
+        sessionId: 'second', dir: '', startedAt: new Date(now).toISOString(), endedAt: new Date(now + 1).toISOString(),
+        status: 'ok', device: 'board-id', audio: null, frames: [{
+          path: 'second.jpg', bytes: 321, contentType: 'image/jpeg', capturedAt: new Date(now).toISOString(), likelyBlank: false,
+        }],
+      }
+    })
+    schedules.tick()
+    await schedules.idle()
+    expect(describeImage).toHaveBeenCalledOnce()
+    expect(schedules.status('family', id)).toMatchObject({ attempts: 2, result: 'denied' })
+    now += task.intervalMs
+    schedules.tick()
+    await schedules.idle()
+    expect(sense).toHaveBeenCalledTimes(2)
+    expect(schedules.status('family', id)?.active).toBe(false)
+  } finally { store.close() }
+})

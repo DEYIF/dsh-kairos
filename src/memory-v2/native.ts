@@ -43,7 +43,7 @@ export interface NativeSignal {
 }
 const activityWindow = {
   episodeId: key,
-  actorId: key,
+  actorId: key.optional(),
   startsAt: z.number().int().nonnegative(),
   endsAt: z.number().int().nonnegative(),
 }
@@ -68,7 +68,17 @@ export const nativeRoomUtteranceSchema = z.strictObject({
 export type NativeActivityGroup = z.infer<typeof nativeActivityGroupSchema>
 export type NativeRoomUtterance = z.infer<typeof nativeRoomUtteranceSchema>
 
+export interface NativeCaptureTarget {
+  scopeId: string
+  sourceKey: string
+  purpose: string
+  actorId: string
+  episodeId: string
+  endsAt: number
+}
+
 type Activity = z.infer<typeof nativeActivitySchema>
+type VerifiedActivity = Activity & { actorId: string }
 type BindingRow = { payload: string; revision: number }
 type Job = {
   id: string
@@ -106,6 +116,10 @@ function millis(time: string | undefined): number | undefined {
 
 function own<T>(map: Record<string, T> | undefined, name: string | undefined): T | undefined {
   return name && map && Object.hasOwn(map, name) ? map[name] : undefined
+}
+
+function isEpisodeSource(value: NativeSource): boolean {
+  return value === 'esp32-sense' || value === 'connector'
 }
 
 export class NativeIngress {
@@ -146,14 +160,18 @@ export class NativeIngress {
   }
 
   setActivity(activity: Activity): void {
-    const row = this.binding(activity.source, activity.endpointId)
-    if (!row) throw new Error('Unknown native binding')
-    const binding = JSON.parse(row.payload) as NativeBinding
-    if (!this.runtime.store.getPerson(binding.scopeId, activity.actorId) || activity.endsAt <= activity.startsAt) {
-      throw new Error('Invalid native activity')
-    }
-    this.runtime.store.db.prepare(`INSERT INTO v2_native_activity VALUES (?, ?, ?) ON CONFLICT(source, endpoint_id)
-      DO UPDATE SET payload=excluded.payload`).run(activity.source, activity.endpointId, JSON.stringify(activity))
+    this.runtime.store.transaction(() => {
+      const row = this.binding(activity.source, activity.endpointId)
+      if (!row) throw new Error('Unknown native binding')
+      const binding = JSON.parse(row.payload) as NativeBinding
+      const actorId = activity.actorId ?? binding.devicePersonId
+      if (!actorId || !this.runtime.store.getPerson(binding.scopeId, actorId) || activity.endsAt <= activity.startsAt
+        || (isEpisodeSource(binding.source) && binding.devicePersonId && binding.devicePersonId !== actorId)) {
+        throw new Error('Invalid native activity')
+      }
+      this.runtime.store.db.prepare(`INSERT INTO v2_native_activity VALUES (?, ?, ?) ON CONFLICT(source, endpoint_id)
+        DO UPDATE SET payload=excluded.payload`).run(activity.source, activity.endpointId, JSON.stringify({ ...activity, actorId }))
+    })
   }
 
   /** Every listed input shares one verified activity, with each endpoint contributing its configured source. */
@@ -172,8 +190,24 @@ export class NativeIngress {
       if (new Set(bindings.map(binding => binding.sourceKey)).size !== bindings.length) {
         throw new Error('Native activity endpoints must use distinct source keys')
       }
-      for (const endpoint of endpoints) this.setActivity({ ...activity, ...endpoint })
+      const boundActors = new Set(bindings.flatMap(binding => binding.devicePersonId ? [binding.devicePersonId] : []))
+      const actorId = activity.actorId ?? (boundActors.size === 1 ? [...boundActors][0] : undefined)
+      if (!actorId) throw new Error('Native activity needs a verified actor')
+      for (const endpoint of endpoints) this.setActivity({ ...activity, ...endpoint, actorId })
     })
+  }
+
+  /** Uses the enrolled endpoint and explicit activity window. The capture caller checks entitlement separately. */
+  captureTarget(scopeId: string, endpointId: string, now: number): NativeCaptureTarget | undefined {
+    const row = this.binding('esp32-sense', endpointId)
+    if (!row || !Number.isSafeInteger(now)) return
+    const binding = JSON.parse(row.payload) as NativeBinding
+    if (binding.scopeId !== scopeId) return
+    const activity = this.activity('esp32-sense', endpointId)
+    if (!activity || now < activity.startsAt || now >= activity.endsAt
+      || (binding.devicePersonId && binding.devicePersonId !== activity.actorId)) return
+    return { scopeId, sourceKey: binding.sourceKey, purpose: binding.purpose,
+      actorId: activity.actorId, episodeId: activity.episodeId, endsAt: activity.endsAt }
   }
 
   /** Called by the authenticated room-provider ingress. Binding resolves both provider principals. */
@@ -239,6 +273,12 @@ export class NativeIngress {
       .get(source, endpointId) as BindingRow | undefined
   }
 
+  private activity(source: NativeSource, endpointId: string): VerifiedActivity | undefined {
+    const row = this.runtime.store.db.prepare('SELECT payload FROM v2_native_activity WHERE source=? AND endpoint_id=?')
+      .get(source, endpointId) as { payload: string } | undefined
+    return row && JSON.parse(row.payload) as VerifiedActivity
+  }
+
   private policy(binding: NativeBinding): ScopedEvidenceProjectionPolicy {
     const sourceKeys = [binding.sourceKey]
     const related = this.runtime.store.db.prepare('SELECT payload FROM v2_native_binding').all() as Array<{ payload: string }>
@@ -260,12 +300,16 @@ export class NativeIngress {
     const providedEnd = millis(signal.capturedTo)
     const capturedTo = capturedFrom === undefined ? undefined : Math.max(capturedFrom + 1, providedEnd ?? capturedFrom + 1)
     const from = capturedFrom === undefined ? {} : { occurredFrom: capturedFrom, occurredTo: capturedTo }
-    const row = this.runtime.store.db.prepare('SELECT payload FROM v2_native_activity WHERE source=? AND endpoint_id=?')
-      .get(binding.source, binding.endpointId) as { payload: string } | undefined
-    const configuredActivity = row && JSON.parse(row.payload) as Activity
+    const configuredActivity = this.activity(binding.source, binding.endpointId)
     const activity = configuredActivity && capturedFrom !== undefined && capturedTo !== undefined
       && capturedFrom >= configuredActivity.startsAt && capturedTo <= configuredActivity.endsAt ? configuredActivity : undefined
-    const person = signal.actorKey === undefined ? binding.devicePersonId : own(binding.peopleBySender, signal.actorKey)
+    const sense = signal.source === 'esp32-sense'
+    if (sense && (!activity || capturedFrom === undefined || signal.mode !== 'ambient' || signal.actorKey !== undefined || signal.addresseeKey !== undefined
+      || (signal.kind !== 'vlm' && signal.kind !== 'asr')
+      || (binding.devicePersonId && binding.devicePersonId !== activity.actorId)
+      || (signal.capturedTo !== undefined && (providedEnd === undefined || providedEnd < capturedFrom)))) return
+    const person = sense ? activity?.actorId
+      : signal.actorKey === undefined ? binding.devicePersonId : own(binding.peopleBySender, signal.actorKey)
     const addressee = own(binding.peopleBySender, signal.addresseeKey)
     if (signal.source === 'room-dialogue' && (
       signal.kind !== 'asr' || signal.mode !== 'ambient' || !signal.actorKey || !person || !addressee || person === addressee
@@ -280,7 +324,7 @@ export class NativeIngress {
     const id = 'native:' + createHash('sha256').update(JSON.stringify([
       binding.scopeId, signal.source, binding.endpointId, signal.externalId, signal.kind,
     ])).digest('hex')
-    const speaker = observation ? undefined : person
+    const speaker = observation || sense ? undefined : person
     const participants: EvidenceParticipant[] = subjectPersonIds.map(personId => ({
       ref: personId, relation: 'data_subject', personId,
     }))

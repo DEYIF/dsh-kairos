@@ -19,6 +19,7 @@ import { createFeishuNoticeTransport, FEISHU_NOTICE_CHANNEL } from './terminal-f
 import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp32.ts'
 import { SourceAccess } from './source-access.ts'
 import { AutomaticWorkReports, findAcceptedWorkTicket } from './auto-work.ts'
+import { CaptureSchedules, type CaptureVision } from './capture-schedule.ts'
 
 interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'legacy'> {
   dataDir: string
@@ -29,6 +30,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
   facts?: Pick<FactStore, 'get'>
   feishu?: { url: string; token?: string }
   esp32?: { url: string; token?: string }
+  captureVision?: CaptureVision
 }
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
@@ -58,6 +60,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     ? new LegacyNoticeHandoff(store, id => host.outbox?.status?.(id), id => host.outbox?.withdraw(id)) : undefined
   const native = options.extractor ? new NativeIngress(runtime, options.extractor) : undefined
   const sourceAccess = native && new SourceAccess(store, (source, endpointId) => native.credentialBinding(source, endpointId))
+  const captureSchedules = options.mode === 'active' && native && options.captureVision
+    ? new CaptureSchedules(runtime, native, options.captureVision) : undefined
   if (options.mode === 'active') runtime.recover()
   const local = createLocalNoticeTransport(join(dir, 'deliveries'), action => reportDelivery?.attachment(action))
   const feishu = options.feishu && createFeishuNoticeTransport({
@@ -84,7 +88,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const legacyNotices = handoff && options.facts && { tracker: handoff, facts: options.facts }
   const unregisterControl = options.controlToken
     ? registerMemoryControl(web, runtime, options.controlToken, {
-      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork,
+      ...options, native, work, legacyNotices, routes, sourceAccess, automaticWork, captureSchedules,
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
   const controller = new AbortController()
@@ -95,6 +99,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     while (running) {
       try {
         native?.tick()
+        captureSchedules?.tick()
         if (automaticWork && !checkingWork) {
           checkingWork = automaticWork.tick()
             .catch(error => { if (running) console.error('Kairos automatic report check failed', error) })
@@ -113,6 +118,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     if (running) console.error('Kairos Memory V2 stopped', error)
   }).finally(async () => {
     await native?.idle()
+    await captureSchedules?.idle()
     await checkingWork
     store.close()
   })

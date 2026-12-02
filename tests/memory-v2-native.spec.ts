@@ -6,6 +6,9 @@ import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
 import { NativeIngress, nativeRoomUtteranceSchema, type NativeRoomUtterance, type NativeSignal } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
+import { ObservationStore } from '../src/observations.ts'
+import { PerceptionSessionStore } from '../src/perception-sessions.ts'
+import { runSense } from '../src/sense-service.ts'
 
 let store: MemoryStore | undefined
 afterEach(() => { store?.close() })
@@ -203,4 +206,68 @@ it('keeps a group atomic when endpoints belong to different scopes or repeat the
     .toThrow('must use distinct source keys')
   const raw = db.db.prepare("SELECT payload FROM v2_native_activity WHERE endpoint_id='dev-1'").get()?.payload
   expect(JSON.parse(String(raw)).episodeId).toBe('episode')
+})
+
+it('routes bounded native Sense captures through the verified single-person activity without identifying an audio speaker', async () => {
+  const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
+  const { db, ingress, binding, grant, signal, now } = setup(extractor)
+  const timestamp = (at: number) => new Date(at).toISOString()
+  db.putGrant({ ...grant, restrictions: { sourceKeys: ['gateway'], kinds: ['vlm', 'asr'] } })
+  db.putPerson({ id: 'other-person', scopeId: 'home' })
+  ingress.bind({ ...binding, devicePersonId: 'actor' })
+  ingress.bind({ ...binding, source: 'connector', endpointId: 'phone', sourceKey: 'phone-activity' })
+  expect(ingress.captureTarget('home', binding.endpointId, now)).toBeUndefined()
+  expect(ingress.enqueue(signal, now)).toBe(false)
+
+  const endpoints = [{ source: binding.source, endpointId: binding.endpointId },
+    { source: 'connector' as const, endpointId: 'phone' }]
+  const activity = { episodeId: 'reserved-desk', startsAt: now - 1_000, endsAt: now + 1_000, endpoints }
+  expect(() => ingress.setActivityGroup({ ...activity, actorId: 'other-person' })).toThrow('Invalid native activity')
+  ingress.setActivityGroup(activity)
+  expect(ingress.captureTarget('home', binding.endpointId, activity.startsAt)).toEqual({
+    scopeId: 'home', sourceKey: 'gateway', purpose: 'assist', actorId: 'actor',
+    episodeId: activity.episodeId, endsAt: activity.endsAt,
+  })
+  expect(ingress.captureTarget('other-home', binding.endpointId, now)).toBeUndefined()
+  expect(ingress.captureTarget('home', binding.endpointId, activity.startsAt - 1)).toBeUndefined()
+  expect(ingress.captureTarget('home', binding.endpointId, activity.endsAt)).toBeUndefined()
+  expect(ingress.enqueue({ ...signal, capturedTo: timestamp(activity.endsAt + 1) }, now)).toBe(false)
+  expect(ingress.enqueue({ ...signal, capturedTo: timestamp(now - 1) }, now)).toBe(false)
+  expect(ingress.enqueue({ ...signal, mode: 'addressed_to_agent' }, now)).toBe(false)
+
+  const state = new Map<string, unknown>()
+  const legacy = {
+    get<T>(key: string) { return state.get(key) as T | undefined },
+    set<T>(key: string, value: T | undefined) { state.set(key, value) },
+    keys(prefix: string) { return [...state.keys()].filter(key => key.startsWith(prefix)) },
+  }
+  const queued: boolean[] = []
+  const captures = await runSense('user', {
+    device: binding.endpointId, sessionId: 'hardware-sense', dir: 'capture', status: 'ok',
+    startedAt: timestamp(now - 400), endedAt: timestamp(now - 50),
+    frames: [{ path: 'capture/frame-1.jpg', bytes: 5_000, contentType: 'image/jpeg',
+      capturedAt: timestamp(now - 300), likelyBlank: false }],
+    audio: { path: 'capture/audio.wav', bytes: 5000, audioBytes: 4956, durationMs: 310, sampleRate: 8000 },
+  }, {
+    observations: new ObservationStore(legacy), sessions: new PerceptionSessionStore(legacy),
+    perception: {
+      describeImage: async () => ({ summary: '桌边的人正在写字。' }),
+      transcribeAudio: async () => ({ transcript: '知道了，马上过来。' }),
+    },
+    onObservation(observation) {
+      queued.push(ingress.enqueue({ ...observation, endpointId: observation.deviceId }, now))
+    },
+  })
+  expect(captures.status).toBe('ok')
+  expect(queued).toEqual([true, true])
+  ingress.tick(now)
+  await ingress.idle()
+  ingress.tick(now)
+  await ingress.idle()
+  const input = extractor.mock.calls.map(([request]) => request)
+  expect(input).toHaveLength(2)
+  expect(input[0]?.evidence[0]).toMatchObject({ kind: 'vlm', occurredAt: now - 300 })
+  expect(input[1]?.evidence[0]).toMatchObject({ kind: 'asr', occurredAt: now - 400 })
+  expect(input[1]?.evidence[0]?.speakerPersonId).toBeUndefined()
+  expect(input[1]?.people).toMatchObject([{ id: 'actor' }])
 })

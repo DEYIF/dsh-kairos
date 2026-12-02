@@ -57,6 +57,37 @@ function client(port: number) {
   }
 }
 
+test('scheduled vision requires an exact autonomous board and requests one frame without audio', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-'))
+  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const captures: Array<{ frames: number; seconds: number }> = []
+  const socket = await connect(gateway.deviceAddress.port, board => (bytes, binary) => {
+    if (binary) return
+    const command = JSON.parse(bytes.toString())
+    if (command.type !== 'sense') return
+    captures.push({ frames: command.frames, seconds: command.seconds })
+    sendPcm(board, 3, command.id, jpeg)
+    board.send(JSON.stringify({ type: 'sense.done', id: command.id, status: 'ok' }))
+  })
+  try {
+    const request = client(gateway.localAddress.port)
+    expect((await request('/sense/vision', { device: 'local' })).status).toBe(400)
+    expect(await request('/sense/vision', { device: 'lckfb-szpi' }))
+      .toMatchObject({ status: 409, data: { status: 'disabled' } })
+    expect(captures).toEqual([])
+    socket.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const result = await request('/sense/vision', { device: 'lckfb-szpi' })
+    expect(result).toMatchObject({ status: 200, data: { status: 'ok', audio: null, deviceId: 'lckfb-szpi' } })
+    expect(captures).toEqual([{ frames: 1, seconds: 0 }])
+    expect(await readFile(result.data.frames[0].path)).toEqual(jpeg)
+  } finally {
+    socket.terminate()
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 async function qwenFixture(run: (fixture: {
   request: ReturnType<typeof client>
   devicePort: number

@@ -47,6 +47,14 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 书桌和手机输入是合成的语义数据，房间输入使用已绑定的合成说话人和受话人，投递文件在 `.tmp-dsh/native-smoke-*`。硬件实拍、自由语音身份归因和外部终端仍按各自的实地验收记录确认。
 
+### ESP32 实地试用与定时视觉
+
+`Get-Help ./scripts/kairos-dev.ps1 -Full` 提供独立网关启动与配对步骤。使用 `-DeviceGateway -RuntimeName board-lab` 将开发设备令牌、TLS 证书及采集目录放入该 runtime。设备指向对应的 WSS 入口。开发 profile 的 `-DevicePerception` 读取专用的 `KAIROS_DEV_VLM_URL`、`KAIROS_DEV_VLM_NAME` 和可选 `KAIROS_DEV_VLM_API_KEY`，ASR 可用同样方式独立配置。
+
+为真实设备登记 `esp32-sense` 来源和已确认活动，再为该成员登记同一用途的 `capture` 和 `remember` 授权。定时采集的授权限制使用 `sourceKeys` 和 `kinds:['vlm']`。调用 `capture-schedule-arm` 时传入 `scopeId`、`endpointId`、`grantId`、`startsAt`、`endsAt` 和 `intervalMs`。采集计划必须落在已登记的活动窗口内。设备处于自主模式且 ID 匹配时，网关每次采集一帧，音频请求为零秒。`capture-schedule-status` 查看结果，`capture-schedule-stop` 停止采集。设备解绑、活动关闭、授权结束或撤销也会使采集失效。
+
+`node scripts/memory-v2-scheduled-vision-smoke.mjs` 使用独立 DSH、真实 TLS 网关、合成 WSS 设备和两个本地模型替身。它检查一帧无音频、真实来源时间、已绑定成员和 V2 记忆写入。
+
 ### 使用专用模型复验
 
 在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。
@@ -78,4 +86,5 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 - DSH Outbox 集成用受控 Channel 校验动作 ID、内容、当前判断与授权。开发环境可以用 `actions` 查询本地投递状态。
 - `import-legacy` 可以将独立实例的 Event、Fact、Observation 写入指定的 V2 scope。历史动作状态用于追溯。
 - 飞书收件箱和 ESP32 转写通过独立 DSH 实例复验。家庭约定跨活动生效、相机与数字状态合用、成员识别例外和撤权均有回归用例。
+- 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的五条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道和私聊报告。取消项保持取消，重复导入无新增版本。
 - 真机和真实模型的多模态归因、在途工单迁移以及实体终端送达仍待现场验收。

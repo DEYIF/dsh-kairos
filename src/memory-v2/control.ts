@@ -16,6 +16,7 @@ import type { FactStore } from '../facts.ts'
 import { noticeChannel, terminalBindingSchema, type TerminalRoutes } from './terminal-routes.ts'
 import { sourceCredentialIdSchema, sourceCredentialIssueSchema, type SourceAccess } from './source-access.ts'
 import type { AutomaticWorkReports } from './auto-work.ts'
+import { captureScheduleSchema, type CaptureSchedules } from './capture-schedule.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -106,6 +107,9 @@ const commands = z.discriminatedUnion('command', [
   z.strictObject({ command: z.literal('source-credential-issue'), input: sourceCredentialIssueSchema }),
   z.strictObject({ command: z.literal('source-credential-rotate'), id: sourceCredentialIdSchema }),
   z.strictObject({ command: z.literal('source-credential-revoke'), id: sourceCredentialIdSchema }),
+  z.strictObject({ command: z.literal('capture-schedule-arm'), input: captureScheduleSchema }),
+  z.strictObject({ command: z.literal('capture-schedule-status'), scopeId: id, id }),
+  z.strictObject({ command: z.literal('capture-schedule-stop'), scopeId: id, id }),
   z.object({ command: z.literal('legacy-enroll-reminder'), factId: id, input: z.object({
     scopeId: id, recipientId: id, grantId: id, purpose: id,
     channel: z.object({ source: id, thread: id, address: z.record(id, id) }),
@@ -136,6 +140,7 @@ export interface MemoryControlOptions {
   routes?: TerminalRoutes
   sourceAccess?: SourceAccess
   automaticWork?: AutomaticWorkReports
+  captureSchedules?: CaptureSchedules
 }
 
 function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, options: MemoryControlOptions): unknown {
@@ -230,6 +235,12 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
       return credential
     }
     case 'source-credential-revoke': return { revoked: options.sourceAccess?.revoke(input.id) ?? false }
+    case 'capture-schedule-arm': {
+      if (!options.captureSchedules) throw new Error('Scheduled vision requires a configured ESP32 bridge and vision model')
+      return { id: options.captureSchedules.arm(input.input) }
+    }
+    case 'capture-schedule-status': return options.captureSchedules?.status(input.scopeId, input.id)
+    case 'capture-schedule-stop': return { stopped: options.captureSchedules?.stop(input.scopeId, input.id) ?? false }
     case 'legacy-enroll-reminder': {
       const notices = options.legacyNotices
       if (!notices) throw new Error('Legacy reminder handoff is unavailable')
