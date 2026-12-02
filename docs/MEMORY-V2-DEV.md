@@ -252,7 +252,17 @@ node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --config
 
 `Get-Help ./scripts/kairos-dev.ps1 -Full` 提供独立网关启动与配对步骤。使用 `-DeviceGateway -RuntimeName board-lab` 将开发设备令牌、TLS 证书及采集目录放入该 runtime。设备指向对应的 WSS 入口。开发 profile 的 `-DevicePerception` 读取专用的 `KAIROS_DEV_VLM_URL`、`KAIROS_DEV_VLM_NAME` 和可选 `KAIROS_DEV_VLM_API_KEY`，ASR 可用同样方式独立配置。
 
-为真实设备登记 `esp32-sense` 来源和已确认活动，再为该成员登记同一用途的 `capture` 和 `remember` 授权。定时采集的授权限制使用 `sourceKeys` 和 `kinds:['vlm']`。调用 `capture-schedule-arm` 时传入 `scopeId`、`endpointId`、`grantId`、`startsAt`、`endsAt` 和 `intervalMs`。采集计划必须落在已登记的活动窗口内。设备处于自主模式且 ID 匹配时，网关每次采集一帧，音频请求为零秒。`capture-schedule-status` 查看结果，`capture-schedule-stop` 停止采集。设备解绑、活动关闭、授权结束或撤销也会使采集失效。
+为真实设备登记 `esp32-sense` 来源和已确认活动，再为该成员登记同一用途的 `capture` 和 `remember` 授权。定时采集的授权限制使用 `sourceKeys` 和 `kinds:['vlm']`。调用 `capture-schedule-arm` 时传入 `scopeId`、`endpointId`、`grantId`、`startsAt`、`endsAt` 和 `intervalMs`。采集计划必须落在已登记的活动窗口内。设备处于自主模式且 ID 匹配时，每次默认采集一帧，音频请求为零秒。`capture-schedule-status` 查看结果，`capture-schedule-stop` 停止采集。设备解绑、活动关闭、授权结束或撤销也会使采集失效。
+
+需要短时序对照时，在 `capture-schedule-arm` 或来源凭据的 `activity.capture` 指定 `frameCount` 为 `2` 或 `3`，并在成员采集授权的 `restrictions.maxFrames` 明确允许相应帧数。网关沿用 ESP32 的 `sense` 协议，严格检查同一设备会话返回的帧数和网关接收时间。Kairos 按相对首帧的时间顺序将一个完整序列交给视觉模型，用实际首尾时间记录为一条证据。缺帧、时间重复或越过采集窗口的序列会被拒绝，JPEG 通过内存处理。服从来源独立性条件的规则仍将这一序列视为同一个来源。
+
+~~~powershell
+node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar-burst.json
+~~~
+
+联测使用实际 ASR、VLM、语义模型和 DSH 发件队列。模拟板分别返回缺帧序列、缺少写字证据的完整序列和写字正例的完整序列。它验证采集、证据合并和一次送达，动作识别的现场验收需要实际连续画面。
+
+本地 SmolVLM-256M 对照用同一末帧分别测试末帧单张、三帧序列和末帧重复三次。小球移动、灯光变化和纸上书写变化三种合成画面均未获得明确的帧间变化描述。单帧和真实三帧序列的中位耗时分别约 2.22 秒和 4.79 秒。多帧按需启用，模型是否能支撑时序条件需逐场景验证。
 
 为同一个结构化活动凭据加入 `activity.capture`，可以随活动自动安排取帧。相机须列在该活动的端点中，且其 `devicePersonId` 与活动成员一致。此配置用于已经绑定到单个成员的采集位置。多人共享画面的身份需要另有可信来源确认。
 

@@ -105,7 +105,7 @@ describe('external source access', () => {
     native.bind(other)
     const access = new SourceAccess(db, (source, endpointId) => native.credentialBinding(source, endpointId),
       input => native.resolveConnectorActivityPlan(input))
-    const capture = { endpointId: camera.endpointId, grantId: 'vision-grant', intervalMs: 1_000, maxWindowMs: 10_000 }
+    const capture = { endpointId: camera.endpointId, grantId: 'vision-grant', intervalMs: 1_000, maxWindowMs: 10_000, frameCount: 3 }
     const observed = { key: 'session.active', value: true }
     const evidence = [{ key: observed.key, values: [observed.value] }]
     const endpoints = [{ source: camera.source, endpointId: camera.endpointId },
@@ -122,6 +122,9 @@ describe('external source access', () => {
     } }).success).toBe(false)
     expect(sourceCredentialIssueSchema.safeParse({ ...connector, evidence, activity: {
       ...activity, capture: { ...capture, maxWindowMs: 0 },
+    } }).success).toBe(false)
+    for (const frameCount of [0, 2.5, 4]) expect(sourceCredentialIssueSchema.safeParse({ ...connector, evidence, activity: {
+      ...activity, capture: { ...capture, frameCount },
     } }).success).toBe(false)
 
     const issued = access.issue({ ...connector, activity, evidence })

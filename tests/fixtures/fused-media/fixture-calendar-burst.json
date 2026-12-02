@@ -1,0 +1,20 @@
+{
+  "wavPath": "tests/fixtures/fused-media/agreement-homework.wav",
+  "jpegPath": "tests/fixtures/fused-media/desk.jpg",
+  "listenerAlias": "小雨",
+  "phoneAliases": [
+    "玩手機"
+  ],
+  "exceptionAliases": [
+    "可以查資料"
+  ],
+  "homeworkComposition": {
+    "aliases": [
+      "做作業的時候",
+      "做作業"
+    ],
+    "withoutWritingJpegPath": "tests/fixtures/fused-media/desk-without-writing.jpg"
+  },
+  "calendarActivity": true,
+  "frameCount": 3
+}

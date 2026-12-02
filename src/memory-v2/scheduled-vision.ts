@@ -1,4 +1,4 @@
-import { captureEsp32VisionFrame } from '../esp32-kind.ts'
+import { captureEsp32VisionFrame, captureEsp32VisionFrames } from '../esp32-kind.ts'
 import type { PerceptionProvider } from '../perception.ts'
 import { sourceTimestamp } from '../source-time.ts'
 import type { CaptureVision } from './capture-schedule.ts'
@@ -7,10 +7,39 @@ export function createScheduledVision(
   perception: PerceptionProvider,
   bridge: { url: string; token?: string },
   capture = captureEsp32VisionFrame,
+  captureFrames = captureEsp32VisionFrames,
 ): CaptureVision {
-  return async ({ endpointId, current }) => {
+  return async ({ endpointId, current, frameCount = 1, captureWindow }) => {
     if (!current()) return
-    const frame = await capture({ bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId })
+    const options = { bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId }
+    const source = { source: 'esp32-sense', endpointId, kind: 'vlm', mode: 'ambient' } as const
+    if (frameCount > 1) {
+      if (!perception.describeImages || !captureWindow) return
+      const remaining = captureWindow.endsAt - Date.now()
+      if (remaining <= 0) return
+      const burst = await captureFrames({ ...options, frameCount, signal: AbortSignal.timeout(Math.min(remaining, 20_000)) })
+      if (!current() || !burst || burst.deviceId !== endpointId || burst.frames.length !== frameCount) return
+      const first = sourceTimestamp(burst.frames[0]?.capturedAt)
+      const last = sourceTimestamp(burst.frames.at(-1)?.capturedAt)
+      if (!first || !last) return
+      const start = Date.parse(first)
+      const end = Date.parse(last)
+      if (start < captureWindow.startsAt || end <= start || end >= captureWindow.endsAt || end > Date.now()) return
+      const frames = []
+      let previous = start - 1
+      for (const frame of burst.frames) {
+        const time = sourceTimestamp(frame.capturedAt)
+        const at = time ? Date.parse(time) : NaN
+        if (!Number.isFinite(at) || at <= previous || at > end) return
+        frames.push({ bytes: frame.bytes, contentType: 'image/jpeg', elapsedMs: at - start })
+        previous = at
+      }
+      const analysis = await perception.describeImages({ frames })
+      if (!analysis.summary.trim() || !current()) return
+      const text = [analysis.summary, ...(analysis.changes ?? []), ...(analysis.uncertain ?? []).map(item => `不确定：${item}`)].join('\n')
+      return { ...source, text, externalId: burst.sessionId, capturedFrom: first, capturedTo: last }
+    }
+    const frame = await capture(options)
     if (!current() || !frame || frame.deviceId !== endpointId) return
     const capturedFrom = sourceTimestamp(frame.capturedAt)
     if (!capturedFrom) return
@@ -20,9 +49,6 @@ export function createScheduledVision(
       ? await perception.describeImage(image)
       : await perception.describeImages?.({ frames: [image] })
     if (!analysis?.summary.trim() || !current()) return
-    return {
-      source: 'esp32-sense', endpointId, externalId: frame.sessionId, kind: 'vlm', mode: 'ambient',
-      text: analysis.summary, capturedFrom,
-    }
+    return { ...source, externalId: frame.sessionId, text: analysis.summary, capturedFrom }
   }
 }

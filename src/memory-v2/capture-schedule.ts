@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { sourceTimestamp } from '../source-time.ts'
 import type { NativeIngress, NativeSignal } from './native.ts'
 import { canRememberEvidence, type MemoryRuntime } from './runtime.ts'
-import type { SourceAccess } from './source-access.ts'
+import { captureFrameCount, type SourceAccess } from './source-access.ts'
 
 const key = z.string().min(1).max(200)
 const epoch = z.number().int().nonnegative()
 export const captureScheduleSchema = z.strictObject({
   scopeId: key, endpointId: key, grantId: key, startsAt: epoch, endsAt: epoch,
   intervalMs: z.number().int().min(1_000),
+  frameCount: captureFrameCount.optional(),
 })
 type CaptureInput = z.infer<typeof captureScheduleSchema>
 type Target = NonNullable<ReturnType<NativeIngress['captureTarget']>> & { credentialId?: string }
@@ -17,6 +19,8 @@ type CapturePermissions = Pick<SourceAccess, 'listObservedCapturePermissions' | 
 export interface ScheduledCaptureRequest {
   endpointId: string
   current(): boolean
+  frameCount?: number
+  captureWindow?: { startsAt: number; endsAt: number }
 }
 export type CaptureVision = (request: ScheduledCaptureRequest) => Promise<NativeSignal | undefined>
 
@@ -67,6 +71,7 @@ export class CaptureSchedules {
     const id = 'capture:' + createHash('sha256').update(JSON.stringify([
       input.scopeId, input.endpointId, target.episodeId, input.grantId, input.startsAt, input.endsAt, input.intervalMs,
       ...(target.credentialId ? [target.credentialId] : []),
+      ...((input.frameCount ?? 1) > 1 ? [input.frameCount] : []),
     ])).digest('hex')
     return this.runtime.store.transaction(() => {
       const db = this.runtime.store.db
@@ -119,12 +124,18 @@ export class CaptureSchedules {
     if (!due) return
     const { row, input, target } = due
     const current = () => this.row(input.scopeId, row.id)?.active === 1 && this.matches(input, target, this.clock())
+    const frameCount = input.frameCount ?? 1
+    const captureWindow = { startsAt: Math.max(now, input.startsAt), endsAt: Math.min(input.endsAt, target.endsAt) }
     let result = 'unavailable'
     try {
-      const signal = await this.capture({ endpointId: input.endpointId, current })
+      const signal = await this.capture({ endpointId: input.endpointId, current,
+        ...(frameCount > 1 && { frameCount, captureWindow }),
+      })
       if (!current()) result = 'denied'
       else if (signal?.source === 'esp32-sense' && signal.kind === 'vlm' && signal.endpointId === input.endpointId) {
-        result = this.ingress.enqueue(signal, this.clock()) ? 'queued' : 'ignored'
+        const receivedAt = this.clock()
+        result = (frameCount === 1 || withinCaptureWindow(signal, captureWindow, receivedAt))
+          && this.ingress.enqueue(signal, receivedAt) ? 'queued' : 'ignored'
       }
     } finally {
       db.prepare('UPDATE v2_capture_schedule SET result=? WHERE scope_id=? AND id=?')
@@ -154,7 +165,7 @@ export class CaptureSchedules {
       const target = { ...current, credentialId: id }
       const input = { scopeId: current.scopeId, endpointId: capture.endpointId, grantId: capture.grantId,
         startsAt: current.openedAt, endsAt: Math.min(current.endsAt, current.openedAt + capture.maxWindowMs),
-        intervalMs: capture.intervalMs }
+        intervalMs: capture.intervalMs, frameCount: capture.frameCount }
       if (input.endsAt > now && this.authorized(input, target, now)) this.register(input, target, now)
     }
   }
@@ -165,6 +176,9 @@ export class CaptureSchedules {
     const current = target.credentialId
       ? (credential ? this.ingress.observedCaptureTarget(credential.activity, input.endpointId, now) : undefined)
       : this.ingress.captureTarget(input.scopeId, input.endpointId, now)
+    if (credential && (credential.capture.endpointId !== input.endpointId || credential.capture.grantId !== input.grantId
+      || credential.capture.intervalMs !== input.intervalMs || (credential.capture.frameCount ?? 1) !== (input.frameCount ?? 1)
+      || input.endsAt > input.startsAt + credential.capture.maxWindowMs)) return false
     return current?.episodeId === target.episodeId && current.actorId === target.actorId
       && current.sourceKey === target.sourceKey && current.purpose === target.purpose && current.endsAt >= input.endsAt
       && this.authorized(input, target, now)
@@ -179,11 +193,23 @@ export class CaptureSchedules {
     if (!restrictions || typeof restrictions !== 'object' || Array.isArray(restrictions)
       || !Array.isArray(restrictions.sourceKeys) || !restrictions.sourceKeys.includes(target.sourceKey)
       || !Array.isArray(restrictions.kinds) || !restrictions.kinds.includes('vlm')
-      || Object.keys(restrictions).some(key => key !== 'sourceKeys' && key !== 'kinds')) return false
+      || Object.keys(restrictions).some(key => key !== 'sourceKeys' && key !== 'kinds' && key !== 'maxFrames')) return false
+    const cap = captureFrameCount.safeParse(restrictions.maxFrames === undefined ? 1 : restrictions.maxFrames)
+    if (!cap.success || (input.frameCount ?? 1) > cap.data) return false
     return grants.some(grant => canRememberEvidence(grant, target.actorId, target.purpose, target.sourceKey, 'vlm'))
   }
 
   private row(scopeId: string, id: string): Row | undefined {
     return this.runtime.store.db.prepare('SELECT * FROM v2_capture_schedule WHERE scope_id=? AND id=?').get(scopeId, id) as Row | undefined
   }
+}
+
+function withinCaptureWindow(signal: NativeSignal, window: NonNullable<ScheduledCaptureRequest['captureWindow']>,
+  receivedAt: number): boolean {
+  const first = sourceTimestamp(signal.capturedFrom)
+  const last = sourceTimestamp(signal.capturedTo)
+  if (!first || !last) return false
+  const startsAt = Date.parse(first)
+  const endsAt = Date.parse(last)
+  return startsAt >= window.startsAt && startsAt < endsAt && endsAt < window.endsAt && endsAt <= receivedAt
 }

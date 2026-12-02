@@ -8,11 +8,13 @@ const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const typedFactKey = z.string().trim().min(1).max(120)
 const typedFactValue = z.union([z.boolean(), z.number(), z.string().trim().min(1).max(400)])
 const activityPredicate = z.strictObject({ key: typedFactKey, value: typedFactValue })
+export const captureFrameCount = z.number().int().min(1).max(3)
 const activityCapture = z.strictObject({
   endpointId: key,
   grantId: key,
   intervalMs: z.number().int().min(1_000),
   maxWindowMs: z.number().int().positive(),
+  frameCount: captureFrameCount.optional(),
 })
 const activitySetup = connectorActivitySetupSchema.omit({ endpointId: true }).extend({
   observed: activityPredicate.optional(),

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import OpusScript from 'opusscript'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
@@ -154,6 +154,7 @@ test('streaming vision returns one authenticated in-memory frame and discards in
     expect(result.headers.get('x-kairos-device-id')).toBe('lckfb-szpi')
     expect(result.headers.get('x-kairos-source-event-id')).toMatch(/^sense-/)
     expect(Number.isFinite(Date.parse(result.headers.get('x-kairos-captured-from')!))).toBe(true)
+    expect(result.headers.get('x-kairos-captured-to')).toBeNull()
     expect(Buffer.from(await result.arrayBuffer())).toEqual(jpeg)
     expect(captures).toMatchObject([{ frames: 1, seconds: 0 }])
 
@@ -183,6 +184,106 @@ test('streaming vision returns one authenticated in-memory frame and discards in
     expect(await readdir(dir)).not.toContain('perceptions')
   } finally {
     socket.terminate()
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('vision bursts return exactly two or three time-ordered complete JPEGs from one autonomous session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-burst-'))
+  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const captures: Array<{ id: number; frames: number; seconds: number }> = []
+  const board = await connect(gateway.deviceAddress.port, () => (bytes, binary) => {
+    if (binary) return
+    const command = JSON.parse(bytes.toString())
+    if (command.type === 'sense') captures.push(command)
+  })
+  let replacement: WebSocket | undefined
+  try {
+    const request = client(gateway.localAddress.port)
+    const post = (frames: number, deviceId = 'lckfb-szpi') =>
+      request('/sense/vision-frame', { deviceId, frames }, { authorization: 'Bearer ' + token })
+    const done = (id: number) => board.send(JSON.stringify({ type: 'sense.done', id, status: 'ok' }))
+    const start = async (frames: number) => {
+      const count = captures.length
+      const response = post(frames)
+      await expect.poll(() => captures.length).toBe(count + 1)
+      const { id } = captures.at(-1)!
+      expect(captures.at(-1)).toMatchObject({ frames, seconds: 0 })
+      return { id, response }
+    }
+
+    expect((await post(1)).status).toBe(400)
+    expect((await post(4)).status).toBe(400)
+    expect((await post(2, 'other-board')).status).toBe(503)
+    expect((await post(2)).status).toBe(409)
+    expect(captures).toEqual([])
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+
+    const inputs = [1, 2, 3].map(number => Buffer.from([0xff, 0xd8, number, 0xff, 0xd9]))
+    for (const frameCount of [2, 3]) {
+      const previous = captures.length
+      const response = fetch('http://127.0.0.1:' + gateway.localAddress.port + '/sense/vision-frame', {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+        body: JSON.stringify({ deviceId: 'lckfb-szpi', frames: frameCount }),
+      })
+      await expect.poll(() => captures.length).toBe(previous + 1)
+      const { id } = captures.at(-1)!
+      expect(captures.at(-1)).toMatchObject({ frames: frameCount, seconds: 0 })
+      for (const frame of inputs.slice(0, frameCount)) {
+        sendPcm(board, 3, id, frame)
+        await delay(20)
+      }
+      done(id)
+      const result = await response
+      expect(result.status).toBe(200)
+      const body = await result.text()
+      const { frames } = JSON.parse(body)
+      expect(result.headers.get('content-type')).toBe('application/json')
+      expect(result.headers.get('content-length')).toBe(String(Buffer.byteLength(body)))
+      expect(result.headers.get('cache-control')).toBe('no-store')
+      expect(result.headers.get('x-kairos-device-id')).toBe('lckfb-szpi')
+      expect(result.headers.get('x-kairos-source-event-id')).toMatch(/^sense-/)
+      expect(frames.map((frame: { jpegBase64: string }) => Buffer.from(frame.jpegBase64, 'base64')))
+        .toEqual(inputs.slice(0, frameCount))
+      expect(result.headers.get('x-kairos-captured-from')).toBe(frames[0].capturedAt)
+      expect(result.headers.get('x-kairos-captured-to')).toBe(frames.at(-1).capturedAt)
+      for (let index = 1; index < frames.length; index++) {
+        expect(Date.parse(frames[index].capturedAt)).toBeGreaterThan(Date.parse(frames[index - 1].capturedAt))
+      }
+    }
+
+    const partial = await start(2)
+    sendPcm(board, 3, partial.id, jpeg)
+    done(partial.id)
+    expect(await partial.response).toMatchObject({ status: 502, data: { status: 'failed' } })
+
+    for (const broken of ['extra frame', 'ambiguous time', 'audio'] as const) {
+      const capture = await start(2)
+      if (broken === 'ambiguous time') vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        sendPcm(board, 3, capture.id, jpeg)
+        await delay(20)
+        sendPcm(board, 3, capture.id, jpeg)
+        if (broken === 'extra frame') sendPcm(board, 3, capture.id, jpeg)
+        if (broken === 'audio') sendPcm(board, 2, capture.id, Buffer.alloc(640))
+        done(capture.id)
+        expect(await capture.response).toMatchObject({ status: 502, data: { status: 'failed' } })
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+
+    const switched = await start(2)
+    sendPcm(board, 3, switched.id, jpeg)
+    replacement = await connect(gateway.deviceAddress.port, () => () => {}, false, 'replacement')
+    sendPcm(replacement, 3, switched.id, jpeg)
+    expect(await switched.response).toMatchObject({ status: 503, data: { status: 'offline' } })
+    expect(await readdir(dir)).not.toContain('perceptions')
+  } finally {
+    replacement?.terminate()
+    board.terminate()
     await gateway.close()
     await rm(dir, { recursive: true, force: true })
   }

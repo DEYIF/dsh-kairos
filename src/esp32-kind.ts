@@ -15,6 +15,7 @@ const esp32Schema = z.object({
   device: z.string().default('kairos-szpi').describe('默认设备名；保存在事实 channel 里可覆盖'),
 }).strict()
 const MAX_SCHEDULED_JPEG_BYTES = 256 * 1024
+const MAX_SCHEDULED_JPEG_BASE64 = Math.ceil(MAX_SCHEDULED_JPEG_BYTES / 3) * 4
 
 export type Esp32Config = z.infer<typeof esp32Schema> & Record<string, unknown>
 
@@ -94,33 +95,41 @@ export interface Esp32VisionFrame {
   bytes: Uint8Array
 }
 
-/** Receives a bounded frame from the scheduled vision route without a local media file. */
-export async function captureEsp32VisionFrame(options: BridgeOptions & { deviceId: string }): Promise<Esp32VisionFrame | undefined> {
-  if (!options.token) return
-  const response = await fetch(bridgeEndpoint('/sense/vision-frame', options.bridgeUrl), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
-    body: JSON.stringify({ deviceId: options.deviceId }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(20_000),
-  })
+interface ScheduledVisionOptions extends BridgeOptions { deviceId: string; signal?: AbortSignal }
+
+export interface Esp32VisionBurst {
+  sessionId: string
+  deviceId: string
+  frames: Pick<Esp32VisionFrame, 'capturedAt' | 'bytes'>[]
+}
+
+async function requestScheduledVision(options: ScheduledVisionOptions, frames?: number): Promise<Response | undefined> {
+  if (!options.token || options.signal?.aborted) return
+  const requestTimeout = AbortSignal.timeout(20_000)
+  const signal = options.signal ? AbortSignal.any([requestTimeout, options.signal]) : requestTimeout
+  let response: Response
+  try {
+    response = await fetch(bridgeEndpoint('/sense/vision-frame', options.bridgeUrl), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
+      body: JSON.stringify({ deviceId: options.deviceId, ...(frames !== undefined && { frames }) }),
+      redirect: 'error', signal,
+    })
+  } catch (error) {
+    if (options.signal?.aborted) return
+    throw error
+  }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
     if ([404, 409, 502, 503].includes(response.status)) return
     throw new Error(`ESP32 scheduled vision HTTP ${response.status}`)
   }
-  const sessionId = response.headers.get('x-kairos-source-event-id')
-  const capturedAt = response.headers.get('x-kairos-captured-from')
-  const deviceId = response.headers.get('x-kairos-device-id')
-  const length = Number(response.headers.get('content-length'))
-  if (!sessionId || sessionId.length > 200 || !capturedAt || deviceId !== options.deviceId
-    || response.headers.get('content-type') !== 'image/jpeg' || !response.body
-    || !Number.isSafeInteger(length) || length < 4 || length > MAX_SCHEDULED_JPEG_BYTES) {
-    await response.body?.cancel().catch(() => {})
-    throw new Error('ESP32 scheduled vision frame metadata is invalid')
-  }
+  return response
+}
+
+async function readScheduledVisionBytes(body: ReadableStream<Uint8Array>, length: number): Promise<Uint8Array> {
   const bytes = new Uint8Array(length)
-  const reader = response.body.getReader()
+  const reader = body.getReader()
   let offset = 0
   try {
     while (true) {
@@ -134,11 +143,71 @@ export async function captureEsp32VisionFrame(options: BridgeOptions & { deviceI
     await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
-  if (offset !== length || bytes[0] !== 0xff || bytes[1] !== 0xd8
-    || bytes[length - 2] !== 0xff || bytes[length - 1] !== 0xd9) {
-    throw new Error('ESP32 scheduled vision frame is incomplete')
+  if (offset !== length) throw new Error('ESP32 scheduled vision frame is incomplete')
+  return bytes
+}
+
+function isScheduledJpeg(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes.length <= MAX_SCHEDULED_JPEG_BYTES && bytes[0] === 0xff && bytes[1] === 0xd8
+    && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9
+}
+
+/** Receives a bounded frame from the scheduled vision route without a local media file. */
+export async function captureEsp32VisionFrame(options: ScheduledVisionOptions): Promise<Esp32VisionFrame | undefined> {
+  const response = await requestScheduledVision(options)
+  if (!response) return
+  const sessionId = response.headers.get('x-kairos-source-event-id')
+  const capturedAt = response.headers.get('x-kairos-captured-from')
+  const deviceId = response.headers.get('x-kairos-device-id')
+  const length = Number(response.headers.get('content-length'))
+  if (!sessionId || sessionId.length > 200 || !capturedAt || deviceId !== options.deviceId
+    || response.headers.get('content-type') !== 'image/jpeg' || !response.body
+    || !Number.isSafeInteger(length) || length < 4 || length > MAX_SCHEDULED_JPEG_BYTES) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error('ESP32 scheduled vision frame metadata is invalid')
   }
+  const bytes = await readScheduledVisionBytes(response.body, length)
+  if (!isScheduledJpeg(bytes)) throw new Error('ESP32 scheduled vision frame is incomplete')
   return { sessionId, capturedAt, deviceId, bytes }
+}
+
+const burstPayload = z.strictObject({ frames: z.array(z.strictObject({
+  capturedAt: z.iso.datetime({ offset: true }), jpegBase64: z.base64().max(MAX_SCHEDULED_JPEG_BASE64),
+})).min(2).max(3) })
+
+/** A burst is accepted only as one complete response from the enrolled device and session. */
+export async function captureEsp32VisionFrames(options: ScheduledVisionOptions & { frameCount: number }): Promise<Esp32VisionBurst | undefined> {
+  const { frameCount } = options
+  if (frameCount !== 2 && frameCount !== 3) throw new RangeError('ESP32 scheduled vision requires two or three frames')
+  const response = await requestScheduledVision(options, frameCount)
+  if (!response) return
+  const sessionId = response.headers.get('x-kairos-source-event-id')
+  const deviceId = response.headers.get('x-kairos-device-id')
+  const from = response.headers.get('x-kairos-captured-from')
+  const to = response.headers.get('x-kairos-captured-to')
+  const length = Number(response.headers.get('content-length'))
+  if (!sessionId || sessionId.length > 200 || !from || !to || deviceId !== options.deviceId
+    || response.headers.get('content-type')?.split(';')[0] !== 'application/json' || !response.body
+    || !Number.isSafeInteger(length) || length < 1 || length > frameCount * (MAX_SCHEDULED_JPEG_BASE64 + 192)) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error('ESP32 scheduled vision burst metadata is invalid')
+  }
+  const body = await readScheduledVisionBytes(response.body, length)
+  const { frames } = burstPayload.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)))
+  if (frames.length !== frameCount || frames[0]?.capturedAt !== from || frames.at(-1)?.capturedAt !== to) {
+    throw new Error('ESP32 scheduled vision burst is incomplete')
+  }
+  let previous = -Infinity
+  const decoded = frames.map(({ capturedAt, jpegBase64 }) => {
+    const timestamp = Date.parse(capturedAt)
+    const bytes = Buffer.from(jpegBase64, 'base64')
+    if (!Number.isFinite(timestamp) || timestamp <= previous || !isScheduledJpeg(bytes)) {
+      throw new Error('ESP32 scheduled vision burst frame is invalid')
+    }
+    previous = timestamp
+    return { capturedAt, bytes }
+  })
+  return { sessionId, deviceId, frames: decoded }
 }
 
 export async function readEsp32Health(options: BridgeOptions = {}): Promise<Esp32Health> {

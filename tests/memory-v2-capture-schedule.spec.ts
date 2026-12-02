@@ -103,7 +103,7 @@ it('captures a verified activity through the V2 native queue and stops projectin
   } finally { store.close() }
 })
 
-it('keeps the automatic capture window anchored to its opening activity across restarts', async () => {
+it.each([undefined, 3])('keeps the automatic capture window anchored across restarts with frameCount %s', async frameCount => {
   const store = new MemoryStore(':memory:')
   try {
     const openedAt = 1_800_000_000_000
@@ -122,7 +122,9 @@ it('keeps the automatic capture window anchored to its opening activity across r
     ingress.bind({ ...driver, ...shared })
     const grant = { scopeId, subjectPersonId: devicePersonId, grantedByPersonId: devicePersonId,
       purpose, granteeRef: 'kairos', confirmationEvidenceId: 'confirmation', validFrom: now }
-    store.putGrant({ ...grant, id: 'desk-capture', operation: 'capture', restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] } })
+    store.putGrant({ ...grant, id: 'desk-capture', operation: 'capture', restrictions: {
+      sourceKeys: ['desk'], kinds: ['vlm'], ...(frameCount && { maxFrames: frameCount }),
+    } })
     store.putGrant({ ...grant, id: 'desk-remember', operation: 'remember', restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] } })
     store.putGrant({ ...grant, id: 'focus-remember', operation: 'remember', restrictions: { sourceKeys: ['focus'], kinds: ['connector'] } })
     const plan = ingress.resolveConnectorActivityPlan({ endpointId: driver.endpointId, actorId: devicePersonId,
@@ -131,7 +133,7 @@ it('keeps the automatic capture window anchored to its opening activity across r
     const id = 'opening-credential'
     const activity = { plan, predicate, credentialId: id }
     const permission = { id, activity, capture: { endpointId: board.endpointId, grantId: 'desk-capture',
-      intervalMs: 2_000, maxWindowMs: 5_000 } }
+      intervalMs: 2_000, maxWindowMs: 5_000, ...(frameCount && { frameCount }) } }
     const permissions = {
       listObservedCapturePermissions: () => [permission],
       observedCapturePermission: (credentialId: string) => credentialId === id ? permission : undefined,
@@ -151,17 +153,94 @@ it('keeps the automatic capture window anchored to its opening activity across r
     schedules.tick()
     await schedules.idle()
     expect(capture).toHaveBeenCalledOnce()
+    expect(capture.mock.calls[0]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
+      ...(frameCount && { frameCount, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 } }),
+    })
 
     schedules = new CaptureSchedules(runtime, ingress, capture, at, permissions)
     now += 2_000
     schedules.tick()
     await schedules.idle()
     expect(capture).toHaveBeenCalledTimes(2)
+    expect(capture.mock.calls[1]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
+      ...(frameCount && { frameCount, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 } }),
+    })
     now = openedAt + permission.capture.maxWindowMs
     schedules.tick()
     await schedules.idle()
     expect(capture).toHaveBeenCalledTimes(2)
     expect(ingress.captureTarget(scopeId, board.endpointId, now)).toBeDefined()
     expect(store.db.prepare('SELECT COUNT(*) AS schedules FROM v2_capture_schedule').get()?.schedules).toBe(1)
+  } finally { store.close() }
+})
+
+it('enforces the capture grant frame cap and rejects fused timestamps outside the admitted burst', async () => {
+  const store = new MemoryStore(':memory:')
+  try {
+    const initial = 1_800_000_000_000
+    let now = initial
+    const runtime = new MemoryRuntime(store, 'active')
+    const ingress = new NativeIngress(runtime, async () => ({ facts: [], intents: [] }))
+    const scopeId = 'family'
+    const purpose = 'study-help'
+    const devicePersonId = 'member'
+    const endpointId = 'desk-camera'
+    const sourceKey = 'desk'
+    const timeZone = 'Asia/Hong_Kong'
+    store.putScope({ id: scopeId, kind: 'household', timeZone })
+    store.putPerson({ id: devicePersonId, scopeId })
+    store.appendEvidence({ scopeId, id: 'approval', sourceKey: 'setup', externalId: 'yes', kind: 'confirmation', receivedAt: now })
+    ingress.bind({ source: 'esp32-sense', endpointId, sourceKey, scopeId, timeZone, purpose, devicePersonId })
+    ingress.setActivity({ source: 'esp32-sense', endpointId, episodeId: 'focused', actorId: devicePersonId,
+      startsAt: initial - 1_000, endsAt: initial + 30_000,
+    })
+    const restrictions = { sourceKeys: [sourceKey], kinds: ['vlm'] }
+    const grant = { scopeId, purpose, grantedByPersonId: devicePersonId, subjectPersonId: devicePersonId,
+      granteeRef: 'kairos', confirmationEvidenceId: 'approval', validFrom: now,
+    }
+    store.putGrant({ ...grant, id: 'remember', operation: 'remember', restrictions })
+    store.putGrant({ ...grant, id: 'single', operation: 'capture', restrictions })
+    store.putGrant({ ...grant, id: 'capped', operation: 'capture', restrictions: { ...restrictions, maxFrames: 2 } })
+    store.putGrant({ ...grant, id: 'different-purpose', operation: 'capture', purpose: 'other',
+      restrictions: { ...restrictions, maxFrames: 3 },
+    })
+    store.putGrant({ ...grant, id: 'burst', operation: 'capture', restrictions: { ...restrictions, maxFrames: 3 } })
+
+    const task = { scopeId, endpointId, startsAt: initial - 500, endsAt: initial + 10_000, intervalMs: 1_000, frameCount: 3 }
+    const utc = (timestamp: number) => new Date(timestamp).toISOString()
+    const intervals = [
+      (start: number) => [utc(start - 1), utc(start + 1)],
+      (start: number) => [utc(start + 1), utc(start)],
+      (start: number) => [utc(start), 'bad-time'],
+      (start: number) => [utc(start), utc(task.endsAt)],
+      (start: number) => [utc(start), utc(start + 50)],
+      (start: number) => [utc(start), utc(start + 1)],
+    ]
+    const capture = vi.fn<CaptureVision>(async ({ frameCount, captureWindow, current }) => {
+      expect(frameCount).toBe(task.frameCount)
+      expect(captureWindow).toEqual({ startsAt: now, endsAt: task.endsAt })
+      expect(current()).toBe(true)
+      const attempt = capture.mock.calls.length
+      const [capturedFrom, capturedTo] = intervals[attempt - 1]!(now)
+      now += 1
+      return { source: 'esp32-sense', kind: 'vlm', mode: 'ambient', endpointId,
+        externalId: 'burst-' + attempt, text: 'A synthetic burst observation', capturedFrom, capturedTo,
+      }
+    })
+    const schedules = new CaptureSchedules(runtime, ingress, capture, () => now)
+    for (const grantId of ['single', 'capped', 'different-purpose']) {
+      expect(() => schedules.arm({ ...task, grantId })).toThrow('source authorization')
+    }
+    expect(() => schedules.arm({ ...task, grantId: 'burst', frameCount: 4 })).toThrow()
+    const id = schedules.arm({ ...task, grantId: 'burst' })
+    for (let attempt = 1; attempt <= intervals.length; attempt++) {
+      now = initial + (attempt - 1) * task.intervalMs
+      schedules.tick()
+      await schedules.idle()
+      expect(schedules.status(scopeId, id)).toMatchObject({
+        attempts: attempt, result: attempt === intervals.length ? 'queued' : 'ignored',
+      })
+    }
+    expect(store.db.prepare('SELECT COUNT(*) AS count FROM v2_native_job').get()?.count).toBe(1)
   } finally { store.close() }
 })

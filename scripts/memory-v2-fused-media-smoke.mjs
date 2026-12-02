@@ -11,7 +11,10 @@ import WebSocket from 'ws'
 const [fixturePath] = process.argv.slice(2)
 assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
-const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false } = fixture
+const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
+  frameCount = 1 } = fixture
+assert(frameCount === 1 || (calendarActivity && frameCount === 3), 'Only the calendar replay has a three-frame variant')
+const burst = frameCount > 1
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
 assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
@@ -75,10 +78,19 @@ let board
 let memory
 let observedError
 let captures = 0
+const captureRequests = []
 let currentJpeg = jpeg
+let omitLastFrame = false
 const playback = []
 const received = new Map()
 const at = epoch => new Date(epoch).toISOString()
+
+function replayFrame(image, index) {
+  // Distinct valid JPEG samples of the same synthetic scene for a transport check.
+  assert.equal(image.readUInt16BE(0), 0xffd8)
+  const comment = Buffer.from([0xff, 0xfe, 0, 3, index])
+  return Buffer.concat([image.subarray(0, 2), comment, image.subarray(2)])
+}
 
 async function replaceFile(path, value) {
   const staging = path + '.tmp'
@@ -119,7 +131,7 @@ try {
   board = new WebSocket('wss://127.0.0.1:' + (gatewayPort + 1) + '/device', {
     ca: await readFile(join(pair, 'server.cert.pem')), headers: { authorization: 'Bearer ' + deviceToken },
   })
-  board.on('message', (bytes, binary) => {
+  board.on('message', async (bytes, binary) => {
     try {
       if (binary) {
         assert.equal(bytes[0], 1)
@@ -129,13 +141,21 @@ try {
       }
       const event = JSON.parse(bytes.toString())
       if (event.type === 'sense') {
-        assert.equal(event.frames, 1)
+        assert.equal(event.frames, frameCount)
         assert.equal(event.seconds, 0)
         captures++
-        const header = Buffer.alloc(5)
-        header[0] = 3
-        header.writeUInt32BE(event.id, 1)
-        board.send(Buffer.concat([header, currentJpeg]))
+        const image = currentJpeg
+        const request = { id: event.id, startedAt: Date.now(), sentAt: [] }
+        captureRequests.push(request)
+        const count = frameCount - Number(omitLastFrame)
+        for (let index = 0; index < count; index++) {
+          const header = Buffer.alloc(5)
+          header[0] = 3
+          header.writeUInt32BE(event.id, 1)
+          request.sentAt.push(Date.now())
+          board.send(Buffer.concat([header, burst ? replayFrame(image, index) : image]))
+          if (index + 1 < count) await delay(100)
+        }
         board.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
       }
       if (event.type === 'play.end') {
@@ -185,7 +205,9 @@ try {
       await grant(person + '-' + operation, person, operation, { sourceKeys: [sourceKeys.room], kinds: ['asr'] })
     }
   }
-  await grant('camera-capture', actor, 'capture', { sourceKeys: [sourceKeys.camera], kinds: ['vlm'] })
+  await grant('camera-capture', actor, 'capture', {
+    sourceKeys: [sourceKeys.camera], kinds: ['vlm'], ...(burst && { maxFrames: frameCount }),
+  })
   await grant('camera-remember', actor, 'remember', { sourceKeys: [sourceKeys.camera], kinds: ['vlm'] })
   for (const source of ['desk', 'phone']) {
     await grant(source + '-remember', actor, 'remember', { sourceKeys: [sourceKeys[source]], kinds: ['connector'] })
@@ -253,7 +275,8 @@ try {
   if (homeworkComposition && !calendarActivity) deskPermissions.push({ key: homework.key, values: [homework.value, freeWriting.value] })
   const deskAuth = await command('source-credential-issue', { input: { ...desk, evidence: deskPermissions,
     activity: { actorId: actor, endpoints: [camera, phone], maxDurationMs: 65_000, observed: presence,
-      capture: { endpointId: deviceId, grantId: 'camera-capture', intervalMs: 30_000, maxWindowMs: 34_000 } } } })
+      capture: { endpointId: deviceId, grantId: 'camera-capture', intervalMs: 30_000, maxWindowMs: 34_000,
+        ...(burst && { frameCount }) } } } })
   if (calendarActivity) {
     await writeCalendar(undefined)
     await replaceFile(feedPath, JSON.stringify([{
@@ -273,7 +296,8 @@ try {
     [{ ...entertainment, truth: playing }, { ...exception, truth: researching }])
   assert.equal((await submit(phoneAuth.token, phoneEvent('phone-before-activity', true, false))).status, 'ignored')
   const visualForEpisode = memory.prepare(
-    'SELECT o.payload, e.payload_json FROM v2_semantic_observation o JOIN memory_evidence e '
+    'SELECT o.payload, e.payload_json, e.occurred_from AS capturedFrom, e.occurred_to AS capturedTo '
+    + 'FROM v2_semantic_observation o JOIN memory_evidence e '
     + 'ON e.scope_id=o.scope_id AND e.id=o.evidence_id WHERE o.scope_id=? AND o.episode_id=? AND e.source_key=?'
   )
   const cameraActivity = () => payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
@@ -291,8 +315,10 @@ try {
     assert.equal(cameraActivity(), undefined)
     assert.equal(captures, 0)
   }
-  async function startEpisode(name, frame, contextFacts = []) {
+  async function startEpisode(name, frame, contextFacts = [], incomplete = false) {
     currentJpeg = frame
+    omitLastFrame = incomplete
+    const previousCaptures = captureRequests.length
     let activity
     if (calendarActivity) {
       const previous = cameraActivity()?.episodeId
@@ -311,8 +337,28 @@ try {
       activity = cameraActivity()
     }
     assert(activity?.episodeId, name)
+    if (incomplete) {
+      await waitFor(() => payload(
+        "SELECT json_object('result',result) AS payload FROM v2_capture_schedule "
+        + "WHERE scope_id=? AND json_extract(target,'$.episodeId')=? AND result='unavailable'",
+        scopeId, activity.episodeId), 'rejection of incomplete burst')
+      assert.equal(captureRequests.length, previousCaptures + 1)
+      assert.equal(captureRequests.at(-1).sentAt.length, frameCount - 1)
+      assert.deepEqual(visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera), [])
+      return { activity }
+    }
     const visual = await waitFor(() => visualForEpisode.get(scopeId, activity.episodeId, sourceKeys.camera),
       'grounded actual JPEG for ' + name)
+    if (burst) {
+      const request = captureRequests[previousCaptures]
+      assert.equal(captureRequests.length, previousCaptures + 1)
+      assert.equal(request.sentAt.length, frameCount)
+      assert(visual.capturedFrom >= request.startedAt - 250)
+      assert(visual.capturedTo >= request.sentAt.at(-1))
+      assert(visual.capturedTo - visual.capturedFrom >= 100, 'Expected an evidence interval spanning the frame burst')
+      assert(visual.capturedFrom >= activity.startsAt && visual.capturedTo <= activity.endsAt)
+      assert.equal(visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera).length, 1)
+    }
     return { activity, visual }
   }
   async function endEpisode(name) {
@@ -336,6 +382,16 @@ try {
     }, 'calendar activity ' + operation + ' for ' + name)
     assert.equal((await submit(phoneAuth.token, phoneEvent(name + '-after-' + operation, true, false))).status, 'ignored')
     calendarClosures.push(operation)
+  }
+  const countVisualEvidence = () => memory.prepare("SELECT count(*) AS total FROM memory_evidence WHERE scope_id=? AND source_key=? AND kind='vlm'")
+    .get(scopeId, sourceKeys.camera).total
+  let incompleteBurst
+  if (burst) {
+    const { activity } = await startEpisode('incomplete-vision', jpeg, [], true)
+    assert.deepEqual(await actions(), [])
+    assert.equal(countVisualEvidence(), 0)
+    await endEpisode('incomplete-vision')
+    incompleteBurst = { episodeId: activity.episodeId, frames: frameCount - 1, evidence: 0 }
   }
   const controls = []
   if (homeworkComposition) {
@@ -424,6 +480,7 @@ try {
   assert.equal((await submit(phoneAuth.token, phoneEvent('outside-activity', true, false))).status, 'ignored')
   assert.equal((await actions()).length, 1)
   assert.equal(playback.length, 1)
+  if (burst) assert.equal(countVisualEvidence(), 2, 'One raw visual Evidence per complete camera burst')
   const storedFiles = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
   assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
   const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
@@ -437,7 +494,10 @@ try {
     actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated',
     ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }),
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
-      staleCancellation: 'ignored', publicConnectorEvidence: 403 } }) }, null, 2))
+      staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
+    ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),
+      incompleteBurst, evidenceForStudy: visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera).length,
+      sourceIntervalMs: visual.capturedTo - visual.capturedFrom, scene: 'synthetic still replay' } }) }, null, 2))
 } finally {
   board?.terminate()
   memory?.close()

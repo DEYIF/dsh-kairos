@@ -9,6 +9,7 @@ export class EmptyTranscriptError extends Error {
 export type ImageFrameInput = {
   contentType: string
   capturedAt?: string
+  elapsedMs?: number
 } & ({ path: string; bytes?: never } | { bytes: Uint8Array; path?: never })
 
 export interface ImagePerception {
@@ -199,7 +200,11 @@ export function createPerception(
         frame,
         bytes: await imageBytes(frame),
       })))
-      const labels = frames.map((frame, index) => `第 ${index + 1} 帧${frame.capturedAt === undefined ? '' : `，拍摄于 ${frame.capturedAt}`}`)
+      const labels = frames.map((frame, index) => {
+        const label = `第 ${index + 1} 帧`
+        if (frame.elapsedMs !== undefined) return `${label}，距离首帧 ${frame.elapsedMs} 毫秒`
+        return frame.capturedAt === undefined ? label : `${label}，拍摄于 ${frame.capturedAt}`
+      })
       const response = await fetchImpl(endpoint(vlmUrl, '/chat/completions'), {
         method: 'POST',
         headers: {
