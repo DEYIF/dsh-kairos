@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import WebSocket from 'ws'
+
+const [fixturePath] = process.argv.slice(2)
+assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
+const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
+const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases } = fixture
+assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
+assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
+assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
+for (const model of ['MODEL', 'ASR', 'VLM']) {
+  assert(process.env['KAIROS_DEV_' + model + '_NAME'], 'Missing dev model name for ' + model)
+  const endpoint = new URL(process.env['KAIROS_DEV_' + model + '_URL'])
+  assert.equal(endpoint.origin, 'http://127.0.0.1:' + endpoint.port, 'Use private local model endpoints.')
+}
+const [wav, jpeg] = await Promise.all([readFile(wavPath), readFile(jpegPath)])
+const runtime = 'fused-media-' + randomUUID().slice(0, 8)
+const dir = join('.tmp-dsh', runtime)
+const port = 3184
+const gatewayPort = 18990
+const base = 'http://127.0.0.1:' + port
+const api = base + '/kairos/api/memory-v2'
+const deviceId = 'kairos-fused-test'
+const actor = 'child'
+const speaker = 'guardian'
+const sibling = 'sibling'
+const room = { source: 'room-dialogue', endpointId: 'fused-room' }
+const camera = { source: 'esp32-sense', endpointId: deviceId }
+const desk = { source: 'connector', endpointId: 'fused-desk' }
+const phone = { source: 'connector', endpointId: 'fused-phone' }
+const siblingPhone = { source: 'connector', endpointId: 'fused-sibling-phone' }
+const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: 'desk-presence', phone: 'phone-state' }
+const presence = { key: 'desk.session', value: true }
+const entertainment = { key: 'phone.entertainment', value: true }
+const exception = { key: 'phone.research', value: true }
+const scopeId = runtime
+const timeZone = 'Asia/Hong_Kong'
+const purpose = 'assist'
+const shared = { scopeId, timeZone, purpose }
+
+async function launch(action) {
+  const args = ['-NoProfile', '-File', 'scripts/kairos-dev.ps1', '-Action', action, '-RuntimeName', runtime, '-Port', String(port)]
+  if (action === 'Start') args.push('-DeviceGateway', '-DevicePerception', '-RealModel',
+    '-GatewayHttpPort', String(gatewayPort), '-GatewayWssPort', String(gatewayPort + 1))
+  const child = spawn('pwsh.exe', args, {
+    windowsHide: true, stdio: 'inherit', env: { ...process.env, KAIROS_DEV_MODEL_RESPONSE_FORMAT: 'json_schema',
+      KAIROS_DEV_GROUND_OBSERVATIONS: '1', KAIROS_DEV_COMPACT_STANDING: '1', KAIROS_DEV_MODEL_TIMEOUT_MS: '30000' },
+  })
+  assert.equal((await once(child, 'exit'))[0], 0, 'Dev launcher ' + action)
+}
+
+let started = false
+let board
+let memory
+let observedError
+let captures = 0
+const playback = []
+const received = new Map()
+const at = epoch => new Date(epoch).toISOString()
+
+async function waitFor(read, label) {
+  const until = Date.now() + 32_000
+  do {
+    if (observedError) throw observedError
+    const value = await read()
+    if (value) return value
+    await delay(180)
+  } while (Date.now() < until)
+  throw new Error('Timed out waiting for ' + label)
+}
+
+try {
+  await launch('Start')
+  started = true
+  const controlToken = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  const pair = join(dir, 'data', 'device-gateway', '127.0.0.1')
+  const deviceToken = (await readFile(join(pair, 'device.token'), 'utf8')).trim()
+  board = new WebSocket('wss://127.0.0.1:' + (gatewayPort + 1) + '/device', {
+    ca: await readFile(join(pair, 'server.cert.pem')), headers: { authorization: 'Bearer ' + deviceToken },
+  })
+  board.on('message', (bytes, binary) => {
+    try {
+      if (binary) {
+        assert.equal(bytes[0], 1)
+        const id = bytes.readUInt32BE(1)
+        received.set(id, (received.get(id) ?? 0) + (bytes.length - 5) / 2)
+        return
+      }
+      const event = JSON.parse(bytes.toString())
+      if (event.type === 'sense') {
+        assert.equal(event.frames, 1)
+        assert.equal(event.seconds, 0)
+        captures++
+        const header = Buffer.alloc(5)
+        header[0] = 3
+        header.writeUInt32BE(event.id, 1)
+        board.send(Buffer.concat([header, jpeg]))
+        board.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
+      }
+      if (event.type === 'play.end') {
+        const samples = received.get(event.id)
+        assert(samples > 0)
+        assert.equal(event.samples, samples)
+        board.send(JSON.stringify({ type: 'play.done', id: event.id, status: 'played', samples }))
+        playback.push({ id: event.id, samples })
+      }
+    } catch (error) { observedError = error }
+  })
+  await once(board, 'open')
+  const hello = once(board, 'message')
+  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true, opus: false }))
+  assert.equal(JSON.parse((await hello)[0].toString()).type, 'hello.ack')
+
+  async function command(command, body) {
+    const response = await fetch(api, { method: 'POST', headers: { 'content-type': 'application/json', 'x-kairos-control-token': controlToken },
+      body: JSON.stringify({ command, ...body }), signal: AbortSignal.timeout(8_000) })
+    const data = await response.json()
+    assert.equal(response.status, 200, command + ': ' + data.error)
+    return data.result
+  }
+
+  async function sourcePost(path, token, body, headers = { 'content-type': 'application/json' }) {
+    const response = await fetch(api + '/' + path, { method: 'POST', headers: { ...headers, 'x-kairos-source-token': token },
+      body, signal: AbortSignal.timeout(50_000) })
+    assert.equal(response.status, 202, path + ': ' + response.status)
+    return response.json()
+  }
+
+  const now = Date.now()
+  await command('scope', { input: { id: scopeId, kind: 'household', timeZone } })
+  await command('person', { input: { scopeId, id: speaker, displayName: '家长' } })
+  await command('person', { input: { scopeId, id: actor, displayName: listenerAlias } })
+  await command('person', { input: { scopeId, id: sibling, displayName: '另一位成员' } })
+  await command('evidence', { input: { scopeId, id: 'fixture-consent', sourceKey: 'fixture', externalId: 'fixture-consent',
+    kind: 'confirmation', receivedAt: now - 60_000 } })
+  function grant(id, personId, operation, restrictions) {
+    return command('grant', { input: { scopeId, id, grantedByPersonId: personId, subjectPersonId: personId,
+      granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: 'fixture-consent', validFrom: now - 60_000, restrictions } })
+  }
+  const route = await command('terminal-bind', { input: { scopeId, recipientId: actor, channel: 'esp32', destination: deviceId } })
+  await grant('play', actor, 'deliver', { sourceKeys: [sourceKeys.room], channels: ['esp32'], routeIds: [route.id] })
+  for (const person of [speaker, actor]) {
+    for (const operation of ['capture', 'remember']) {
+      await grant(person + '-' + operation, person, operation, { sourceKeys: [sourceKeys.room], kinds: ['asr'] })
+    }
+  }
+  await grant('camera-capture', actor, 'capture', { sourceKeys: [sourceKeys.camera], kinds: ['vlm'] })
+  await grant('camera-remember', actor, 'remember', { sourceKeys: [sourceKeys.camera], kinds: ['vlm'] })
+  for (const source of ['desk', 'phone']) {
+    await grant(source + '-remember', actor, 'remember', { sourceKeys: [sourceKeys[source]], kinds: ['connector'] })
+  }
+  const siblingSource = 'sibling-phone-state'
+  await grant('sibling-phone-remember', sibling, 'remember', { sourceKeys: [siblingSource], kinds: ['connector'] })
+  const bindMember = (endpoint, sourceKey, options = {}) => command('native-bind', { input: {
+    ...shared, ...endpoint, sourceKey, devicePersonId: actor, ...options,
+  } })
+  await bindMember(desk, sourceKeys.desk)
+  await bindMember(phone, sourceKeys.phone, { predicateCatalog: [
+    { ...entertainment, aliases: phoneAliases }, { ...exception, aliases: exceptionAliases },
+  ] })
+  await bindMember(siblingPhone, siblingSource, { devicePersonId: sibling })
+  await command('native-bind', { input: { ...shared, ...room, sourceKey: sourceKeys.room,
+    peopleBySender: { [speaker]: speaker, [actor]: actor }, ambientReminders: { [speaker]: { [actor]: 'esp32' } },
+    futureEpisodeWindowMs: 600_000 } })
+  const credentials = await command('source-credential-issue', { input: { ...room, speakerKey: speaker, addresseeKey: actor,
+    audio: { addressees: [{ key: actor, aliases: [listenerAlias] }] } } })
+  const from = now - 15_000
+  const basisExternalId = 'approved-synthetic-wav'
+  assert.deepEqual(await sourcePost('room-audio', credentials.token, wav, { 'content-type': 'audio/wav',
+    'x-kairos-source-event-id': basisExternalId, 'x-kairos-captured-from': at(from), 'x-kairos-captured-to': at(from + 8_000) }), { queued: true })
+
+  memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  const payload = (sql, ...values) => {
+    const row = memory.prepare(sql).get(...values)
+    return row && JSON.parse(row.payload)
+  }
+  const intent = await waitFor(() => payload(
+    "SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'", scopeId), 'active intent from the WAV')
+  const basis = memory.prepare('SELECT source_key,kind,occurred_from,payload_json FROM memory_evidence WHERE scope_id=? AND id=?')
+    .get(scopeId, intent.basisEvidenceId)
+  assert.equal(basis.source_key, sourceKeys.room)
+  assert.equal(basis.kind, 'asr')
+  assert.equal(basis.occurred_from, from)
+  const { transcript } = JSON.parse(basis.payload_json)
+  assert(transcript.includes(listenerAlias))
+  assert.equal(intent.rule.source, 'ambient_claim')
+  assert.equal(intent.rule.actor.person_id, actor)
+  assert.equal(intent.recipientId, actor)
+  assert(intent.rule.when.some(item => item.connector?.key === entertainment.key), JSON.stringify(intent.rule))
+  assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key), JSON.stringify(intent.rule))
+  const visualConditions = intent.rule.when.filter(item => !item.connector)
+  assert.equal(visualConditions.length, 1, JSON.stringify(intent.rule))
+  await bindMember(camera, sourceKeys.camera, { observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
+  const deskAuth = await command('source-credential-issue', { input: { ...desk, evidence: [{ key: presence.key, values: [true] }],
+    activity: { actorId: actor, endpoints: [camera, phone], maxDurationMs: 65_000, observed: presence,
+      capture: { endpointId: deviceId, grantId: 'camera-capture', intervalMs: 30_000, maxWindowMs: 34_000 } } } })
+  const phonePermissions = [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
+  const issuePhone = endpoint => command('source-credential-issue', { input: { ...endpoint, evidence: phonePermissions } })
+  const phoneAuth = await issuePhone(phone)
+  const otherPhoneAuth = await issuePhone(siblingPhone)
+  const event = (externalId, facts) => ({ externalId, capturedFrom: at(Date.now() - 1), facts })
+  const submit = (token, evidence) => sourcePost('connector-evidence', token, JSON.stringify(evidence))
+  const getDecision = id => payload(
+    'SELECT payload FROM v2_notice_decision WHERE scope_id=? AND occurrence_id=? ORDER BY sequence DESC LIMIT 1', scopeId, id)?.result
+  const actions = () => command('actions', { scopeId })
+  const phoneEvent = (id, playing, researching) => event(id,
+    [{ ...entertainment, truth: playing }, { ...exception, truth: researching }])
+  assert.equal((await submit(phoneAuth.token, phoneEvent('phone-before-activity', true, false))).status, 'ignored')
+  assert.equal((await submit(deskAuth.token, event('study-start', [{ ...presence, truth: true }]))).status, 'recorded')
+  const activity = payload("SELECT payload FROM v2_native_activity WHERE source='esp32-sense' AND endpoint_id=?", deviceId)
+  const visual = await waitFor(() => memory.prepare(
+    'SELECT o.payload, e.payload_json FROM v2_semantic_observation o JOIN memory_evidence e '
+    + 'ON e.scope_id=o.scope_id AND e.id=o.evidence_id WHERE o.scope_id=? AND o.episode_id=? AND e.source_key=?'
+  ).get(scopeId, activity.episodeId, sourceKeys.camera), 'grounded actual JPEG')
+  console.log(JSON.stringify({ scopeId, transcript, rule: intent.rule, visual: JSON.parse(visual.payload_json), facts: JSON.parse(visual.payload).facts }))
+  assert(JSON.parse(visual.payload).facts.some(fact => fact.truth === true), 'VLM observation did not support the activity')
+  assert.equal((await submit(otherPhoneAuth.token, phoneEvent('other-member', true, false))).status, 'ignored')
+  assert.deepEqual(await actions(), [])
+  assert.equal((await submit(phoneAuth.token, phoneEvent('research-permitted', true, true))).status, 'recorded')
+  assert.equal(getDecision(activity.episodeId)?.reason, 'exception_applies')
+  assert.deepEqual(await actions(), [])
+  await delay(15)
+  const recreation = phoneEvent('entertainment', true, false)
+  assert.equal((await submit(phoneAuth.token, recreation)).status, 'recorded')
+  const decision = getDecision(activity.episodeId)
+  assert.equal(decision?.reason, 'conditions_supported')
+  const sourceForEvidence = memory.prepare('SELECT source_key FROM memory_evidence WHERE scope_id=? AND id=?')
+  const origins = new Map(decision.evidence_ids.map(id => [sourceForEvidence.get(scopeId, id)?.source_key, id]))
+  assert.equal(decision.evidence_ids.length, 2)
+  assert.equal(origins.get(sourceKeys.camera), JSON.parse(visual.payload).id)
+  assert(origins.has(sourceKeys.phone))
+  const delivery = await waitFor(async () => (await actions()).find(entry => entry.status === 'sent'), 'simulated board playback receipt')
+  assert.equal(delivery.action.intentId, intent.rule.id)
+  assert.equal(delivery.action.channel, 'esp32')
+  assert.equal(delivery.action.recipientId, actor)
+  const explanation = await command('action-explain', { scopeId, id: delivery.action.id })
+  assert.equal(explanation.decision.reason, 'conditions_supported')
+  assert.deepEqual(explanation.evidence.map(item => [item.kind, item.relations, item.id]).sort(),
+    [['asr', ['intent_basis'], intent.basisEvidenceId], ['connector', ['approval'], origins.get(sourceKeys.phone)],
+      ['vlm', ['approval'], origins.get(sourceKeys.camera)]].sort())
+  assert.equal((await submit(phoneAuth.token, recreation)).status, 'duplicate')
+  assert.equal((await submit(deskAuth.token, event('study-end', [{ ...presence, truth: false }]))).status, 'recorded')
+  assert.equal((await submit(phoneAuth.token, phoneEvent('outside-activity', true, false))).status, 'ignored')
+  assert.equal((await actions()).length, 1)
+  assert.equal(playback.length, 1)
+  const storedFiles = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
+  assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
+  const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
+  try {
+    const receipts = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
+      .all(delivery.action.id)
+    assert.deepEqual(receipts.map(row => row.status), ['sent'])
+  } finally { dsh.close() }
+  console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
+    basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
+    actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated' }, null, 2))
+} finally {
+  board?.terminate()
+  memory?.close()
+  if (started) await launch('Stop')
+}

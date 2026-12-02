@@ -293,6 +293,22 @@ describe('semantic extraction', () => {
       expect(fetchImpl).toHaveBeenCalledOnce()
     })
 
+  it('recovers a traditional Chinese activity and keeps the original cited phrases', async () => {
+    const text = '林林：以後做作業時如果你在看手機，就請先把作業寫完。允許查資料。'
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+      targetQuote: '林林', standingQuote: '以後做作業時', actionQuote: '請先把作業寫完',
+      conditions: ['你在看手機', '查資料'], exceptionGroups: [['查資料']],
+    } }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toMatchObject({ compiledStanding: true, intents: [{
+        when: ['做作業', '你在看手機'].map(value => ({ key: 'condition', value })),
+        exceptions: [[{ key: 'condition', value: '查資料' }]], message: '請先把作業寫完',
+      }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it.each([
     { conditions: ['你可以继续录其他音轨'], exceptionGroups: [['你可以继续录其他音轨']] },
     { conditions: ['你开始讲话', '你可以继续录其他音轨'], exceptionGroups: [] },
@@ -370,6 +386,10 @@ describe('semantic extraction', () => {
       targetQuote: '林林', standingQuote: '写作业的时候', conditions: ['写作业', '玩手机'],
       exceptionGroups: [['查资料']], actionQuote: '不要玩手机',
     }],
+    ['林林：寫字的時候別看手機。查資料可以。', {
+      targetQuote: '林林', standingQuote: '寫字的時候', conditions: ['寫字', '看手機'],
+      exceptionGroups: [['查資料']], actionQuote: '別看手機',
+    }],
     ['While you reconcile invoices, please verify the payee. Invoices you already approved are exempt.', {
       targetQuote: 'you', standingQuote: 'While you reconcile invoices', conditions: ['reconcile invoices'],
       exceptionGroups: [['Invoices you already approved']], actionQuote: 'please verify the payee',
@@ -399,6 +419,9 @@ describe('semantic extraction', () => {
   it.each([
     '林林，今天写作业的时候不要玩手机。',
     '林林，今天写完作业以后不要玩手机。',
+    '林林：今天做完作業以後不要看手機。',
+    '林林：這次寫字的時候別看手機。',
+    '林林：現在寫字的時候請關掉通知。',
     '林林，这次开车时请关掉通知。',
     '林林，现在开车时不要玩手机。',
     '林林，下次煮饭时记得关火。',
@@ -442,6 +465,7 @@ describe('semantic extraction', () => {
   it.each([
     ['林林，写作业的时候不要玩手机。查资料可以。', '写作业的时候不要玩手机。查资料可以。', '写作业', '不要玩手机。', '玩手机'],
     ['林林！录音的时候别讲话！紧急情况可以开口。', '录音的时候别讲话', '录音的时候', '别讲话！', '讲话'],
+    ['林林：寫字的時候別看手機。查資料可以。', '寫字的時候別看手機。', '寫字', '別看手機。', '看手機'],
   ])('grounds an omitted prohibited behavior and a misplaced pronoun in %s', async (text, standingQuote, activity, actionQuote, behavior) => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
       targetQuote: '你', standingQuote, conditions: [activity], exceptionGroups: [], actionQuote,

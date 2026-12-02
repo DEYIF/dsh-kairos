@@ -1,0 +1,7 @@
+{
+  "wavPath": "tests/fixtures/fused-media/agreement.wav",
+  "jpegPath": "tests/fixtures/fused-media/desk.jpg",
+  "listenerAlias": "小雨",
+  "phoneAliases": ["玩手机", "玩手機"],
+  "exceptionAliases": ["查资料", "可以查资料", "查资料可以", "查資料", "可以查資料", "查資料可以"]
+}

@@ -134,14 +134,16 @@ describe('room audio intake', () => {
     const aliases = [{ personId: first, aliases: ['苗苗', '孩子'] }, { personId: second, aliases: ['森森', '孩子'] }]
     expect(resolveRoomAddressee(transcript, aliases, speaker)).toBe(first)
     expect(resolveRoomAddressee('森森，记得拿借阅卡。', aliases, speaker)).toBe(second)
-    for (const text of ['我刚才想到了苗苗。', '孩子，先看看计划。', '苗苗、森森，大家都来。', '苗苗、访客，大家都来。']) {
+    expect(resolveRoomAddressee('苗苗：記得拿借閱卡。', aliases, speaker)).toBe(first)
+    for (const text of ['我刚才想到了苗苗。', '孩子：先看看计划。', '苗苗、森森：大家都来。',
+      '苗苗、访客，大家都来。', '刚才提到的人：苗苗。']) {
       expect(resolveRoomAddressee(text, aliases, speaker)).toBeUndefined()
     }
     expect(resolveRoomAddressee(transcript, aliases, first)).toBeUndefined()
   })
 
   it('projects the enrolled speaker and resolved addressee exactly once through the native queue', async () => {
-    const spokenToSecond = '森森，回家以后记得把图书放好。'
+    const spokenToSecond = '森森：回家以後記得把圖書放好。'
     const h = setup(vi.fn<Transcribe>(async () => ({ transcript: spokenToSecond })))
     h.grantAll()
     expect(await h.post()).toEqual({ status: 202, body: { queued: true } })

@@ -41,19 +41,19 @@ export interface StandingIntentInput {
 
 const selfPronoun = /^(?:我|本人|i|me|myself)$/iu
 const listenerPronoun = /^(?:你|您|you|yourself)$/iu
-const recurrence = /以后|今后|往后|日后|从今|从现在起|每(?:次|当|天|日|周|月|年|逢)|凡是|一律|\b(?:always|whenever|every|thereafter|hereafter|henceforth|routinely|going forward|from now on|in (?:the )?future|each time|any time)\b/iu
-const calendar = /^(?:每(?:天|日|早|晚|周[一二三四五六日天]?|星期[一二三四五六日天]?|月|年)|每?(?:周|星期)[一二三四五六日天]|(?:(?:every|each) )?(?:day|week|month|year|morning|evening|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|daily|weekly|monthly|yearly)$/iu
-const wallClock = /^(?:(?:上午|中午|下午|晚上|凌晨|清晨)?[0-9零〇一二两三四五六七八九十]{1,3}(?:点|时)(?:半|[0-9零〇一二三四五六七八九十]{1,3}分)?|(?:at )?\d{1,2}(?::\d{2}(?::\d{2})?)?(?: ?[ap]\.?m\.?)?|(?:at )?(?:noon|midnight))$/iu
+const recurrence = /[以今往日][后後]|[从從](?:今|[现現]在起)|每(?:次|[当當]|天|日|[周週]|月|年|逢)|凡是|一律|\b(?:always|whenever|every|thereafter|hereafter|henceforth|routinely|going forward|from now on|in (?:the )?future|each time|any time)\b/iu
+const calendar = /^(?:每(?:天|日|早|晚|[周週][一二三四五六日天]?|星期[一二三四五六日天]?|月|年)|每?(?:[周週]|星期)[一二三四五六日天]|(?:(?:every|each) )?(?:day|week|month|year|morning|evening|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|daily|weekly|monthly|yearly)$/iu
+const wallClock = /^(?:(?:上午|中午|下午|晚上|凌晨|清晨)?[0-9零〇一二两兩三四五六七八九十]{1,3}[点點时時](?:半|[0-9零〇一二三四五六七八九十]{1,3}分)?|(?:at )?\d{1,2}(?::\d{2}(?::\d{2})?)?(?: ?[ap]\.?m\.?)?|(?:at )?(?:noon|midnight))$/iu
 const quotedSpeech = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"\r\n]*"/gu
-const activityTime = /的时候|期间|(?<!小|同|暂|实|当)时(?!间|刻|段|候|期|限|钟|点|效|速|常|长|代)|\b(?:when|while)\b/iu
-const boundedOccasion = /今天|今[早晚晨夜]|明天|后天|这(?:一)?(?:次|轮|回|趟)|本次|[上下](?:一)?次|现在|眼下|刚才|刚刚|[等待]会儿?|\b(?:today|tonight|tomorrow|now|currently|this (?:time|once|session|round|morning|afternoon|evening|week|month)|(?:last|next) (?:time|session|round|week|month))\b/iu
-const directive = /不要|别|不许|不准|不能|不得|不可|禁止|请|勿|记得|务必|必须|应当|应该|只准|只能|一定要|\b(?:do not|don['’]t|never|must(?:n['’]t)?|should(?:n['’]t)?|please|remember to|make sure|need to|have to)\b/iu
-const prohibition = /^(?:(?:请\s*)?(?:不可以|不要|别|不许|不准|不能|不得|不可|禁止|勿)\s*|(?:please[,\s]+)?(?:do not|don['’]t|never|must not|mustn['’]t|should not|shouldn['’]t)(?:\s+|$))/iu
-const reportedPrefix = /(?:听说|据说|说|提到|告诉(?:过)?)[\s：:，,]*(?:你|您)?$|\b(?:said|says|told|heard|mentioned|according to)\b[^.;!?]*$/iu
-const recurringFromNow = /从现在起|\bfrom now on\b/giu
-const chineseAntecedent = /^\s*([^,，。！？!?：:；;\r\n]{1,160}?)(?:的时候|之时|时)\s*[,，]?\s*(?:如果|若(?:是)?|要是)/u
+const activityTime = /的[时時]候|期[间間]|(?<![小同暂暫实實当當])[时時](?![间間刻段候期限钟鐘点點效速常长長代])|\b(?:when|while)\b/iu
+const boundedOccasion = /今天|今[早晚晨夜]|明天|[后後]天|[这這](?:一)?[次轮輪回趟]|本次|[上下](?:一)?次|[现現]在|眼下|[刚剛]才|[刚剛]{2}|[等待][会會][儿兒]?|\b(?:today|tonight|tomorrow|now|currently|this (?:time|once|session|round|morning|afternoon|evening|week|month)|(?:last|next) (?:time|session|round|week|month))\b/iu
+const directive = /不要|[别別]|不[许許准準能得可]|禁止|[请請勿]|[记記]得|[务務]必|必[须須]|[应應][当當该該]|只[准準能]|一定要|\b(?:do not|don['’]t|never|must(?:n['’]t)?|should(?:n['’]t)?|please|remember to|make sure|need to|have to)\b/iu
+const prohibition = /^(?:(?:[请請]\s*)?(?:不可以|不要|[别別]|不[许許准準能得可]|禁止|勿)\s*|(?:please[,\s]+)?(?:do not|don['’]t|never|must not|mustn['’]t|should not|shouldn['’]t)(?:\s+|$))/iu
+const reportedPrefix = /(?:[听聽据據]?[说說]|提到|告[诉訴](?:[过過])?)[\s：:，,]*(?:你|您)?$|\b(?:said|says|told|heard|mentioned|according to)\b[^.;!?]*$/iu
+const recurringFromNow = /[从從][现現]在起|\bfrom now on\b/giu
+const chineseAntecedent = /^\s*([^,，。！？!?：:；;\r\n]{1,160}?)(?:的[时時]候|之?[时時])\s*[,，]?\s*(?:如果|若(?:是)?|要是)/u
 const englishAntecedent = /^\s*,?\s*(?:when|while)\s+([^,.;:!?]{1,160}?)\s*,\s*(?:if|provided that)\b/iu
-const permissionCue = /可以|允许|准许|除非|例外|\b(?:may|allowed|permitted|unless|except|exempt)\b/iu
+const permissionCue = /可以|[允准準][许許]|除非|例外|\b(?:may|allowed|permitted|unless|except|exempt)\b/iu
 
 function unquotedText(text: string): string {
   return text.replace(quotedSpeech, ' ')

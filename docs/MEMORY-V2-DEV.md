@@ -262,6 +262,21 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-android` 使用 ADB 输出夹具和真实隔离 DSH，验证已登记的不同类别可以支持或反驳同一条件，未登记应用保持静默。相机证据和登记类别齐备后只投递一次。本机尚未发现可用于 USB ADB 联测的 Android 测试设备。
 
+### 用真实模型串联语音、视觉和投递
+
+在独立 worktree 根目录为 `KAIROS_DEV_ASR`、`KAIROS_DEV_VLM` 和 `KAIROS_DEV_MODEL` 分别设置私有环回 `_URL` 及 `_NAME`，先构建，再运行下面的命令。脚本启动和关闭一个临时 `kairos-dev` 实例，使用 DSH 3184 和模拟板网关 18990、18991。
+
+~~~powershell
+pnpm build
+node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture.json
+~~~
+
+随附的音频由 SAPI 合成，相机帧为生成的插画。Whisper base 从 WAV 转写「小雨，写字的时候别玩手机，可以查资料」。已登记受话人的实际转写成为家庭约定的来源，Qwen3-4B 提取触发条件和例外。独立的结构化来源开启后续活动，模拟 ESP32 经真实 TLS 网关交回 JPEG，SmolVLM-256M 描述画面中的写字动作，再由 Qwen 核对活动条件。手机状态来自带凭据的合成结构化报告。
+
+联测覆盖缺少手机状态、另一位成员的手机、允许查资料、活动外报告及重复报告。目标成员的娱乐状态与视觉依据齐备时，只形成一条 DSH Outbox `sent` 回执。模拟板收到实际合成的 PCM 后回报匹配样本数的 `played`。动作解释可查到原 WAV 的转写证据和两条独立触发依据。画面支持正在写字。判断写的是作业需要能够区分作业和其他写字活动的上下文。现场采音、实拍、手机上报和可听播放按真机验收。
+
+房间称呼允许逗号或冒号。长期约定编译接受简繁体时间标记和指令，同时保留原始转写字形作为引文。手机目录中的简体和繁体别名按各自原词登记。
+
 ### 使用专用模型复验
 
 在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。

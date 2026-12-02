@@ -90,7 +90,7 @@ export function resolveRoomAddressee(
       names.set(key, people)
     }
   }
-  const clauses = transcript.normalize('NFKC').trim().split(/[,!?.;。！？\n]/u)
+  const clauses = transcript.normalize('NFKC').trim().split(/[,:!?.;。！？\n]/u)
   const candidates = new Set<string>()
   for (const clause of clauses) {
     const tokens = clause.split('、').map(normalizeAlias)
