@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 
 export const roomAudioModel = 'kairos-room-audio-fixture'
+export const roomAudioAnchor = '苗苗，我想跟你说一件事。'
 
 function syntheticAudio(frequency) {
   const sampleRate = 16_000
@@ -28,12 +29,14 @@ function syntheticAudio(frequency) {
 export function createRoomAudioFixture(transcript) {
   const wav = syntheticAudio(440)
   const unclearWav = syntheticAudio(660)
+  const anchorWav = syntheticAudio(330)
   let asrRequests = 0
 
   return {
     get requests() { return asrRequests },
     wav,
     unclearWav,
+    anchorWav,
     async handle(request, response) {
       if (request.url !== '/v1/audio/transcriptions') return false
       assert.equal(request.method, 'POST')
@@ -54,11 +57,12 @@ export function createRoomAudioFixture(transcript) {
       assert(file && typeof file.arrayBuffer === 'function')
       assert.equal(file.type, 'audio/wav')
       const bytes = Buffer.from(await file.arrayBuffer())
-      const clear = bytes.equals(wav)
-      assert(clear || bytes.equals(unclearWav), 'The room upload changed before reaching ASR.')
+      const text = bytes.equals(wav) ? transcript : bytes.equals(anchorWav) ? roomAudioAnchor
+        : bytes.equals(unclearWav) ? '苗苗、小宇，大家先停一停。' : undefined
+      assert(text, 'The room upload changed before reaching ASR.')
       asrRequests++
       response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ text: clear ? transcript : '苗苗、小宇，' + transcript.split('，').slice(1).join('，') }))
+      response.end(JSON.stringify({ text }))
       return true
     },
   }
@@ -72,13 +76,18 @@ export async function createRoomAudioSmoke({ base, fixture, command, roomInput }
     ] },
   } })
   assert(typeof credential.token === 'string' && credential.token.length > 0)
+  const conversationId = 'homework-conversation'
+  const anchorId = 'named-room-audio'
 
-  function send(externalId, wav, token) {
+  function send(externalId, wav, token, options = {}) {
     return fetch(base + '/kairos/api/memory-v2/room-audio', {
       method: 'POST', signal: AbortSignal.timeout(10_000), redirect: 'manual', body: wav,
       headers: { 'content-type': 'audio/wav', 'x-kairos-source-event-id': externalId,
-        'x-kairos-captured-from': roomInput.capturedFrom, 'x-kairos-captured-to': roomInput.capturedTo,
-        ...(token ? { 'x-kairos-source-token': token } : {}) },
+        'x-kairos-captured-from': options.capturedFrom ?? roomInput.capturedFrom,
+        'x-kairos-captured-to': options.capturedTo ?? roomInput.capturedTo,
+        ...(token ? { 'x-kairos-source-token': token } : {}),
+        ...(options.conversationId ? { 'x-kairos-conversation-id': options.conversationId } : {}),
+        ...(options.previousId ? { 'x-kairos-previous-event-id': options.previousId } : {}) },
     })
   }
 
@@ -99,7 +108,22 @@ export async function createRoomAudioSmoke({ base, fixture, command, roomInput }
   assert.equal(fixture.requests, 1)
 
   return {
-    submit: async input => accepted(await send(input.externalId, fixture.wav, credential.token), 'Attributed room audio response'),
+    async anchor() {
+      const endsAt = Date.parse(roomInput.capturedFrom) - 1_000
+      const anchor = await accepted(await send(anchorId, fixture.anchorWav, credential.token, {
+        conversationId, capturedFrom: new Date(endsAt - 5_000).toISOString(), capturedTo: new Date(endsAt).toISOString(),
+      }), 'Explicitly addressed room audio response')
+      assert.equal(anchor.queued, true)
+    },
+    async assertDifferentConversationSilent() {
+      const unclear = await accepted(await send('another-conversation-audio', fixture.wav, credential.token, {
+        conversationId: 'separate-homework-conversation', previousId: anchorId,
+      }), 'Different conversation follow-up response')
+      assert.equal(unclear.queued, false)
+    },
+    submit: async input => accepted(await send(input.externalId, fixture.wav, credential.token, {
+      conversationId, previousId: anchorId,
+    }), 'Attributed room audio response'),
     async revoke() {
       assert.deepEqual(await command('source-credential-revoke', { id: credential.id }), { revoked: true })
       const calls = fixture.requests

@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createIngressSmoke } from './memory-v2-ingress-smoke.mjs'
-import { createRoomAudioSmoke } from './memory-v2-room-audio-smoke.mjs'
+import { createRoomAudioSmoke, roomAudioAnchor } from './memory-v2-room-audio-smoke.mjs'
 
 const timezone = 'Asia/Hong_Kong'
 const purpose = 'household-acceptance'
@@ -17,6 +17,7 @@ const roomSource = 'room-dialogue'
 const deskSource = 'desk-sensor'
 const phoneSource = 'phone-state'
 export const householdDialogue = '苗苗，以后写作业时如果手机正在播娱乐短视频，就先把作业写完。看老师发的课程视频时可以继续。'
+export const householdContinuation = '还有，你以后写作业时如果手机正在播娱乐短视频，就先把作业写完。看老师发的课程视频时可以继续。'
 const deskText = '书桌观察记录。参与者在写作业。'
 const entertainment = '手机状态记录。娱乐短视频正在播放。课程查阅状态为关闭。'
 const classVideo = '手机状态记录。短视频正在播放，当前视频是这次作业需要查阅的课程。'
@@ -32,10 +33,11 @@ export function householdCandidates(evidence, people) {
   const { id, kind, occurredAt, text } = evidence
   assert(Number.isSafeInteger(occurredAt), 'Native household input must preserve source time.')
   if (kind === 'asr') {
-    assert.equal(text, householdDialogue)
+    assert([householdDialogue, householdContinuation, roomAudioAnchor].includes(text), 'Unexpected household utterance.')
     assert.equal(evidence.speakerPersonId, adult)
     assert.equal(evidence.addresseePersonId, child)
     assert.equal(evidence.timeOrigin.kind, 'observation')
+    if (text === roomAudioAnchor) return { facts: [], intents: [] }
     return { facts: [], intents: [{
       evidenceIds: [id],
       actor: { personId: child },
@@ -68,7 +70,7 @@ export function householdCandidates(evidence, people) {
 export async function householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests, ingress, roomAudio }) {
   const scopeId = `household-${runId}`
   const now = Date.now()
-  const spokenAt = now - 2 * 60 * 60_000
+  const spokenAt = now - (roomAudio ? 20_000 : 2 * 60 * 60_000)
   const spokenEnd = spokenAt + 5_000
   const windowMs = 24 * 60 * 60_000
   const endpoints = [deskEndpoint, phoneEndpoint].map(endpointId => ({ source: 'connector', endpointId }))
@@ -81,6 +83,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
   const dsh = new DatabaseSync(dshPath, { readOnly: true })
   let sourceIngress
   let audioIngress
+  let anchorEvidence
 
   async function bind(source, endpointId, sourceKey, extra) {
     await command('native-bind', { input: { ...shared, source, endpointId, sourceKey, ...extra } })
@@ -89,7 +92,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
   async function grant(personId, operation, restrictions) {
     await command('grant', { input: {
       scopeId, id: `${personId}-${operation}`, grantedByPersonId: personId, subjectPersonId: personId,
-      granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: permission, validFrom: spokenAt - 10,
+        granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: permission, validFrom: spokenAt - 10_000,
       restrictions,
     } })
   }
@@ -151,7 +154,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     await command('scope', { input: { id: scopeId, kind: 'household', timeZone: timezone } })
     for (const id of [adult, child, sibling]) await command('person', { input: { scopeId, id } })
     await command('evidence', { input: {
-      scopeId, id: permission, sourceKey: 'fixture-control', externalId: permission, kind: 'confirmation', receivedAt: spokenAt - 100,
+      scopeId, id: permission, sourceKey: 'fixture-control', externalId: permission, kind: 'confirmation', receivedAt: spokenAt - 15_000,
     } })
     for (const id of [adult, child, sibling]) {
       await grant(id, 'remember', { sourceKeys: [roomSource, deskSource, phoneSource] })
@@ -174,6 +177,11 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       audioIngress = await createRoomAudioSmoke({ ...roomAudio, command, roomInput })
       assert.equal(memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total, 0)
       assert.equal(observedRequests.length, 0)
+      await audioIngress.anchor()
+      const anchor = await waitFor(() => observedRequests.find(item => item.text === roomAudioAnchor), 'explicit room anchor')
+      anchorEvidence = await waitFor(() => projectionOf(anchor), 'explicit room anchor projection')
+      assert.deepEqual(anchorEvidence.intents, [])
+      await audioIngress.assertDifferentConversationSilent()
     } else if (ingress) {
       sourceIngress = await createIngressSmoke({ ...ingress, command, roomInput, deskEndpoint, phoneEndpoint, deskText })
       assert.equal(memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total, 0)
@@ -183,10 +191,16 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
         { queued: false })
     }
     assert.equal((await submitRoom(roomInput)).queued, true)
-    const spoken = await waitFor(() => observedRequests.find(item => item.text === householdDialogue), 'room dialogue inference')
+    const ruleText = roomAudio ? householdContinuation : householdDialogue
+    const spoken = await waitFor(() => observedRequests.find(item => item.text === ruleText), 'room dialogue inference')
     const agreement = await waitFor(() => projectionOf(spoken), 'room dialogue projection')
     assert.equal(agreement.sourceTime, spokenAt)
     assert.equal(agreement.sourceEnd, spokenEnd)
+    if (anchorEvidence) {
+      const parents = memory.prepare('SELECT parent_id AS id FROM memory_evidence_parent WHERE scope_id=? AND evidence_id=?')
+        .all(scopeId, agreement.id)
+      assert.deepEqual(parents.map(item => item.id), [anchorEvidence.id])
+    }
     assert.equal(agreement.intents.length, 1)
     assert.equal(agreement.intents[0].state, 'active')
     const intentId = agreement.intents[0].id
@@ -243,7 +257,7 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
     await audioIngress?.revoke()
     await waitFor(() => memory.prepare('SELECT count(*) AS total FROM v2_native_job').get().total === 0 || undefined, 'native queue drain')
     assert.equal(observedRequests.length, callsBeforeReplay)
-    if (roomAudio) assert.equal(roomAudio.fixture.requests, 2, 'Only the ambiguous and attributed clips should reach ASR.')
+    if (roomAudio) assert.equal(roomAudio.fixture.requests, 4, 'Replayed and unauthorized clips should stay outside ASR.')
     assert.deepEqual(await command('actions', { scopeId }), [dispatched])
     assert.equal(receiptCount(), 1)
     const files = (await readdir(deliveries)).filter(filename => filename.endsWith('.json'))
@@ -256,7 +270,8 @@ export async function householdSmoke({ command, devDir, runId, waitFor, verifyOu
       outbox: 'sent', evidence: [desk.id, phone.id], delivered, modelCalls: observedRequests.length,
       silentCases: ['actor_mismatch', 'exception_applies', 'independent_sources_missing', 'evidence_missing'],
       ingressRejections: sourceIngress?.checks,
-      roomAudio: roomAudio && { asrCalls: roomAudio.fixture.requests, ambiguous: 'silent', revoked: 'rejected' },
+      roomAudio: roomAudio && { asrCalls: roomAudio.fixture.requests, ambiguous: 'silent', revoked: 'rejected',
+        otherConversation: 'silent', priorEvidence: anchorEvidence?.id },
     }, null, 2))
   } finally {
     memory.close()

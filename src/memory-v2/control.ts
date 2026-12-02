@@ -23,7 +23,8 @@ import type { AutomaticWorkReports } from './auto-work.ts'
 import { captureScheduleSchema, type CaptureSchedules } from './capture-schedule.ts'
 import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
 import { explainAction } from './explain.ts'
-import { InvalidRoomWavError, MAX_ROOM_WAV_BYTES, resolveRoomAddressee, transcribeRoomAudio } from './room-audio.ts'
+import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, transcribeRoomAudio } from './room-audio.ts'
+import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
 
 const path = '/kairos/api/memory-v2'
 const id = z.string().min(1).max(200)
@@ -325,11 +326,16 @@ export function registerMemoryIngress(web: DeviceApiHost, native: NativeIngress,
 
 const roomAudioHeaders = nativeRoomUtteranceSchema.pick({ externalId: true, capturedFrom: true }).extend({
   capturedTo: z.iso.datetime({ offset: true }),
-})
+  conversationId: id.optional(),
+  previousExternalId: id.optional(),
+}).refine(input => input.previousExternalId === undefined || (input.conversationId !== undefined
+  && input.externalId !== input.previousExternalId))
 
 export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
   perception: Pick<PerceptionProvider, 'transcribeAudio'>): () => void {
   const pending = new Set<string>()
+  const pendingConversations = new Set<string>()
+  const conversations = new RoomConversation()
   let active = true
   const unregister = web.register({
     kind: 'exact', path: '/kairos/api/memory-v2/room-audio',
@@ -345,9 +351,11 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
       const parsed = roomAudioHeaders.safeParse({
         externalId: request.headers['x-kairos-source-event-id'],
         capturedFrom: request.headers['x-kairos-captured-from'], capturedTo: request.headers['x-kairos-captured-to'],
+        conversationId: request.headers['x-kairos-conversation-id'],
+        previousExternalId: request.headers['x-kairos-previous-event-id'],
       })
       if (!parsed.success) return send(response, { error: 'Invalid audio event headers' }, 400)
-      const { externalId, capturedFrom, capturedTo } = parsed.data
+      const { externalId, capturedFrom, capturedTo, conversationId, previousExternalId } = parsed.data
       const startsAt = Date.parse(capturedFrom)
       const endsAt = Date.parse(capturedTo)
       if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || startsAt < 0 || endsAt <= startsAt
@@ -360,10 +368,14 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
       if (status === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
       if (status === 'duplicate') return send(response, { queued: false }, 202)
       const identity = JSON.stringify([route.endpointId, externalId])
-      if (pending.has(identity)) return send(response, { error: 'Audio event is already in progress' }, 409)
+      const pendingKey = conversationId === undefined ? undefined : JSON.stringify([route.endpointId, conversationId])
+      if (pending.has(identity) || (pendingKey && pendingConversations.has(pendingKey))) {
+        return send(response, { error: 'Audio event is already in progress' }, 409)
+      }
       if (pending.size >= 4) return send(response, { error: 'Room audio is busy' }, 503)
       if (Number(request.headers['content-length']) > MAX_ROOM_WAV_BYTES) return send(response, { error: 'Audio too large' }, 413)
       pending.add(identity)
+      if (pendingKey) pendingConversations.add(pendingKey)
       try {
         const chunks: Buffer[] = []
         let size = 0
@@ -384,22 +396,35 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           if (!current.audio) return 'unauthorized'
           const admission = admit(current)
           if (admission === 'denied') return 'denied'
-          if (admission === 'duplicate' || !transcript) return false
-          const addressee = resolveRoomAddressee(transcript,
-            current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases })), current.speakerKey)
-          return addressee !== undefined && native.enqueueRoomUtterance({
+          if (admission === 'duplicate') return { queued: false }
+          const aliases = current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases }))
+          const attribution = classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)
+          const revision = conversationId && native.credentialBinding('room-dialogue', current.endpointId)?.revision
+          const now = Date.now()
+          const turn: RoomConversationTurn | undefined = revision ? {
+            key: JSON.stringify([current.endpointId, revision, conversationId]), speakerKey: current.speakerKey,
+            credentialKey: digest(token).toString('hex'), externalId, previousExternalId,
+            capturedFrom: startsAt, capturedTo: endsAt, attribution, now,
+          } : undefined
+          const contextual = turn && attribution.kind === 'follow_up' ? conversations.resolve(turn) : undefined
+          const addresseeKey = attribution.kind === 'explicit' ? attribution.addresseeKey : contextual?.addresseeKey
+          const queued = Boolean(transcript && addresseeKey && native.enqueueRoomUtterance({
             endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript,
-            speakerKey: current.speakerKey, addresseeKey: addressee,
-          })
+            speakerKey: current.speakerKey, addresseeKey,
+          }, now, contextual?.evidenceId))
+          const evidenceId = queued && turn ? native.roomAudioEvidenceId(current.endpointId, externalId) : undefined
+          return { queued, turn, evidenceId }
         })
         if (result === undefined || result === 'unauthorized') return send(response, { error: 'Unauthorized' }, 401)
         if (result === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
-        return send(response, { queued: result }, 202)
+        if (result.turn) conversations.commit(result.turn, result.evidenceId)
+        return send(response, { queued: result.queued }, 202)
       } catch (error) {
         if (error instanceof InvalidRoomWavError) return send(response, { error: 'Invalid WAV clip' }, 400)
         return send(response, { error: 'Room audio could not be processed' }, 503)
       } finally {
         pending.delete(identity)
+        if (pendingKey) pendingConversations.delete(pendingKey)
       }
     },
   })

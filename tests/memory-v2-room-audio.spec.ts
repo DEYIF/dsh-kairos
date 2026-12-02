@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DeviceApiHost } from '../src/device-api.ts'
 import { registerMemoryRoomAudio } from '../src/memory-v2/control.ts'
+import { withdrawMemoryEvidence } from '../src/memory-v2/correction.ts'
 import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
 import { NativeIngress } from '../src/memory-v2/native.ts'
 import { InvalidRoomWavError, resolveRoomAddressee, transcribeRoomAudio } from '../src/memory-v2/room-audio.ts'
@@ -21,6 +22,7 @@ const secondKey = 'second-child-voice'
 const endpointId = 'room-mic'
 const roomRoute = { source: 'room-dialogue', endpointId, speakerKey, addresseeKey } as const
 const transcript = '苗苗，以后在这个房间做功课时，先做完再开视频。'
+const followUp = '还有，你做作业的时候别看娱乐视频。'
 const speaker = 'guardian'
 const first = 'first-child'
 const second = 'second-child'
@@ -47,6 +49,10 @@ function monoWav() {
   return wav
 }
 
+function conversation(id: string, previous?: string): Record<string, string> {
+  return { 'x-kairos-conversation-id': id, ...(previous ? { 'x-kairos-previous-event-id': previous } : {}) }
+}
+
 type Transcribe = NonNullable<PerceptionProvider['transcribeAudio']>
 type RoomRoute = Parameters<DeviceApiHost['register']>[0]
 
@@ -61,13 +67,14 @@ function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enr
   const capturedTo = capturedFrom + 100
   db.putScope({ id: scopeId, kind: 'household', timeZone: 'Asia/Hong_Kong' })
   for (const personId of [speaker, first, second]) db.putPerson({ scopeId, id: personId })
-  db.appendEvidence({ scopeId, id: 'permission', externalId: 'permission', sourceKey: 'trusted-setup', kind: 'confirmation', receivedAt: now - 60_000 })
+  const approvalAt = now - 60 * 60_000
+  db.appendEvidence({ scopeId, id: 'permission', externalId: 'permission', sourceKey: 'trusted-setup', kind: 'confirmation', receivedAt: approvalAt })
   native.bind({ source: 'room-dialogue', scopeId, endpointId, sourceKey: roomSource, purpose, timeZone: 'Asia/Hong_Kong',
     peopleBySender: { [speakerKey]: speaker, [addresseeKey]: first, [secondKey]: second },
   })
   const grant = (personId: string, operation: 'capture' | 'remember') => db.putGrant({
     scopeId, id: `${operation}-${personId}`, grantedByPersonId: personId, subjectPersonId: personId,
-    purpose, operation, granteeRef: 'kairos', confirmationEvidenceId: 'permission', validFrom: now - 60_000,
+    purpose, operation, granteeRef: 'kairos', confirmationEvidenceId: 'permission', validFrom: approvalAt,
     restrictions: { sourceKeys: [roomSource], kinds: ['asr'] },
   })
   const token = access.issue({ ...roomRoute, audio: { addressees: [
@@ -77,12 +84,15 @@ function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enr
   registerMemoryRoomAudio({ register(route) { routes.push(route); return () => {} } }, native, access, { transcribeAudio: transcribe })
   expect(routes.map(route => [route.kind, route.path])).toEqual([['exact', '/kairos/api/memory-v2/room-audio']])
 
-  async function post(input: { id?: string; token?: string; body?: Buffer } = {}) {
+  async function post(input: {
+    id?: string; token?: string; body?: Buffer; startsAt?: number; endsAt?: number; headers?: Record<string, string>
+  } = {}) {
     const req = Object.assign(Readable.from([input.body ?? monoWav()]), {
       method: 'POST', headers: {
         'content-type': 'audio/wav', 'x-kairos-source-token': input.token ?? token,
         'x-kairos-source-event-id': input.id ?? 'fixture-clip',
-        'x-kairos-captured-from': new Date(capturedFrom).toISOString(), 'x-kairos-captured-to': new Date(capturedTo).toISOString(),
+        'x-kairos-captured-from': new Date(input.startsAt ?? capturedFrom).toISOString(),
+        'x-kairos-captured-to': new Date(input.endsAt ?? capturedTo).toISOString(), ...input.headers,
       },
     }) as unknown as IncomingMessage
     let status = 0
@@ -99,7 +109,7 @@ function setup(transcribe = vi.fn<Transcribe>(async () => ({ transcript })), enr
     }
   }
   const drain = async () => { native.tick(Date.now()); await native.idle() }
-  return { db, runtime, access, native, extractor, transcribe, grant, grantAll, post, drain, capturedFrom }
+  return { db, runtime, access, native, extractor, transcribe, grant, grantAll, post, drain, capturedFrom, now }
 }
 
 describe('room audio intake', () => {
@@ -169,6 +179,104 @@ describe('room audio intake', () => {
     expect(h.extractor).not.toHaveBeenCalled()
     expect(h.runtime.listActions(scopeId)).toEqual([])
     expect(h.db.db.prepare('SELECT COUNT(*) AS count FROM memory_evidence').get()?.count).toBe(1)
+  })
+
+  it('preserves the explicitly addressed parent of a verified same-conversation continuation', async () => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: followUp })
+    const h = setup(asr)
+    h.grantAll()
+    const startedAt = h.now - 15_000
+    const followsAt = startedAt + 1000
+    expect(await h.post({ id: 'named', startsAt: startedAt, endsAt: startedAt + 100, headers: conversation('room-thread') }))
+      .toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await h.post({ id: 'follow', startsAt: followsAt, endsAt: followsAt + 100, headers: conversation('room-thread', 'named') }))
+      .toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    const seen = h.extractor.mock.calls.map(([input]) => input.evidence[0]!)
+    expect(seen).toEqual([
+      expect.objectContaining({ text: transcript, speakerPersonId: speaker, addresseePersonId: first, occurredAt: startedAt }),
+      expect.objectContaining({ text: followUp, speakerPersonId: speaker, addresseePersonId: first, occurredAt: followsAt }),
+    ])
+    expect(h.db.getEvidence(scopeId, seen[1]!.id)?.parentIds).toEqual([seen[0]!.id])
+  })
+
+  it.each(['new conversation', 'different speaker', 'stale capture', 'wrong predecessor', 'missing predecessor'] as const)(
+    'does not inherit the addressee from a %s',
+    async test => {
+      const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: followUp })
+      const h = setup(asr)
+      h.grantAll()
+      const startedAt = h.now - 45_000
+      expect(await h.post({ id: 'named', startsAt: startedAt, endsAt: startedAt + 100, headers: conversation('room-thread') }))
+        .toEqual({ status: 202, body: { queued: true } })
+      await h.drain()
+      const followsAt = startedAt + (test === 'stale capture' ? 31_000 : 1000)
+      const otherSpeaker = test === 'different speaker' ? h.access.issue({
+        ...roomRoute, speakerKey: secondKey, audio: { addressees: [{ key: addresseeKey, aliases: ['苗苗'] }] },
+      }).token : undefined
+      const predecessor = test === 'missing predecessor' ? undefined : test === 'wrong predecessor' ? 'wrong-id' : 'named'
+      expect(await h.post({ id: 'follow', startsAt: followsAt, endsAt: followsAt + 100, token: otherSpeaker,
+        headers: conversation(test === 'new conversation' ? 'other-thread' : 'room-thread', predecessor),
+      })).toEqual({ status: 202, body: { queued: false } })
+      await h.drain()
+      expect(h.extractor).toHaveBeenCalledTimes(1)
+      expect(h.db.db.prepare('SELECT COUNT(*) AS count FROM memory_evidence').get()?.count).toBe(2)
+    },
+  )
+
+  it('invalidates an addressee when multiple names are spoken and accepts a fresh clear vocative', async () => {
+    const other = '森森，记得把书放好。'
+    const asr = vi.fn<Transcribe>()
+      .mockResolvedValueOnce({ transcript })
+      .mockResolvedValueOnce({ transcript: '苗苗、森森，大家都来。' })
+      .mockResolvedValueOnce({ transcript: followUp })
+      .mockResolvedValueOnce({ transcript: other })
+    const h = setup(asr)
+    h.grantAll()
+    const startedAt = h.now - 5000
+    const postClip = (id: string, offset: number, previous?: string) => h.post({
+      id, startsAt: startedAt + offset, endsAt: startedAt + offset + 100, headers: conversation('room-thread', previous),
+    })
+    expect(await postClip('named', 0)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(await postClip('ambiguous', 1000, 'named')).toEqual({ status: 202, body: { queued: false } })
+    expect(await postClip('old-continuation', 2000, 'named')).toEqual({ status: 202, body: { queued: false } })
+    expect(await postClip('new-named', 3000)).toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    expect(h.extractor.mock.calls.map(([input]) => input.evidence[0]?.addresseePersonId)).toEqual([first, second])
+  })
+
+  it.each(['你和森森把图书放好。', 'You and Sensen should put the books away.'])(
+    'does not infer a singular addressee from a plural direct address',
+    async plural => {
+      const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: plural })
+      const h = setup(asr)
+      h.grantAll()
+      expect(await h.post({ id: 'named', headers: conversation('room-thread') }))
+        .toEqual({ status: 202, body: { queued: true } })
+      await h.drain()
+      expect(await h.post({ id: 'plural', startsAt: h.capturedFrom + 1000, endsAt: h.capturedFrom + 1100,
+        headers: conversation('room-thread', 'named') })).toEqual({ status: 202, body: { queued: false } })
+      await h.drain()
+      expect(h.extractor).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('blocks continuation after withdrawal of its explicitly addressed parent', async () => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript }).mockResolvedValueOnce({ transcript: followUp })
+    const h = setup(asr)
+    h.grantAll()
+    expect(await h.post({ id: 'named', headers: conversation('room-thread') }))
+      .toEqual({ status: 202, body: { queued: true } })
+    await h.drain()
+    const anchorId = h.extractor.mock.calls[0]![0].evidence[0]!.id
+    expect(withdrawMemoryEvidence(h.runtime, scopeId, anchorId).evidenceIds).toEqual([anchorId])
+    expect(await h.post({ id: 'follow', startsAt: h.capturedFrom + 1000, endsAt: h.capturedFrom + 1100,
+      headers: conversation('room-thread', 'named') })).toEqual({ status: 202, body: { queued: false } })
+    await h.drain()
+    expect(h.extractor).toHaveBeenCalledTimes(1)
+    expect(h.runtime.listActions(scopeId)).toEqual([])
   })
 
   it.each(['capture', 'remember'] as const)('checks %s again after ASR returns', async operation => {

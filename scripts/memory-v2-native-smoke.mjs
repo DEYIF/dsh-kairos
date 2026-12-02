@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { householdCandidates, householdDialogue, householdSmoke } from './memory-v2-household-smoke.mjs'
+import { householdCandidates, householdContinuation, householdSmoke } from './memory-v2-household-smoke.mjs'
 import { createTerminalFixture, terminalSmoke } from './memory-v2-terminal-smoke.mjs'
 import { correctionSmoke } from './memory-v2-correction-smoke.mjs'
 import { memberPanelSmoke } from './memory-v2-member-panel-smoke.mjs'
@@ -57,7 +57,7 @@ const deviceId = `fixture-esp32-${runId}`
 const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
-const roomAudioFixture = withRoomAudio ? createRoomAudioFixture(householdDialogue) : undefined
+const roomAudioFixture = withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined
 
 async function readJson(req) {
   const chunks = []

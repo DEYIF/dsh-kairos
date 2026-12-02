@@ -40,6 +40,7 @@ export interface NativeSignal {
   capturedTo?: string
   actorKey?: string
   addresseeKey?: string
+  attributionEvidenceId?: string
 }
 const activityWindow = {
   episodeId: key,
@@ -364,13 +365,18 @@ export class NativeIngress {
   }
 
   /** Called by the authenticated room-provider ingress. Binding resolves both provider principals. */
-  enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now()): boolean {
+  enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now(), attributionEvidenceId?: string): boolean {
     const verified = nativeRoomUtteranceSchema.safeParse(input)
     if (!verified.success) return false
     const { speakerKey, addresseeKey, ...utterance } = verified.data
     return this.enqueue({
-      ...utterance, actorKey: speakerKey, addresseeKey, source: 'room-dialogue', kind: 'asr', mode: 'ambient',
+      ...utterance, actorKey: speakerKey, addresseeKey, attributionEvidenceId, source: 'room-dialogue', kind: 'asr', mode: 'ambient',
     }, now)
+  }
+
+  roomAudioEvidenceId(endpointId: string, externalId: string): string | undefined {
+    const row = this.binding('room-dialogue', endpointId)
+    return row && nativeEvidenceId(JSON.parse(row.payload) as NativeBinding, externalId, 'asr')
   }
 
   roomAudioAdmission(input: { endpointId: string; externalId: string; speakerKey: string; addresseeKeys: readonly string[];
@@ -434,6 +440,16 @@ export class NativeIngress {
     if (row?.revision === job.binding_revision) {
       const binding = JSON.parse(row.payload) as NativeBinding
       const input = JSON.parse(job.payload) as ScopedEvidenceProjectionInput
+      const pendingParent = input.evidence.parentIds?.find(id => !this.runtime.store.getEvidence(binding.scopeId, id))
+      if (pendingParent) {
+        const pending = db.prepare('SELECT available_at FROM v2_native_job WHERE id=?').get(pendingParent)
+        if (typeof pending?.available_at === 'number') {
+          db.prepare('UPDATE v2_native_job SET available_at=? WHERE id=?').run(Math.max(now + 500, pending.available_at), job.id)
+        } else {
+          db.prepare('DELETE FROM v2_native_job WHERE id=?').run(job.id)
+        }
+        return
+      }
       const connector = input.episode && this.connectorActivity(input.episode.id)
       const active = () => {
         if (this.binding(job.source, job.endpoint_id)?.revision !== job.binding_revision) return false
@@ -586,6 +602,7 @@ export class NativeIngress {
       evidence: {
         scopeId: binding.scopeId, id, kind: signal.kind, sourceKey: binding.sourceKey,
         externalId: id, receivedAt: millis(signal.recordedAt) ?? now, ...from,
+        parentIds: signal.source === 'room-dialogue' && signal.attributionEvidenceId ? [signal.attributionEvidenceId] : undefined,
         payload: { [payloadKey]: signal.text.trim().slice(0, 4000) }, participants,
       },
     }

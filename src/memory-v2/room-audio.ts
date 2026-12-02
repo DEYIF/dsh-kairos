@@ -2,6 +2,7 @@ import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EmptyTranscriptError, type PerceptionProvider } from '../perception.ts'
+import type { RoomAttribution } from './room-conversation.ts'
 
 export const MAX_ROOM_WAV_BYTES = 2 * 1024 * 1024
 const maxTranscriptLength = 4000
@@ -106,4 +107,13 @@ export function resolveRoomAddressee(
   if (candidates.size !== 1) return
   const [recipient] = candidates
   return recipient === verifiedSpeakerId ? undefined : recipient
+}
+
+export function classifyRoomAttribution(transcript: string, aliases: readonly RoomAlias[], speakerKey: string): RoomAttribution {
+  const addresseeKey = resolveRoomAddressee(transcript, aliases, speakerKey)
+  if (addresseeKey) return { kind: 'explicit', addresseeKey }
+  const opening = transcript.normalize('NFKC').trim().replace(/^(?:还有|還有|另外|对了|對了|also),\s*/iu, '')
+  const singularChinese = /^你(?!们|們|俩|倆|二位|几个|幾個|和|跟|与|與|及|同)\p{L}/u.test(opening)
+  const singularEnglish = /^you\s+(?!(?:all|both|two|and|or)\b)\p{L}/iu.test(opening)
+  return { kind: singularChinese || singularEnglish ? 'follow_up' : 'ambiguous' }
 }

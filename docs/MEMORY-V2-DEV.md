@@ -40,9 +40,11 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 签发 `source-credential-issue` 时，在房间输入中加入 `audio.addressees`，例如 `[{"key":"voice-child","aliases":["小宇"]},{"key":"voice-sibling","aliases":["苗苗"]}]`。列表包含 `addresseeKey`，每个键对应不同的已登记成员。每位候选受话人及说话人都需要覆盖采集时刻且仍有效的 `capture`、`remember` 授权。`capture` 需在 `restrictions.sourceKeys` 和 `restrictions.kinds` 分别限定该房间来源及 `asr`。现有文本凭据继续经 `/kairos/api/memory-v2/ingress` 提交已归因文本。启用音频的凭据通过音频入口执行上述授权校验。
 
-音频请求体直接传 WAV，使用 `Content-Type: audio/wav`。请求头还包括 `x-kairos-source-token`、`x-kairos-source-event-id`、`x-kairos-captured-from` 和 `x-kairos-captured-to`。时间使用带偏移的 ISO 时间，最长 30 秒，音频不超过 2 MiB。采集端用稳定的事件 ID 重试。只有转写开头清楚点名一位已登记受话人时，才把该段作为环境对话送入现有语义提取。受话人不明、多人并称和已入队的重复提交都返回 HTTP 202 和 `queued:false`。转写完成后再次检查凭据和授权。音频调用结束后删除临时文件，符合条件的转写按分区证据规则保存。
+音频请求体直接传 WAV，使用 `Content-Type: audio/wav`。请求头还包括 `x-kairos-source-token`、`x-kairos-source-event-id`、`x-kairos-captured-from` 和 `x-kairos-captured-to`。时间使用带偏移的 ISO 时间，最长 30 秒，音频不超过 2 MiB。采集端用稳定的事件 ID 重试。转写开头清楚点名一位已登记受话人时，系统把该段作为环境对话送入语义提取。受话人不明、多人并称和已入队的重复提交都返回 HTTP 202 和 `queued:false`。转写完成后再次检查凭据和授权。音频调用结束后删除临时文件，符合条件的转写按分区证据规则保存。
 
-`node scripts/memory-v2-native-smoke.mjs --room-audio` 在独立 DSH profile 中，验证 WAV 原始字节提交给 ASR、两名受话人歧义保持静默、令牌撤销、稳定事件去重，以及一条家庭约定经两路后续观察产生一条真实 DSH 本地投递。此用例使用可控转写和语义响应。无人点名时结合上下文判断受话人，以及房间采集端的自动说话人识别，仍待实地验收。
+房间来源可为同一段对话提供 `x-kairos-conversation-id`，并在续话中用 `x-kairos-previous-event-id` 指向紧邻的上一条来源事件。已接收的明确点名可以为同一房间、同一凭据、同一说话人的下一句明确单数第二人称续话提供一次归因。采集间隔上限和续话接收时限均为 30 秒。转场、换人、歧义、重叠或乱序都会阻断这种归因。续话证据引用提供成员归属的前一条证据，前一条被撤回时，其派生内容也进入现有的撤回流程。会话中的短时归因保存在运行内存中，重启后从下一次明确点名开始。
+
+`node scripts/memory-v2-native-smoke.mjs --room-audio` 在独立 DSH profile 中，验证 WAV 原始字节提交给 ASR、两名受话人歧义保持静默、令牌撤销、稳定事件去重，以及未再次点名的续话经两路后续观察产生一条真实 DSH 本地投递。此用例使用可控转写和语义响应。跨多轮自然对话的归因，以及房间采集端的自动说话人识别，仍待实地验收。
 
 ### 家庭场景回放
 
