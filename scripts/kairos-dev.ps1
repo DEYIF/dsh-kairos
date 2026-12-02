@@ -203,7 +203,7 @@ function Initialize-DevProfile {
   $modelPatch = if ($RealModel) {
     $modelUrl = $memoryModel.Url | ConvertTo-Json -Compress
     $modelName = $memoryModel.Name | ConvertTo-Json -Compress
-    "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName`n    memoryV2ModelResponseFormat: '$($memoryModel.ResponseFormat)'`n    memoryV2ModelTimeoutMs: $($memoryModel.TimeoutMs)"
+    "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName`n    memoryV2ModelResponseFormat: '$($memoryModel.ResponseFormat)'`n    memoryV2ModelTimeoutMs: $($memoryModel.TimeoutMs)`n    memoryV2GroundObservations: $($memoryModel.GroundObservations)"
   } elseif ($MemoryFixturePort) {
     "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
   } else { '' }
@@ -317,6 +317,7 @@ $memoryModel = if ($RealModel) {
   }
   $configuredModel.ResponseFormat = $responseFormat
   $configuredModel.TimeoutMs = $modelTimeoutMs
+  $configuredModel.GroundObservations = if ($env:KAIROS_DEV_GROUND_OBSERVATIONS -eq '1') { 'true' } else { 'false' }
   $configuredModel
 }
 $vlmModel = if ($DevicePerception) { Get-DevModelConfig 'KAIROS_DEV_VLM' -Optional }

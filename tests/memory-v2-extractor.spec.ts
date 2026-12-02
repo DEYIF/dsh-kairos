@@ -100,6 +100,36 @@ describe('semantic extraction', () => {
     await expect(extract(input)).rejects.toThrow('unknown fact subject')
   })
 
+  it('uses only referenced conditions and genuine observation quotes in focused mode', async () => {
+    const observation = { id: 'camera', kind: 'vlm' as const, text: '孩子正在写作业。她手持手机，屏幕内容无法辨认。',
+      observedPersonId: 'child' }
+    const conditions = [
+      { key: 'activity', value: 'homework' }, { key: 'phone_use', value: 'short_video' },
+      { key: 'screen_state', value: 'visible' }, { key: 'activity', value: 'talking' },
+    ]
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body))
+      expect(body.response_format.json_schema.name).toBe('kairos_observation_judgments')
+      expect(JSON.parse(body.messages[1].content)).toMatchObject({ subject: '林林',
+        observation: { kind: 'vlm', text: observation.text },
+        conditions: conditions.map((item, index) => ({ index, ...item })) })
+      return completion({ judgments: [
+        { index: 0, verdict: 'supports', quote: '正在写作业' },
+        { index: 1, verdict: 'supports', quote: '正在刷短视频' },
+        { index: 2, verdict: 'unknown', quote: null },
+        { index: 3, verdict: 'supports', quote: '手持手机' },
+        { index: 3, verdict: 'refutes', quote: '屏幕内容无法辨认' },
+        { index: 8, verdict: 'supports', quote: '正在写作业' },
+      ] })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', responseFormat: 'json_schema',
+      groundObservations: true, fetchImpl })
+    await expect(extract({ ...input, evidence: [observation], predicateHints: conditions })).resolves.toEqual({
+      intents: [], observationGrounding: 'judged', facts: [{ evidenceIds: ['camera'], personId: 'child', key: 'activity',
+        value: 'homework', origin: 'observed', truth: true }],
+    })
+  })
+
   it('rejects permission fields and reports model failures without surfacing the response body', async () => {
     const fetchImpl = vi.fn<typeof fetch>()
     const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1/chat/completions', model: 'fake-model', fetchImpl })

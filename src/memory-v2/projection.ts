@@ -200,13 +200,13 @@ export async function projectScopedEvidence(
       intents.set(id, { id, state: notice ? 'active' : 'proposed', candidate })
     }
 
-    const facts: SemanticEvidence['facts'] = episode && isObservation(input.kind)
+    const facts: SemanticEvidence['facts'] = episode && isObservation(input.kind) && result.observationGrounding !== 'no_conditions'
       ? [...accepted.values()].filter(fact =>
         fact.origin === 'observed' && fact.personId !== null && fact.personId === episode.actor?.person_id,
       ).map(({ key, value, truth }) => ({ key, value, truth }))
       : []
     let decisions: SemanticDecision[] = []
-    if (episode && facts.length) {
+    if (episode && (facts.length || result.observationGrounding !== undefined)) {
       decisions = runtime.recordObservation(basis.evidence, episode, facts, now, { access: basisAccess, purpose: policy.purpose })
     } else if (episode && [...intents.values()].some(intent => intent.state === 'active' && intent.candidate.when.length)) {
       decisions = runtime.evaluateEpisode(episode, now)

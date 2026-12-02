@@ -260,6 +260,22 @@ describe('evidence projection', () => {
     expect(await observerRequest('child', 'after-revocation')).not.toHaveProperty('predicateHints')
   })
 
+  it('keeps an uncertain focused observation in the active episode without supplying support', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = standingPolicy(86_400_000)
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    await projectScopedEvidence(runtime, model(standingAgreement).extract, standingBasis, policy)
+    const at = now + 120_000
+    const didNotResolve = await projectScopedEvidence(runtime,
+      async () => ({ intents: [], facts: [], observationGrounding: 'judged' }), {
+        kind: 'vlm', mode: 'ambient', subjectPersonIds: ['child'], now: at, episode: episode(at),
+        evidence: { scopeId: 'home', id: 'unclear', externalId: 'unclear', sourceKey: 'room-camera', kind: 'vlm',
+          occurredFrom: at, occurredTo: at + 1, receivedAt: at, payload: '手机的屏幕内容无法辨认。' },
+      }, policy)
+    expect(didNotResolve.decisions).toMatchObject([{ kind: 'observe', reason: 'evidence_missing' }])
+    expect(runtime.listActions('home')).toEqual([])
+  })
+
   it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {
     const runtime = setup('office', 'workspace', ['operator'], 'operations')
     const policy: ScopedEvidenceProjectionPolicy = {

@@ -146,6 +146,19 @@ node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --config
 
 同一台 Windows 电脑用真实 SmolVLM-256M-Instruct Q8_0，通过现有视觉接口识别出合成单帧里手持的笔记本和手机。单帧约 1.5–1.7 秒，双帧约 3.2 秒。两帧输入只描述了最后一帧的手机，五次推理均以纯文本返回。这组测量覆盖图像描述和解析回退。 [SmolVLM 模型卡](https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF)
 
+### 逐条核对观察证据
+
+开发 profile 可通过 `KAIROS_DEV_GROUND_OBSERVATIONS=1` 启用逐条核对。对于已确认成员和仍获授权的活动约定，抽取器把当前视觉或数字观察与具体条件逐条比较。模型返回支持、反驳或未知。只有引用能在当前观察原文找到、索引有效且无重复判断的结论，才作为该成员的决策事实。没有可核对条件时，通用抽取结果可以进入记忆，后续提醒使用新一轮观察重新核对。引文核验可发现编造引用，观测是否推出行动仍取决于模型是否理解该引文。
+
+运行观察专项评估时，脚本会用人工定义的长期约定初始化状态，八个合成案例只给模型评分观察判断。屏幕不可辨认的新增案例有两个独立来源，预期仍因短视频条件证据不足而保持静默。完整评估仍检查模型从原话建立约定的能力。
+
+~~~powershell
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema --ground-observations --observations-only
+~~~
+
+Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合法候选，但没有填写提醒收件人和结构化触发条件。个人案例还把「接下来一小时会下雨」错解成一小时后提醒。人工初始化约定后的观察专项评估为 5/8。模型正确判断了课程例外、其他成员、单一来源、屏幕内容不可辨认和下雨时带伞。模型在娱乐视频场景引入冲突，过期观测场景给出错误的静默理由，并把明确晴朗无雨的报告判为下雨，排队了一条误提醒。逐条件核对保持为可选配置。 [Qwen3 模型卡](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
+
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --real-model --voice
 ~~~
