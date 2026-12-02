@@ -2,22 +2,24 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, readFile, readdir } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const nativeShadow = process.argv.length === 3 && process.argv[2] === '--native-shadow'
-assert(process.argv.length === 2 || nativeShadow, 'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow]')
+const legacyWork = process.argv.length === 3 && process.argv[2] === '--legacy-work'
+assert(process.argv.length === 2 || nativeShadow || legacyWork,
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
 const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
-const port = 3184
+const port = legacyWork ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -29,14 +31,24 @@ const purpose = 'isolated-rollback'
 const grantId = 'handoff-delivery'
 const consentId = 'fixture-confirmation'
 const prepared = []
+const originalRoom = { source: 'kairos-inbox', thread: 'oc_fixture_work', address: { chatId: 'oc_fixture_work' } }
+const workerDir = join(dir, 'fixture-worker')
+const reportText = '旧工单私聊完成件。'
+const attachmentName = 'approved.md'
+const attachmentText = '# Synthetic review notes from the existing Worker'
 
 // Keep the only transport in this rehearsal on an ephemeral loopback listener.
 const transport = createServer(async (request, response) => {
   try {
+    if (legacyWork && request.method === 'GET' && request.url === '/health') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{"connected":false}')
+      return
+    }
     assert.equal(request.method, 'POST')
     assert.equal(request.url, '/send')
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'))
-    assert.deepEqual(Object.keys(body).sort(), ['id', 'text', 'userId'])
+    assert.deepEqual(Object.keys(body).sort(), legacyWork ? ['files', 'id', 'text', 'userId'] : ['id', 'text', 'userId'])
     assert.equal(body.userId, userId)
     prepared.push(body)
     response.writeHead(200, { 'content-type': 'application/json' })
@@ -83,6 +95,10 @@ async function fixture(operation, input) {
           audience: 'owner_private', channel: input.channel,
         }))
         console.log(JSON.stringify(facts.map(fact => fact.id)))
+      } else if (operation === 'seed-work') {
+        const fact = store.record({ subject: '合成评审工单', text: '整理评审事项', kind: 'schedule', timing: 'hard',
+          delivery: 'ticket', dueAt: new Date(Date.now() - 1000).toISOString(), channel: input.channel, reportId: 'fixture-report' })
+        console.log(JSON.stringify(fact.id))
       } else if (operation === 'set-due') {
         const dueAt = new Date(Date.now() + 50_000).toISOString()
         for (const id of input.ids) {
@@ -104,6 +120,9 @@ async function launch(action, mode) {
     '-Action', action, '-Port', String(port), '-RuntimeName', runtimeName]
   if (action === 'Start') args.push('-MemoryV2Mode', mode, '-LegacyInboxFixturePort', String(transport.address().port),
     '-FixtureFeishuUserId', userId)
+  if (action === 'Start' && mode === 'active' && legacyWork) {
+    args.push('-MemoryFixturePort', String(transport.address().port), '-DeviceFixture', '-TerminalFixture')
+  }
   const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit' })
   assert.equal((await once(child, 'exit'))[0], 0, 'Isolated Kairos ' + action + ' ' + (mode ?? phase))
   phase = action === 'Start' ? mode : undefined
@@ -180,12 +199,162 @@ function imported() {
     WHERE scope_id=? AND id LIKE 'legacy:fact:%' GROUP BY id ORDER BY id`, scopeId)
 }
 
+async function workerTransition(operation, values) {
+  assert.equal(phase, undefined, 'Open the fixture store exclusively with the Desktop host stopped.')
+  const upstream = process.env.KAIROS_DSH_SOURCE_DIR ?? 'E:/dsh-superagent-prototype/src'
+  const moduleUrl = pathToFileURL(join(upstream, 'index.ts')).href
+  const child = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { inboxKind } from './src/inbox-kind.ts'
+    import { memoryKind } from './src/kind.ts'
+    const [moduleUrl, operation, raw] = process.argv.slice(1)
+    const input = JSON.parse(raw)
+    const load = path => import(new URL(path, moduleUrl).href)
+    const [{Effects},{Outbox},{Store},{Engine},{Commands},{HealthBoard},{settingsPolicy},{SourceRegistry}] = await Promise.all([
+      load('app/effects.ts'),load('app/outbox.ts'),load('app/store.ts'),load('core/engine.ts'),
+      load('infra/commands.ts'),load('infra/health.ts'),load('policy.ts'),load('sources/registry.ts'),
+    ])
+    const store = new Store(input.dshFile)
+    try {
+      assert.equal(store.settings().paused, true)
+      const health = new HealthBoard()
+      const sources = new SourceRegistry(() => store.settings(), health)
+      sources.register(memoryKind)
+      sources.register(inboxKind)
+      const effects = new Effects(store, health)
+      const commands = new Commands(() => ({stateDir:input.dir}), {}, new AbortController().signal)
+      const outbox = new Outbox({store,effects,sources,commands,paused:()=>true})
+      const launches = []
+      const engine = new Engine({ repo:store,scope:sources,policy:()=>settingsPolicy(store.settings(),sources),outbox,
+        assessor:{request(){},release(){}},executor:{start(...args){launches.push(args)},deliver(){},stop(){}},
+        prepareTicket: ticket => ({...ticket,execution:{name:'fixture',directory:input.workerDir,assignment:'Write review notes'}}),
+      })
+      if (operation === 'start') {
+        const settings = store.settings()
+        store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'auto' }, policy: { ...settings.policy,
+          sources: { ...settings.policy.sources, [memoryKind.kind]: {
+            allowed: [], admission: { memory: { unlistedUnaddressed: 'inferred' } },
+          } },
+          rules: [{ id:'fixture-review', name:'Review', enabled:true, instruction:'Summarize synthetic review notes.' }],
+        } })
+        const accepted = engine.decide(input.triggerId, {kind:'accept',title:'Synthetic review',scope:'review notes',
+          reason:'Fixture acceptance',rules:['fixture-review']})
+        const ticket = store.tickets.get(accepted.ticketId)
+        assert.equal(launches.length, 1)
+        const assignmentId = ticket.assignments[0].id
+        engine.assignmentStarted(ticket.id, assignmentId)
+        console.log(JSON.stringify({ticketId:ticket.id,assignmentId}))
+      } else {
+        const ticket = store.tickets.get(input.ticketId)
+        assert.equal(ticket.assignments[0].id, input.originalAssignmentId)
+        const assignment = ticket.assignments.at(-1)
+        assert.equal(assignment.id, input.assignmentId)
+        if (assignment.state === 'pending') engine.assignmentStarted(ticket.id, assignment.id)
+        assert.equal(store.tickets.get(ticket.id).assignments.at(-1).state, 'running')
+        engine.report(ticket.id, {state:'ready',summary:input.reportText})
+        const reply = engine.reply({purpose:'result',ticketId:ticket.id,text:'Unapproved original-group result'})
+        assert.equal(launches.length, 0)
+        console.log(JSON.stringify({nativeReplyId:reply.id}))
+      }
+    } finally { store.close() }
+    `, '--', moduleUrl, operation, JSON.stringify({ ...values, dshFile, dir, workerDir, reportText })],
+  { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
+  const closed = once(child, 'close')
+  const output = Buffer.concat(await Array.fromAsync(child.stdout)).toString('utf8').trim()
+  assert.equal((await closed)[0], 0, 'Synthetic Worker transition ' + operation)
+  return JSON.parse(output)
+}
+
+async function verifyLegacyWork(stateFile) {
+  const factId = await fixture('seed-work', { stateFile, channel: originalRoom })
+  await mkdir(workerDir)
+  await launch('Start', 'legacy')
+  await pause(true)
+  const thread = 'kairos-memory:fact:' + factId
+  const trigger = await waitFor(() => readDatabase(dshFile, 'SELECT id FROM trigger_thread WHERE thread=?', thread)[0],
+    'Legacy watcher trigger for the pre-existing work')
+  await launch('Stop')
+  const assignment = await workerTransition('start', { triggerId: trigger.id })
+  const { ticketId, assignmentId: originalAssignmentId } = assignment
+  const readTicket = () => JSON.parse(readDatabase(dshFile, 'SELECT value FROM ticket WHERE id=?', ticketId)[0].value)
+  const resultId = 'kairos-result:' + ticketId
+  await launch('Start', 'active')
+  token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  await command('scope', { input: scope })
+  await command('person', { input: { scopeId, id: person } })
+  const now = Date.now() - 500
+  await command('evidence', { input: { scopeId, id: consentId, externalId: consentId, kind: 'confirmation', sourceKey: 'fixture',
+    receivedAt: now, participants: [{ ref: person, personId: person, relation: 'speaker' }] } })
+  const grant = (id, operation, restrictions) => command('grant', { input: { scopeId, id, purpose, operation,
+    subjectPersonId: person, grantedByPersonId: person, granteeRef: 'kairos', confirmationEvidenceId: consentId,
+    validFrom: now, restrictions } })
+  const route = await command('terminal-bind', { input: { scopeId, recipientId: person, channel: 'feishu-private', destination: userId } })
+  await grant('read-original-ticket', 'read', { actions: ['dsh_work'], ticketIds: [ticketId] })
+  await grant(grantId, 'deliver', { actions: ['report_result'], ticketIds: [ticketId],
+    channels: ['feishu-private'], routeIds: [route.id] })
+  await command('legacy-adopt-work', { factId, input: { scopeId, requesterId: person, purpose, grantId: 'read-original-ticket', ticketId } })
+  const approved = await command('legacy-work-approve-delivery', { scopeId, ticketId, grantId })
+  assert.deepEqual(approved, { ticketId, resultId, routeId: route.id, routeRevision: route.revision })
+  const recovered = readTicket()
+  assert.equal(recovered.origin.triggerId, trigger.id)
+  assert.equal(recovered.assignments[0].id, originalAssignmentId)
+  const activeAssignment = recovered.assignments.at(-1)
+  assert(['pending', 'running'].includes(activeAssignment.state))
+  await launch('Stop')
+  await writeFile(join(workerDir, attachmentName), attachmentText)
+  const { nativeReplyId } = await workerTransition('complete', { ticketId, originalAssignmentId, assignmentId: activeAssignment.id })
+  const readReceipt = id => {
+    const row = readDatabase(dshFile, 'SELECT value FROM outbox WHERE id=?', id)[0]
+    return row && JSON.parse(row.value)
+  }
+  assert.equal(readReceipt(nativeReplyId)?.status, 'pending')
+  await launch('Start', 'active')
+  const canonical = await waitFor(() => readReceipt(resultId), 'actual Desktop staging canonical report and receipt')
+  assert.equal(canonical.status, 'pending')
+  assert.deepEqual(canonical.channel, channel)
+  assert.equal(canonical.attachments.length, 1)
+  const { path, name } = canonical.attachments[0]
+  assert.equal(name, attachmentName)
+  assert.equal(await readFile(path, 'utf8'), attachmentText)
+  assert.deepEqual(prepared, [])
+  await launch('Stop')
+  await launch('Start', 'legacy')
+  await pause(false)
+  await waitFor(() => readReceipt(resultId)?.status === 'sent' && readReceipt(nativeReplyId)?.status === 'dropped',
+    'active to legacy draining the original and canonical receipts')
+  assert.equal(readReceipt(nativeReplyId).dropped.reason, 'channelGone')
+  assert.deepEqual(prepared, [{ id: resultId, userId, text: reportText, files: [path] }])
+  const ticket = readTicket()
+  assert.equal(ticket.origin.triggerId, trigger.id)
+  assert.deepEqual(ticket.assignments.map(item => item.id), recovered.assignments.map(item => item.id))
+  assert(ticket.assignments.every(item => item.state === 'ended'))
+  assert.equal(readDatabase(dshFile, 'SELECT count(*) AS count FROM ticket')[0].count, 1)
+  assert.equal(readDatabase(dshFile, 'SELECT count(*) AS count FROM trigger')[0].count, 1)
+  console.log(JSON.stringify({ scopeId, triggerId: trigger.id, ticketId, originalAssignmentId, completedAssignmentId: activeAssignment.id, nativeReplyId,
+    nativeStatus: 'dropped', resultId, resultStatus: 'sent', privateBridgeCalls: prepared.length }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
   await mkdir(dir)
   await mkdir(dataDir)
   const stateFile = join(dataDir, 'state.json')
+  const listening = once(transport, 'listening')
+  transport.listen(0, '127.0.0.1')
+  await listening
+  assert.notEqual(transport.address().port, 8788)
+  if (legacyWork) await verifyLegacyWork(stateFile)
+  else await verifyReminders(stateFile)
+} finally {
+  if (phase) await launch('Stop')
+  if (transport.listening) {
+    transport.closeAllConnections()
+    await new Promise((done, reject) => transport.close(error => error ? reject(error) : done()))
+  }
+}
+
+async function verifyReminders(stateFile) {
   const ids = await fixture('seed', { stateFile, channel })
   assert.equal(ids.length, 2)
   const [protectedFact, ordinaryFact] = ids
@@ -194,11 +363,6 @@ try {
     assert.deepEqual(view.facts.map(fact => fact.id).sort(), [...ids].sort())
     return view.facts
   }
-  const listening = once(transport, 'listening')
-  transport.listen(0, '127.0.0.1')
-  await listening
-  assert.notEqual(transport.address().port, 8788)
-
   await launch('Start', 'legacy')
   const original = await assertFacts()
   await pause(true)
@@ -299,10 +463,4 @@ try {
     stableLegacyClaims: shadowClaims.length, protectedReceipt, revoked: 'dropped', ordinaryReceipt, ordinary: 'sent once',
     ...(nativeAction && { native: { id: nativeAction.id, legacy: 'pending', shadow: 'pending', active: 'sent once' } }),
     bridgeCalls: prepared.length }, null, 2))
-} finally {
-  if (phase) await launch('Stop')
-  if (transport.listening) {
-    transport.closeAllConnections()
-    await new Promise((done, reject) => transport.close(error => error ? reject(error) : done()))
-  }
 }

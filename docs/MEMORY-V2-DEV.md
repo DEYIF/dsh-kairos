@@ -21,6 +21,13 @@ node scripts/memory-v2-rollback-smoke.mjs --native-shadow
 
 回放用临时开发实例和模拟私聊端点，校验切换模式后的历史记忆、待发回执和发件去重。在旧模式中，普通旧提醒照常送达，已由 V2 接管且撤权的提醒拒绝投递。原生 V2 的待发消息在 `legacy` 和 `shadow` 中等待，返回 `active` 后再次校验授权并投递。
 
+~~~powershell
+$env:KAIROS_DSH_SOURCE_DIR = 'E:/dsh-superagent-prototype/src'
+node scripts/memory-v2-rollback-smoke.mjs --legacy-work
+~~~
+
+工单回放通过独立 DSH 实例创建旧 Trigger，再经 DSH Engine 模拟 Worker 回调。重启时，DSH 为原会话不可恢复的执行分配新 Assignment，沿用原 Ticket 和 Trigger。在 `active` 中批准私聊交付并暂存已完成的报告。回到 `legacy` 后，原群回执被拒绝，授权私聊的正文及附件只提交一次。私聊出口为本机模拟端点。
+
 ### 旧状态离线迁移演练
 
 ~~~powershell
