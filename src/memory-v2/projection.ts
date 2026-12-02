@@ -130,9 +130,12 @@ export async function projectScopedEvidence(
 
   const { basis, excerpt, origin, episode, basisKey } = admission
   const knownPeople = new Set(basis.people.map(person => person.id))
+  const observedPersonId = isObservation(input.kind) ? episode?.actor?.person_id : undefined
+  const predicateHints = observedPersonId && episode ? runtime.observationPredicateHints(episode, policy.purpose, input.now) : []
   const result = await extractor({
     scopeId: policy.scopeId,
     timeZone: policy.timeZone,
+    interactionMode: input.mode,
     evidence: [{
       id: basis.evidence.id,
       kind: input.kind,
@@ -141,6 +144,7 @@ export async function projectScopedEvidence(
       timeOrigin: origin,
       speakerPersonId: basis.speaker,
       addresseePersonId: basis.addressee,
+      observedPersonId,
     }],
     people: basis.people.map(person => ({
       id: person.id,
@@ -148,6 +152,7 @@ export async function projectScopedEvidence(
       roles: [...(ownValue(policy.rolesByPerson, person.id) ?? [])],
     })),
     predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now),
+    ...(predicateHints.length && { predicateHints }),
   })
 
   return store.transaction(() => {

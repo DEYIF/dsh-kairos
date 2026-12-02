@@ -86,6 +86,20 @@ describe('semantic extraction', () => {
     await expect(extract(input)).rejects.toThrow('unavailable time origin')
   })
 
+  it('can request provider-side constraints and still rejects unknown participants', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const { response_format: format } = JSON.parse(String(init?.body))
+      expect(format.type).toBe('json_schema')
+      expect(format.json_schema).toMatchObject({ name: 'kairos_semantic_candidates', schema: {
+        type: 'object', required: ['intents', 'facts'], additionalProperties: false,
+      } })
+      return completion({ ...propose, facts: [{ ...propose.facts[0], personId: 'unknown-person' }] })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', fetchImpl })
+    await expect(extract(input)).rejects.toThrow('unknown fact subject')
+  })
+
   it('rejects permission fields and reports model failures without surfacing the response body', async () => {
     const fetchImpl = vi.fn<typeof fetch>()
     const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1/chat/completions', model: 'fake-model', fetchImpl })

@@ -232,6 +232,34 @@ describe('evidence projection', () => {
     expect(runtime.listActions('home')[0]?.status).toBe('canceled')
   })
 
+  it('only supplies exact predicate hints for the verified actor and currently authorized agreement', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child', 'sibling'], 'household')
+    const policy = standingPolicy(24 * 60 * 60_000)
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const [agreement] = standingAgreement.intents
+    const exception = { key: 'phone_activity', value: 'school_research' }
+    await projectScopedEvidence(runtime, model({ facts: [], intents: [{ ...agreement!, exceptions: [[exception]] }] }).extract,
+      standingBasis, policy)
+
+    const at = now + 120_000
+    async function observerRequest(person: string, id: string) {
+      const controlled = model({ facts: [], intents: [] })
+      await projectScopedEvidence(runtime, controlled.extract, {
+        kind: 'vlm', mode: 'ambient', subjectPersonIds: [person], now: at, episode: episode(at, 'study', person),
+        evidence: { scopeId: 'home', id, externalId: id, sourceKey: 'room-camera', kind: 'vlm', occurredFrom: at,
+          occurredTo: at + 1, receivedAt: at, payload: { summary: '桌前的参与者翻开笔记本。' } },
+      }, policy)
+      const body = JSON.parse(String(controlled.fetchImpl.mock.calls[0]?.[1]?.body))
+      return JSON.parse(body.messages[1].content) as Record<string, unknown>
+    }
+
+    expect(await observerRequest('child', 'child-observation')).toMatchObject({ interactionMode: 'ambient',
+      evidence: [{ observedPersonId: 'child' }], predicateHints: [...agreement!.when, exception] })
+    expect(await observerRequest('sibling', 'sibling-observation')).not.toHaveProperty('predicateHints')
+    runtime.store.revokeGrant('home', 'remember-adult', at)
+    expect(await observerRequest('child', 'after-revocation')).not.toHaveProperty('predicateHints')
+  })
+
   it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {
     const runtime = setup('office', 'workspace', ['operator'], 'operations')
     const policy: ScopedEvidenceProjectionPolicy = {

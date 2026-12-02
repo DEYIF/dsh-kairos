@@ -209,7 +209,7 @@ export function evaluateOpportunity(input: SemanticEvaluationInput): SemanticDec
   return authorizedDecision(input.authorization, 'conditions_supported', usedEvidence)
 }
 
-function compareActor(
+export function compareActor(
   target: SemanticIntent['actor'],
   actor: SemanticActor | undefined,
 ): 'match' | 'mismatch' | 'uncertain' {

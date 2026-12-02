@@ -203,7 +203,7 @@ function Initialize-DevProfile {
   $modelPatch = if ($RealModel) {
     $modelUrl = $memoryModel.Url | ConvertTo-Json -Compress
     $modelName = $memoryModel.Name | ConvertTo-Json -Compress
-    "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName"
+    "    memoryV2ModelUrl: $modelUrl`n    memoryV2ModelName: $modelName`n    memoryV2ModelResponseFormat: '$($memoryModel.ResponseFormat)'`n    memoryV2ModelTimeoutMs: $($memoryModel.TimeoutMs)"
   } elseif ($MemoryFixturePort) {
     "    memoryV2ModelUrl: 'http://127.0.0.1:$MemoryFixturePort/v1'`n    memoryV2ModelName: 'kairos-memory-fixture'"
   } else { '' }
@@ -306,7 +306,19 @@ if ($DeviceGateway) {
   }
 }
 
-$memoryModel = if ($RealModel) { Get-DevModelConfig 'KAIROS_DEV_MODEL' }
+$memoryModel = if ($RealModel) {
+  $configuredModel = Get-DevModelConfig 'KAIROS_DEV_MODEL'
+  $responseFormat = if ($env:KAIROS_DEV_MODEL_RESPONSE_FORMAT) { $env:KAIROS_DEV_MODEL_RESPONSE_FORMAT.Trim() } else { 'json_object' }
+  if ($responseFormat -cnotin @('json_object', 'json_schema')) { throw 'Invalid KAIROS_DEV_MODEL_RESPONSE_FORMAT.' }
+  $modelTimeoutMs = 15000
+  if ($env:KAIROS_DEV_MODEL_TIMEOUT_MS -and
+      (-not [int]::TryParse($env:KAIROS_DEV_MODEL_TIMEOUT_MS, [ref]$modelTimeoutMs) -or $modelTimeoutMs -lt 1000 -or $modelTimeoutMs -gt 120000)) {
+    throw 'Set KAIROS_DEV_MODEL_TIMEOUT_MS to a value between 1000 and 120000.'
+  }
+  $configuredModel.ResponseFormat = $responseFormat
+  $configuredModel.TimeoutMs = $modelTimeoutMs
+  $configuredModel
+}
 $vlmModel = if ($DevicePerception) { Get-DevModelConfig 'KAIROS_DEV_VLM' -Optional }
 $asrModel = if ($DevicePerception) { Get-DevModelConfig 'KAIROS_DEV_ASR' -Optional }
 if ($DevicePerception -and -not ($vlmModel -or $asrModel)) {

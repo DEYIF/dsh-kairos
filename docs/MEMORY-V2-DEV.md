@@ -133,6 +133,19 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 在运行脚本的 PowerShell 进程中设置 `KAIROS_DEV_MODEL_URL` 和 `KAIROS_DEV_MODEL_NAME`。模型端点需支持 OpenAI 兼容的 Chat Completions 及 JSON 对象输出，地址可写完整 URL 或以 `/v1` 结尾的基址。使用 HTTPS 地址，或本机 HTTP 回环地址。端点需要鉴权时，通过现有的开发凭据管理方式为该进程提供 `KAIROS_DEV_MODEL_API_KEY`。
 
+开发 profile 的 `KAIROS_DEV_MODEL_RESPONSE_FORMAT` 默认是 `json_object`。对于明确支持 `json_schema` 的端点，可将其设为 `json_schema`。Kairos 仍校验候选结构、成员、证据引用和绝对时间。`KAIROS_DEV_MODEL_TIMEOUT_MS` 默认 15000，可按本地模型实测延迟调整。视觉和数字观察会获得当前已确认参与者，以及同一用途下仍获授权、适用该人的约定条件与例外的精确值。模型用当前证据判断这些条件，授权、证据独立性和投递由决策层核验。
+
+用以下命令对照模型在两种输出格式下的表现。评估使用合成文字、已确认参与者和固定源时间，执行到动作排队。它分别报告家庭约定、陪学条件与例外、错误成员、单一来源、过期证据，以及个人出门带伞。只要有案例未达到预期，命令就返回非零退出码。长期约定未能激活时，依赖该约定的后续案例会标为未执行。
+
+~~~powershell
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured
+node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --configured --json-schema
+~~~
+
+本地首轮基线使用 llama.cpp b12924 和 Qwen2.5-1.5B-Instruct Q4_K_M。两条长期约定在 `json_object` 模式下均因候选结构不合格被拒绝。`json_schema` 模式得到结构可解析的候选，但模型给两条没有指定绝对时间的约定添加了无有效偏移的时间，两条仍被拒绝。其余七个案例依赖约定生效，均未执行。 [Qwen 模型卡](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF)
+
+同一台 Windows 电脑用真实 SmolVLM-256M-Instruct Q8_0，通过现有视觉接口识别出合成单帧里手持的笔记本和手机。单帧约 1.5–1.7 秒，双帧约 3.2 秒。两帧输入只描述了最后一帧的手机，五次推理均以纯文本返回。这组测量覆盖图像描述和解析回退。 [SmolVLM 模型卡](https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF)
+
 ~~~powershell
 node scripts/memory-v2-native-smoke.mjs --real-model --voice
 ~~~

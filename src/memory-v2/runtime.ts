@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent } from './semantics.ts'
+import { compareActor, DEFAULT_MAX_EVIDENCE_AGE_MS, evaluateOpportunity, type SemanticDecision, type SemanticEpisode, type SemanticEvidence, type SemanticIntent, type SemanticPredicate } from './semantics.ts'
 import { MemoryStore } from './store.ts'
 import type { Evidence, Grant } from './types.ts'
 import type { TerminalRef, TerminalRoutes } from './terminal-routes.ts'
@@ -248,13 +248,35 @@ export class MemoryRuntime {
 
   evaluateEpisode(episode: SemanticEpisode, now: number): SemanticDecision[] {
     if (this.episodeClosed(episode.scope_id, episode.id)) return []
+    const evidence = this.episodeEvidence(episode.scope_id, episode.id)
+    return this.episodeIntents(episode).map(intent => this.evaluate(intent, episode.id, now, evidence, episode))
+  }
+
+  observationPredicateHints(episode: SemanticEpisode, purpose: string, now: number): SemanticPredicate[] {
+    if (this.episodeClosed(episode.scope_id, episode.id) || episode.event_at > now) return []
+    const hints = new Map<string, SemanticPredicate>()
+    for (const intent of this.episodeIntents(episode)) {
+      const { rule } = intent
+      if (intent.purpose !== purpose || compareActor(rule.actor, episode.actor) !== 'match'
+        || ((!rule.actor?.person_id && !rule.actor?.role) && intent.recipientId !== episode.actor?.person_id)
+        || (rule.valid_from !== undefined && episode.event_at < rule.valid_from)
+        || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
+      for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
+        const key = JSON.stringify([predicate.key, predicate.value])
+        const previous = hints.get(key)
+        if (!previous || predicate.exclusive) hints.set(key, predicate)
+        if (hints.size >= 24) return [...hints.values()]
+      }
+    }
+    return [...hints.values()]
+  }
+
+  private episodeIntents(episode: SemanticEpisode): NoticeIntent[] {
     const rows = this.store.db.prepare(`SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state='active'`)
       .all(episode.scope_id) as PayloadRow[]
-    const evidence = this.episodeEvidence(episode.scope_id, episode.id)
     return rows.map(row => payload<NoticeIntent>(row))
       .filter(usesEpisode)
       .filter(intent => intent.episodeId === undefined || intent.episodeId === episode.id)
-      .map(intent => this.evaluate(intent, episode.id, now, evidence, episode))
   }
 
   evaluateDue(now: number): SemanticDecision[] {

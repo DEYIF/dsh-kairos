@@ -48,6 +48,8 @@ export const Config = z.object({
   memoryV2Mode: z.enum(['legacy', 'shadow', 'active']).default('legacy').describe('SQLite 记忆与主动服务模式'),
   memoryV2ModelUrl: z.string().trim().default('').describe('语义提取模型地址'),
   memoryV2ModelName: z.string().trim().default('').describe('语义提取模型名'),
+  memoryV2ModelResponseFormat: z.enum(['json_object', 'json_schema']).default('json_object').describe('语义提取端点的输出格式'),
+  memoryV2ModelTimeoutMs: z.number().int().min(1000).max(120_000).default(15_000).describe('语义提取请求超时毫秒数'),
   memoryV2FeishuBridgeUrl: z.string().trim().default('').describe('V2 飞书桥 /send 地址'),
   memoryV2Esp32BridgeUrl: z.string().trim().default('').describe('V2 ESP32 网关 /say 地址'),
   voiceMaxChars: z.number().int().min(20).max(120).default(60).describe('ESP32 语音摘要的最大中文字符数'),
@@ -131,7 +133,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   if (memoryV2Mode !== 'legacy') ctx.effect(() => {
     const extractor = options.memoryV2ModelUrl && options.memoryV2ModelName
       ? createSemanticExtractor({ endpoint: options.memoryV2ModelUrl, model: options.memoryV2ModelName,
-        apiKey: process.env.KAIROS_MEMORY_V2_MODEL_API_KEY }) : undefined
+        apiKey: process.env.KAIROS_MEMORY_V2_MODEL_API_KEY, responseFormat: options.memoryV2ModelResponseFormat,
+        timeoutMs: options.memoryV2ModelTimeoutMs }) : undefined
     const configuredEsp32 = options.memoryV2Esp32BridgeUrl && options.deviceEnabled ? {
       url: options.memoryV2Esp32BridgeUrl, token: process.env.KAIROS_MEMORY_V2_ESP32_TOKEN,
     } : undefined
