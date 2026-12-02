@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { memberPanelControls } from './memory-v2-member-panel-controls-smoke.mjs'
 
 async function browserSession(base, devDir, waitFor) {
   const serverLog = join(devDir, 'run', 'server.out.log')
@@ -134,7 +135,9 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
     personal.claims.map(item => item.value))
   verifyOutbox(actionId)
 
+  const controls = await memberPanelControls({ base, scopeId, controlScope, member, devDir, command, query, panel,
+    legitimate, waitFor })
   console.log(JSON.stringify({ scopeId, actionId, browserAuthentication: 'session-cookie',
     legacyOverview: 'available', scopes: scopes.scopes.length, crossScopeExplanation: null,
-    rejectedMutations: 3, corrected: true, withdrawn: true, sentReceiptPreserved: true }, null, 2))
+    rejectedMutations: 3, corrected: true, withdrawn: true, sentReceiptPreserved: true, controls }, null, 2))
 }

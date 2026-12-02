@@ -6,7 +6,7 @@ import { boundedJson, send } from './control.ts'
 import { correctMemoryEvidence, withdrawMemoryEvidence } from './correction.ts'
 import { explainAction } from './explain.ts'
 import { buildMemberMemoryView } from './member-view.ts'
-import type { MemoryRuntime } from './runtime.ts'
+import { IntentStateConflictError, type MemoryRuntime } from './runtime.ts'
 
 export interface MemberPanelConnection {
   admit(request: IncomingMessage): { rejection: 401 | 403 } | { peer: { principal: { kind: string } } }
@@ -17,6 +17,8 @@ const command = z.discriminatedUnion('command', [
   z.strictObject({ command: z.literal('scopes') }),
   z.strictObject({ command: z.literal('overview'), scopeId: id.optional() }),
   z.strictObject({ command: z.literal('action-explain'), scopeId: id, id }),
+  z.strictObject({ command: z.literal('intent-state'), scopeId: id, id, revision: z.number().int().positive(),
+    state: z.enum(['active', 'paused', 'canceled']) }),
   z.strictObject({ command: z.literal('evidence-withdraw'), scopeId: id, evidenceId: id }),
   z.strictObject({ command: z.literal('evidence-correct'), scopeId: id, evidenceId: id,
     replacementText: z.string().trim().min(1).max(4000) }),
@@ -50,6 +52,11 @@ export function registerMemberPanel(
           }
           case 'overview': return send(response, { ok: true, result: { mode, ...buildMemberMemoryView(runtime, input.scopeId) } })
           case 'action-explain': return send(response, { ok: true, result: explainAction(runtime, input.scopeId, input.id) ?? null })
+          case 'intent-state': {
+            const result = runtime.setIntentState(input.scopeId, input.id, input.revision, input.state)
+            for (const actionId of result.withdrawnActionIds) retire(actionId, withdrawOutbox)
+            return send(response, { ok: true, result })
+          }
           case 'evidence-withdraw':
           case 'evidence-correct': {
             const now = Date.now()
@@ -61,15 +68,18 @@ export function registerMemberPanel(
                 kind: 'message', receivedAt: now,
                 payload: { text: input.replacementText },
               }, now)
-            for (const actionId of result.actionIds) {
-              try { withdrawOutbox(actionId) } catch { console.error('Kairos could not reconcile a withdrawn DSH notice') }
-            }
+            for (const actionId of result.actionIds) retire(actionId, withdrawOutbox)
             return send(response, { ok: true, result })
           }
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof IntentStateConflictError) return send(response, { error: 'Reminder state changed' }, 409)
         return send(response, { error: 'Invalid or unavailable panel request' }, 400)
       }
     },
   })
+}
+
+function retire(actionId: string, withdrawOutbox: (id: string) => void): void {
+  try { withdrawOutbox(actionId) } catch { console.error('Kairos could not reconcile a withdrawn DSH notice') }
 }

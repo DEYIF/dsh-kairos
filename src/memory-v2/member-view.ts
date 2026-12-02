@@ -1,6 +1,7 @@
 import { explainAction, type ActionExplanation } from './explain.ts'
-import type { MemoryRuntime } from './runtime.ts'
+import type { MemoryRuntime, NoticeIntent } from './runtime.ts'
 import type { Claim, ClaimEvidence, Person, Scope } from './types.ts'
+import type { ScopedWorkRecord } from './work.ts'
 
 export interface MemberClaimEvidence {
   id: string
@@ -30,12 +31,37 @@ export interface MemberActionSummary extends ActionExplanation {
   recipientPersonId?: string
 }
 
+export interface MemberIntentSummary {
+  id: string
+  revision: number
+  state: NoticeIntent['state']
+  source: NoticeIntent['rule']['source']
+  recipientPersonId: string
+  channel: string
+  title?: string
+  dueAt?: number
+  validFrom?: number
+  validUntil?: number
+}
+
+export interface MemberWorkSummary {
+  id: string
+  title: string
+  state: ScopedWorkRecord['state']
+  requesterPersonId: string
+  requestedAt: number
+  ticketId?: string
+  report?: { id: string; version: number }
+}
+
 export interface MemberMemoryView {
   scopes: Scope[]
   selectedScopeId: string | null
   members: Person[]
   claims: MemberClaimSummary[]
   actions: MemberActionSummary[]
+  intents: MemberIntentSummary[]
+  work: MemberWorkSummary[]
 }
 
 interface ClaimRow {
@@ -75,11 +101,50 @@ export function buildMemberMemoryView(runtime: MemoryRuntime, selectedScopeId?: 
   const scopes = store.db.prepare(`SELECT id, kind, time_zone AS timeZone
     FROM memory_scope ORDER BY kind, id`).all() as unknown as Scope[]
   const selected = selectedScopeId === undefined ? scopes[0] : scopes.find(scope => scope.id === selectedScopeId)
-  if (!selected) return { scopes, selectedScopeId: null, members: [], claims: [], actions: [] }
+  if (!selected) return { scopes, selectedScopeId: null, members: [], claims: [], actions: [], intents: [], work: [] }
 
   const scopeId = selected.id
   const members = store.listPeople(scopeId)
-  return { scopes, selectedScopeId: scopeId, members, claims: claimSummaries(runtime, scopeId), actions: actionSummaries(runtime, scopeId) }
+  return { scopes, selectedScopeId: scopeId, members, claims: claimSummaries(runtime, scopeId), actions: actionSummaries(runtime, scopeId),
+    intents: intentSummaries(runtime, scopeId), work: workSummaries(runtime, scopeId),
+  }
+}
+
+function displayTitle(value: string): string {
+  return Array.from(value.replace(/\s+/g, ' ').trim()).slice(0, 160).join('')
+}
+
+function intentSummaries(runtime: MemoryRuntime, scopeId: string): MemberIntentSummary[] {
+  const rows = runtime.store.db.prepare(`SELECT payload FROM v2_notice_intent WHERE scope_id=?
+    ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, rowid DESC LIMIT ?`)
+    .all(scopeId, claimLimit) as Array<{ payload: string }>
+  return rows.map(({ payload }) => {
+    const intent = JSON.parse(payload) as NoticeIntent
+    const { id, source, due_at: dueAt, valid_from: validFrom, valid_until: validUntil } = intent.rule
+    const title = runtime.store.isEvidenceWithdrawn(scopeId, intent.basisEvidenceId) ? undefined : displayTitle(intent.text)
+    return { id, source, dueAt, validFrom, validUntil, title, revision: intent.revision, state: intent.state,
+      recipientPersonId: intent.recipientId, channel: intent.channel,
+    }
+  })
+}
+
+function workSummaries(runtime: MemoryRuntime, scopeId: string): MemberWorkSummary[] {
+  const { db } = runtime.store
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_scoped_work'").get()) return []
+  const rows = db.prepare(`SELECT id, state, requested_at AS requestedAt, ticket_id AS ticketId,
+    basis_evidence_id AS evidenceId, json_extract(request_json, '$.requesterId') AS requesterPersonId,
+    json_extract(request_json, '$.title') AS title, json_extract(report_json, '$.id') AS reportId,
+    json_extract(report_json, '$.version') AS reportVersion
+    FROM v2_scoped_work WHERE scope_id=? ORDER BY requested_at DESC, id LIMIT ?`).all(scopeId, claimLimit) as unknown as Array<{
+      id: string; state: ScopedWorkRecord['state']; requestedAt: number; ticketId: string | null;
+      evidenceId: string; requesterPersonId: string; title: string; reportId: string | null; reportVersion: number | null;
+    }>
+  return rows.map(row => ({
+    id: row.id, state: row.state, requestedAt: row.requestedAt, requesterPersonId: row.requesterPersonId,
+    title: runtime.store.isEvidenceWithdrawn(scopeId, row.evidenceId) ? '' : displayTitle(row.title),
+    ...(row.ticketId ? { ticketId: row.ticketId } : {}),
+    ...(row.reportId && row.reportVersion !== null ? { report: { id: row.reportId, version: row.reportVersion } } : {}),
+  }))
 }
 
 function claimSummaries(runtime: MemoryRuntime, scopeId: string): MemberClaimSummary[] {

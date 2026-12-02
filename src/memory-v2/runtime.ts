@@ -19,6 +19,8 @@ export interface NoticeIntent {
   terminal?: TerminalRef
 }
 
+export class IntentStateConflictError extends Error {}
+
 export interface ReportActionRef {
   workId: string
   id: string
@@ -139,6 +141,24 @@ export class MemoryRuntime {
     const row = this.store.db.prepare('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?')
       .get(scopeId, id) as PayloadRow | undefined
     return row && payload<NoticeIntent>(row)
+  }
+
+  setIntentState(scopeId: string, id: string, expectedRevision: number, state: NoticeIntent['state']) {
+    return this.store.transaction(() => {
+      const current = this.getIntent(scopeId, id)
+      if (!current) throw new Error('Unknown notice intent')
+      if (current.revision !== expectedRevision || (current.state === 'canceled' && current.state !== state)) {
+        throw new IntentStateConflictError('The reminder state has changed')
+      }
+      if (current.state === state) return { id, revision: current.revision, state, withdrawnActionIds: [] }
+      const withdrawnActionIds = this.store.db.prepare(`UPDATE v2_notice_action SET status='canceled'
+        WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0
+          AND status IN ('queued','dispatching','submitted','unknown')
+        RETURNING id`).all(scopeId, id).map(row => String(row.id))
+      const revision = current.revision + 1
+      this.putIntent({ ...current, state, revision })
+      return { id, revision, state, withdrawnActionIds }
+    })
   }
 
   /** A trusted end event is final for this occurrence. Duplicate and later end events are idempotent. */

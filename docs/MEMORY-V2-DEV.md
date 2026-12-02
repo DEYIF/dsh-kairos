@@ -99,7 +99,21 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 
 `node scripts/memory-v2-native-smoke.mjs --correction` 验证实际 DSH 待发队列的撤回、来源重放、更正版本、作用域隔离及无正文的解释。
 
-`node scripts/memory-v2-native-smoke.mjs --member-panel` 验证真实 DSH 登录会话、作用域查询、同源写入、更正与撤回，以及旧面板入口。
+在「提醒与约定」中可以查看未来提醒和长期约定，按条目暂停、恢复或取消。暂停和取消会尝试撤下已经排队但尚未开始向终端发送的通知。恢复后系统根据后续证据或时间重新评估，已经处理过的投递继续按原动作 ID 去重。取消是终态。两人同时修改时，面板会提示刷新后再操作。「后台工作」显示当前分区的工单状态和报告版本。
+
+`node scripts/memory-v2-native-smoke.mjs --member-panel` 验证真实 DSH 登录会话、作用域查询、同源写入、更正与撤回、提醒状态切换、队列撤回和工单摘要，同时回归旧面板入口。
+
+### 使用已审阅记录回放家庭场景
+
+在开发 worktree 运行以下命令。模板包含房间对话转写、已归属的观察描述、来源、参与人、活动窗口和原始时间。为家庭试用准备清单时，请使用已确认可用于此测试的片段，并预先核对说话人、受话人和参与人。
+
+~~~powershell
+node scripts/memory-v2-recorded-bundle.mjs --print-template
+node scripts/memory-v2-recorded-bundle.mjs --bundle 'C:/path/to/replay.json'
+node --experimental-transform-types scripts/memory-v2-recorded-bundle.mjs --bundle 'C:/path/to/replay.json' --endpoint $env:KAIROS_DEV_MODEL_URL --model $env:KAIROS_DEV_MODEL_NAME
+~~~
+
+第二条命令只校验清单。第三条在临时内存数据库中运行 V2 语义提取和决策，若端点需要鉴权，由当前 PowerShell 进程提供 `KAIROS_REPLAY_API_KEY`。回放结果记录证据 ID、决策原因和计划发送的收件人，执行到动作排队为止。原始媒体的转写、视觉描述和身份归因需在回放前完成。无参数运行第三条命令中的脚本入口，可用内置合成样本验证回放链路。
 
 ## 当前验收
 

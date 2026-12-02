@@ -39,7 +39,7 @@ function seedScope(runtime: MemoryRuntime, scopeId: string, kind: Scope['kind'])
 }
 
 describe('member memory view', () => {
-  it('returns selected members, current claim and action causes while omitting source and notice contents', () => {
+  it('returns scoped member intent titles and action causes while omitting raw evidence', () => {
     const runtime = setup()
     const home = seedScope(runtime, 'home', 'household')
     seedScope(runtime, 'private', 'personal')
@@ -61,15 +61,19 @@ describe('member memory view', () => {
       decision: { kind: 'deliver', reason: 'clock_due' },
       evidence: [{ id: 'basis', relations: ['intent_basis'], status: 'available' }],
     })
+    expect(result.intents).toMatchObject([{ id: 'notice', title: noticeText, revision: 1, state: 'active' }])
+    expect(JSON.stringify(result.actions)).not.toContain(noticeText)
     const resultJson = JSON.stringify(result)
-    for (const excluded of [raw, secret, noticeText, '/private/voice.wav', 'private-sensor-name', 'private-provider-id', '私有成员']) {
+    for (const excluded of [raw, secret, '/private/voice.wav', 'private-sensor-name', 'private-provider-id', '私有成员']) {
       expect(resultJson).not.toContain(excluded)
     }
   })
 
   it('only previews structured scalars and avoids suggesting a different scope for an unknown selection', () => {
     const runtime = setup()
-    expect(buildMemberMemoryView(runtime)).toEqual({ scopes: [], selectedScopeId: null, members: [], claims: [], actions: [] })
+    expect(buildMemberMemoryView(runtime)).toEqual({
+      scopes: [], selectedScopeId: null, members: [], claims: [], actions: [], intents: [], work: [],
+    })
     const home = seedScope(runtime, 'home', 'household')
     runtime.store.putClaim({ ...home, id: 'detail', predicate: 'routine', value: { note: raw } })
     runtime.store.putClaim({ ...home, id: 'quote', predicate: 'original quote', value: raw })
@@ -85,7 +89,7 @@ describe('member memory view', () => {
     expect(view.claims.find(claim => claim.id === 'completed')).toHaveProperty('value', false)
     expect(buildMemberMemoryView(runtime, 'unknown')).toEqual({
       scopes: [{ id: 'home', kind: 'household', timeZone: 'Asia/Hong_Kong' }],
-      selectedScopeId: null, members: [], claims: [], actions: [],
+      selectedScopeId: null, members: [], claims: [], actions: [], intents: [], work: [],
     })
   })
 
@@ -99,5 +103,6 @@ describe('member memory view', () => {
     const result = buildMemberMemoryView(runtime, 'home')
     expect(result.claims.map(claim => claim.id)).toEqual(['later'])
     expect(result.actions[0]?.evidence).toEqual([{ id: 'basis', relations: ['intent_basis'], status: 'withdrawn' }])
+    expect(result.intents[0]?.title).toBeUndefined()
   })
 })

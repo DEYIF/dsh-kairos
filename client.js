@@ -452,16 +452,30 @@ window.__ModuleLoader__.load({
       navigation: ['Kairos 导航', 'Kairos navigation'], scope: ['作用域', 'Scope'],
       personal: ['个人', 'Personal'], household: ['家庭', 'Household'], workspace: ['工作区', 'Workspace'],
       members: ['成员', 'Members'], claims: ['记忆条目', 'Memory entries'], actions: ['动作', 'Actions'],
+      intents: ['未来提醒与约定', 'Future reminders and agreements'], work: ['工单', 'Work items'],
       refresh: ['刷新', 'Refresh'], loading: ['正在读取记忆…', 'Loading memory…'], empty: ['暂无记录', 'No records yet'],
       noScopes: ['暂无可用的记忆作用域。', 'No memory scopes are available.'],
       unavailable: ['记忆 V2 当前不可用。', 'Memory V2 is unavailable.'],
       forbidden: ['当前会话无权访问此请求。', 'This session cannot access the requested resource.'],
       requestError: ['请求失败，请重试。', 'Request failed. Try again.'],
+      conflict: ['这条提醒已更新。请关闭当前确认并查看最新状态。', 'This reminder has changed. Dismiss this confirmation and review the updated state.'],
       shadow: ['影子模式', 'Shadow mode'], active: ['运行中', 'Active'],
       evidence: ['证据', 'Evidence'], explain: ['查看依据', 'Explain'], hide: ['收起依据', 'Hide explanation'],
       missingAction: ['该动作已无法查看。', 'This action is no longer available.'],
       history: ['获准时的决策', 'Recorded approval'], latestDecision: ['后续决策', 'Later decision'],
       dueAt: ['到期时间', 'Due'], expiresAt: ['失效时间', 'Expires'], uncertain: ['送达结果未确认', 'Delivery outcome unconfirmed'],
+      validFrom: ['生效时间', 'Effective from'], conditional: ['按情境触发', 'Triggered by context'],
+      ambient_claim: ['情境约定', 'Contextual agreement'], explicit_request: ['明确请求', 'Explicit request'],
+      intentActive: ['已启用', 'Enabled'], paused: ['已暂停', 'Paused'],
+      pauseIntent: ['暂停提醒', 'Pause reminder'], resumeIntent: ['恢复提醒', 'Resume reminder'], cancelIntent: ['取消提醒', 'Cancel reminder'],
+      pausePrompt: ['暂停后，这条提醒将等待你恢复。', 'This reminder will stay paused until you resume it.'],
+      resumePrompt: ['恢复这条提醒的自动评估。', 'Resume automatic evaluation for this reminder.'],
+      cancelPrompt: ['取消后，这条提醒将停止触发。', 'Cancel this reminder and stop future triggers.'],
+      pauseDone: ['提醒已暂停。', 'Reminder paused.'], resumeDone: ['提醒已恢复。', 'Reminder resumed.'],
+      cancelDone: ['提醒已取消。', 'Reminder canceled.'], dismiss: ['关闭', 'Dismiss'],
+      ticket: ['DSH 工单', 'DSH ticket'], report: ['报告', 'Report'],
+      requested: ['待提交', 'Requested'], filtered: ['未通过准入', 'Filtered'], accepted: ['已受理', 'Accepted'],
+      awaiting_report: ['等待报告', 'Awaiting report'], reported: ['报告已就绪', 'Report ready'], closed: ['已关闭', 'Closed'],
       unrecorded: ['暂无决策记录', 'No recorded decision'],
       revision: ['版本', 'Revision'],
       available: ['可用', 'Available'], withdrawn: ['已撤回', 'Withdrawn'],
@@ -477,7 +491,7 @@ window.__ModuleLoader__.load({
       asserted: ['已记录', 'Asserted'], corroborated: ['已印证', 'Corroborated'],
       disputed: ['有争议', 'Disputed'], retracted: ['已撤回', 'Retracted'],
       observed: ['观察', 'Observed'], reported: ['转述', 'Reported'], inferred: ['推断', 'Inferred'], imported: ['导入', 'Imported'],
-      queued: ['已排队', 'Queued'], dispatching: ['正在投递', 'Dispatching'], submitted: ['已提交', 'Submitted'],
+      queued: ['已排队', 'Queued'], dispatching: ['正在投递', 'Dispatching'], submitted: ['已提交', 'Submitted'], sending: ['正在发送', 'Sending'],
       sent: ['已送达', 'Sent'], unknown: ['待核实', 'Unconfirmed'], canceled: ['已取消', 'Canceled'],
       'local-file': ['本地文件', 'Local file'], 'feishu-private': ['飞书私聊', 'Feishu DM'], esp32: ['ESP32 设备', 'ESP32 device'],
       message: ['消息', 'Message'], asr: ['转写', 'Transcript'], vlm: ['视觉分析', 'Visual analysis'], connector: ['连接器', 'Connector'],
@@ -505,6 +519,12 @@ window.__ModuleLoader__.load({
     const v2Card = { border: '1px solid ' + COLORS.border, borderRadius: '12px', background: COLORS.panel, padding: '13px 15px', minWidth: 0 }
     const v2Meta = { color: COLORS.secondary, fontSize: '12px', lineHeight: '19px', overflowWrap: 'anywhere' }
     const v2Row = { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }
+    const v2Columns = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 335px), 1fr))', alignItems: 'start', gap: '16px' }
+    const intentChanges = {
+      active: { button: 'resumeIntent', prompt: 'resumePrompt', done: 'resumeDone' },
+      paused: { button: 'pauseIntent', prompt: 'pausePrompt', done: 'pauseDone' },
+      canceled: { button: 'cancelIntent', prompt: 'cancelPrompt', done: 'cancelDone' },
+    }
 
     async function memoryRequest(command, input, signal) {
       const response = await fetch('/kairos/api/memory-v2/panel', {
@@ -514,6 +534,7 @@ window.__ModuleLoader__.load({
       })
       if (response.status === 404) throw new Error('unavailable')
       if (response.status === 401 || response.status === 403) throw new Error('forbidden')
+      if (response.status === 409) throw new Error('conflict')
       if (!response.ok) throw new Error('requestError')
       const body = await response.json()
       if (body.ok !== true) throw new Error('requestError')
@@ -521,7 +542,7 @@ window.__ModuleLoader__.load({
     }
 
     function memoryError(t, error) {
-      return t(['unavailable', 'forbidden'].includes(error?.message) ? error.message : 'requestError')
+      return t(['unavailable', 'forbidden', 'conflict'].includes(error?.message) ? error.message : 'requestError')
     }
 
     function memoryDenied(error) {
@@ -568,6 +589,43 @@ window.__ModuleLoader__.load({
         decision ? h('div', { style: v2Meta },
           [v2Label(t, decision.kind), v2Label(t, decision.reason), decision.evaluatedAt == null ? '' : memoryTime(decision.evaluatedAt, timeZone, t)].filter(Boolean).join(' · '),
         ) : h('div', { style: v2Meta }, t('unrecorded')),
+      )
+    }
+
+    function IntentCard({ item, memberName, timeZone, onChange, t }) {
+      const choices = item.state === 'active' ? ['paused', 'canceled'] : item.state === 'paused' ? ['active', 'canceled'] : []
+      return h('article', { style: v2Card },
+        h('div', { style: v2Row },
+          h('strong', { style: { overflowWrap: 'anywhere' } }, item.title || item.id),
+          h('span', { style: { ...v2Meta, color: item.state === 'paused' ? COLORS.warning : COLORS.secondary } },
+            v2Label(t, item.state === 'active' ? 'intentActive' : item.state)),
+        ),
+        h('div', { style: { ...v2Meta, marginTop: '5px' } },
+          [memberName(item.recipientPersonId), v2Label(t, item.channel),
+            item.dueAt == null ? t('conditional') : `${t('dueAt')} ${memoryTime(item.dueAt, timeZone, t)}`,
+          ].filter(Boolean).join(' · ')),
+        h('div', { style: v2Meta },
+          [v2Label(t, item.source), item.validFrom == null ? '' : `${t('validFrom')} ${memoryTime(item.validFrom, timeZone, t)}`,
+            item.validUntil == null ? '' : `${t('expiresAt')} ${memoryTime(item.validUntil, timeZone, t)}`,
+          ].filter(Boolean).join(' · ')),
+        onChange && choices.length ? h('div', { style: { ...v2Row, justifyContent: 'flex-start', marginTop: '8px' } },
+          choices.map(state => h('button', { key: state, type: 'button', style: { ...v2Button, ...(state === 'canceled' ? { color: COLORS.danger } : {}) },
+            onClick: () => onChange(item, state),
+          }, t(intentChanges[state].button))),
+        ) : null,
+      )
+    }
+
+    function WorkItemCard({ item, memberName, timeZone, t }) {
+      return h('article', { style: v2Card },
+        h('div', { style: v2Row },
+          h('strong', { style: { overflowWrap: 'anywhere' } }, item.title || item.id),
+          h('span', { style: { ...v2Meta, color: item.state === 'reported' ? COLORS.success : COLORS.secondary } }, v2Label(t, item.state)),
+        ),
+        h('div', { style: { ...v2Meta, marginTop: '5px' } },
+          [memberName(item.requesterPersonId), item.requestedAt == null ? '' : memoryTime(item.requestedAt, timeZone, t)].filter(Boolean).join(' · ')),
+        item.ticketId ? h('div', { style: v2Meta }, t('ticket'), ' ', h('code', null, item.ticketId)) : null,
+        item.report ? h('div', { style: v2Meta }, `${t('report')} · ${t('revision')} ${item.report.version}`) : null,
       )
     }
 
@@ -621,27 +679,40 @@ window.__ModuleLoader__.load({
         setEdit({ id, kind, text: '', error: '', pending: false })
       }
 
+      function onIntentChange(item, state) {
+        if (writeRef.current) return
+        setResult('')
+        setEdit({ id: item.id, title: item.title, kind: 'intent', revision: item.revision, state, error: '', pending: false })
+      }
+
       React.useEffect(() => {
         if (edit?.id) formRef.current?.focus()
       }, [edit?.id, edit?.kind])
 
-      async function saveEvidence(event) {
+      async function saveEdit(event) {
         event.preventDefault()
-        if (!edit || writeRef.current || (edit.kind === 'correct' && !edit.text.trim())) return
+        if (!edit || writeRef.current || edit.conflict || (edit.kind === 'correct' && !edit.text.trim())) return
         const request = new AbortController()
         writeRef.current = request
         setEdit({ ...edit, pending: true, error: '' })
         try {
-          const correction = edit.kind === 'correct'
-          await memoryRequest(correction ? 'evidence-correct' : 'evidence-withdraw', {
-            scopeId, evidenceId: edit.id, ...(correction ? { replacementText: edit.text.trim() } : {}),
-          }, request.signal)
+          if (edit.kind === 'intent') {
+            await memoryRequest('intent-state', { scopeId, id: edit.id, revision: edit.revision, state: edit.state }, request.signal)
+          } else {
+            const correction = edit.kind === 'correct'
+            await memoryRequest(correction ? 'evidence-correct' : 'evidence-withdraw', {
+              scopeId, evidenceId: edit.id, ...(correction ? { replacementText: edit.text.trim() } : {}),
+            }, request.signal)
+          }
           if (request.signal.aborted) return
           setEdit(null)
-          setResult(t(correction ? 'saved' : 'withdrawnDone'))
+          setResult(t(edit.kind === 'intent' ? intentChanges[edit.state].done : edit.kind === 'correct' ? 'saved' : 'withdrawnDone'))
           setVersion(previous => previous + 1)
         } catch (cause) {
-          if (!request.signal.aborted) setEdit({ ...edit, pending: false, error: memoryError(t, cause) })
+          if (request.signal.aborted) return
+          const conflict = edit.kind === 'intent' && cause?.message === 'conflict'
+          setEdit({ ...edit, pending: false, conflict, error: memoryError(t, cause) })
+          if (conflict) setVersion(previous => previous + 1)
         } finally {
           writeRef.current = null
         }
@@ -654,28 +725,37 @@ window.__ModuleLoader__.load({
       const writable = data.canWrite !== false
       const claims = data.claims || []
       const actions = data.actions || []
+      const intentEdit = edit?.kind === 'intent' ? intentChanges[edit.state] : null
       return h('div', { style: { display: 'grid', gap: '20px', fontSize: '13px' } },
         error ? h('div', { role: 'alert', style: { color: COLORS.danger } }, error) : null,
         result ? h('div', { role: 'status', style: { color: COLORS.success } }, result) : null,
-        edit ? h('form', { onSubmit: saveEvidence, ref: formRef, tabIndex: -1, style: v2Card },
-          h('p', { style: { margin: '0 0 6px' } }, t(edit.kind === 'correct' ? 'correctPrompt' : 'withdrawPrompt')),
-          h('code', { style: v2Meta }, edit.id),
+        edit ? h('form', { onSubmit: saveEdit, ref: formRef, tabIndex: -1, style: v2Card },
+          h('p', { style: { margin: '0 0 6px' } }, t(intentEdit?.prompt || (edit.kind === 'correct' ? 'correctPrompt' : 'withdrawPrompt'))),
+          edit.title ? h('strong', null, edit.title) : h('code', { style: v2Meta }, edit.id),
           edit.kind === 'correct' ? h('textarea', { 'aria-label': t('replacement'), value: edit.text, disabled: edit.pending, maxLength: 4000, rows: 3,
             onChange: event => setEdit({ ...edit, text: event.target.value }),
             style: { ...v2Button, cursor: 'text', boxSizing: 'border-box', width: '100%', marginTop: '7px', fontFamily: 'inherit' },
           }) : null,
           edit.error ? h('div', { role: 'alert', style: { color: COLORS.danger } }, edit.error) : null,
           h('div', { style: { ...v2Row, justifyContent: 'flex-end', marginTop: '8px' } },
-            h('button', { type: 'button', style: v2Button, disabled: edit.pending, onClick: () => setEdit(null) }, t('cancel')),
-            h('button', { type: 'submit', style: { ...v2Button, color: edit.kind === 'withdraw' ? COLORS.danger : COLORS.brand },
-              disabled: edit.pending || (edit.kind === 'correct' && !edit.text.trim()),
-            }, t(edit.pending ? 'working' : edit.kind === 'correct' ? 'save' : 'confirm')),
+            h('button', { type: 'button', style: v2Button, disabled: edit.pending, onClick: () => setEdit(null) }, t(edit.conflict ? 'dismiss' : 'cancel')),
+            h('button', { type: 'submit', style: { ...v2Button, color: edit.kind === 'withdraw' || edit.state === 'canceled' ? COLORS.danger : COLORS.brand },
+              disabled: edit.pending || edit.conflict || (edit.kind === 'correct' && !edit.text.trim()),
+            }, t(edit.pending ? 'working' : intentEdit?.button || (edit.kind === 'correct' ? 'save' : 'confirm'))),
           ),
         ) : null,
         h(MemoryList, { t, title: t('members'), items: members, render: person => h('div', { key: person.id, style: { ...v2Card, ...v2Row } },
           h('strong', null, person.displayName || person.id), person.displayName ? h('code', { style: v2Meta }, person.id) : null,
         ) }),
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 335px), 1fr))', alignItems: 'start', gap: '16px' } },
+        h('div', { style: v2Columns },
+          h(MemoryList, { t, title: t('intents'), items: data.intents || [], render: item => h(IntentCard, {
+            key: item.id, item, memberName, timeZone, t, onChange: writable ? onIntentChange : undefined,
+          }) }),
+          h(MemoryList, { t, title: t('work'), items: data.work || [], render: item => h(WorkItemCard, {
+            key: item.id, item, memberName, timeZone, t,
+          }) }),
+        ),
+        h('div', { style: v2Columns },
           h(MemoryList, { t, title: t('claims'), items: claims, render: claim => h('article', { key: claim.id, style: v2Card },
             h('div', { style: v2Row }, h('strong', { style: { overflowWrap: 'anywhere' } }, claim.predicate || v2Label(t, claim.state)),
               h('span', { style: v2Meta }, v2Label(t, claim.state))),
