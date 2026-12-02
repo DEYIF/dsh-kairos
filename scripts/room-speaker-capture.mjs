@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { readRoomAudioStream } from './room-audio-stream.mjs'
 
 const wavHeaderBytes = 44
 const pcmBytesPerSecond = 32_000
@@ -10,6 +11,7 @@ const deviceName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const eventId = /^[!-~]{1,200}$/u
 const instant = z.iso.datetime({ offset: true })
 const maxTurnGapMs = 2_500
+const maxPendingTurns = 8
 
 function endpoint(url, path) {
   let origin
@@ -98,11 +100,13 @@ function* clockedBlocks(clip) {
 
 /** Samples one authorized room clip and gives it directly to the local speaker source. */
 export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken, deviceId,
-  seconds, source, segmenter, continuousAudio = false, fetchImpl = fetch }) {
+  seconds, source, segmenter, continuousAudio = false, streamAudio = false, fetchImpl = fetch }) {
   const approvalUrl = endpoint(baseUrl, '/kairos/api/memory-v2/room-audio')
   const captureUrl = endpoint(gatewayUrl, '/sense/room-audio')
+  const streamUrl = endpoint(gatewayUrl, '/sense/room-audio-stream')
   if (typeof deviceId !== 'string' || !deviceName.test(deviceId) || !Number.isInteger(seconds) || seconds < 2
     || seconds > (continuousAudio ? maxClockedSeconds : 8) || typeof continuousAudio !== 'boolean'
+    || typeof streamAudio !== 'boolean' || (streamAudio && !continuousAudio)
     || (continuousAudio && typeof segmenter?.reset !== 'function')
     || typeof captureToken !== 'string' || !sourceToken.test(captureToken)
     || typeof gatewayToken !== 'string' || !/^[!-~]{1,512}$/u.test(gatewayToken)
@@ -153,13 +157,11 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
     }
   }
 
-  async function submitTurns(clip, signal) {
+  function turnSubmission(signal) {
     let predecessor
     const turns = []
-    for (const block of (continuousAudio ? clockedBlocks(clip) : [clip])) {
-      const blocksTurns = segmenter.push(block)
-      if (continuousAudio && !segmenter.continued) predecessor = undefined
-      for (const { breakBefore, precedingSilenceMs, ...turn } of blocksTurns) {
+    return {
+      async submit({ breakBefore, precedingSilenceMs, ...turn }) {
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         await authorize(signal)
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
@@ -176,9 +178,55 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         turns.push({ externalId: turn.externalId, ...result })
         predecessor = result.status === 'queued'
           ? { conversationId, externalId: turn.externalId, capturedTo: Date.parse(turn.capturedTo) } : undefined
-      }
+      },
+      result: () => ({ status: 'segmented', turns }),
     }
-    return { status: 'segmented', turns }
+  }
+
+  async function submitTurns(clip, signal) {
+    const submission = turnSubmission(signal)
+    for (const block of (continuousAudio ? clockedBlocks(clip) : [clip])) {
+      for (const turn of segmenter.push(block)) await submission.submit(turn)
+    }
+    return submission.result()
+  }
+
+  async function submitStream(signal) {
+    const readerAbort = new AbortController()
+    const readerSignal = signal ? AbortSignal.any([signal, readerAbort.signal]) : readerAbort.signal
+    const submission = turnSubmission(signal)
+    let queue = Promise.resolve()
+    let queued = 0
+    let submissionFailure
+    let inputFailure
+    try {
+      const response = await fetchImpl(streamUrl, { method: 'POST', redirect: 'error',
+        signal: deadline(readerSignal, (seconds + 10) * 1_000),
+        headers: { accept: 'application/x-ndjson', 'content-type': 'application/json', authorization: `Bearer ${gatewayToken}` },
+        body: JSON.stringify({ deviceId, seconds }),
+      })
+      for await (const block of readRoomAudioStream(response, { deviceId, seconds })) {
+        await authorize(readerSignal)
+        for (const turn of segmenter.push(block)) {
+          if (submissionFailure) break
+          if (queued >= maxPendingTurns) throw new Error('Room audio stream has too many pending turns')
+          queued++
+          queue = queue.then(async () => {
+            if (!submissionFailure) await submission.submit(turn)
+          }).catch(error => {
+            submissionFailure = error
+            readerAbort.abort()
+          }).finally(() => { queued-- })
+        }
+      }
+    } catch {
+      readerAbort.abort()
+      inputFailure = new Error('Room audio stream failed')
+    }
+    await queue
+    if (submissionFailure) throw submissionFailure
+    if (inputFailure) throw inputFailure
+    return submission.result()
   }
 
   return {
@@ -189,6 +237,7 @@ export function createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, ca
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         await authorize(signal)
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
+        if (streamAudio) return await submitStream(signal)
         const clip = await capture(signal)
         if (signal?.aborted) throw new Error('Room audio capture was canceled')
         await authorize(signal)

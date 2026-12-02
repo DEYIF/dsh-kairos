@@ -166,3 +166,47 @@ it('refuses clocked audio without a matching device sample span', async () => {
   expect(submit).not.toHaveBeenCalled()
   expect(reset).toHaveBeenCalledOnce()
 })
+
+it('continues reading the room stream while sending previous turns in order', async () => {
+  const time = (offset: number) => new Date(Date.parse(capturedFrom) + offset).toISOString()
+  const makeBlock = (index: number) => ({ type: 'block', externalId: 'block-' + index, continuityId: 'lease-1',
+    capturedFrom: time(index * 2_000), capturedTo: time((index + 1) * 2_000),
+    firstSample: String(100 + index * 32_000), nextSample: String(100 + (index + 1) * 32_000),
+    wav: clip.wav.toString('base64') })
+  const encode = (record: object) => new TextEncoder().encode(JSON.stringify(record) + '\n')
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(controller) {
+    stream = controller
+    stream.enqueue(encode(makeBlock(0)))
+  } })
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    if (init?.method === 'GET') return Response.json({ endpointId: 'board' })
+    expect(String(input)).toBe('http://127.0.0.1:19101/sense/room-audio-stream')
+    expect(JSON.parse(String(init?.body))).toEqual({ deviceId: 'board', seconds: 4 })
+    return new Response(body, { headers: { 'content-type': 'application/x-ndjson', 'x-kairos-device-id': 'board' } })
+  })
+  const { promise: holdFirst, resolve: releaseFirst } = Promise.withResolvers<void>()
+  const push = vi.fn((block: { externalId: string; capturedFrom: string; capturedTo: string; wav: Buffer }) =>
+    [{ externalId: block.externalId, capturedFrom: block.capturedFrom, capturedTo: block.capturedTo, wav: block.wav,
+      breakBefore: block.externalId === 'block-0' }])
+  const submit = vi.fn(async (turn: { externalId: string; previousExternalId?: string }) => {
+    if (turn.externalId === 'block-0') await holdFirst
+    return { status: 'queued', speakerId: 'room-person' }
+  })
+  const capture = createRoomSpeakerCapture({ baseUrl, gatewayUrl: 'http://127.0.0.1:19101', gatewayToken: 'gateway-proof',
+    captureToken: token, deviceId: 'board', seconds: 4, continuousAudio: true, streamAudio: true,
+    source: { submit }, segmenter: { push, reset: vi.fn() }, fetchImpl })
+  const pending = capture.sample()
+  try {
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce())
+    stream.enqueue(encode(makeBlock(1)))
+    stream.enqueue(encode({ type: 'done' }))
+    stream.close()
+    await vi.waitFor(() => expect(push).toHaveBeenCalledTimes(2))
+    expect(submit).toHaveBeenCalledOnce()
+  } finally {
+    releaseFirst()
+    await pending
+  }
+  expect(submit.mock.calls[1]?.[0].previousExternalId).toBe('block-0')
+})

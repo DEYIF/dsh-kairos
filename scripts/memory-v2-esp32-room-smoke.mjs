@@ -18,9 +18,10 @@ import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && ['--turns', '--continuous'].includes(args[0])),
-  'Usage: node scripts/memory-v2-esp32-room-smoke.mjs [--turns | --continuous]')
-const withContinuous = args[0] === '--continuous'
+assert(args.length === 0 || (args.length === 1 && ['--turns', '--continuous', '--streaming'].includes(args[0])),
+  'Usage: node scripts/memory-v2-esp32-room-smoke.mjs [--turns | --continuous | --streaming]')
+const withStreaming = args[0] === '--streaming'
+const withContinuous = args[0] === '--continuous' || withStreaming
 const withTurns = args.length === 1
 const runtime = 'esp32-room-' + randomUUID().slice(0, 8)
 const devDir = join(repo, '.tmp-dsh', runtime)
@@ -149,6 +150,7 @@ let providerError
 let boardError
 let boardRequests = 0
 let completedBoardRequests = 0
+let clockedCapture
 let nextSampleOffset = 240_000n
 let sidecarRequests = 0
 let tokenLookups = 0
@@ -226,7 +228,13 @@ try {
   board.on('message', async (bytes, binary) => {
     if (binary) return
     const message = JSON.parse(bytes.toString())
+    if (withStreaming && message.type === 'cancel' && clockedCapture?.id === message.id) {
+      clockedCapture.canceled = true
+      return
+    }
     if (message.type !== 'sense') return
+    const run = { id: message.id, startedAt: Date.now(), canceled: false }
+    if (withStreaming) clockedCapture = run
     try {
       boardRequests++
       assert.equal(message.frames, 0)
@@ -247,6 +255,7 @@ try {
       }
       const started = performance.now()
       for (let cursor = 0; cursor < pcm.length; cursor += 640) {
+        if (run.canceled) return
         if (withContinuous) {
           const skippedSamples = gap && cursor >= 4 * bytesPerSecond ? 320n : 0n
           header.writeBigUInt64BE(startOffset + BigInt(cursor / 2) + skippedSamples, 9)
@@ -257,10 +266,12 @@ try {
           await delay(Math.max(0, Math.ceil(remaining)))
         }
       }
-      board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
-      completedBoardRequests++
+      if (!run.canceled) board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
     } catch (error) {
       boardError = error
+    } finally {
+      if (clockedCapture === run) clockedCapture = undefined
+      completedBoardRequests++
     }
   })
   await once(board, 'open')
@@ -344,13 +355,17 @@ try {
   let revokeAfterCapture = false
   const captureBound = createRoomSpeakerCapture({ baseUrl, gatewayUrl, gatewayToken, captureToken: capture.token,
     deviceId, seconds, source, segmenter, ...(withContinuous && { continuousAudio: true }),
+    ...(withStreaming && { streamAudio: true }),
     async fetchImpl(url, options) {
       const response = await fetch(url, options)
-      if (new URL(url).pathname === '/sense/room-audio') {
+      const capturePath = withStreaming ? '/sense/room-audio-stream' : '/sense/room-audio'
+      if (new URL(url).pathname === capturePath) {
         if (withContinuous) {
-          assert.deepEqual(JSON.parse(options.body), { deviceId, seconds, roomPcmClock: true })
+          assert.deepEqual(JSON.parse(options.body), withStreaming ? { deviceId, seconds } : { deviceId, seconds, roomPcmClock: true })
           clockResponses.push(response.status)
-          if (clockResponses.length === 1 && response.ok) {
+          if (withStreaming && response.ok) {
+            assert.equal(response.headers.get('content-type'), 'application/x-ndjson')
+          } else if (clockResponses.length === 1 && response.ok) {
             clockCaptureStart = Date.parse(response.headers.get('x-kairos-captured-from'))
           }
         }
@@ -373,7 +388,25 @@ try {
   }
 
   nextWave = speaker.fixture.wav
-  const sample = await captureBound.sample()
+  let earlyEvidenceId
+  let earlyAfterMs
+  const sample = await (withStreaming ? Promise.all([
+    captureBound.sample(),
+    (async () => {
+      const earlyMemory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+      try {
+        const lookup = earlyMemory.prepare('SELECT id FROM memory_evidence WHERE scope_id = ? AND id = ?')
+        const early = await waitFor(() => spoken && lookup.get(scopeId, spoken.id), 'first streamed turn in SQLite')
+        assert.equal(boardRequests, 1)
+        assert.equal(completedBoardRequests, 0, 'The first turn must be durable while the board is still capturing.')
+        assert.equal(speaker.fixture.requests, 1)
+        earlyEvidenceId = early.id
+        earlyAfterMs = Date.now() - clockedCapture.startedAt
+      } finally {
+        earlyMemory.close()
+      }
+    })(),
+  ]).then(([result]) => result) : captureBound.sample())
   const expectedUploads = withTurns ? 2 : 1
   if (withTurns) {
     if (providerError || boardError) throw providerError ?? boardError
@@ -394,10 +427,12 @@ try {
     if (withContinuous) {
       assert.equal(clockResponses.length, 1)
       assert.equal(clockResponses[0], 200)
-      const blockBoundary = clockCaptureStart + 4_000
-      assert(first.capturedFrom >= clockCaptureStart && first.capturedTo <= blockBoundary
-        && second.capturedFrom >= blockBoundary && second.capturedTo <= blockBoundary + 4_000,
-      'The speakers must come from different four-second blocks.')
+      if (!withStreaming) {
+        const blockBoundary = clockCaptureStart + 4_000
+        assert(first.capturedFrom >= clockCaptureStart && first.capturedTo <= blockBoundary
+          && second.capturedFrom >= blockBoundary && second.capturedTo <= blockBoundary + 4_000,
+        'The speakers must come from different four-second blocks.')
+      }
     }
   } else assert.deepEqual(sample, { status: 'queued', speakerId: speakerKey })
   const memory = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
@@ -405,7 +440,10 @@ try {
   try {
     const notice = await waitFor(() => memory.prepare(
       "SELECT id, payload FROM v2_notice_intent WHERE scope_id=? AND state='active'").get(scopeId), 'active recorded agreement')
+    const firstEvidenceId = spoken.id
+    let replyEvidenceId
     assert.equal(JSON.parse(notice.payload).basisEvidenceId, spoken.id)
+    if (withStreaming) assert.equal(firstEvidenceId, earlyEvidenceId)
     assert(spoken.occurredAt >= now && spoken.occurredAt <= Date.now())
     if (withTurns) {
       const parent = memory.prepare(`
@@ -413,6 +451,7 @@ try {
       `)
       const stored = await waitFor(() => childReply && parent.get(scopeId, childReply.id), 'durable linkage of reciprocal room turn')
       assert.equal(stored.parentId, spoken.id)
+      replyEvidenceId = childReply.id
       assert.equal(spoken.occurredAt, forwardedTurns[0].capturedFrom)
       assert.equal(childReply.occurredAt, forwardedTurns[1].capturedFrom)
     }
@@ -441,7 +480,24 @@ try {
     await waitFor(() => dsh.prepare("SELECT 1 FROM outbox WHERE id=? AND json_extract(value,'$.status')='sent'")
       .get(delivery.action.id), 'DSH delivery receipt')
 
-    if (withContinuous) {
+    let acceptedPrefix
+    if (withStreaming) {
+      nextWave = speaker.fixture.wav
+      injectClockGap = true
+      await assert.rejects(captureBound.sample(), /Room audio stream failed/)
+      await waitFor(() => completedBoardRequests === 2, 'truncated stream capture completion')
+      assert.deepEqual(clockResponses, [200, 200], 'The failed stream must start as a legitimate recording.')
+      const getPrefix = memory.prepare('SELECT id FROM memory_evidence WHERE scope_id = ? AND id = ?')
+      acceptedPrefix = await waitFor(() => spoken.id !== firstEvidenceId && getPrefix.get(scopeId, spoken.id),
+        'valid prefix before the stream gap')
+      const third = forwardedTurns[2]
+      assert.equal(third.previousId, null)
+      assert.equal(third.conversationId, third.externalId)
+      assert.equal(childReply.id, replyEvidenceId)
+      assert.equal(speaker.fixture.requests, 3)
+      assert.equal(sidecarRequests, 3)
+      assert.equal(tokenLookups, 3)
+    } else if (withContinuous) {
       nextWave = speaker.fixture.wav
       injectClockGap = true
       await assert.rejects(captureBound.sample(), /Room audio capture failed/)
@@ -450,13 +506,15 @@ try {
       assert.equal(sidecarRequests, expectedUploads, 'An incomplete sample clock must not forward a partial conversation.')
       assert.equal(speaker.fixture.requests, expectedUploads)
     }
-    nextWave = speaker.fixture.wav
-    revokeAfterCapture = true
-    await assert.rejects(captureBound.sample(), /Room audio capture is not authorized/)
-    assert.equal(boardRequests, withTurns && !withContinuous ? 2 : 3)
-    assert.equal(speaker.fixture.requests, expectedUploads)
-    assert.equal(sidecarRequests, expectedUploads)
-    assert.equal(tokenLookups, expectedUploads)
+    if (!withStreaming) {
+      nextWave = speaker.fixture.wav
+      revokeAfterCapture = true
+      await assert.rejects(captureBound.sample(), /Room audio capture is not authorized/)
+      assert.equal(boardRequests, withTurns && !withContinuous ? 2 : 3)
+      assert.equal(speaker.fixture.requests, expectedUploads)
+      assert.equal(sidecarRequests, expectedUploads)
+      assert.equal(tokenLookups, expectedUploads)
+    }
     assert.deepEqual(await command('actions', { scopeId }), [delivery])
     assert.deepEqual(await readdir(join(devDir, 'data', 'voice', 'esp32')), [])
     const delivered = join(devDir, 'data', 'memory-v2', 'deliveries')
@@ -466,9 +524,13 @@ try {
       { id: delivery.action.id, scopeId, recipientId: child, text: '先把作业写完。' })
     console.log(JSON.stringify({ scopeId, captures: boardRequests, verifiedSpeaker: speakerKey,
       ...(withTurns ? { turnsFromFirstCapture: sample.turns.length, verifiedReplySpeaker: addresseeKey,
-        firstEvidenceId: spoken.id, replyEvidenceId: childReply.id, priorEvidenceLinked: true } : { unknown: 'local only' }),
-      ...(withContinuous && { seconds, clockResponses, gapCapture: 'rejected before ASR' }),
-      revokedAfterCapture: 'blocked before ASR', asrCalls: speaker.fixture.requests, outbox: 'sent', actionId: delivery.action.id }, null, 2))
+        firstEvidenceId, replyEvidenceId, priorEvidenceLinked: true } : { unknown: 'local only' }),
+      ...(withContinuous && { seconds, clockResponses }),
+      ...(withStreaming ? { earlyEvidenceId, earlyAfterMs, gapCapture: 'submitted valid prefix and stopped',
+        prefixEvidenceId: acceptedPrefix.id } : {
+        ...(withContinuous && { gapCapture: 'rejected before ASR' }), revokedAfterCapture: 'blocked before ASR',
+      }),
+      asrCalls: speaker.fixture.requests, outbox: 'sent', actionId: delivery.action.id }, null, 2))
   } finally {
     dsh.close()
     memory.close()
