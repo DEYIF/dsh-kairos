@@ -25,6 +25,8 @@ Git 分支切换只处理代码与被 Git 跟踪的文件。试用默认使用�
 
 同一份数据切到 `active` 后，旧版已接收或入队的飞书私聊仍可形成 V2 记忆，其一次性提醒候选保留为提案，沿用旧版提醒流程。在 `shadow` 收到的同类候选也按这条规则处理。`node scripts/memory-v2-native-smoke.mjs --legacy-history` 用隔离 DSH 和模拟飞书回放，验证原请求切换前只送达一次，切换后保留证据和来源时间，随后同一成员的新请求正常送达。对于升级前已经生成的 V2 动作，仍需核对原消息、目标成员、到期时刻和投递回执。
 
+`active` 下的新飞书私聊仍可能由两条路径同时处理。隔离回放让已登记的成员发出带同一来源时间的明确请求，两条路径各产生了一个 `sent`。旧侧使用实际注册的记忆工具，V2 使用受控模型响应，两条回执均到达同一个本地飞书替身。生产切换需要在第一次写入提醒前确定消息归属，并让重启、重试和回退沿用该归属。
+
 同一 `RuntimeName` 的启动和停止会按顺序执行。两个并发启动命令若分别指定 `active` 和 `shadow`，后一个会等前一个完成并报告当前模式冲突。`-MemoryFixturePort` 也会拒绝生产保留端口和当前实例监听端口。
 
 ~~~powershell
@@ -159,7 +161,7 @@ Get-Content -LiteralPath 'C:/path/to/room-turns.ndjson' | node scripts/room-spea
 node scripts/memory-v2-native-smoke.mjs --room-speaker
 ~~~
 
-`node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig --check` 在采音之前检查本地声纹登记是否可用、各成员凭据的房间授权、开发板身份和已启用的采样能力。它只使用只读网络请求，输出一条 JSON。预检失败返回退出码 `1`。网关凭据预检检查格式，网关在实际采集时核验凭据。
+`node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig --check` 在采音之前检查本地声纹登记、各成员凭据的房间授权，以及开发网关对指定 ESP32 的音频和时钟能力。它以同一网关凭据对采音路径发出只读 GET，区分凭据拒绝、未启用房间采音、设备未连接、设备不同和能力不满足。预检不采音，输出一条 JSON，失败返回退出码 `1`。
 
 `--room-speaker` 在隔离 DSH profile 中使用真实 CAM++ 权重和留出的合成声音。本地夹具默认位于 `.tmp-dsh/speaker-probe`，可以通过 `KAIROS_SPEAKER_FIXTURE_DIR` 指向同结构的目录。它需要 `campplus-pinned.onnx`、`npm/node_modules/sherpa-onnx-node`，以及 `english-slt-0.wav` 到 `english-slt-5.wav`、`english-rms-0.wav` 到 `english-rms-2.wav` 和 `english-awb-3.wav`。验证覆盖已知声音选择正确凭据、未知声音在上传前拒识，以及约定由后续观测触发一次 DSH 本地送达。转写、语义抽取和观测使用测试替身。
 
@@ -298,6 +300,13 @@ node scripts/memory-v2-native-smoke.mjs --family-bound-connector
 为房间来源登记本人的 `addressedReminders` 投递渠道后，可用带 `audio.addressedRequests: true` 的已登记说话人凭据，通过 `room-audio` 建立同类个人约定。仅用于本人请求的凭据省略 `addresseeKey`，并设置 `audio: { "addressees": [], "addressedRequests": true }`。同一凭据同时用于环境对话时，仍须登记受话人并为他们提供采音、记忆授权。音频需先明确称呼 Kairos。说话人身份沿用已登记采集端的凭据。语音转写只以请求本人为记忆主体。
 
 `node scripts/memory-v2-personal-proactive-smoke.mjs --audio <wav>` 从同一路径回放实际转写。在本机 Whisper base 和 Qwen3-4B 上，测试音频说「凯罗斯，以后如果我正准备出门去公司，而且公司附近接下来一小时会下雨，就提醒我拿雨伞」。可用 Windows Huihui 合成 16 kHz 单声道 PCM16 WAV。同一句话的另一条合成录音曾把称呼转写成「开螺丝」，该轮未排队。后续现场验证要覆盖不同麦克风、音色和距离下的称呼识别。
+
+房间音频凭据可在 `audio` 中用 `addressAliases: ["小管家"]` 登记额外的助理称呼。录音开头需要完整称呼，之后有停顿转出的标点或空格。别名与该凭据的家庭成员称呼分开登记，沿用原来的本人请求、记忆查询与提醒管理权限。以下命令将同一段合成 WAV 分别交给有别名和默认凭据。本机 Whisper、Qwen 和 DSH 回放仅在已登记别名时生成提醒，并只投递一次。
+
+~~~powershell
+powershell.exe -NoProfile -File tests/fixtures/fused-media/generate-room-stream-voices.ps1
+node scripts/memory-v2-personal-proactive-smoke.mjs --audio .tmp-dsh/two-voice-real-stream/personal-assistant-address.wav --address-alias 小管家
+~~~
 
 `node scripts/memory-v2-personal-proactive-smoke.mjs --colloquial` 回放「以后我准备出门去公司，如果公司附近接下来一小时会下雨，提醒我带伞」。遇到可从同一句原话完整核对的并列或承接条件时，编译器会补齐模型遗漏的前提。缺少其中任何一项观察时，规则继续等待证据。回放检查即使活动已经开启，单独收到降雨报告也不会生成投递。
 

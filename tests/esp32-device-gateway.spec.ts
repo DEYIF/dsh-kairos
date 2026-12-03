@@ -11,6 +11,7 @@ import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
 import { createRoomSpeakerCapture } from '../scripts/room-speaker-capture.mjs'
+import { checkRoomSpeakerSetup } from '../scripts/room-speaker-source.mjs'
 import { captureEsp32VisionFrame } from '../src/esp32-kind.ts'
 
 const token = 'a-local-test-token-20'
@@ -56,7 +57,8 @@ function sendPcm(socket: WebSocket, type: number, id: number, bytes: Buffer) {
   socket.send(Buffer.concat([header, bytes]))
 }
 
-async function connect(port: number, handler: (socket: WebSocket) => (message: Buffer, binary: boolean) => void, opus = false, bootId = 'test-boot') {
+async function connect(port: number, handler: (socket: WebSocket) => (message: Buffer, binary: boolean) => void, opus = false,
+  bootId = 'test-boot', capabilities?: { audio?: boolean; roomPcmClock?: boolean }) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/device`, { headers: { authorization: `Bearer ${token}` } })
   const hello = new Promise<void>(resolve => {
     socket.on('message', (message, isBinary) => {
@@ -71,11 +73,78 @@ async function connect(port: number, handler: (socket: WebSocket) => (message: B
   socket.on('message', handler(socket))
   await once(socket, 'open')
   socket.send(JSON.stringify({
-    type: 'hello', version: 2, deviceId: 'lckfb-szpi', bootId, autonomous: false, opus,
+    type: 'hello', version: 2, deviceId: 'lckfb-szpi', bootId, autonomous: false, opus, ...capabilities,
   }))
   await hello
   return socket
 }
+
+test('checks opted-in exact room audio and streaming capabilities without instructing the board to capture', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-room-preflight-'))
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0, roomAudio: true, log: () => {} })
+  const gatewayUrl = 'http://127.0.0.1:' + gateway.localAddress.port
+  const baseUrl = 'http://127.0.0.1:3183'
+  const deviceId = 'lckfb-szpi'
+  const roomToken = 'kairos-src-' + 'x'.repeat(43)
+  const initialFiles = (await readdir(dir, { recursive: true })).sort()
+  const sense: unknown[] = []
+  const handler = () => (bytes: Buffer, binary: boolean) => {
+    if (binary) return
+    const message = JSON.parse(bytes.toString())
+    if (message.type === 'sense') sense.push(message)
+  }
+  let board
+  try {
+    const settings = { url: gatewayUrl, deviceId, captureSpeakerId: 'guardian', continuousAudio: true, streamAudio: true }
+    const preflight = (config = settings, credential = token) => checkRoomSpeakerSetup({ baseUrl, gateway: config,
+      people: [{ speakerId: 'guardian' }] }, () => roomToken, credential, (url: string, init: RequestInit) =>
+      new URL(url).origin === gatewayUrl ? fetch(url, init) : Promise.resolve(Response.json({ endpointId: deviceId })))
+    await expect(preflight()).resolves.toMatchObject({ ready: false, gateway: { status: 'device_disconnected' } })
+    board = await connect(gateway.deviceAddress.port, handler, false, 'audio-only', { audio: true })
+    await expect(preflight()).resolves.toMatchObject({ ready: false, gateway: { status: 'autonomous_disabled' } })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await preflight()).gateway.status).toBe('clock_unavailable')
+    await expect(preflight({ ...settings, continuousAudio: false, streamAudio: false }))
+      .resolves.toMatchObject({ ready: true, gateway: { credential: 'authorized' } })
+    board = await connect(gateway.deviceAddress.port, handler, false, 'clocked-audio', { audio: true, roomPcmClock: true })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await preflight()).ready).toBe(true)
+    await expect(preflight({ ...settings, deviceId: 'another-board' }))
+      .resolves.toMatchObject({ ready: false, gateway: { status: 'different_device' } })
+    await expect(preflight(settings, 'plausible-but-wrong'))
+      .resolves.toMatchObject({ ready: false, gateway: { status: 'unavailable', credential: 'rejected' } })
+    for (const path of [
+      '/sense/room-audio-stream?deviceId=' + deviceId + '&roomPcmClock=true',
+      '/sense/room-audio?deviceId=' + deviceId + '&deviceId=' + deviceId,
+    ]) {
+      const response = await fetch(gatewayUrl + path, { headers: { authorization: 'Bearer ' + token } })
+      expect(response.status).toBe(400)
+      await response.body?.cancel()
+    }
+    expect(sense).toEqual([])
+    expect((await readdir(dir, { recursive: true })).sort()).toEqual(initialFiles)
+  } finally {
+    board?.terminate()
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('does not expose room audio preflight with room mode disabled', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-room-mode-off-'))
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {} })
+  try {
+    const base = 'http://127.0.0.1:' + gateway.localAddress.port
+    for (const route of ['/sense/room-audio', '/sense/room-audio-stream']) {
+      const response = await fetch(base + route + '?deviceId=lckfb-szpi', { headers: { authorization: 'Bearer ' + token } })
+      expect(response.status).toBe(404)
+      await response.body?.cancel()
+    }
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 function client(port: number) {
   return async (path: string, body?: Record<string, unknown>, headers?: Record<string, string>) => {

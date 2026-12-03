@@ -74,11 +74,11 @@ function roomAudioUrl(baseUrl) {
   return sourceEndpoint(baseUrl, '/kairos/api/memory-v2/room-audio', 'Kairos room source')
 }
 
-async function readCheck(url, fetchImpl, headers = {}) {
+async function readCheck(url, fetchImpl, headers = {}, readStatuses = [200]) {
   try {
     const response = await fetchImpl(url, { method: 'GET', redirect: 'error', cache: 'no-store',
       signal: AbortSignal.timeout(5_000), headers: { accept: 'application/json', ...headers } })
-    if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > maxCheckBytes) {
+    if (!readStatuses.includes(response.status) || !response.body || Number(response.headers.get('content-length')) > maxCheckBytes) {
       await response.body?.cancel().catch(() => {})
       return { status: response.status }
     }
@@ -105,38 +105,55 @@ async function checkRoomCredential(endpoint, deviceId, token, fetchImpl) {
   return body.endpointId === deviceId ? 'authorized' : 'different_room'
 }
 
-async function checkRoomGateway(gateway, fetchImpl) {
-  if (!deviceIdFormat.test(gateway.deviceId)) return 'configuration_invalid'
+async function checkRoomGateway(gateway, token, fetchImpl) {
+  const unchecked = status => ({ status, credential: 'unchecked' })
+  if (!deviceIdFormat.test(gateway.deviceId) || (gateway.streamAudio && !gateway.continuousAudio)) {
+    return unchecked('configuration_invalid')
+  }
+  if (!token) return { status: 'unavailable', credential: 'missing' }
+  if (typeof token !== 'string' || !gatewayTokenFormat.test(token)) return { status: 'unavailable', credential: 'invalid' }
+  const streamAudio = gateway.streamAudio === true
+  const path = streamAudio ? '/sense/room-audio-stream' : '/sense/room-audio'
   let endpoint
-  try { endpoint = sourceEndpoint(gateway.url, '/health', 'Room gateway') }
-  catch { return 'configuration_invalid' }
-  const { body } = await readCheck(endpoint, fetchImpl)
-  if (body?.ok !== true || body.backend !== 'device-gateway' || typeof body.connected !== 'boolean') return 'unavailable'
-  if (!body.connected) return 'device_disconnected'
-  if (body.deviceId !== gateway.deviceId) return 'different_device'
-  if (body.autonomous !== true) return 'autonomous_disabled'
-  if (body.audio !== true) return 'audio_unavailable'
-  if (gateway.continuousAudio && body.roomPcmClock !== true) return 'clock_unavailable'
-  return 'ready'
+  try { endpoint = new URL(sourceEndpoint(gateway.url, path, 'Room gateway')) }
+  catch { return unchecked('configuration_invalid') }
+  endpoint.searchParams.set('deviceId', gateway.deviceId)
+  if (gateway.continuousAudio && !streamAudio) endpoint.searchParams.set('roomPcmClock', 'true')
+  const { status, body } = await readCheck(endpoint.href, fetchImpl, { authorization: 'Bearer ' + token }, [200, 409, 503])
+  if (status === 401) return { status: 'unavailable', credential: 'rejected' }
+  if (status === 404) return unchecked('room_audio_disabled')
+  if (status === 503 && body?.status === 'offline') return { status: 'device_disconnected', credential: 'authorized' }
+  if (status === 409) {
+    const statuses = new Map([
+      ['different_device', 'different_device'],
+      ['disabled', 'autonomous_disabled'],
+      ['audio_unavailable', 'audio_unavailable'],
+      ['unsupported', 'clock_unavailable'],
+    ])
+    const state = statuses.get(body?.status)
+    if (state) return { status: state, credential: 'authorized' }
+  }
+  if (status !== 200 || typeof body?.deviceId !== 'string' || typeof body.roomPcmClock !== 'boolean'
+    || body.streamAudio !== streamAudio || Object.keys(body).length !== 3) return unchecked('unavailable')
+  if (body.deviceId !== gateway.deviceId) return { status: 'different_device', credential: 'authorized' }
+  if (gateway.continuousAudio && !body.roomPcmClock) return { status: 'clock_unavailable', credential: 'authorized' }
+  return { status: 'ready', credential: 'authorized' }
 }
 
 /** Check the room authorization and advertised gateway state without submitting or acquiring audio. */
 export async function checkRoomSpeakerSetup({ baseUrl, gateway, people }, tokenFor, gatewayToken, fetchImpl = fetch) {
   if (!gateway) return { ready: false, gateway: { status: 'not_configured' }, speakers: [] }
   const endpoint = roomAudioUrl(baseUrl)
-  const [status, speakers] = await Promise.all([
-    checkRoomGateway(gateway, fetchImpl),
+  const [gatewayCheck, speakers] = await Promise.all([
+    checkRoomGateway(gateway, gatewayToken, fetchImpl),
     Promise.all(people.map(async ({ speakerId }) => ({
       speakerId, status: await checkRoomCredential(endpoint, gateway.deviceId, tokenFor(speakerId), fetchImpl),
     }))),
   ])
-  // Gateway health is public. This can check the local token's format, while capture validates it.
-  const validGatewayToken = typeof gatewayToken === 'string' && gatewayTokenFormat.test(gatewayToken)
-  const credential = !gatewayToken ? 'missing' : validGatewayToken ? 'format_valid' : 'invalid'
   const captureSpeakerConfigured = speakers.some(({ speakerId }) => speakerId === gateway.captureSpeakerId)
-  return { ready: status === 'ready' && credential === 'format_valid' && captureSpeakerConfigured
+  return { ready: gatewayCheck.status === 'ready' && captureSpeakerConfigured
     && speakers.every(speaker => speaker.status === 'authorized'),
-    gateway: { status, credential, captureSpeakerConfigured }, speakers }
+    gateway: { ...gatewayCheck, captureSpeakerConfigured }, speakers }
 }
 
 /** The enrolled match controls credential selection. The caller supplies only source time and audio. */

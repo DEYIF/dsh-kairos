@@ -1072,17 +1072,40 @@ export async function createDeviceGateway({
         json(res, played ? 200 : 502, { ...result, ok: played, ...(!played && { retryable: false }) })
         return
       }
-      if (roomAudio === true && req.method === 'POST' && ['/sense/room-audio', '/sense/room-audio-stream'].includes(req.url)) {
+      const roomPath = req.method === 'GET' ? req.url.split('?', 1)[0] : req.url
+      if (roomAudio === true && ['GET', 'POST'].includes(req.method)
+        && ['/sense/room-audio', '/sense/room-audio-stream'].includes(roomPath)) {
         if (!lengthSafeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
           req.resume()
           throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
+        }
+        if (req.method === 'GET') {
+          req.resume()
+          const query = new URL(req.url, 'http://127.0.0.1').searchParams
+          const deviceId = query.get('deviceId')
+          const streamAudio = roomPath === '/sense/room-audio-stream'
+          const clock = query.get('roomPcmClock')
+          const clockRequested = !streamAudio && clock === 'true'
+          if (!name(deviceId) || (clock !== null && !clockRequested) || query.size !== 1 + Number(clockRequested)) {
+            throw new GatewayError('Expected an exact ESP32 device ID and optional roomPcmClock=true', 400, 'invalid', false)
+          }
+          if (board?.socket.readyState === WebSocket.OPEN && deviceId !== board.deviceId) {
+            throw new GatewayError('The connected ESP32 differs from the requested room device', 409, 'different_device', false)
+          }
+          const session = roomAudioSession(deviceId, streamAudio || clockRequested)
+          if (session.capabilities.audio !== true) {
+            throw new GatewayError('ESP32 did not advertise room audio', 409, 'audio_unavailable', false)
+          }
+          res.setHeader('cache-control', 'no-store')
+          json(res, 200, { deviceId: session.deviceId, roomPcmClock: session.capabilities.roomPcmClock === true, streamAudio })
+          return
         }
         const abort = new AbortController()
         const cancel = () => abort.abort()
         res.once('close', cancel)
         try {
           const body = await requestBody(req)
-          if (req.url === '/sense/room-audio-stream') {
+          if (roomPath === '/sense/room-audio-stream') {
             try {
               await streamRoomAudio(body, res, abort.signal)
             } catch (error) {

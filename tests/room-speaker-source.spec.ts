@@ -31,26 +31,26 @@ const clip = { wav: wave(), externalId: 'mic-turn-1', capturedFrom, capturedTo }
 const accepted = (queued: boolean) => Response.json({ queued }, { status: 202 })
 
 const gateway = { url: 'http://127.0.0.1:19101', deviceId: 'fixture-room', captureSpeakerId: 'guardian', continuousAudio: true }
-const healthyBoard = {
-  ok: true, backend: 'device-gateway', connected: true, autonomous: true, audio: true, roomPcmClock: true, deviceId: gateway.deviceId,
-}
+const healthyBoard = { deviceId: gateway.deviceId, roomPcmClock: true, streamAudio: false }
+const gatewayCheck = (url: string) => new URL(url).origin === gateway.url
 const setup = { baseUrl, gateway, people: [{ speakerId: 'guardian' }, { speakerId: 'child' }] }
 const childToken = `kairos-src-${'b'.repeat(43)}`
 const gatewayToken = 'gateway-secret-fixture'
 
 it('preflights local room credentials and gateway capabilities with only body-free readiness requests', async () => {
-  const fetchImpl = vi.fn(async (url: string, _init: RequestInit) => url.endsWith('/health')
+  const fetchImpl = vi.fn(async (url: string, _init: RequestInit) => gatewayCheck(url)
     ? Response.json(healthyBoard)
     : Response.json({ endpointId: gateway.deviceId }))
   const result = await checkRoomSpeakerSetup(setup, (speakerId: string) => speakerId === 'guardian' ? token : childToken,
     gatewayToken, fetchImpl)
   expect(result).toEqual({
     ready: true,
-    gateway: { status: 'ready', credential: 'format_valid', captureSpeakerConfigured: true },
+    gateway: { status: 'ready', credential: 'authorized', captureSpeakerConfigured: true },
     speakers: [{ speakerId: 'guardian', status: 'authorized' }, { speakerId: 'child', status: 'authorized' }],
   })
   expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
-    `${gateway.url}/health`, `${baseUrl}/kairos/api/memory-v2/room-audio`, `${baseUrl}/kairos/api/memory-v2/room-audio`,
+    `${gateway.url}/sense/room-audio?deviceId=fixture-room&roomPcmClock=true`,
+    `${baseUrl}/kairos/api/memory-v2/room-audio`, `${baseUrl}/kairos/api/memory-v2/room-audio`,
   ])
   for (const [, init] of fetchImpl.mock.calls) {
     expect(init).toMatchObject({ method: 'GET', redirect: 'error', cache: 'no-store', signal: expect.any(AbortSignal) })
@@ -58,13 +58,14 @@ it('preflights local room credentials and gateway capabilities with only body-fr
   }
   expect(fetchImpl.mock.calls.map(([, init]) => new Headers(init.headers).get('x-kairos-source-token')))
     .toEqual([null, token, childToken])
-  expect(fetchImpl.mock.calls.every(([, init]) => !new Headers(init.headers).has('authorization'))).toBe(true)
+  expect(fetchImpl.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization')))
+    .toEqual(['Bearer ' + gatewayToken, null, null])
   for (const secret of [token, childToken, gatewayToken]) expect(JSON.stringify(result)).not.toContain(secret)
 })
 
 it('reports rejected, denied, mismatched, and missing room credentials without leaking remote content', async () => {
   const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
-    if (url.endsWith('/health')) return Response.json(healthyBoard)
+    expect(gatewayCheck(url)).toBe(false)
     const value = new Headers(init.headers).get('x-kairos-source-token')
     if (value === token) return Response.json({ detail: 'private rejection' }, { status: 401 })
     if (value === childToken) return Response.json({ detail: 'private rejection' }, { status: 403 })
@@ -77,29 +78,45 @@ it('reports rejected, denied, mismatched, and missing room credentials without l
   (speakerId: string) => credentials.get(speakerId), undefined, fetchImpl)
   expect(result).toEqual({
     ready: false,
-    gateway: { status: 'ready', credential: 'missing', captureSpeakerConfigured: true },
+    gateway: { status: 'unavailable', credential: 'missing', captureSpeakerConfigured: true },
     speakers: [
       { speakerId: 'guardian', status: 'credential_rejected' }, { speakerId: 'child', status: 'permission_denied' },
       { speakerId: 'sibling', status: 'different_room' }, { speakerId: 'missing', status: 'credential_missing' },
       { speakerId: 'bad', status: 'credential_invalid' },
     ],
   })
-  expect(fetchImpl).toHaveBeenCalledTimes(4)
+  expect(fetchImpl).toHaveBeenCalledTimes(3)
 })
 
 it.each([
-  [{ connected: false }, 'device_disconnected'],
-  [{ deviceId: 'other-device' }, 'different_device'],
-  [{ autonomous: false }, 'autonomous_disabled'],
-  [{ audio: false }, 'audio_unavailable'],
-  [{ roomPcmClock: false }, 'clock_unavailable'],
-])('blocks room preflight when the gateway cannot supply the configured audio', async (health, status) => {
-  const fetchImpl = vi.fn(async (url: string) => url.endsWith('/health')
-    ? Response.json({ ...healthyBoard, ...health })
+  [503, { status: 'offline' }, 'device_disconnected', 'authorized'],
+  [409, { status: 'different_device' }, 'different_device', 'authorized'],
+  [409, { status: 'disabled' }, 'autonomous_disabled', 'authorized'],
+  [409, { status: 'audio_unavailable' }, 'audio_unavailable', 'authorized'],
+  [409, { status: 'unsupported' }, 'clock_unavailable', 'authorized'],
+  [200, { ...healthyBoard, deviceId: 'other-device' }, 'different_device', 'authorized'],
+  [200, { ...healthyBoard, roomPcmClock: false }, 'clock_unavailable', 'authorized'],
+  [200, { ...healthyBoard, streamAudio: true }, 'unavailable', 'unchecked'],
+  [401, { status: 'unauthorized' }, 'unavailable', 'rejected'],
+  [404, { error: 'not found' }, 'room_audio_disabled', 'unchecked'],
+])('blocks room preflight for gateway HTTP %s (%j)', async (code, body, status, credential) => {
+  const fetchImpl = vi.fn(async (url: string) => gatewayCheck(url)
+    ? Response.json(body, { status: code })
     : Response.json({ endpointId: gateway.deviceId }))
   await expect(checkRoomSpeakerSetup(setup, () => token, gatewayToken, fetchImpl)).resolves.toMatchObject({
-    ready: false, gateway: { status },
+    ready: false, gateway: { status, credential },
   })
+})
+
+it('checks the streaming route and requires an exact stream response', async () => {
+  const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+    if (!gatewayCheck(url)) return Response.json({ endpointId: gateway.deviceId })
+    expect(url).toBe(`${gateway.url}/sense/room-audio-stream?deviceId=fixture-room`)
+    expect(new Headers(init.headers).get('authorization')).toBe('Bearer ' + gatewayToken)
+    return Response.json({ ...healthyBoard, streamAudio: true })
+  })
+  const config = { ...setup, gateway: { ...gateway, streamAudio: true } }
+  await expect(checkRoomSpeakerSetup(config, () => token, gatewayToken, fetchImpl)).resolves.toMatchObject({ ready: true })
 })
 
 it('blocks readiness for malformed responses and incomplete gateway setup', async () => {
