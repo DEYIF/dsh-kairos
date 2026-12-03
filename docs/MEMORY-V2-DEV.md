@@ -66,6 +66,10 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 
 飞书的独立 V2 游标允许收件箱在旧 Router 无法响应时继续接收有稳定来源标识的记录。已写入脚本的先行验证可由 `node scripts/memory-v2-native-smoke.mjs --voice` 重跑。该命令会在独立的临时 profile 中启动本地模型替身，送入飞书文件与 ESP32 合成转写，检查真实 DSH Outbox 和本地投递结果。
 
+旧 Router 的收件箱先登记本批消息 ID 和 DSH 请求 ID，再提交消息。DSH 确认接收后，Kairos 一次性更新整批已读标记。中断后按照原批次重试，后来进入收件箱的消息另起一批。如果旧批次中有文件被撤下或消息改为私有请求，Kairos 先向 DSH 核对接收状态，再决定如何处理仍可整理的消息。
+
+`node scripts/memory-v2-legacy-inbox-restart-smoke.mjs` 在独立 DSH 内暂停旧收件箱的已读标记写入，保留实际 Router 收件记录。脚本在停机期间追加一条带原时间的迟到消息，重启后核对两个来源各交给 Router 一次。
+
 ### 房间原始音频接入
 
 语义提取和 ASR 都配置后，Kairos 注册 `POST /kairos/api/memory-v2/room-audio`。开发实例可用 `-RealModel -DevicePerception` 启动。房间采集端须先确认这一段的说话人，再选择绑定到该人的来源凭据。`native-bind` 为同一房间登记设备侧的说话人和可能受话人键，键对应同一家庭分区中的成员。
@@ -601,6 +605,8 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 使用 `node scripts/home-assistant-room-presence-source.mjs --config .tmp-dsh/home-assistant-room.json --once` 查看单次结果，去掉 `--once` 后持续读取。共享摄像头取帧前后会核对在场状态。及时到达的同源独处报告延续覆盖区间。人员变化、状态未知、超出有效期或来源重新绑定会结束原区间。
 
 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience` 用 Home Assistant 本地接口替身、实际 DSH 和本地模型验证此链路。状态未知、其他人在场或名单过期时不取帧。在场状态取帧途中改变时不保留视觉证据。独处状态连续刷新时，已经采到的帧仍然有效。
+
+再加 `--restart-after-agreement` 会在原始房间约定和说话人证据入库后停掉 DSH 和网关，并用同一独立资料目录启动。回放沿用原约定和证据 ID，在新活动中收到全部当前证据后只提醒一次。恢复的取帧和连接器任务还会核对当前活动及结束时间。遇到已结束的活动或被替换的活动，待处理任务退出，模型调用已经发出时也会在写入前复核。
 
 `node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 使用合成在场状态、实际 DSH 和模拟板验证放行、静默和播放中断。模拟板延迟确认播放完成，在最后一帧发送后经在场连接器上报来访者，验证收到停止命令和 DSH 非送达回执。添加 `--whisper` 使用本机 Whisper 转写合成语音。
 

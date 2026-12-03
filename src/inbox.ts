@@ -56,6 +56,7 @@ export interface InboxWatchOptions {
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
+const PENDING_BATCH = 'kairos-inbox:pending'
 const ADMITTED_PREFIX = 'kairos-inbox:admitted:'
 const PRIVATE_RECALL_PREFIX = 'kairos-inbox:private-recall:'
 export const MEMORY_RULES_FILE = 'kairos-memory-rules.md'
@@ -96,6 +97,20 @@ export function inboxMessageKey(message: InboxMessage): string {
 
 function seenKey(message: InboxMessage): string {
   return `${SEEN_PREFIX}${inboxMessageKey(message)}`
+}
+
+interface PendingInboxBatch {
+  requestId: string
+  messageKeys: string[]
+}
+
+function finishInboxBatch(state: SourceContextLike['state'], seen: readonly string[]): void {
+  const finish = () => {
+    for (const key of seen) state.set(SEEN_PREFIX + key, true)
+    state.set(PENDING_BATCH, undefined)
+  }
+  if (state.transaction) state.transaction(finish)
+  else finish()
 }
 
 function asString(value: unknown): string | undefined {
@@ -365,9 +380,8 @@ async function watchAdmittedInbox(
 }
 
 /**
- * Polls the inbox and gives each batch to the master Session as a queued relay. The Router turn is the only place the
- * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
- * not create a second extraction.
+ * Freeze batch membership before the master Session accepts it. The saved request ID lets DSH deduplicate an
+ * interrupted delivery even if more messages arrive during recovery.
  */
 async function watchLegacyInbox({
   ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateMemberRequest,
@@ -394,21 +408,32 @@ async function watchLegacyInbox({
             return false
           })
           const fresh = legacyMessages.filter(message => !ctx.state.get<boolean>(seenKey(message)))
-          if (fresh.length === 0) {
+          const pending = ctx.state.get<PendingInboxBatch>(PENDING_BATCH)
+          const available = pending && new Map(legacyMessages.map(message => [inboxMessageKey(message), message]))
+          const recovered = pending?.messageKeys.flatMap(key => {
+            const message = available?.get(key)
+            return message ? [message] : []
+          })
+          if (pending && recovered?.length !== pending.messageKeys.length) {
+            // A removed or newly private item must not be copied into a shared prompt on retry.
+            if (!host.sessions.holds) throw new Error('无法核对缺少来源的待处理批次')
+            const accepted = await host.sessions.holds(host.masterId, pending.requestId)
+            finishInboxBatch(ctx.state, accepted ? pending.messageKeys : [])
+          } else if (fresh.length === 0 && !pending) {
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
               detail: `${root}：${scan.messages.length} 条消息，0 条待整理${scan.invalid > 0 ? `；${scan.invalid} 个文件无法解析` : ''}`,
             })
           } else {
-            const batch = fresh.slice(0, Math.max(1, Math.min(20, config.batchSize))).map(message => ({
+            const batch = (recovered ?? fresh.slice(0, Math.max(1, Math.min(20, config.batchSize)))).map(message => ({
               ...message,
               capturedAt: rememberMessageSourceTime(ctx.state, inboxMessageKey(message), message.capturedAt),
             }))
-            const ids = batch.map(inboxMessageKey).join('|')
-            const requestId = `kairos-inbox:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
+            const messageKeys = batch.map(inboxMessageKey)
+            const requestId = pending?.requestId ?? `kairos-inbox:${createHash('sha1').update(messageKeys.join('|')).digest('hex').slice(0, 16)}`
             const rules = await readMemoryRules(ctx.deployment.configDir ?? ctx.deployment.stateDir)
             const extra = [config.prompt?.trim(), rules?.trim()].filter((text): text is string => Boolean(text)).join('\n\n')
-            const batchIds = new Set(batch.map(inboxMessageKey))
+            const batchIds = new Set(messageKeys)
             const recent = legacyMessages
               .filter(message => !batchIds.has(inboxMessageKey(message)) && ctx.state.get<boolean>(seenKey(message)))
               .slice(-20)
@@ -443,11 +468,17 @@ async function watchLegacyInbox({
                 '关联规则：只有本批消息明确指向其中一件工作时，才调用 kairos_fact_link_event 把它关联到本轮 Event；不确定时先向用户确认，不自动合并，也不要为同一件工作重复建 Ticket。',
               ].join('\n')
             const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, timeZone, ...(principal === undefined ? {} : { principal }), ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}${unlinkedSection}`
+            if (signal.aborted) break
+            if (!pending) {
+              const save = () => ctx.state.set(PENDING_BATCH, { requestId, messageKeys })
+              if (ctx.state.transaction) ctx.state.transaction(save)
+              else save()
+            }
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
-            for (const message of batch) ctx.state.set(seenKey(message), true)
+            finishInboxBatch(ctx.state, messageKeys)
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
-              detail: `已把 ${batch.length} 条消息交给 Router 整理；${fresh.length - batch.length} 条等待下一批`,
+              detail: `已把 ${batch.length} 条消息交给 Router 整理；${fresh.filter(message => !batchIds.has(inboxMessageKey(message))).length} 条等待下一批`,
             })
           }
           wait = intervalMs ?? Math.max(2_000, config.intervalSeconds * 1_000)

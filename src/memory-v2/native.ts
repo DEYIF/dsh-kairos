@@ -924,19 +924,30 @@ export class NativeIngress {
           return
         }
       }
-      const connector = input.episode && this.connectorActivity(input.episode.id)
+      let { episode } = input
+      if (episode && episode.ends_at === undefined && !this.runtime.store.getEvidence(binding.scopeId, input.evidence.id, false)) {
+        const activity = this.activity(job.source, job.endpoint_id)
+        if (activity) episode = { ...episode, ends_at: activity.endsAt }
+      }
       const active = () => {
         if (this.binding(job.source, job.endpoint_id)?.revision !== job.binding_revision) return false
         const checkedAt = Math.max(now, Date.now())
-        if (!this.cameraAudienceAllows(binding, checkedAt, input.evidence.occurredFrom, input.cameraAudienceCapturedTo)) {
+        if (checkedAt >= job.expires_at
+          || !this.cameraAudienceAllows(binding, checkedAt, input.evidence.occurredFrom, input.cameraAudienceCapturedTo)) {
           return false
         }
-        if (!connector) return true
-        const current = this.connectorActivity(connector.episode_id)
-        return current?.closed_at === null && current.ends_at > checkedAt
+        if (!episode) return true
+        const current = this.activity(job.source, job.endpoint_id)
+        if (!current || current.episodeId !== episode.id || current.actorId !== episode.actor?.person_id
+          || current.startsAt !== episode.starts_at || current.endsAt <= checkedAt
+          || (episode.ends_at !== undefined && current.endsAt !== episode.ends_at)
+          || (input.evidence.occurredTo ?? Infinity) > current.endsAt) return false
+        const connector = this.connectorActivity(episode.id)
+        return connector === undefined ? current.connectorOwner === undefined
+          : connector.closed_at === null && connector.ends_at > checkedAt
       }
       try {
-        const projection = await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, {
+        const projection = await projectScopedEvidence(this.runtime, this.extractor, { ...input, episode, now }, {
           ...this.policy(binding, row.revision), active, clock: Date.now,
           ...(job.source === 'room-dialogue' && { verifyRoomContinuations: true }),
         })
@@ -1128,7 +1139,7 @@ export class NativeIngress {
     const addressedRoom = signal.source === 'room-dialogue' && signal.mode === 'addressed_to_agent'
     const configuredActivity = addressedRoom ? undefined : this.activity(binding.source, binding.endpointId)
     const activity = configuredActivity && capturedFrom !== undefined && capturedTo !== undefined
-      && (!configuredActivity.connectorOwner || now < configuredActivity.endsAt)
+      && now < configuredActivity.endsAt
       && capturedFrom >= configuredActivity.startsAt && capturedTo <= configuredActivity.endsAt ? configuredActivity : undefined
     const sense = signal.source === 'esp32-sense'
     if (sense && (!activity || capturedFrom === undefined || signal.mode !== 'ambient' || signal.actorKey !== undefined || signal.addresseeKey !== undefined
@@ -1172,7 +1183,7 @@ export class NativeIngress {
         id: activity.episodeId, scope_id: binding.scopeId, event_at: capturedFrom,
         starts_at: activity.startsAt,
         actor: { person_id: activity.actorId, certainty: 'confirmed' },
-        ...(activity.providerActivityWindow && { ends_at: activity.endsAt }),
+        ends_at: activity.endsAt,
       } : undefined,
       now,
       ...(cameraAudienceCapturedTo !== undefined && { cameraAudienceCapturedTo }),

@@ -92,6 +92,7 @@ export interface SourceContextLike {
     get<V>(key: string): V | undefined
     set<V>(key: string, value: V | undefined): void
     keys(prefix: string): string[]
+    transaction?<T>(work: () => T): T
   }
   threads: {
     get(key: string): unknown
@@ -124,6 +125,7 @@ export interface SourceKindLike<C extends Record<string, unknown> = Record<strin
 }
 
 export interface SessionsLike {
+  holds?(sessionId: string, requestId: string): Promise<boolean>
   prompt(
     sessionId: string,
     requestId: string,

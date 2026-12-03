@@ -19,9 +19,11 @@ const args = process.argv.slice(2)
 const sharedCamera = args.includes('--shared-camera')
 const temporaryPermission = args.includes('--temporary-permission')
 const homeAssistantAudience = args.includes('--home-assistant-audience')
-const [fixturePath] = args.filter(arg => !['--shared-camera', '--temporary-permission', '--home-assistant-audience'].includes(arg))
-assert(fixturePath && args.length === 1 + Number(sharedCamera) + Number(temporaryPermission) + Number(homeAssistantAudience),
-  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera] [--temporary-permission] [--home-assistant-audience]')
+const restartAfterAgreement = args.includes('--restart-after-agreement')
+const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement']
+const [fixturePath] = args.filter(arg => !fixtureOptions.includes(arg))
+assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.includes(option)).length,
+  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> ' + fixtureOptions.map(option => '[' + option + ']').join(' '))
 assert(!homeAssistantAudience || sharedCamera, 'Home Assistant audience replay requires --shared-camera.')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
@@ -230,16 +232,11 @@ async function waitFor(read, label) {
   throw new Error('Timed out waiting for ' + label)
 }
 
-try {
-  await launch('Start')
-  started = true
-  const controlToken = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
-  const pair = join(dir, 'data', 'device-gateway', '127.0.0.1')
-  const deviceToken = (await readFile(join(pair, 'device.token'), 'utf8')).trim()
-  board = new WebSocket('wss://127.0.0.1:' + (gatewayPort + 1) + '/device', {
+async function connectSimulatedBoard(pair, deviceToken, bootId) {
+  const socket = new WebSocket('wss://127.0.0.1:' + (gatewayPort + 1) + '/device', {
     ca: await readFile(join(pair, 'server.cert.pem')), headers: { authorization: 'Bearer ' + deviceToken },
   })
-  board.on('message', async (bytes, binary) => {
+  socket.on('message', async (bytes, binary) => {
     try {
       if (binary) {
         assert.equal(bytes[0], 1)
@@ -250,7 +247,7 @@ try {
       const event = JSON.parse(bytes.toString())
       if (roomStream && event.type === 'cancel' && event.id === roomCapture?.id) roomCapture.canceled = true
       if (event.type === 'sense') {
-        if (roomStream && event.seconds > 0) return await sendRoomCapture(event, board)
+        if (roomStream && event.seconds > 0) return await sendRoomCapture(event, socket)
         assert.equal(event.frames, frameCount)
         assert.equal(event.seconds, 0)
         captures++
@@ -268,7 +265,7 @@ try {
           header[0] = 3
           header.writeUInt32BE(event.id, 1)
           request.sentAt.push(Date.now())
-          board.send(Buffer.concat([header, burst ? replayFrame(image, index) : image]))
+          socket.send(Buffer.concat([header, burst ? replayFrame(image, index) : image]))
           if (index + 1 < count) await delay(100)
         }
         if (afterVisionFrames) {
@@ -276,22 +273,32 @@ try {
           afterVisionFrames = undefined
           await afterFrames()
         }
-        board.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
+        socket.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
       }
       if (event.type === 'play.end') {
         const samples = received.get(event.id)
         assert(samples > 0)
         assert.equal(event.samples, samples)
-        board.send(JSON.stringify({ type: 'play.done', id: event.id, status: 'played', samples }))
+        socket.send(JSON.stringify({ type: 'play.done', id: event.id, status: 'played', samples }))
         playback.push({ id: event.id, samples })
       }
     } catch (error) { observedError = error }
   })
-  await once(board, 'open')
-  const hello = once(board, 'message')
-  board.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId: runtime, autonomous: true, audio: true, opus: false,
+  await once(socket, 'open')
+  const hello = once(socket, 'message')
+  socket.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId, autonomous: true, audio: true, opus: false,
     ...(roomStream && { roomPcmClock: true }) }))
   assert.equal(JSON.parse((await hello)[0].toString()).type, 'hello.ack')
+  return socket
+}
+
+try {
+  await launch('Start')
+  started = true
+  const controlToken = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  const pair = join(dir, 'data', 'device-gateway', '127.0.0.1')
+  const deviceToken = (await readFile(join(pair, 'device.token'), 'utf8')).trim()
+  board = await connectSimulatedBoard(pair, deviceToken, runtime)
 
   async function command(command, body) {
     const response = await fetch(api, { method: 'POST', headers: { 'content-type': 'application/json', 'x-kairos-control-token': controlToken },
@@ -541,6 +548,34 @@ try {
     }
     const evidence = event(id, [{ ...entertainment, truth: category !== 'neutral' }, { ...exception, truth: category === 'research' }])
     return { ...await submit(token, evidence), event: evidence }
+  }
+  let continuity
+  const memoryPath = join(dir, 'data', 'memory-v2', 'kairos.sqlite')
+  const roomEvidence = () => memory.prepare('SELECT id FROM memory_evidence WHERE scope_id=? AND source_key=? AND kind=? ORDER BY id')
+    .all(scopeId, sourceKeys.room, 'asr').map(row => row.id)
+  if (restartAfterAgreement) {
+    const readPid = async server => JSON.parse(await readFile(join(dir, 'run', server + '.json'), 'utf8')).pid
+    const asrEvidenceBefore = roomEvidence()
+    const previousPids = await Promise.all(['server', 'gateway'].map(readPid))
+    const disconnected = once(board, 'close')
+    board.terminate()
+    await disconnected
+    board = undefined
+    memory.close()
+    memory = undefined
+    await launch('Stop')
+    started = false
+    await assert.rejects(fetch(base + '/kairos/api/overview', { signal: AbortSignal.timeout(2_000) }))
+    await launch('Start')
+    started = true
+    const restartedPids = await Promise.all(['server', 'gateway'].map(readPid))
+    for (const [index, pid] of restartedPids.entries()) assert.notEqual(pid, previousPids[index])
+    board = await connectSimulatedBoard(pair, deviceToken, runtime + '-reconnected')
+    memory = new DatabaseSync(memoryPath, { readOnly: true })
+    assert.deepEqual(payload('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?', scopeId, intent.rule.id), intent)
+    assert.deepEqual(roomEvidence(), asrEvidenceBefore)
+    assert.deepEqual(await actions(), [])
+    continuity = { previousPids, restartedPids, evidence: asrEvidenceBefore, intentId: intent.rule.id }
   }
   assert.equal((await publishPhone(phoneAuth.token, 'phone-before-activity')).status, 'ignored')
   const visualForEpisode = memory.prepare(
@@ -816,6 +851,10 @@ try {
   assert.equal((await publishPhone(phoneAuth.token, 'outside-activity')).status, 'ignored')
   assert.equal((await actions()).length, 1)
   assert.equal(playback.length, 1)
+  if (continuity) {
+    assert.deepEqual(roomEvidence(), continuity.evidence, 'The new episode must reuse the original room agreement.')
+    continuity.episodeId = activity.episodeId
+  }
   if (burst) assert.equal(countVisualEvidence(), 2, 'One raw visual Evidence per complete camera burst')
   const storedFiles = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
   assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
@@ -871,6 +910,7 @@ try {
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
+    ...(continuity && { continuity }),
     ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),

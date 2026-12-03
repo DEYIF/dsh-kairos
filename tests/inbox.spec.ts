@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
 import { EventStore } from '../src/events.ts'
+import { JsonState } from '../src/data.ts'
 import { FactStore } from '../src/facts.ts'
 import { INBOX_HEALTH, INBOX_KIND, type InboxConfig } from '../src/inbox-kind.ts'
 import { findSourceTime } from '../src/source-time.ts'
@@ -117,6 +118,79 @@ describe('chat inbox', () => {
 
     controller.abort()
     await watching
+  })
+
+  it('replays a saved batch under its original ID after another file arrives', async () => {
+    const root = temp()
+    const stateFile = join(root, 'state.json')
+    const config: InboxConfig = { dir: root, batchSize: 8, intervalSeconds: 5 }
+    const pendingKey = 'kairos-inbox:pending'
+    const firstSeen = 'kairos-inbox:seen:feishu:m1'
+    const nextSeen = 'kairos-inbox:seen:feishu:m2'
+    await writeInboxMessage(root, 'feishu', message({ text: 'first source marker' }))
+    const state = new JsonState(stateFile)
+    const first = new AbortController()
+    let interruptedId = ''
+    const initial = vi.fn(async (_session: string, request: string) => {
+      interruptedId = request
+      expect(state.get(pendingKey)).toEqual({ requestId: request, messageKeys: ['feishu:m1'] })
+      first.abort()
+      throw new Error('Fixture stopped before acknowledgement')
+    })
+    await watchInbox({ ctx: { ...fakeContext(config, root), state } as never,
+      host: { masterId: 'master', sessions: { prompt: initial } } as never, signal: first.signal, intervalMs: 5 })
+    expect(initial).toHaveBeenCalledOnce()
+    expect(state.get(firstSeen)).toBeUndefined()
+    await writeInboxMessage(root, 'feishu', message({ id: 'm2', text: 'second new source marker' }))
+
+    const restored = new JsonState(stateFile)
+    const second = new AbortController()
+    const prompt = vi.fn(async (_session: string, _request: string, _text: string) => {
+      if (prompt.mock.calls.length === 2) second.abort()
+    })
+    const watching = watchInbox({ ctx: { ...fakeContext(config, root), state: restored } as never,
+      host: { masterId: 'master', sessions: { prompt } } as never, signal: second.signal, intervalMs: 5 })
+    try {
+      await vi.waitFor(() => expect(restored.get(nextSeen)).toBe(true))
+      expect(prompt.mock.calls[0]?.[1]).toBe(interruptedId)
+      expect(prompt.mock.calls[0]?.[2]).toContain('first source marker')
+      expect(prompt.mock.calls[0]?.[2]).not.toContain('second new source marker')
+      expect(prompt.mock.calls[1]?.[1]).not.toBe(interruptedId)
+      expect(restored.get(firstSeen)).toBe(true)
+      expect(restored.get(pendingKey)).toBeUndefined()
+    } finally {
+      second.abort()
+      await watching
+    }
+  })
+
+  it.each([true, false])('keeps withdrawn or private content out of a recovered batch (DSH held: %s)', async held => {
+    const root = temp()
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    await writeInboxMessage(root, 'feishu', message({ text: 'shared source marker' }))
+    await writeInboxMessage(root, 'feishu', message({ id: 'm2', text: 'private source marker' }))
+    ctx.values.set('kairos-inbox:pending', { requestId: 'kairos-inbox:previous', messageKeys: ['feishu:m1', 'feishu:m2'] })
+    const holds = vi.fn(async () => held)
+    const prompt = vi.fn(async (_session: string, _id: string, _text: string) => {})
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx: ctx as never, host: { masterId: 'master', sessions: { prompt, holds } } as never,
+      signal: controller.signal, intervalMs: 5, isPrivateMemberRequest: item => item.id === 'm2' })
+    try {
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:seen:feishu:m1')).toBe(true))
+      expect(holds).toHaveBeenCalledOnce()
+      expect(holds).toHaveBeenCalledWith('master', 'kairos-inbox:previous')
+      expect(ctx.values.get('kairos-inbox:pending')).toBeUndefined()
+      if (held) {
+        expect(prompt).not.toHaveBeenCalled()
+      } else {
+        expect(prompt).toHaveBeenCalledOnce()
+        expect(prompt.mock.calls[0]?.[2]).toContain('shared source marker')
+        expect(prompt.mock.calls[0]?.[2]).not.toContain('private source marker')
+      }
+    } finally {
+      controller.abort()
+      await watching
+    }
   })
 
   it('admits connector IDs and source time while the legacy Router is blocked', async () => {

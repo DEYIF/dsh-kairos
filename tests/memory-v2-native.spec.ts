@@ -89,8 +89,8 @@ it('admits a directly addressed room request for its authorized speaker without 
   expect(input.evidence[0]?.addresseePersonId).toBeUndefined()
 })
 
-function setup(extractor: SemanticExtractor) {
-  const db = store = new MemoryStore(':memory:')
+function setup(extractor: SemanticExtractor, path = ':memory:') {
+  const db = store = new MemoryStore(path)
   const runtime = new MemoryRuntime(db, 'active')
   const ingress = new NativeIngress(runtime, extractor)
   const now = Date.now()
@@ -128,7 +128,46 @@ it('projects a bound device only after its member grants access and preserves ca
   expect(db.db.prepare('SELECT COUNT(*) AS n FROM v2_native_job').get()?.n).toBe(0)
 })
 
-it('drops a queued projection on revoke and rejects a concurrent response after a binding changes', async () => {
+it.each(['live', 'expired', 'replaced'] as const)('rechecks a recovered observation against the %s activity', async situation => {
+  const directory = mkdtempSync(join(tmpdir(), 'kairos-recovered-observation-'))
+  const path = join(directory, 'memory.sqlite')
+  try {
+    const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => ({ intents: [], facts: [{
+      key: 'activity', value: 'reading', truth: true, origin: 'observed', personId: 'actor', evidenceIds: [evidence[0]!.id],
+    }] }))
+    const { db, ingress, grant, signal, binding, now } = setup(extractor, path)
+    db.putGrant(grant)
+    expect(ingress.enqueue(signal, now + 40)).toBe(true)
+    // Old job payloads did not carry the manually enrolled activity's end.
+    db.db.prepare("UPDATE v2_native_job SET payload=json_remove(payload,'$.episode.ends_at')").run()
+    db.close()
+    store = new MemoryStore(path)
+    const restarted = new NativeIngress(new MemoryRuntime(store, 'active'), extractor)
+    if (situation === 'replaced') restarted.setActivity({ ...binding, episodeId: 'new-episode',
+      actorId: 'actor', startsAt: now + 50, endsAt: now + 2_000 })
+    const restartAt = situation === 'expired' ? now + 1_000 : now + 100
+    restarted.tick(restartAt)
+    await restarted.idle()
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM v2_native_job').get()?.n).toBe(0)
+    if (situation === 'live') {
+      expect(extractor).toHaveBeenCalledOnce()
+      expect(store.listClaims('home')).toHaveLength(1)
+      const episode = store.db.prepare('SELECT payload FROM v2_episode_context WHERE episode_id=?').get('episode')
+      expect(JSON.parse(String(episode?.payload))).toMatchObject({ ends_at: now + 1_000 })
+    } else {
+      expect(extractor).not.toHaveBeenCalled()
+      expect(store.listClaims('home')).toHaveLength(0)
+      expect(store.db.prepare('SELECT kind FROM memory_evidence ORDER BY kind').all().map(row => row.kind)).toEqual(['confirmation'])
+      expect(restarted.enqueue({ ...signal, externalId: 'late' }, restartAt)).toBe(false)
+    }
+  } finally {
+    store?.close()
+    store = undefined
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it.each(['binding', 'activity'] as const)('drops a revoked job and rejects a concurrent response after its %s changes', async change => {
   let complete: (() => void) | undefined
   const extractor = vi.fn<SemanticExtractor>((input) => new Promise(resolve => {
     complete = () => resolve({ intents: [], facts: [{
@@ -147,7 +186,8 @@ it('drops a queued projection on revoke and rejects a concurrent response after 
   expect(ingress.enqueue({ ...signal, externalId: 'new' }, now)).toBe(true)
   ingress.tick(now)
   expect(extractor).toHaveBeenCalledTimes(1)
-  ingress.bind({ ...binding, devicePersonId: 'actor' })
+  if (change === 'binding') ingress.bind({ ...binding, devicePersonId: 'actor' })
+  else ingress.setActivity({ ...binding, episodeId: 'other-episode', actorId: 'actor', startsAt: now, endsAt: now + 1_000 })
   complete?.()
   await ingress.idle()
   expect(db.listClaims('home')).toEqual([])
