@@ -4,8 +4,11 @@ import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
 import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchesPredicateAlias, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
 import { canProjectEvidence, projectScopedEvidence, putVerifiedInboxReminder, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
-import { initializeInboxReminderOwnership, recordInboxReminderOwnership, storedInboxReminderOwnership, type InboxReminderOwner } from './inbox-reminder-ownership.ts'
-import { parseInboxReminder } from './inbox-reminder-text.ts'
+import {
+  inboxReminderBasis, inboxReminderRoute, initializeInboxReminderOwnership, ownsInboxReminderBasis, recordInboxReminderOwnership,
+  storedInboxReminderOwnership, type InboxReminderOwner,
+} from './inbox-reminder-ownership.ts'
+import { parseInboxReminder, parseInboxReminderChange } from './inbox-reminder-text.ts'
 import { canRememberEvidence, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics.ts'
@@ -303,7 +306,8 @@ export class NativeIngress {
   private worker: Promise<void> | undefined
 
   constructor(private readonly runtime: MemoryRuntime, private readonly extractor: SemanticExtractor,
-    private readonly withdrawOutbox?: (id: string) => void) {
+    private readonly withdrawOutbox?: (id: string) => void,
+    private readonly outboxStatus?: (id: string) => 'pending' | 'sent' | 'dropped' | undefined) {
     runtime.store.transaction(() => {
       const { db } = runtime.store
       db.exec(schema)
@@ -725,22 +729,38 @@ export class NativeIngress {
 
   inboxReminderOwnership(signal: NativeSignal, now = Date.now()): InboxReminderOwner {
     const { store } = this.runtime
-    return store.transaction(() => {
+    const owner = store.transaction(() => {
       const owner = storedInboxReminderOwnership(store, signal)
-      if (owner) return owner
-      const reminder = this.verifiedInboxReminder(signal, now)
-      return recordInboxReminderOwnership(store, signal, reminder && {
-        scopeId: reminder.rule.scope_id, intentId: reminder.rule.id, evidenceId: reminder.basisEvidenceId,
-      })
+      if (owner) {
+        if (owner === 'v2') this.pinSavedInboxRoute(signal)
+        return owner
+      }
+      return recordInboxReminderOwnership(store, signal, this.verifiedInboxReminder(signal, now))
     })
+    this.reconcileInboxCorrectionWithdrawals()
+    return owner
   }
 
-  private verifiedInboxReminder(signal: NativeSignal, now: number): NoticeIntent | undefined {
+  reconcileInboxCorrectionWithdrawals(): void {
+    if (!this.withdrawOutbox || !this.outboxStatus) return
+    const { db } = this.runtime.store
+    const rows = db.prepare('SELECT id FROM v2_inbox_correction_withdrawal ORDER BY rowid LIMIT 30').all()
+    for (const { id } of rows) {
+      if (typeof id !== 'string') continue
+      try {
+        if (this.outboxStatus(id) === 'pending') this.withdrawOutbox(id)
+        if (this.outboxStatus(id) !== 'pending') db.prepare('DELETE FROM v2_inbox_correction_withdrawal WHERE id=?').run(id)
+      } catch { console.error('Kairos could not withdraw a corrected inbox reminder') }
+    }
+  }
+
+  private verifiedInboxReminder(signal: NativeSignal, now: number): { scopeId: string; intentId: string; evidenceId: string } | undefined {
     if (this.runtime.mode !== 'active' || signal.source !== 'inbox' || signal.kind !== 'message'
       || signal.mode !== 'addressed_to_agent' || signal.legacyRequestHistory || !signal.actorKey) return
     const request = parseInboxReminder(signal.text)
+    const change = request ? undefined : parseInboxReminderChange(signal.text)
     const observedAt = millis(signal.capturedFrom)
-    if (!request || observedAt === undefined || observedAt > now || now - observedAt >= 300_000) return
+    if ((!request && !change) || observedAt === undefined || observedAt > now || now - observedAt >= 300_000) return
     const row = this.binding('inbox', signal.endpointId)
     if (!row) return
     const binding = JSON.parse(row.payload) as NativeBinding
@@ -752,7 +772,52 @@ export class NativeIngress {
     const input = this.normalize(binding, signal, now)
     if (!input || this.runtime.store.getEvidence(binding.scopeId, input.evidence.id)
       || this.runtime.store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(input.evidence.id)) return
-    return putVerifiedInboxReminder(this.runtime, input, this.policy(binding), request)
+    const route = inboxReminderRoute(signal.endpointId, signal.actorKey)
+    const policy = this.policy(binding)
+    if (request) {
+      const reminder = putVerifiedInboxReminder(this.runtime, input, policy, request, route)
+      if (reminder) return { scopeId: binding.scopeId, intentId: reminder.rule.id, evidenceId: input.evidence.id }
+    }
+    if (!change || !canProjectEvidence(this.runtime, input, policy)) return
+    const reminder = this.findInboxClock(binding, recipient, channel, route, change.target)
+    if (!reminder) return
+    const dueAt = change.action === 'reschedule' ? observedAt + change.minutes * 60_000 : undefined
+    const retired = this.runtime.reviseInboxClock(reminder, { ...input.evidence, occurredFrom: observedAt }, route,
+      dueAt, now, this.outboxStatus)
+    if (!retired) return
+    for (const id of retired) this.runtime.store.db.prepare('INSERT OR IGNORE INTO v2_inbox_correction_withdrawal VALUES (?)').run(id)
+    return { scopeId: binding.scopeId, intentId: reminder.rule.id, evidenceId: input.evidence.id }
+  }
+
+  private findInboxClock(binding: NativeBinding, recipient: string, channel: string, route: string, target: string): NoticeIntent | undefined {
+    const { store } = this.runtime
+    const { scopeId, purpose, sourceKey } = binding
+    const candidates = this.runtime.listRecipientNotices(scopeId, recipient, purpose).map(({ intent }) => intent)
+      .filter(intent => intent.channel === channel && intent.rule.due_at !== undefined && intent.text === target
+        && intent.inboxReminderRoute === route && store.getEvidence(scopeId, intent.basisEvidenceId)?.sourceKey === sourceKey
+        && ownsInboxReminderBasis(store, scopeId, intent.rule.id, intent.basisEvidenceId))
+    if (candidates.length === 1) return candidates[0]
+  }
+
+  // Recover pre-upgrade route proof from the same source file that originally acquired ownership.
+  private pinSavedInboxRoute(signal: NativeSignal): void {
+    if (this.runtime.mode !== 'active' || !signal.actorKey || !parseInboxReminder(signal.text)) return
+    const { store } = this.runtime
+    const row = inboxReminderBasis(store, signal)
+    if (!row) return
+    const intent = this.runtime.getIntent(row.scope_id, row.intent_id)
+    if (!intent || intent.inboxReminderRoute || intent.basisEvidenceId !== row.evidence_id) return
+    const active = this.binding('inbox', signal.endpointId)
+    if (!active) return
+    const binding = JSON.parse(active.payload) as NativeBinding
+    const evidence = store.getEvidence(row.scope_id, row.evidence_id)
+    if (binding.scopeId !== row.scope_id || binding.purpose !== intent.purpose || binding.sourceKey !== evidence?.sourceKey
+      || row.evidence_id !== nativeEvidenceId(binding, signal.externalId, 'message')
+      || own(binding.peopleBySender, signal.actorKey) !== intent.recipientId
+      || !evidence.participants?.some(part => part.relation === 'speaker' && part.personId === intent.recipientId)) return
+    const inboxReminderRouteKey = inboxReminderRoute(signal.endpointId, signal.actorKey)
+    store.db.prepare('UPDATE v2_notice_intent SET payload=? WHERE scope_id=? AND id=?')
+      .run(JSON.stringify({ ...intent, inboxReminderRoute: inboxReminderRouteKey }), row.scope_id, row.intent_id)
   }
 
   enqueue(signal: NativeSignal, now = Date.now()): boolean {

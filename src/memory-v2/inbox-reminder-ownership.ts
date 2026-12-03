@@ -8,6 +8,10 @@ export type InboxReminderOwner = 'v2' | 'legacy'
 
 const table = 'v2_inbox_reminder_owner'
 
+export function inboxReminderRoute(endpointId: string, actorKey: string): string {
+  return createHash('sha256').update(JSON.stringify(['feishu', endpointId, actorKey])).digest('hex')
+}
+
 function sourceId({ endpointId, externalId }: InboxRequest): string {
   return createHash('sha256').update(JSON.stringify(['feishu', endpointId, externalId])).digest('hex')
 }
@@ -19,7 +23,20 @@ export function initializeInboxReminderOwnership(store: MemoryStore): void {
     scope_id TEXT, intent_id TEXT, evidence_id TEXT,
     CHECK ((owner = 'v2' AND scope_id IS NOT NULL AND intent_id IS NOT NULL AND evidence_id IS NOT NULL)
       OR (owner = 'legacy' AND scope_id IS NULL AND intent_id IS NULL AND evidence_id IS NULL))
-  ) STRICT`)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS v2_inbox_owner_basis ON ${table}(scope_id, intent_id, evidence_id);
+  CREATE TABLE IF NOT EXISTS v2_inbox_correction_withdrawal (id TEXT PRIMARY KEY) STRICT`)
+}
+
+export function ownsInboxReminderBasis(store: MemoryStore, scopeId: string, intentId: string, evidenceId: string): boolean {
+  return store.db.prepare(`SELECT 1 FROM ${table} WHERE owner='v2' AND scope_id=? AND intent_id=? AND evidence_id=?`)
+    .get(scopeId, intentId, evidenceId) !== undefined
+}
+
+export function inboxReminderBasis(store: MemoryStore, request: InboxRequest):
+  { scope_id: string; intent_id: string; evidence_id: string } | undefined {
+  return store.db.prepare(`SELECT scope_id, intent_id, evidence_id FROM ${table} WHERE owner='v2' AND source_id=?`)
+    .get(sourceId(request)) as { scope_id: string; intent_id: string; evidence_id: string } | undefined
 }
 
 export function storedInboxReminderOwnership(store: MemoryStore, request: InboxRequest): InboxReminderOwner | undefined {

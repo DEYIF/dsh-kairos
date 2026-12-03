@@ -144,7 +144,7 @@ const schema = `
 
 /** Schedules a complete source-verified clock request inside the caller's ownership transaction. */
 export function putVerifiedInboxReminder(runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput,
-  policy: ScopedEvidenceProjectionPolicy, request: { minutes: number; message: string }): NoticeIntent | undefined {
+  policy: ScopedEvidenceProjectionPolicy, request: { minutes: number; message: string }, route: string): NoticeIntent | undefined {
   const basis = authorize(runtime, input, policy, input.evidence, input.now)
   if (!basis?.speaker || basis.people.length !== 1 || basis.addressee) return
   const origin = { kind: 'message' as const, id: basis.evidence.id }
@@ -157,8 +157,9 @@ export function putVerifiedInboxReminder(runtime: MemoryRuntime, input: ScopedEv
     candidate, origin, undefined, id, input.now, false)
   if (typeof intent === 'string') return
   runtime.store.appendEvidence(input.evidence)
-  runtime.putIntent(intent)
-  return intent
+  const pinned = { ...intent, inboxReminderRoute: route }
+  runtime.putIntent(pinned)
+  return pinned
 }
 
 /** Applies a trusted source's excerpt to one scope and checks grants before inference and before committing. */

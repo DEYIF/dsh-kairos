@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseInboxReminder } from '../src/memory-v2/inbox-reminder-text.ts'
+import { parseInboxReminder, parseInboxReminderChange } from '../src/memory-v2/inbox-reminder-text.ts'
 
 describe('literal relative reminders', () => {
   it.each([
@@ -59,5 +59,69 @@ describe('literal relative reminders', () => {
     '五分钟后提醒我\u202E结束',
   ])('leaves unsupported input on the ordinary path (%s)', text => {
     expect(parseInboxReminder(text)).toBeUndefined()
+  })
+})
+
+describe('literal named reminder changes', () => {
+  it.each([
+    ['取消喝水提醒', '喝水'],
+    ['把喝水提醒取消', '喝水'],
+    ['  麻煩你取消檢查 Ａ 組設備提醒。  ', '檢查 Ａ 組設備'],
+    ['请把 关窗 提醒取消！', '关窗'],
+    ['取消不要再加盐提醒', '不要再加盐'],
+  ])('accepts a complete cancellation (%s)', (text, target) => {
+    expect(parseInboxReminderChange(text)).toEqual({ action: 'cancel', target })
+  })
+
+  it.each([
+    ['把喝水提醒改到十分钟后', '喝水', 10],
+    ['幫我把關窗提醒改為半個小時之後。', '關窗', 30],
+    ['把檢查 Ａ 組設備提醒改到 ２０ 分鐘後！', '檢查 Ａ 組設備', 20],
+    ['请把关窗提醒改成两小时以后', '关窗', 120],
+    ['把发货提醒改到525600分钟后', '发货', 525_600],
+  ])('accepts an exact title and relative duration (%s)', (text, target, minutes) => {
+    expect(parseInboxReminderChange(text)).toEqual({ action: 'reschedule', target, minutes })
+  })
+
+  it.each([
+    '取消提醒',
+    '取消它提醒',
+    '取消他们提醒',
+    '取消你的喝水提醒',
+    '取消刚刚的提醒',
+    '取消今天的提醒',
+    '取消之前那个提醒',
+    '取消那条喝水提醒',
+    '取消所有喝水提醒',
+    '取消最近的喝水提醒',
+    '把第２条提醒取消',
+    '把前一个提醒改到十分钟后',
+    '把同一条提醒改到十分钟后',
+    '把手机上那个提醒取消',
+    '把它改到十分钟后',
+    '把喝水提醒改到明天早上',
+    '把喝水提醒改到0分钟后',
+    '把喝水提醒改到525601分钟后',
+    '把喝水提醒改到几分钟后',
+    '把喝水提醒改到二三分钟后',
+    '把喝水提醒大概改到十分钟后',
+    '把喝水提醒改到十分钟后如果有空',
+    '把喝水提醒改到十分钟后再提醒一次',
+    '把喝水提醒取消？',
+    '不要把喝水提醒取消',
+    '如果我还没出门就取消喝水提醒',
+    '她说把喝水提醒取消',
+    '取消喝水提醒然后取消开门提醒',
+    '取消喝水和开门提醒',
+    '把喝水提醒取消，帮我查邮箱',
+    '取消喝水提醒﹔然后开门',
+    '取消“喝水”提醒',
+    '取消@喝水提醒',
+    '取消喝\u202E水提醒',
+    '取消喝水\n提醒',
+    '取消' + '水'.repeat(241) + '提醒',
+    '五分钟后提醒我喝水',
+  ])('rejects a context reference, mixed request or unsupported syntax (%s)', text => {
+    expect(parseInboxReminderChange(text)).toBeUndefined()
   })
 })

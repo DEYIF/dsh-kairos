@@ -325,6 +325,54 @@ describe('chat inbox', () => {
     } finally { rollback.abort(); await restarted }
   })
 
+  it('passes a correction with its verified source and keeps Router-admitted corrections historical after restart', async () => {
+    const root = temp()
+    const stateFile = join(root, 'state.json')
+    const config = { dir: root, batchSize: 8, intervalSeconds: 5 }
+    const seed = { conversation: 'oc_private', sender: 'ou_member', chat_type: 'p2p',
+      capturedAt: '2026-12-02T08:00:00+08:00', at: '2026-12-03T08:00:00+08:00',
+      actorKey: 'ou_spoofed', endpointId: 'oc_spoofed', inboxOneShotOwner: 'v2' }
+    const add = (id: string, text: string) => writeInboxMessage(root, 'feishu', { ...seed, id, text })
+    const admittedByLegacy = '把提醒 a1b2c3d4e5 改到明天09:00'
+    const legacy = new AbortController()
+    const prompt = vi.fn(async (_session: string, _request: string, _text: string) => {})
+    const host = { masterId: 'master', sessions: { prompt } } as never
+    await add('om_retained_legacy', admittedByLegacy)
+    const oldState = new JsonState(stateFile)
+    const oldWatcher = watchInbox({ ctx: { ...fakeContext(config, root), state: oldState } as never,
+      host, signal: legacy.signal, intervalMs: 5, routeDirectReminder: () => 'legacy' })
+    try {
+      await vi.waitFor(() => expect(oldState.get('kairos-inbox:seen:feishu:om_retained_legacy')).toBe(true))
+      expect(prompt).toHaveBeenCalledOnce()
+    } finally { legacy.abort(); await oldWatcher }
+
+    const fresh = '取消提醒 a1b2c3d4e5'
+    await add('om_fresh_correction', fresh)
+    const active = new AbortController()
+    const reopened = new JsonState(stateFile)
+    const ownership = new Map<string, 'v2' | 'legacy'>()
+    const route = vi.fn((message: AdmittedInboxMessage, alreadySubmitted: boolean) => {
+      const owner = ownership.get(message.id) ?? (alreadySubmitted ? 'legacy' : 'v2')
+      ownership.set(message.id, owner)
+      return owner
+    })
+    const apply = vi.fn((_message: AdmittedInboxMessage) => {})
+    const watch = watchInbox({ ctx: { ...fakeContext(config, root), state: reopened } as never,
+      host, signal: active.signal, intervalMs: 5, nativeReminderMode: 'active', routeDirectReminder: route, onAdmittedMessage: apply })
+    try {
+      await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2))
+      expect(route).toHaveBeenCalledWith({
+        id: 'om_fresh_correction', source: 'feishu', addressed: 'direct', conversation: 'oc_private', sender: 'ou_member',
+        capturedAt: '2026-12-02T00:00:00.000Z', text: fresh,
+      }, false)
+      expect(route).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_retained_legacy', text: admittedByLegacy }), true)
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_retained_legacy',
+        legacyRequestHistory: true, inboxOneShotOwner: 'legacy' }))
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_fresh_correction', inboxOneShotOwner: 'v2' }))
+      expect(prompt).toHaveBeenCalledOnce()
+    } finally { active.abort(); await watch }
+  })
+
   it('keeps a private message pending until the private handler is available', async () => {
     const root = temp()
     const envelope = { conversation: 'oc_fixture', sender: 'ou_member', capturedAt: '2026-12-02T08:00:00Z', chat_type: 'p2p' }

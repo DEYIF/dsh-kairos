@@ -23,6 +23,8 @@ export interface NoticeIntent {
   report?: ReportActionRef
   terminal?: TerminalRef
   handoverRoute?: HandoverRoute
+  inboxReminderRoute?: string
+  inboxCorrection?: { evidenceId: string; occurredAt: number }
 }
 
 export interface HandoverRoute {
@@ -314,6 +316,41 @@ export class MemoryRuntime {
       const revision = current.revision + 1
       this.putIntent({ ...current, state, revision })
       return { id, revision, state, withdrawnActionIds }
+    })
+  }
+
+  reviseInboxClock(current: NoticeIntent, correction: Evidence & { occurredFrom: number }, route: string,
+    dueAt: number | undefined, now: number,
+    receiptStatus?: (id: string) => 'pending' | 'sent' | 'dropped' | undefined): string[] | undefined {
+    const { scope_id: scopeId, id } = current.rule
+    return this.store.transaction(() => {
+      const original = this.store.getEvidence(scopeId, current.basisEvidenceId)
+      const sourceTime = current.inboxCorrection?.occurredAt ?? original?.occurredFrom
+      if (this.getIntent(scopeId, id)?.revision !== current.revision || current.state === 'canceled'
+        || current.rule.due_at === undefined || usesEpisode(current) || sourceTime === undefined
+        || this.store.isEvidenceWithdrawn(scopeId, current.basisEvidenceId)
+        || correction.occurredFrom <= sourceTime || correction.occurredFrom > now
+        || (dueAt !== undefined && (!Number.isSafeInteger(dueAt) || dueAt <= now || !this.allowed(current, now, true)))) return
+      const actions = this.store.db.prepare(`SELECT id, status, terminal_uncertain FROM v2_notice_action
+        WHERE scope_id=? AND intent_id=? AND (status<>'canceled' OR terminal_uncertain=1)`)
+        .all(scopeId, id) as { id: string; status: ActionStatus; terminal_uncertain: number }[]
+      if (actions.some(action => action.terminal_uncertain || ['sent', 'sending', 'unknown'].includes(action.status)
+        || ((action.status === 'submitted' || action.status === 'dispatching')
+          && !['pending', 'dropped'].includes(receiptStatus?.(action.id) ?? '')))) return
+      if (dueAt !== undefined && dueAt !== current.rule.due_at && this.store.db.prepare(`SELECT 1 FROM v2_notice_action
+        WHERE scope_id=? AND intent_id=? AND occurrence_id=? AND attempted=1`).get(scopeId, id, `clock:${dueAt}`)) return
+      this.store.appendEvidence({ ...correction, parentIds: [current.basisEvidenceId] })
+      const inboxCorrection = { evidenceId: correction.id, occurredAt: correction.occurredFrom }
+      if (dueAt === current.rule.due_at) {
+        this.store.db.prepare('UPDATE v2_notice_intent SET payload=? WHERE scope_id=? AND id=?')
+          .run(JSON.stringify({ ...current, inboxReminderRoute: route, inboxCorrection }), scopeId, id)
+        return []
+      }
+      const withdrawn = this.withdrawPendingRevisionActions(scopeId, id, current.revision)
+      this.putIntent({ ...current, revision: current.revision + 1,
+        state: dueAt === undefined ? 'canceled' : current.state,
+        rule: { ...current.rule, due_at: dueAt ?? current.rule.due_at }, inboxReminderRoute: route, inboxCorrection })
+      return withdrawn
     })
   }
 
@@ -751,6 +788,8 @@ export class MemoryRuntime {
     if (intent.report) return this.reportAllowed?.(intent, now) === true
     const grants = this.store.listGrants(intent.rule.scope_id, now)
     return this.canRemember(intent, intent.basisEvidenceId, intent.basisAccess, now)
+      && (!intent.inboxCorrection || this.canRemember(intent, intent.inboxCorrection.evidenceId,
+        { kind: 'message', subjectIds: [intent.recipientId] }, now))
       && grants.some(grant => this.matchesGrant(grant, intent, now))
   }
 

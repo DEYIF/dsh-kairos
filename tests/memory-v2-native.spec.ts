@@ -164,6 +164,31 @@ it('pins a verified clock to one owner even when its semantic model later propos
   expect(extractor).toHaveBeenCalledOnce()
 })
 
+it('uses the pinned route and source order when correcting an already owned inbox clock', () => {
+  const { db, runtime, ingress, grant, now } = setup(async () => ({ intents: [], facts: [] }))
+  db.putGrant({ ...grant, restrictions: { sourceKeys: ['personal-inbox'], kinds: ['message'] } })
+  db.putGrant({ ...grant, id: 'deliver', operation: 'deliver', restrictions: { sourceKeys: ['personal-inbox'], channels: ['local-file'] } })
+  const binding = { source: 'inbox' as const, endpointId: 'chat', scopeId: 'home', sourceKey: 'personal-inbox',
+    purpose: 'assist', timeZone: 'Asia/Hong_Kong', peopleBySender: { sender: 'actor' }, addressedReminders: { actor: 'local-file' as const } }
+  ingress.bind(binding)
+  ingress.bind({ ...binding, endpointId: 'other-chat' })
+  const request: NativeSignal = { source: 'inbox', endpointId: 'chat', kind: 'message', mode: 'addressed_to_agent',
+    externalId: 'original', actorKey: 'sender', capturedFrom: new Date(now).toISOString(), text: '一分钟后提醒我喝水。' }
+  expect(ingress.inboxReminderOwnership(request, now)).toBe('v2')
+  const [created] = runtime.listRecipientNotices('home', 'actor', 'assist')
+  const id = created!.intent.rule.id
+  db.db.prepare("UPDATE v2_notice_intent SET payload=json_remove(payload,'$.inboxReminderRoute') WHERE id=?").run(id)
+  expect(ingress.inboxReminderOwnership({ ...request, legacyRequestHistory: true }, now)).toBe('v2')
+  const edit = { ...request, externalId: 'edit', capturedFrom: new Date(now + 2_000).toISOString(), text: '把喝水提醒改到十分钟后。' }
+  expect(ingress.inboxReminderOwnership({ ...edit, endpointId: 'other-chat' }, now + 2_000)).toBe('legacy')
+  expect(ingress.inboxReminderOwnership(edit, now + 2_000)).toBe('v2')
+  expect(ingress.inboxReminderOwnership(edit, now + 3_000)).toBe('v2')
+  expect(runtime.getIntent('home', id)).toMatchObject({ revision: 2, rule: { due_at: now + 602_000 }, inboxCorrection: { occurredAt: now + 2_000 } })
+  expect(ingress.inboxReminderOwnership({ ...edit, externalId: 'older-edit', capturedFrom: new Date(now + 1_000).toISOString() }, now + 3_000)).toBe('legacy')
+  expect(ingress.inboxReminderOwnership({ ...edit, externalId: 'cancel', text: '取消喝水提醒。', capturedFrom: new Date(now + 3_000).toISOString() }, now + 3_000)).toBe('v2')
+  expect(runtime.getIntent('home', id)).toMatchObject({ revision: 3, state: 'canceled' })
+})
+
 it.each(['live', 'expired', 'replaced'] as const)('rechecks a recovered observation against the %s activity', async situation => {
   const directory = mkdtempSync(join(tmpdir(), 'kairos-recovered-observation-'))
   const path = join(directory, 'memory.sqlite')

@@ -148,7 +148,8 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const withdrawOutbox = host.outbox?.withdraw.bind(host.outbox)
   const reconcileLegacyDeletions = () => reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [], withdrawOutbox)
   reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [])
-  const native = options.extractor ? new NativeIngress(runtime, options.extractor, options.mode === 'active' ? withdrawOutbox : undefined) : undefined
+  const native = options.extractor ? new NativeIngress(runtime, options.extractor,
+    options.mode === 'active' ? withdrawOutbox : undefined, host.outbox?.status?.bind(host.outbox)) : undefined
   if (!native) initializeInboxReminderOwnership(store)
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
@@ -283,6 +284,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
             .finally(() => { checkingWork = undefined })
         }
         handoff?.reconcile()
+        native?.reconcileInboxCorrectionWithdrawals()
         if (feishuRecall) feishuRecall.prune()
         roomRecall?.prune()
         runtime.evaluateDue(Date.now())

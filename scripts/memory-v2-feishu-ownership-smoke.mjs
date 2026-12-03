@@ -10,6 +10,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { writeInboxMessage } from './inbox-file.mjs'
 
+const args = process.argv.slice(2)
+const correction = args[0] === '--correction'
+assert(args.length === 0 || (args.length === 1 && correction),
+  'Usage: node scripts/memory-v2-feishu-ownership-smoke.mjs [--correction]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const install = process.env.KAIROS_DSH_INSTALL_DIR ?? 'D:/deepseekharness'
 const runId = randomUUID().slice(0, 8)
@@ -32,6 +36,7 @@ const inbox = join(dir, 'data', 'kairos-inbox')
 const directText = '一分钟后提醒我检查合成交接清单。'
 const directNotice = '检查合成交接清单'
 const fallbackNotice = '检查合成借阅清单'
+const cancelNotice = '检查合成调试清单'
 const receipts = []
 let extractionRequests = 0
 let bridgeFault
@@ -205,7 +210,7 @@ try {
   memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   const outbox = id => dsh.prepare("SELECT json_extract(value,'$.status') status, json_extract(value,'$.channel.source') source FROM outbox WHERE id=?").get(id)
   const intents = () => memory.prepare('SELECT id,due_at,payload FROM v2_notice_intent WHERE scope_id=?').all(scopeId)
-  const activity = () => memory.prepare('SELECT id,intent_id,status FROM v2_notice_action WHERE scope_id=?').all(scopeId)
+  const activity = () => memory.prepare('SELECT id,intent_id,status,payload FROM v2_notice_action WHERE scope_id=?').all(scopeId)
   const owner = message => {
     const sourceId = createHash('sha256').update(JSON.stringify(['feishu', message.conversation, message.id])).digest('hex')
     return memory.prepare('SELECT owner,scope_id,intent_id,evidence_id FROM v2_inbox_reminder_owner WHERE source_id=?').get(sourceId)
@@ -230,12 +235,78 @@ try {
   assert.equal(receipts.length, 0)
   assert.equal(wasSeen(await state(), direct), false)
 
+  let edited = original
+  let edits
+  let editOwners
+  let canceled
+  let pendingCancellation
+  if (correction) {
+    const wrongSender = incoming('wrong_sender_edit', '取消' + directNotice + '提醒。', Date.now(),
+      { sender: 'ou_fixture_other_' + runId })
+    await forceSpool(wrongSender)
+    await waitFor(async () => wasSeen(await state(), wrongSender), 'wrong-sender correction left to the legacy Router')
+    assert.equal(owner(wrongSender)?.owner, 'legacy')
+    assert.deepEqual(intents().find(item => item.id === original.id), original)
+    assert.equal(outbox(queued.id)?.status, 'pending')
+
+    const cancelBase = incoming('cancel_base', '一分钟后提醒我' + cancelNotice + '。', Date.now() - 54_000)
+    await forceSpool(cancelBase)
+    await waitFor(async () => wasAdmitted(await state(), cancelBase), 'second native direct Feishu admission')
+    const originalCancellation = await waitFor(() => intents().find(item => item.id === owner(cancelBase)?.intent_id),
+      'second reminder before cancellation')
+    pendingCancellation = await waitFor(() => activity().find(action => action.intent_id === originalCancellation.id
+      && action.status === 'submitted' && outbox(action.id)?.status === 'pending'), 'pending second DSH receipt before cancellation')
+    const cancel = incoming('cancel', '取消' + cancelNotice + '提醒。', Date.now())
+    await forceSpool(cancel)
+    await waitFor(async () => wasAdmitted(await state(), cancel), 'native cancellation')
+    canceled = intents().find(item => item.id === originalCancellation.id)
+    assert.equal(JSON.parse(canceled.payload).state, 'canceled')
+    assert.equal(JSON.parse(canceled.payload).revision, JSON.parse(originalCancellation.payload).revision + 1)
+    assert.equal(activity().find(action => action.id === pendingCancellation.id)?.status, 'canceled')
+    assert.equal(outbox(pendingCancellation.id), undefined)
+    assert.equal(wasSeen(await state(), cancel), false)
+
+    const correctionAt = Date.now() - 32_000
+    const reschedule = incoming('reschedule', '把' + directNotice + '提醒改到一分钟后。', correctionAt)
+    await forceSpool(reschedule)
+    await waitFor(async () => wasAdmitted(await state(), reschedule), 'native reschedule')
+    edited = intents().find(item => item.id === original.id)
+    assert.equal(edited.due_at, correctionAt + 60_000)
+    assert(edited.due_at > Date.now())
+    assert.equal(JSON.parse(edited.payload).revision, JSON.parse(original.payload).revision + 1)
+    assert.equal(JSON.parse(edited.payload).state, 'active')
+    assert.equal(activity().find(action => action.id === queued.id)?.status, 'canceled')
+    assert.equal(outbox(queued.id), undefined)
+    assert.equal(wasSeen(await state(), reschedule), false)
+    edits = [reschedule, cancel]
+    editOwners = edits.map(message => owner(message))
+    for (const [index, intentId] of [original.id, canceled.id].entries()) {
+      assert.equal(editOwners[index]?.owner, 'v2')
+      assert.equal(editOwners[index].scope_id, scopeId)
+      assert.equal(editOwners[index].intent_id, intentId)
+      assert(editOwners[index].evidence_id)
+    }
+  }
+
+  const replay = async () => {
+    await forceSpool(direct)
+    if (edits) for (const message of edits) await forceSpool(message)
+  }
   await launch('Stop')
-  await forceSpool(direct)
+  await replay()
   await launch('Start')
   await pause(false)
-  await waitFor(() => receipts.length === 1 && outbox(queued.id)?.status === 'sent', 'Feishu bridge receipt after active restart')
-  assert.deepEqual(receipts[0], { owner: 'v2', id: queued.id, userId: sender })
+  const delivered = await waitFor(() => {
+    if (receipts.length !== 1) return
+    const action = activity().find(item => item.id === receipts[0].id)
+    return action?.intent_id === original.id && outbox(action.id)?.status === 'sent' && action
+  }, 'Feishu bridge receipt after active restart')
+  assert.deepEqual(receipts[0], { owner: 'v2', id: delivered.id, userId: sender })
+  if (edits) {
+    assert.notEqual(delivered.id, queued.id)
+    assert.equal(JSON.parse(delivered.payload).revision, JSON.parse(edited.payload).revision)
+    assert.deepEqual(intents().find(item => item.id === original.id), edited)
+  } else assert.equal(delivered.id, queued.id)
   assert.equal(wasSeen(await state(), direct), false)
   assert.deepEqual(owner(direct), ownerBefore)
 
@@ -250,7 +321,7 @@ try {
   }, 'legacy fallback for mixed, unauthorized and historical input')
   const fallbackOwners = [mixed, unauthorized, historical].map(message => owner(message)?.owner)
   assert.deepEqual(fallbackOwners, ['legacy', 'legacy', 'legacy'])
-  assert.equal(intents().length, 1)
+  assert.equal(intents().length, correction ? 2 : 1)
   const origin = { kind: 'message', id: 'feishu:' + mixed.id }
   const applied = await post('/kairos-feishu-ownership-fixture', { 'x-fixture-token': fixtureKey }, {
     event: { eventKey: 'legacy-ownership-check', title: fallbackNotice, timeIntent: { kind: 'after_source', minutes: 1, origin } },
@@ -262,17 +333,22 @@ try {
   assert.equal(receipts[1].owner, 'legacy')
 
   await launch('Stop')
-  await forceSpool(direct)
+  await replay()
   await launch('Start', 'legacy')
   const legacyFence = incoming('legacy_fence', '今天的合成日志已经整理完成。', Date.now())
   await forceSpool(legacyFence)
   await waitFor(async () => wasSeen(await state(), legacyFence), 'ordinary legacy Router admission after rollback')
-  assert.equal(wasSeen(await state(), direct), false)
+  const rollbackState = await state()
+  assert.equal(wasSeen(rollbackState, direct), false)
+  if (edits) {
+    assert(edits.every(message => !wasSeen(rollbackState, message)))
+    assert.deepEqual(edits.map(message => owner(message)), editOwners)
+  }
   assert.deepEqual(owner(direct), ownerBefore)
   assert.equal(receipts.length, 2)
 
   await launch('Stop')
-  await forceSpool(direct)
+  await replay()
   await launch('Start')
   const activeFence = incoming('active_fence', '今天的合成设备保持待机。', Date.now())
   await forceSpool(activeFence)
@@ -281,13 +357,26 @@ try {
   assert.equal(wasAdmitted(finalState, direct), true)
   assert.equal(wasSeen(finalState, direct), false)
   assert.deepEqual(owner(direct), ownerBefore)
-  assert.deepEqual(intents().map(item => item.id), [original.id])
-  assert.deepEqual(activity().map(item => item.id), [queued.id])
+  assert.deepEqual(intents().map(item => item.id).sort(), (canceled ? [original.id, canceled.id] : [original.id]).sort())
+  if (edits) {
+    assert(edits.every(message => !wasSeen(finalState, message)))
+    assert.deepEqual(edits.map(message => owner(message)), editOwners)
+    assert.deepEqual(intents().find(item => item.id === original.id), edited)
+    assert.deepEqual(intents().find(item => item.id === canceled.id), canceled)
+    assert.deepEqual(activity().map(item => [item.id, item.status]).sort(), [
+      [queued.id, 'canceled'], [pendingCancellation.id, 'canceled'], [delivered.id, 'sent'],
+    ].sort())
+    assert.equal(outbox(queued.id), undefined)
+    assert.equal(outbox(pendingCancellation.id), undefined)
+  } else assert.deepEqual(activity().map(item => item.id), [queued.id])
   assert.equal(receipts.length, 2)
   assert(receipts.every(receipt => outbox(receipt.id)?.status === 'sent'))
   console.log(JSON.stringify({ runtime, receiver: sender, dueAt: new Date(original.due_at).toISOString(), receipts,
     legacyFallback: { mixed: fallbackOwners[0], unauthorized: fallbackOwners[1], historical: fallbackOwners[2] },
-    replayAcrossRestartAndRollback: 'no duplicate', extractionRequests }, null, 2))
+    replayAcrossRestartAndRollback: 'no duplicate', extractionRequests,
+    ...(edits && { correction: { originalDueAt: new Date(original.due_at).toISOString(), revisedDueAt: new Date(edited.due_at).toISOString(),
+      withdrawnRescheduleAction: queued.id, withdrawnCancelAction: pendingCancellation.id, latestAction: delivered.id,
+      unauthorizedCorrection: 'legacy' } }) }, null, 2))
 } finally {
   dsh?.close()
   memory?.close()
