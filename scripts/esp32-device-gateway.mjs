@@ -29,6 +29,9 @@ const MAX_CLOCKED_ROOM_SECONDS = 24
 const ROOM_PCM_HEADER_BYTES = 17
 const ROOM_STREAM_BLOCK_BYTES = 4 * PCM_BYTES_PER_SECOND
 const ROOM_STREAM_CLOCK_LAG_MS = 150
+const PLAYBACK_CHECK_PATH = '/kairos/api/memory-v2/esp32-playback-check'
+const PLAYBACK_CHECK_TIMEOUT_MS = 4_000
+const playbackProof = /^[a-f0-9]{64}$/u
 const SPEECH_WINDOW_MS = 2500
 const LOG_PREFIX = '[esp32-device-gateway]'
 const media = { play: 1, sensePcm: 2, senseJpeg: 3, speechPcm: 4, playOpus: 5, speechOpus: 6, roomPcm: 7 }
@@ -37,6 +40,19 @@ class GatewayError extends Error {
   constructor(message, status = 502, result = 'failed', retryable = true) {
     super(message)
     Object.assign(this, { status, result, retryable })
+  }
+}
+
+class PlaybackAuthorizationError extends GatewayError {}
+
+function playbackCheckEndpoint(utteranceUrl) {
+  try {
+    const origin = new URL(utteranceUrl)
+    if (!['http:', 'https:'].includes(origin.protocol) || !['127.0.0.1', '[::1]'].includes(origin.hostname)
+      || origin.username || origin.password) return
+    return new URL(PLAYBACK_CHECK_PATH, origin.origin)
+  } catch {
+    return
   }
 }
 
@@ -307,6 +323,7 @@ export async function createDeviceGateway({
   const voiceDir = join(dataDir, 'voice', 'esp32')
   await Promise.all([mkdir(ledgerDir, { recursive: true }), mkdir(voiceDir, { recursive: true })])
   const trace = (event, fields = {}) => log(LOG_PREFIX, JSON.stringify({ event, ...fields }))
+  const playbackCheckUrl = playbackCheckEndpoint(utteranceUrl)
   const ws = new WebSocketServer({ noServer: true, maxPayload: MAX_JPEG_BYTES + 5, perMessageDeflate: false })
   const rejectPublicHttp = (_req, res) => json(res, 404, { error: 'not found' })
   const network = tls ? createHttpsServer(tls, rejectPublicHttp) : createHttpServer(rejectPublicHttp)
@@ -776,6 +793,31 @@ export async function createDeviceGateway({
       throw new GatewayError('playback expired', 409, 'stale', false)
     }
     if (session.speech) throw new GatewayError('ESP32 is listening', 503)
+    if (body.localRoomRecall === true && !session.autonomous) {
+      throw new GatewayError('ESP32 autonomous playback is disabled', 409, 'disabled', false)
+    }
+  }
+
+  async function verifyPlayback(deliveryId, deviceId, proof, signal) {
+    if (!playbackCheckUrl) {
+      throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
+    }
+    let response
+    try {
+      response = await fetch(playbackCheckUrl, {
+        method: 'POST', redirect: 'error',
+        headers: { 'content-type': 'application/json', 'x-kairos-token': token },
+        body: JSON.stringify({ id: deliveryId, deviceId, proof }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(PLAYBACK_CHECK_TIMEOUT_MS)]),
+      })
+    } catch {
+      throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
+    }
+    void response.body?.cancel().catch(() => {})
+    if (response.status !== 204) {
+      if (response.status >= 500) throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
+      throw new PlaybackAuthorizationError('Playback authorization is no longer valid', 409, 'stale', false)
+    }
   }
 
   async function play(session, body, deliveryId, ledger) {
@@ -811,6 +853,12 @@ export async function createDeviceGateway({
         if (session.opus) {
           codec = createOpus()
           codec.setBitrate(24_000)
+        }
+        if (body.roomPlaybackCheck !== undefined) {
+          await verifyPlayback(deliveryId, session.deviceId, body.roomPlaybackCheck, abort.signal)
+          assertPlaybackCurrent(session, body)
+          if (abort.signal.aborted) throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
+          if (chunks.errored) throw chunks.errored
         }
         traceSynthesis(backend, 'ready')
         const id = allocateId()
@@ -887,7 +935,7 @@ export async function createDeviceGateway({
           })
           return await start('qwen', stream, MAX_PLAY_BYTES / PCM_BYTES_PER_SECOND * 1000 + 9000)
         } catch (error) {
-          if (dispatched || abort.signal.aborted) throw error
+          if (dispatched || abort.signal.aborted || error instanceof PlaybackAuthorizationError) throw error
           assertPlaybackCurrent(session, body)
           trace('play.synthesis.fallback', { id: deliveryId, deviceId: session.deviceId, error: error.message })
         } finally {
@@ -916,10 +964,22 @@ export async function createDeviceGateway({
   async function say(body) {
     const text = typeof body.text === 'string' ? body.text.trim() : ''
     if (!text || text.length > 600) throw new GatewayError('expected 1–600 text characters', 400, 'invalid', false)
+    const proof = body.roomPlaybackCheck
+    const requestedDevice = body.deviceId ?? body.device
+    if (proof !== undefined && (typeof proof !== 'string' || !playbackProof.test(proof)
+      || typeof body.id !== 'string' || !body.id || body.id.length > 512 || !name(requestedDevice))) {
+      throw new GatewayError('Invalid playback authorization request', 400, 'invalid', false)
+    }
     const deliveryId = typeof body.id === 'string' && body.id.length > 0 && body.id.length <= 512 ? body.id : randomUUID()
     const ledger = join(ledgerDir, `${createHash('sha256').update(deliveryId).digest('hex')}.json`)
     const existing = inFlight.get(deliveryId)
-    if (existing) return { ...await existing, id: deliveryId }
+    if (existing) {
+      if ((proof !== undefined || existing.proof !== undefined)
+        && (proof !== existing.proof || text !== existing.text || requestedDevice !== existing.device)) {
+        throw new GatewayError('Playback authorization request does not match the pending request', 409, 'stale', false)
+      }
+      return { ...await existing.promise, id: deliveryId }
+    }
     const request = (async () => {
       try {
         const receipt = await readFile(ledger, 'utf8')
@@ -927,11 +987,14 @@ export async function createDeviceGateway({
       } catch (error) {
         if (error.code !== 'ENOENT') throw error
       }
-      const session = getActive(body.deviceId ?? body.device)
+      const session = getActive(requestedDevice)
+      if (proof !== undefined && requestedDevice !== session.deviceId) {
+        throw new GatewayError('Playback authorization requires the exact ESP32 device', 409, 'stale', false)
+      }
       if (session.play) throw new GatewayError('ESP32 playback is busy', 503)
       return play(session, { ...body, text }, deliveryId, ledger)
     })()
-    inFlight.set(deliveryId, request)
+    inFlight.set(deliveryId, { promise: request, proof, text, device: requestedDevice })
     try {
       return { ...await request, id: deliveryId }
     } finally {
@@ -968,7 +1031,7 @@ export async function createDeviceGateway({
           req.resume()
           throw new GatewayError('Unauthorized', 401, 'unauthorized', false)
         }
-        const { id, device, text, expiresAt } = await requestBody(req)
+        const { id, device, text, expiresAt, roomPlaybackCheck } = await requestBody(req)
         if (typeof id !== 'string' || !/^kairos-room-recall:[a-f0-9]{64}$/u.test(id)
           || typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt))) {
           throw new GatewayError('Invalid room memory playback request', 400, 'invalid', false)
@@ -976,7 +1039,7 @@ export async function createDeviceGateway({
         if (!name(device) || device !== board?.deviceId || !board?.autonomous) {
           throw new GatewayError('Room memory requires the exact active room board', 409, 'disabled', false)
         }
-        const result = await say({ id, device, text, expiresAt, localRoomRecall: true })
+        const result = await say({ id, device, text, expiresAt, roomPlaybackCheck, localRoomRecall: true })
         const played = result.status === 'played'
         json(res, played ? 200 : 502, { ...result, ok: played, ...(!played && { retryable: false }) })
         return

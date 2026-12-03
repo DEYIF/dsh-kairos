@@ -19,6 +19,7 @@ type CapturePermissions = Pick<SourceAccess, 'listObservedCapturePermissions' | 
 export interface ScheduledCaptureRequest {
   endpointId: string
   current(): boolean
+  mediaCurrent?(capturedFrom: number, capturedTo: number): boolean
   frameCount?: number
   captureWindow?: { startsAt: number; endsAt: number }
 }
@@ -123,12 +124,23 @@ export class CaptureSchedules {
     })
     if (!due) return
     const { row, input, target } = due
-    const current = () => this.row(input.scopeId, row.id)?.active === 1 && this.matches(input, target, this.clock())
+    let audienceDenied = false
+    const mediaCurrent = target.audienceEndpointId ? (capturedFrom?: number, capturedTo?: number) => {
+      audienceDenied ||= !this.ingress.cameraAudienceCurrent(input.scopeId, input.endpointId, this.clock(), capturedFrom, capturedTo)
+      return !audienceDenied
+    } : undefined
+    const current = () => this.row(input.scopeId, row.id)?.active === 1
+      && this.matches(input, target, this.clock()) && mediaCurrent?.() !== false
     const frameCount = input.frameCount ?? 1
     const captureWindow = { startsAt: Math.max(now, input.startsAt), endsAt: Math.min(input.endsAt, target.endsAt) }
     let result = 'unavailable'
     try {
-      const signal = await this.capture({ endpointId: input.endpointId, current, frameCount, captureWindow })
+      if (!current()) {
+        result = 'denied'
+        return
+      }
+      const signal = await this.capture({ endpointId: input.endpointId, current, frameCount, captureWindow,
+        ...(mediaCurrent && { mediaCurrent }) })
       if (!current()) result = 'denied'
       else if (signal?.source === 'esp32-sense' && signal.kind === 'vlm' && signal.endpointId === input.endpointId) {
         const receivedAt = this.clock()
@@ -179,6 +191,7 @@ export class CaptureSchedules {
       || input.endsAt > input.startsAt + credential.capture.maxWindowMs)) return false
     return current?.episodeId === target.episodeId && current.actorId === target.actorId
       && current.sourceKey === target.sourceKey && current.purpose === target.purpose && current.endsAt >= input.endsAt
+      && current.audienceEndpointId === target.audienceEndpointId
       && this.authorized(input, target, now)
   }
 

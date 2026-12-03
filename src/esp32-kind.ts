@@ -28,6 +28,7 @@ export interface Esp32Say {
   display?: string
   turnId?: string
   expiresAt?: string
+  roomPlaybackCheck?: string
 }
 
 export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'expired' | 'stale' | 'failed'
@@ -248,7 +249,7 @@ export async function playOnEsp32(
   }
   const response = await fetch(endpoint, {
     method: 'POST',
-    ...(options.localRoomRecall && { redirect: 'error' }),
+    ...((options.localRoomRecall || input.roomPlaybackCheck) && { redirect: 'error' }),
     headers: bridgeHeaders(options.token),
     body: JSON.stringify(input),
     signal: AbortSignal.timeout(90_000),

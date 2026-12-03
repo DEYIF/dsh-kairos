@@ -3,8 +3,114 @@ import { CaptureSchedules, type CaptureVision } from '../src/memory-v2/capture-s
 import { createScheduledVision } from '../src/memory-v2/scheduled-vision.ts'
 import { NativeIngress } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
+import { RoomAudience } from '../src/memory-v2/room-audience.ts'
+import { SourceAccess } from '../src/memory-v2/source-access.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { captureEsp32VisionFrame, type Esp32VisionFrame } from '../src/esp32-kind.ts'
+
+it('checks room audience before the camera, against its frame, and through semantic processing', async () => {
+  const store = new MemoryStore(':memory:')
+  let now = 1_800_000_000_000
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+  try {
+    const scopeId = 'family'
+    const purpose = 'study-help'
+    const timeZone = 'Asia/Hong_Kong'
+    const devicePersonId = 'member'
+    const board = { source: 'esp32-sense', endpointId: 'shared-camera' } as const
+    const controller = { source: 'connector', endpointId: 'room-audience' } as const
+    const shared = { scopeId, purpose, timeZone, devicePersonId }
+    const task = { scopeId, endpointId: board.endpointId, grantId: 'camera-use',
+      startsAt: now, endsAt: now + 60_000, intervalMs: 1_000 }
+    store.putScope({ id: scopeId, timeZone, kind: 'household' })
+    store.putPerson({ scopeId, id: devicePersonId })
+    store.appendEvidence({ scopeId, id: 'confirm', kind: 'confirmation', sourceKey: 'setup', externalId: '1', receivedAt: now })
+    const semanticGate = Promise.withResolvers<void>()
+    const extract = vi.fn(async input => {
+      await semanticGate.promise
+      return { intents: [], facts: [{ key: 'activity', value: 'studying', truth: true, origin: 'observed' as const,
+        personId: devicePersonId, evidenceIds: [input.evidence[0].id] }] }
+    })
+    const runtime = new MemoryRuntime(store, 'active')
+    const native = new NativeIngress(runtime, extract)
+    const camera = { ...shared, ...board, sourceKey: 'desk', audienceEndpointId: controller.endpointId }
+    expect(() => native.bind(camera)).toThrow('separate audience connector')
+    native.bind({ ...shared, ...controller, sourceKey: 'audience', audienceDeviceId: board.endpointId })
+    native.bind(camera)
+    native.setActivity({ ...board, episodeId: 'study', startsAt: now, endsAt: task.endsAt, actorId: devicePersonId })
+    const access = new SourceAccess(store, (source, endpointId) => native.credentialBinding(source, endpointId))
+    const audience = new RoomAudience(store, native, access)
+    native.setCameraAudienceCheck((target, checkedAt, capturedFrom, capturedTo) =>
+      audience.covers(target, checkedAt, capturedFrom, capturedTo))
+    const { token } = access.issue({ ...controller, evidence: [{ key: 'room.recipient_alone', values: [true, false] }] })
+    for (const [id, operation, sourceKey, kind] of [
+      ['camera-use', 'capture', 'desk', 'vlm'],
+      ['camera-memory', 'remember', 'desk', 'vlm'],
+      ['audience-memory', 'remember', 'audience', 'room-audience'],
+    ] as const) store.putGrant({ scopeId, purpose, id, operation, subjectPersonId: devicePersonId,
+      grantedByPersonId: devicePersonId, granteeRef: 'kairos', confirmationEvidenceId: 'confirm', validFrom: now,
+      restrictions: { sourceKeys: [sourceKey], kinds: [kind] },
+    })
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+    const frame = () => ({ bytes, capturedAt: new Date(now).toISOString(), sessionId: 'frame-' + now, deviceId: board.endpointId })
+    const sense = vi.fn(async () => frame())
+    const describeImage = vi.fn(async () => ({ summary: 'One person is working at a desk.' }))
+    const capture = createScheduledVision({ describeImage }, { url: 'http://127.0.0.1:18790/say' }, sense)
+    const schedules = new CaptureSchedules(runtime, native, capture, () => now)
+    const id = schedules.arm(task)
+    const run = async (result: string) => {
+      schedules.tick()
+      await schedules.idle()
+      expect(schedules.status(scopeId, id)).toMatchObject({ active: true, result })
+    }
+    const report = (recipientAlone: boolean | null) => {
+      expect(audience.record(token, { observedAt: new Date(now).toISOString(), recipientAlone })).toBe('recorded')
+    }
+    await run('denied')
+    expect(sense).not.toHaveBeenCalled()
+
+    for (const updatedOccupancy of [false, true]) {
+      now += task.intervalMs
+      report(true)
+      sense.mockImplementationOnce(async () => {
+        const sampled = frame()
+        now++
+        report(updatedOccupancy)
+        return sampled
+      })
+      await run('denied')
+    }
+    expect(sense).toHaveBeenCalledTimes(2)
+    expect(describeImage).not.toHaveBeenCalled()
+
+    now += task.intervalMs
+    report(true)
+    await run('queued')
+    now++
+    report(null)
+    native.tick(now)
+    await native.idle()
+    expect(extract).not.toHaveBeenCalled()
+
+    now += task.intervalMs
+    report(true)
+    await run('queued')
+    native.tick(now)
+    try {
+      await vi.waitFor(() => expect(extract).toHaveBeenCalledOnce())
+      now++
+      report(false)
+    } finally {
+      semanticGate.resolve()
+      await native.idle()
+    }
+    expect(describeImage).toHaveBeenCalledTimes(2)
+    expect(store.listClaims(scopeId)).toEqual([])
+  } finally {
+    clock.mockRestore()
+    store.close()
+  }
+})
 
 it('accepts one bounded JPEG with exact bridge attribution', async () => {
   const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])

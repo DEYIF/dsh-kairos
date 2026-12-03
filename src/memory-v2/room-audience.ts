@@ -13,7 +13,7 @@ const audienceSnapshot = z.strictObject({
 })
 
 type AudienceSnapshot = z.output<typeof audienceSnapshot>
-type AudienceTarget = Pick<NativeAudienceBinding, 'endpointId' | 'scopeId' | 'recipientId' | 'deviceId' | 'purpose'>
+export type AudienceTarget = Pick<NativeAudienceBinding, 'endpointId' | 'scopeId' | 'recipientId' | 'deviceId' | 'purpose'>
 type RecordStatus = 'recorded' | 'duplicate' | 'ignored' | 'unauthorized'
 type AudienceRow = {
   binding_revision: number
@@ -64,7 +64,19 @@ export class RoomAudience {
     }) ?? 'unauthorized'
   }
 
-  expiresAt({ endpointId, scopeId, recipientId, deviceId, purpose }: AudienceTarget, now: number): number | undefined {
+  expiresAt(target: AudienceTarget, now: number): number | undefined {
+    return this.lease(target, now)?.expiresAt
+  }
+
+  covers(target: AudienceTarget, now: number, capturedFrom: number, capturedTo: number): boolean {
+    if (!Number.isSafeInteger(capturedFrom) || !Number.isSafeInteger(capturedTo)
+      || capturedFrom > capturedTo || capturedTo > now) return false
+    const lease = this.lease(target, now)
+    // A newer snapshot cannot attest to a capture preceding its observation.
+    return lease !== undefined && lease.observedAt <= capturedFrom && capturedTo < lease.expiresAt
+  }
+
+  private lease({ endpointId, scopeId, recipientId, deviceId, purpose }: AudienceTarget, now: number) {
     return this.store.transaction(() => {
       const binding = this.native.audienceBinding(endpointId)
       if (!binding || binding.scopeId !== scopeId || binding.recipientId !== recipientId
@@ -74,7 +86,8 @@ export class RoomAudience {
         || state.observed_at > now || now >= state.observed_at + audienceFreshnessMs
         || !this.sourceAccess.isRoomAudienceCredential(state.credential_id, endpointId)) return
       const grant = this.grants(binding, state.observed_at, now).find(item => item.id === state.grant_id)
-      if (grant) return Math.min(state.observed_at + audienceFreshnessMs, grant.validTo ?? Infinity)
+      if (grant) return { observedAt: state.observed_at,
+        expiresAt: Math.min(state.observed_at + audienceFreshnessMs, grant.validTo ?? Infinity) }
     })
   }
 

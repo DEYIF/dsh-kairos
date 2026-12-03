@@ -147,13 +147,13 @@ const commands = z.discriminatedUnion('command', [
 
 function digest(value: string): Buffer { return createHash('sha256').update(value).digest() }
 
-export async function boundedJson(request: IncomingMessage): Promise<unknown> {
+export async function boundedJson(request: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   const decoder = new TextDecoder('utf-8', { fatal: true })
   let total = 0
   let text = ''
   for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     total += chunk.byteLength
-    if (total > 128 * 1024) throw new Error('Body is too large')
+    if (total > maxBytes) throw new Error('Body is too large')
     text += decoder.decode(chunk, { stream: true })
   }
   return JSON.parse(text + decoder.decode()) as unknown

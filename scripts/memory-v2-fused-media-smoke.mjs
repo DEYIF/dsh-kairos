@@ -12,8 +12,11 @@ import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
 import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
 import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
-const [fixturePath] = process.argv.slice(2)
-assert(fixturePath && process.argv.length === 3, 'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json>')
+const args = process.argv.slice(2)
+const sharedCamera = args.includes('--shared-camera')
+const [fixturePath] = args.filter(arg => arg !== '--shared-camera')
+assert(fixturePath && args.length === (sharedCamera ? 2 : 1),
+  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera]')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
   frameCount = 1, androidForeground = false, roomStream } = fixture
@@ -51,6 +54,7 @@ const speaker = 'guardian'
 const sibling = 'sibling'
 const room = { source: 'room-dialogue', endpointId: roomStream ? deviceId : 'fused-room' }
 const camera = { source: 'esp32-sense', endpointId: deviceId }
+const audience = { source: 'connector', endpointId: 'fused-room-audience' }
 const desk = { source: 'connector', endpointId: calendarActivity ? 'fused-calendar' : 'fused-desk' }
 const phone = { source: 'connector', endpointId: 'fused-phone' }
 const siblingPhone = { source: 'connector', endpointId: 'fused-sibling-phone' }
@@ -142,6 +146,7 @@ let captures = 0
 const captureRequests = []
 let currentJpeg = jpeg
 let omitLastFrame = false
+let beforeVisionFrame
 let roomCapture
 const playback = []
 const received = new Map()
@@ -237,6 +242,11 @@ try {
         const image = currentJpeg
         const request = { id: event.id, startedAt: Date.now(), sentAt: [] }
         captureRequests.push(request)
+        if (beforeVisionFrame) {
+          const beforeFrame = beforeVisionFrame
+          beforeVisionFrame = undefined
+          await beforeFrame()
+        }
         const count = frameCount - Number(omitLastFrame)
         for (let index = 0; index < count; index++) {
           const header = Buffer.alloc(5)
@@ -308,9 +318,24 @@ try {
   const bindMember = (endpoint, sourceKey, options = {}) => command('native-bind', { input: {
     ...shared, ...endpoint, sourceKey, devicePersonId: actor, ...options,
   } })
+  let audienceAuth
+  if (sharedCamera) {
+    await bindMember(audience, audience.endpointId, { audienceDeviceId: deviceId })
+    await grant('audience-remember', actor, 'remember', { sourceKeys: [audience.endpointId], kinds: ['room-audience'] })
+    audienceAuth = await command('source-credential-issue', { input: { ...audience,
+      evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
+  }
+  async function reportRoomAudience(recipientAlone) {
+    const { status } = await sourcePost('room-audience', audienceAuth.token,
+      JSON.stringify({ observedAt: at(Date.now()), recipientAlone }))
+    assert.equal(status, 'recorded')
+  }
+  const bindCamera = options => bindMember(camera, sourceKeys.camera, {
+    ...options, ...(sharedCamera && { audienceEndpointId: audience.endpointId }),
+  })
   await bindMember(desk, sourceKeys.desk, calendarActivity ? { providerActivityWindow: true } : {})
   if (homeworkComposition) {
-    await bindMember(camera, sourceKeys.camera, {
+    await bindCamera({
       observationPredicates: [writing],
       observationCompositions: [{
         aliases: homeworkComposition.aliases,
@@ -396,7 +421,7 @@ try {
     assert(visualConditions.some(item => item.observation?.endpointId === camera.endpointId
       && item.key === writing.key && item.value === writing.value), JSON.stringify(intent.rule))
   } else {
-    await bindMember(camera, sourceKeys.camera, { observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
+    await bindCamera({ observationPredicates: visualConditions.map(({ key, value }) => ({ key, value })) })
   }
   const deskPermissions = [{ key: presence.key, values: [true] }]
   if (homeworkComposition && !calendarActivity) deskPermissions.push({ key: homework.key, values: [homework.value, freeWriting.value] })
@@ -473,9 +498,13 @@ try {
     assert.equal(cameraActivity(), undefined)
     assert.equal(captures, 0)
   }
-  async function startEpisode(name, frame, contextFacts = [], incomplete = false) {
+  async function startEpisode(name, frame, contextFacts = [], { incomplete = false, roomState = true, inFlightChange = false } = {}) {
     currentJpeg = frame
     omitLastFrame = incomplete
+    if (sharedCamera) {
+      await reportRoomAudience(roomState)
+      beforeVisionFrame = inFlightChange ? () => reportRoomAudience(false) : undefined
+    }
     const previousCaptures = captureRequests.length
     let activity
     if (calendarActivity) {
@@ -495,15 +524,17 @@ try {
       activity = cameraActivity()
     }
     assert(activity?.episodeId, name)
-    if (incomplete) {
+    if (incomplete || roomState !== true || inFlightChange) {
+      const expectedResult = incomplete ? 'unavailable' : 'denied'
       await waitFor(() => payload(
         "SELECT json_object('result',result) AS payload FROM v2_capture_schedule "
-        + "WHERE scope_id=? AND json_extract(target,'$.episodeId')=? AND result='unavailable'",
-        scopeId, activity.episodeId), 'rejection of incomplete burst')
-      assert.equal(captureRequests.length, previousCaptures + 1)
-      assert.equal(captureRequests.at(-1).sentAt.length, frameCount - 1)
+        + "WHERE scope_id=? AND json_extract(target,'$.episodeId')=? AND result=?",
+        scopeId, activity.episodeId, expectedResult), 'scheduled camera outcome for ' + name)
+      const expectedRequests = Number(incomplete || inFlightChange)
+      assert.equal(captureRequests.length, previousCaptures + expectedRequests)
+      if (expectedRequests) assert.equal(captureRequests.at(-1).sentAt.length, frameCount - Number(incomplete))
       assert.deepEqual(visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera), [])
-      return { activity }
+      return { activity, captureResult: expectedResult, cameraRequests: expectedRequests }
     }
     const visual = await waitFor(() => visualForEpisode.get(scopeId, activity.episodeId, sourceKeys.camera),
       'grounded actual JPEG for ' + name)
@@ -545,11 +576,33 @@ try {
     .get(scopeId, sourceKeys.camera).total
   let incompleteBurst
   if (burst) {
-    const { activity } = await startEpisode('incomplete-vision', jpeg, [], true)
+    const { activity } = await startEpisode('incomplete-vision', jpeg, [], { incomplete: true })
     assert.deepEqual(await actions(), [])
     assert.equal(countVisualEvidence(), 0)
     await endEpisode('incomplete-vision')
     incompleteBurst = { episodeId: activity.episodeId, frames: frameCount - 1, evidence: 0 }
+  }
+  const audienceControls = []
+  if (sharedCamera) {
+    const cases = [
+      { name: 'camera-audience-unknown', roomState: null },
+      { name: 'camera-audience-other', roomState: false },
+      { name: 'camera-audience-changed-in-flight', roomState: true, inFlightChange: true },
+    ]
+    for (const { name, ...options } of cases) {
+      const before = countVisualEvidence()
+      const context = homeworkComposition ? [{ ...homework, truth: true }] : []
+      const { activity, captureResult, cameraRequests } = await startEpisode(name, jpeg, context, options)
+      assert.equal((await publishPhone(phoneAuth.token, name + '-phone')).status, 'recorded')
+      const decision = getDecision(activity.episodeId)?.reason
+      assert.equal(decision, 'evidence_missing')
+      assert.equal(countVisualEvidence(), before)
+      assert.deepEqual(await actions(), [])
+      assert.equal(playback.length, 0)
+      audienceControls.push({ name, captureResult, cameraRequests, visualEvidence: 0, decision })
+      await endEpisode(name)
+      await delay(15)
+    }
   }
   const controls = []
   if (homeworkComposition) {
@@ -702,6 +755,8 @@ try {
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
+    ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
+      evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(androidForeground && { androidForeground: { observation: 'synthetic dumpsys via the Android adapter',
       fieldKey: androidField, researchDecision, unknown: androidUnknown } }),
     ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),

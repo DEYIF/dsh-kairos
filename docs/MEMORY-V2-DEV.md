@@ -329,7 +329,9 @@ node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-
 
 本地 SmolVLM-256M 对照用同一末帧分别测试末帧单张、三帧序列和末帧重复三次。小球移动、灯光变化和纸上书写变化三种合成画面均未获得明确的帧间变化描述。单帧和真实三帧序列的中位耗时分别约 2.22 秒和 4.79 秒。多帧按需启用，模型是否能支撑时序条件需逐场景验证。
 
-为同一个结构化活动凭据加入 `activity.capture`，可以随活动自动安排取帧。相机须列在该活动的端点中，且其 `devicePersonId` 与活动成员一致。此配置用于已经绑定到单个成员的采集位置。多人共享画面的身份需要另有可信来源确认。
+为同一个结构化活动凭据加入 `activity.capture`，可以随活动自动安排取帧。相机须列在该活动的端点中，且其 `devicePersonId` 与活动成员一致。多人轮流使用同一位置时，可在相机的 `native-bind` 增加 `audienceEndpointId`，指向同一作用域、用途、成员和板 ID 下独立登记的在场连接器。Kairos 在采集前检查成员独处，在送入视觉模型前核对独处状态覆盖整个采集时间窗，在记忆投影前后重新核对。当新报告无法覆盖较早画面的采集时间时，本次画面放弃归因。
+
+`node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar.json --shared-camera` 使用相同的合成画面验证三个对照。在场状态未知或显示有人同处时，无采集请求和提醒。取帧期间状态改变时，收到的画面不进入视觉证据。确认目标成员独处且手机状态吻合时，实际 DSH 只投递一次，模拟 ESP32 确认播放。
 
 ~~~json
 {
@@ -547,7 +549,9 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 
 共享 ESP32 可要求确认收件人独处后再播报 V2 主动提醒和房间记忆查询。先登记一个 `connector` 来源，使用 `devicePersonId` 绑定收件人，用 `audienceDeviceId` 绑定实际板 ID。为同一成员和用途授予该来源的 `remember`，`kinds` 填 `room-audience`。用 `source-credential-issue` 为该来源登记 `evidence: [{"key":"room.recipient_alone","values":[true,false]}]`。在 `terminal-bind` 中将 `audienceEndpointId` 设为该连接器的端点。更新该设置会增加终端绑定版本，之前引用旧版本的待发动作会失效。
 
-状态来源向 `POST /kairos/api/memory-v2/room-audience` 提交 `observedAt` 和 `recipientAlone`，使用该连接器的 `x-kairos-source-token`。状态使用 `true`、`false` 或 `null`，采集时间为带偏移的 ISO 时间。每个来源只保留最新状态，同一时刻报告冲突时保持未知。发送前复核房间、收件人、用途、来源凭据和记忆授权。确认独处的最长有效期为 15 秒，到期会限制网关启动播报。真实试用需要能独立确认在场状态的已登记来源。`node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 用合成状态、实际 DSH 和模拟板验证放行与静默。
+状态来源向 `POST /kairos/api/memory-v2/room-audience` 提交 `observedAt` 和 `recipientAlone`，使用该连接器的 `x-kairos-source-token`。状态使用 `true`、`false` 或 `null`，采集时间为带偏移的 ISO 时间。每个来源只保留最新状态，同一时刻报告冲突时保持未知。发送前复核房间、收件人、用途、来源凭据和记忆授权。首批音频生成后，网关通过固定回环端点再次核对独处状态和提醒资格或查询结果，再向板端发送播放指令。确认独处的最长有效期为 15 秒。当前检查覆盖首次发出播放命令前的变化，播放期间的访客变化仍需单独接入。
+
+真实试用需要能独立确认在场状态的已登记来源。`node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 用合成状态、实际 DSH 和模拟板验证放行与静默。添加 `--whisper` 使用本机 Whisper 转写合成语音。
 
 ~~~powershell
 node scripts/memory-v2-esp32-recall-smoke.mjs

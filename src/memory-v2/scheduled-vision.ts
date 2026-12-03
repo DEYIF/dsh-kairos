@@ -9,7 +9,7 @@ export function createScheduledVision(
   capture = captureEsp32VisionFrame,
   captureFrames = captureEsp32VisionFrames,
 ): CaptureVision {
-  return async ({ endpointId, current, frameCount = 1, captureWindow }) => {
+  return async ({ endpointId, current, mediaCurrent, frameCount = 1, captureWindow }) => {
     if (!current()) return
     const remaining = captureWindow ? captureWindow.endsAt - Date.now() : SCHEDULED_VISION_TIMEOUT_MS
     if (remaining <= 0) return
@@ -35,8 +35,9 @@ export function createScheduledVision(
         frames.push({ bytes: frame.bytes, contentType: 'image/jpeg', elapsedMs: at - start })
         previous = at
       }
+      if (mediaCurrent?.(start, end) === false) return
       const analysis = await perception.describeImages({ frames })
-      if (!analysis.summary.trim() || !current()) return
+      if (!analysis.summary.trim() || !current() || mediaCurrent?.(start, end) === false) return
       const text = [analysis.summary, ...(analysis.changes ?? []), ...(analysis.uncertain ?? []).map(item => `不确定：${item}`)].join('\n')
       return { ...source, text, externalId: burst.sessionId, capturedFrom: first, capturedTo: last }
     }
@@ -44,12 +45,14 @@ export function createScheduledVision(
     if (!current() || !frame || frame.deviceId !== endpointId) return
     const capturedFrom = sourceTimestamp(frame.capturedAt)
     if (!capturedFrom) return
+    const capturedAt = Date.parse(capturedFrom)
+    if (mediaCurrent?.(capturedAt, capturedAt) === false) return
     // A single frame shows no wall-clock context. Keep the time on the resulting evidence.
     const image = { bytes: frame.bytes, contentType: 'image/jpeg' }
     const analysis = perception.describeImage
       ? await perception.describeImage(image)
       : await perception.describeImages?.({ frames: [image] })
-    if (!analysis?.summary.trim() || !current()) return
+    if (!analysis?.summary.trim() || !current() || mediaCurrent?.(capturedAt, capturedAt) === false) return
     return { ...source, externalId: frame.sessionId, text: analysis.summary, capturedFrom }
   }
 }

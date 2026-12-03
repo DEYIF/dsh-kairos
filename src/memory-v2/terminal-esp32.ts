@@ -12,6 +12,7 @@ export interface Esp32NoticeRoute {
   bridgeUrl?: string
   token?: string
   expiresAt?: number
+  playbackCheck?(deadline: number): { proof: string; dispose(): void }
 }
 
 export type Esp32NoticeResult = 'sent' | 'gone' | 'unknown'
@@ -41,12 +42,14 @@ export function createEsp32NoticeTransport(options: Esp32NoticeOptions): (action
     const deadline = Math.min(action.expiresAt ?? Infinity, route.expiresAt ?? Infinity, at + gatewayWindowMs)
     if (!Number.isSafeInteger(deadline) || deadline <= at) return 'gone'
 
+    const check = route.playbackCheck?.(deadline)
     try {
       const result = await play({
         id: action.id,
         device: route.deviceId,
         text,
         expiresAt: new Date(deadline).toISOString(),
+        ...(check && { roomPlaybackCheck: check.proof }),
       }, { bridgeUrl: route.bridgeUrl, token: route.token })
       switch (result.status) {
         case 'played': return 'sent'
@@ -63,6 +66,8 @@ export function createEsp32NoticeTransport(options: Esp32NoticeOptions): (action
     } catch {
       // Loss of the HTTP response does not establish whether playback occurred.
       return 'unknown'
+    } finally {
+      check?.dispose()
     }
   }
 }

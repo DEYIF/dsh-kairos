@@ -10,6 +10,7 @@ import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics
 import { noticeChannel as channel } from './terminal-routes.ts'
 import { isTimeZone } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
+import type { AudienceTarget } from './room-audience.ts'
 
 const key = z.string().min(1).max(200)
 const audienceDeviceId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u)
@@ -39,6 +40,7 @@ export const nativeBindingSchema = z.strictObject({
   peopleBySender: z.record(key, key).optional(),
   devicePersonId: key.optional(),
   audienceDeviceId: audienceDeviceId.optional(),
+  audienceEndpointId: key.optional(),
   predicateCatalog: connectorPredicateCatalogSchema.optional(),
   observationPredicates: observationPredicatesSchema.optional(),
   observationCompositions: observationCompositionsSchema.optional(),
@@ -51,6 +53,8 @@ export const nativeBindingSchema = z.strictObject({
 
 type NativeBinding = z.infer<typeof nativeBindingSchema>
 type NativeSource = z.infer<typeof source>
+type NativeProjectionInput = ScopedEvidenceProjectionInput & { cameraAudienceCapturedTo?: number }
+type CameraAudienceCheck = (target: AudienceTarget, now: number, capturedFrom: number, capturedTo: number) => boolean
 export interface NativeAudienceBinding {
   endpointId: string
   bindingRevision: number
@@ -154,6 +158,7 @@ export interface NativeCaptureTarget {
   actorId: string
   episodeId: string
   endsAt: number
+  audienceEndpointId?: string
 }
 
 type Activity = z.infer<typeof nativeActivitySchema>
@@ -307,12 +312,45 @@ export class NativeIngress {
       purpose: binding.purpose, recipientId: binding.devicePersonId, deviceId: binding.audienceDeviceId }
   }
 
+  private cameraAudienceCheck?: CameraAudienceCheck
+
+  setCameraAudienceCheck(check: CameraAudienceCheck): void {
+    this.cameraAudienceCheck = check
+  }
+
+  cameraAudienceCurrent(scopeId: string, endpointId: string, now: number,
+    capturedFrom = now, capturedTo = capturedFrom): boolean {
+    const row = this.binding('esp32-sense', endpointId)
+    if (!row) return false
+    const binding = JSON.parse(row.payload) as NativeBinding
+    return binding.scopeId === scopeId && this.cameraAudienceAllows(binding, now, capturedFrom, capturedTo)
+  }
+
+  private cameraAudienceAllows(binding: NativeBinding, now: number, capturedFrom?: number, capturedTo?: number): boolean {
+    if (!binding.audienceEndpointId) return true
+    const target = this.cameraAudienceTarget(binding)
+    return target !== undefined && capturedFrom !== undefined && capturedTo !== undefined
+      && this.cameraAudienceCheck?.(target, now, capturedFrom, capturedTo) === true
+  }
+
+  private cameraAudienceTarget(binding: NativeBinding): AudienceTarget | undefined {
+    if (binding.source !== 'esp32-sense' || !binding.devicePersonId || !binding.audienceEndpointId) return
+    const audience = this.audienceBinding(binding.audienceEndpointId)
+    if (audience?.scopeId === binding.scopeId && audience.recipientId === binding.devicePersonId
+      && audience.deviceId === binding.endpointId && audience.purpose === binding.purpose && audience.sourceKey !== binding.sourceKey) {
+      return audience
+    }
+  }
+
   bind(input: NativeBinding): void {
     const { source, endpointId, scopeId } = input
     const people = new Set(Object.values(input.peopleBySender ?? {}))
     if (input.audienceDeviceId !== undefined && (source !== 'connector' || !input.devicePersonId
       || !audienceDeviceId.safeParse(input.audienceDeviceId).success)) {
       throw new Error('Room audience requires a connector, an enrolled member and the exact board ID')
+    }
+    if (input.audienceEndpointId !== undefined && !this.cameraAudienceTarget(input)) {
+      throw new Error('Shared camera requires a separate audience connector for the same scope, person, device and purpose')
     }
     if (source === 'room-dialogue' && input.devicePersonId) throw new Error('Room dialogue requires enrolled participant principals')
     if (input.predicateCatalog?.length && (source !== 'connector' || !input.devicePersonId)) {
@@ -511,7 +549,8 @@ export class NativeIngress {
     if (!activity || now < activity.startsAt || now >= activity.endsAt
       || (binding.devicePersonId && binding.devicePersonId !== activity.actorId)) return
     return { scopeId, sourceKey: binding.sourceKey, purpose: binding.purpose,
-      actorId: activity.actorId, episodeId: activity.episodeId, endsAt: activity.endsAt }
+      actorId: activity.actorId, episodeId: activity.episodeId, endsAt: activity.endsAt,
+      ...(binding.audienceEndpointId && { audienceEndpointId: binding.audienceEndpointId }) }
   }
 
   /** Requires a current capture permission from the credential that opened this observed episode. */
@@ -807,7 +846,7 @@ export class NativeIngress {
     const row = this.binding(job.source, job.endpoint_id)
     if (row?.revision === job.binding_revision) {
       const binding = JSON.parse(row.payload) as NativeBinding
-      const input = JSON.parse(job.payload) as ScopedEvidenceProjectionInput
+      const input = JSON.parse(job.payload) as NativeProjectionInput
       for (const parentId of input.evidence.parentIds ?? []) {
         const pending = db.prepare('SELECT available_at FROM v2_native_job WHERE id=?').get(parentId)
         if (typeof pending?.available_at === 'number') {
@@ -822,9 +861,13 @@ export class NativeIngress {
       const connector = input.episode && this.connectorActivity(input.episode.id)
       const active = () => {
         if (this.binding(job.source, job.endpoint_id)?.revision !== job.binding_revision) return false
+        const checkedAt = Math.max(now, Date.now())
+        if (!this.cameraAudienceAllows(binding, checkedAt, input.evidence.occurredFrom, input.cameraAudienceCapturedTo)) {
+          return false
+        }
         if (!connector) return true
         const current = this.connectorActivity(connector.episode_id)
-        return current?.closed_at === null && current.ends_at > Math.max(now, Date.now())
+        return current?.closed_at === null && current.ends_at > checkedAt
       }
       try {
         const projection = await projectScopedEvidence(this.runtime, this.extractor, { ...input, now }, {
@@ -1008,7 +1051,7 @@ export class NativeIngress {
     return { when: candidate.when.flatMap(bind), exceptions: candidate.exceptions.map(group => group.flatMap(bind)) }
   }
 
-  private normalize(binding: NativeBinding, signal: NativeSignal, now: number): ScopedEvidenceProjectionInput | undefined {
+  private normalize(binding: NativeBinding, signal: NativeSignal, now: number): NativeProjectionInput | undefined {
     const capturedFrom = millis(signal.capturedFrom)
     const providedEnd = millis(signal.capturedTo)
     const capturedTo = capturedFrom === undefined ? undefined : Math.max(capturedFrom + 1, providedEnd ?? capturedFrom + 1)
@@ -1023,6 +1066,8 @@ export class NativeIngress {
       || (signal.kind !== 'vlm' && signal.kind !== 'asr')
       || (binding.devicePersonId && binding.devicePersonId !== activity.actorId)
       || (signal.capturedTo !== undefined && (providedEnd === undefined || providedEnd < capturedFrom)))) return
+    const cameraAudienceCapturedTo = binding.audienceEndpointId ? providedEnd ?? capturedFrom : undefined
+    if (!this.cameraAudienceAllows(binding, now, capturedFrom, cameraAudienceCapturedTo)) return
     const person = sense ? activity?.actorId
       : signal.actorKey === undefined ? binding.devicePersonId : own(binding.peopleBySender, signal.actorKey)
     const addressee = own(binding.peopleBySender, signal.addresseeKey)
@@ -1061,6 +1106,7 @@ export class NativeIngress {
         ...(activity.providerActivityWindow && { ends_at: activity.endsAt }),
       } : undefined,
       now,
+      ...(cameraAudienceCapturedTo !== undefined && { cameraAudienceCapturedTo }),
       evidence: {
         scopeId: binding.scopeId, id, kind: signal.kind, sourceKey: binding.sourceKey,
         externalId: id, receivedAt: millis(signal.recordedAt) ?? now, ...from,

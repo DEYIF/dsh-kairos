@@ -365,7 +365,7 @@ async function qwenFixture(run: (fixture: {
   submit: Promise<WebSocket>
   connections: () => number
   fallbacks: () => number
-}) => Promise<void>, roomAudio = false) {
+}) => Promise<void>, roomAudio = false, utteranceUrl?: string) {
   const upstream = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(upstream, 'listening')
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-qwen-'))
@@ -395,7 +395,7 @@ async function qwenFixture(run: (fixture: {
   }))
   const address = upstream.address() as { port: number }
   const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, roomAudio, log: () => {},
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, roomAudio, utteranceUrl, log: () => {},
     qwenTts: {
       url: `ws://127.0.0.1:${address.port}/api-ws/v1/realtime?model=qwen3-tts-flash-realtime`,
       apiKey: 'test-provider-key',
@@ -417,6 +417,124 @@ async function qwenFixture(run: (fixture: {
     await rm(dir, { recursive: true, force: true })
   }
 }
+
+const playbackCheckPath = '/kairos/api/memory-v2/esp32-playback-check'
+const playbackProof = 'd'.repeat(64)
+
+async function withPlaybackAuthorization(
+  authorize: (body: unknown) => number | Promise<number>,
+  run: (utteranceUrl: string, requests: unknown[]) => Promise<void>,
+) {
+  const requests: unknown[] = []
+  const server = createServer(async (req, res) => {
+    expect(req.url).toBe(playbackCheckPath)
+    expect(req.method).toBe('POST')
+    expect(req.headers['x-kairos-token']).toBe(token)
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString())
+    requests.push(body)
+    res.writeHead(await authorize(body)).end()
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    await run('http://127.0.0.1:' + (server.address() as { port: number }).port + '/synthetic-utterance', requests)
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+  }
+}
+
+test('checks guarded Qwen playback after audio buffering and never plays or falls back when denied', () => {
+  const response = Promise.withResolvers<number>()
+  return withPlaybackAuthorization(() => response.promise, async (utteranceUrl, checks) => {
+    await qwenFixture(async ({ request, devicePort, submit, fallbacks }) => {
+      const commands: string[] = []
+      const device = await connect(devicePort, () => (message, isBinary) => {
+        commands.push(isBinary ? 'pcm' : JSON.parse(message.toString()).type)
+      })
+      try {
+        const body = { id: 'guarded-qwen', device: 'lckfb-szpi', text: '撤回后保持静默', roomPlaybackCheck: playbackProof }
+        const playback = request('/say', body)
+        const upstream = await submit
+        expect(checks).toEqual([])
+        qwenDelta(upstream, Buffer.alloc(3840))
+        await expect.poll(() => checks.length).toBe(1)
+        expect(checks).toEqual([{ id: body.id, deviceId: body.device, proof: playbackProof }])
+        expect(commands).toEqual(['hello.ack'])
+        expect(await request('/say', { ...body, roomPlaybackCheck: undefined }))
+          .toMatchObject({ status: 409, data: { status: 'stale', retryable: false } })
+        response.resolve(403)
+        expect(await playback).toMatchObject({ status: 409, data: { status: 'stale', retryable: false } })
+        expect(commands).toEqual(['hello.ack'])
+        expect(fallbacks()).toBe(0)
+      } finally {
+        response.resolve(403)
+        device.close()
+      }
+    }, false, utteranceUrl)
+  })
+})
+
+test('checks guarded room recall after local synthesis and reuses the durable played receipt', () => {
+  const response = Promise.withResolvers<number>()
+  return withPlaybackAuthorization(() => response.promise, async (utteranceUrl, checks) => {
+    await qwenFixture(async ({ request, devicePort, connections, fallbacks }) => {
+      const commands: string[] = []
+      const device = await connect(devicePort, socket => (message, isBinary) => {
+        if (isBinary) {
+          commands.push('pcm')
+          return
+        }
+        const event = JSON.parse(message.toString())
+        commands.push(event.type)
+        if (event.type === 'play.end') socket.send(JSON.stringify({
+          type: 'play.done', id: event.id, status: 'played', samples: event.samples,
+        }))
+      })
+      try {
+        device.send(JSON.stringify({ type: 'state', autonomous: true }))
+        await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+        const body = { id: 'kairos-room-recall:' + 'f'.repeat(64), device: 'lckfb-szpi', text: '请读记录',
+          expiresAt: new Date(Date.now() + 30_000).toISOString(), roomPlaybackCheck: playbackProof }
+        const auth = { 'x-kairos-token': token }
+        expect((await request('/say/room-memory', { ...body, roomPlaybackCheck: 'invalid' }, auth)).status).toBe(400)
+        expect(fallbacks()).toBe(0)
+        const playback = request('/say/room-memory', body, auth)
+        await expect.poll(() => checks.length).toBe(1)
+        expect(checks).toEqual([{ id: body.id, deviceId: body.device, proof: playbackProof }])
+        expect(fallbacks()).toBe(1)
+        expect(commands).toEqual(['hello.ack'])
+        response.resolve(204)
+        expect(await playback).toMatchObject({ status: 200, data: { status: 'played' } })
+        expect(await request('/say/room-memory', body, auth)).toMatchObject({ status: 200, data: { status: 'played' } })
+        expect(commands).toEqual(['hello.ack', 'play', 'pcm', 'play.end'])
+        expect(fallbacks()).toBe(1)
+        expect(connections()).toBe(0)
+        expect(checks).toHaveLength(1)
+      } finally {
+        response.resolve(403)
+        device.close()
+      }
+    }, true, utteranceUrl)
+  })
+})
+
+test('refuses a guarded room playback when the configured utterance origin is not loopback', () =>
+  qwenFixture(async ({ request, devicePort }) => {
+    const commands: string[] = []
+    const device = await connect(devicePort, () => (message, isBinary) => {
+      commands.push(isBinary ? 'pcm' : JSON.parse(message.toString()).type)
+    })
+    try {
+      device.send(JSON.stringify({ type: 'state', autonomous: true }))
+      await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+      const body = { id: 'kairos-room-recall:' + 'c'.repeat(64), device: 'lckfb-szpi', text: '设备不可用时保持静默',
+        expiresAt: new Date(Date.now() + 30_000).toISOString(), roomPlaybackCheck: playbackProof }
+      expect(await request('/say/room-memory', body, { 'x-kairos-token': token }))
+        .toMatchObject({ status: 503, data: { status: 'offline', retryable: true } })
+      expect(commands).toEqual(['hello.ack'])
+    } finally {
+      device.close()
+    }
+  }, true, 'http://192.0.2.17:81/not-a-loopback-origin'))
 
 function qwenDelta(socket: WebSocket, bytes: Buffer) {
   socket.send(JSON.stringify({ type: 'response.audio.delta', delta: bytes.toString('base64') }))

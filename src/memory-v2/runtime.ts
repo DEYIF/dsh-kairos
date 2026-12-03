@@ -722,6 +722,18 @@ export class MemoryRuntime {
     })
   }
 
+  allowsSendingPlayback(action: NoticeAction, now: number): boolean {
+    if (this.mode !== 'active') return false
+    return this.store.transaction(() => {
+      const row = this.store.db.prepare(`SELECT occurrence_id, payload FROM v2_notice_action
+        WHERE id=? AND status='sending' AND terminal_uncertain=0`).get(action.id) as (PayloadRow & { occurrence_id: string }) | undefined
+      if (!row) return false
+      const current = payload<NoticeAction>(row)
+      return current.scopeId === action.scopeId && current.revision === action.revision && current.text === action.text
+        && this.isEligible(current, row.occurrence_id, now) && this.decisionStillAllows(current, row.occurrence_id, now)
+    })
+  }
+
   markDelivered(id: string): void {
     this.store.db.prepare(`UPDATE v2_notice_action SET status='sent'
       WHERE id=? AND status IN ('dispatching', 'submitted', 'sending', 'unknown')`).run(id)

@@ -34,6 +34,7 @@ export interface RoomRecallDelivery {
   text: string
   deviceId: string
   expiresAt: number
+  playbackAllowed?(now: number): boolean
 }
 
 type SpeechBasis = Pick<RoomRecallInput, 'endpointId' | 'speakerKey' | 'capturedFrom' | 'credentialId'>
@@ -162,12 +163,19 @@ export class RoomMemoryRecall {
         this.store.db.prepare("UPDATE v2_room_recall_request SET query=NULL,status='gone' WHERE id=?").run(id)
         return 'gone'
       }
-      const hits = queryMemory(this.store, basis, { query: row.query, limit: 2, selfOnly: true }, now)
-      const answer = renderMemoryRecall(hits)
-      // The gateway bounds UTF-16 length. Keep the first complete item if a second one would exceed it.
-      const text = answer.length <= 600 ? answer : answer.split('\n')[0]!
+      const query = row.query
+      const text = this.recallText(basis, query, now)
+      const playbackAllowed = route?.channel === 'esp32' && route.audienceEndpointId
+        ? (at: number) => this.store.transaction(() => {
+          const pending = this.request(id)
+          const accessibleUntil = this.playbackDeadline?.(route, basis.purpose, at)
+          return pending?.status === 'sending' && pending.payload === row.payload && pending.query === query
+            && accessibleUntil !== undefined && accessibleUntil > at
+            && JSON.stringify(this.authorize(basis, at)) === row.payload
+            && this.recallText(basis, query, at) === text
+        }) : undefined
       this.store.db.prepare("UPDATE v2_room_recall_request SET status='sending' WHERE id=?").run(id)
-      return { id, text, deviceId: basis.endpointId, expiresAt }
+      return { id, text, deviceId: basis.endpointId, expiresAt, ...(playbackAllowed && { playbackAllowed }) }
     })
     if (typeof delivery === 'string') return delivery
     let result: DeliveryResult = 'unknown'
@@ -179,5 +187,12 @@ export class RoomMemoryRecall {
 
   private request(id: string): RequestRow | undefined {
     return this.store.db.prepare('SELECT payload,query,expires_at,status FROM v2_room_recall_request WHERE id=?').get(id) as RequestRow | undefined
+  }
+
+  private recallText(basis: RecallBasis, query: string, now: number): string {
+    const hits = queryMemory(this.store, basis, { query, limit: 2, selfOnly: true }, now)
+    const answer = renderMemoryRecall(hits)
+    // Keep the first complete item if a second item would exceed the gateway's limit.
+    return answer.length <= 600 ? answer : answer.split('\n')[0]!
   }
 }

@@ -28,6 +28,7 @@ import { registerMemberPanel, type MemberPanelConnection } from './member-panel.
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
 import { RoomMemoryRecall } from './room-recall.ts'
 import { registerRoomAudience, RoomAudience } from './room-audience.ts'
+import { Esp32PlaybackChecks, registerEsp32PlaybackCheck } from './esp32-playback-check.ts'
 import { playOnEsp32 } from '../esp32-kind.ts'
 import { FeishuMemoryRecall, type FeishuMemberRequest, type FeishuRecallDelivery } from './feishu-recall.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
@@ -117,6 +118,9 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))
   const roomAudience = options.mode === 'active' && native && sourceAccess ? new RoomAudience(store, native, sourceAccess) : undefined
+  if (native && roomAudience) {
+    native.setCameraAudienceCheck((target, now, from, to) => roomAudience.covers(target, now, from, to))
+  }
   const playbackDeadline = (binding: TerminalBinding, purpose: string, now: number): number | undefined => {
     if (binding.channel !== 'esp32' || !binding.audienceEndpointId) return Infinity
     return roomAudience ? roomAudience.expiresAt({ endpointId: binding.audienceEndpointId, scopeId: binding.scopeId,
@@ -140,15 +144,23 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     readAttachment: action => reportDelivery?.attachment(action),
   })
   const esp32Options = options.esp32
+  const playbackChecks = options.mode === 'active' && esp32Options?.token ? new Esp32PlaybackChecks() : undefined
+  const unregisterPlaybackCheck = playbackChecks && esp32Options?.token
+    ? registerEsp32PlaybackCheck(web, esp32Options.token, playbackChecks) : undefined
   const esp32 = esp32Options && createEsp32NoticeTransport({
     resolveRoute(action) {
       const binding = routes.resolve(action.scopeId, action.recipientId, action.channel, action.terminal)
       const intent = runtime.getIntent(action.scopeId, action.intentId)
       if (!binding || !intent) return
       const expiresAt = playbackDeadline(binding, intent.purpose, Date.now())
-      if (expiresAt !== undefined) {
-        return { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token, expiresAt }
-      }
+      if (expiresAt === undefined) return
+      const transport = { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token, expiresAt }
+      if (binding.channel !== 'esp32' || !binding.audienceEndpointId) return transport
+      if (!playbackChecks) return
+      return { ...transport, playbackCheck: (deadline: number) => playbackChecks.register({
+        id: action.id, deviceId: binding.destination, expiresAt: deadline,
+        allowed: now => runtime.allowsSendingPlayback(action, now) && (playbackDeadline(binding, intent.purpose, now) ?? 0) > now,
+      }) }
     },
   })
   const channel = createNoticeChannel(runtime, async action => {
@@ -180,12 +192,18 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const roomRecall = options.mode === 'active' && sourceAccess && native && options.roomAudio?.transcribeAudio
     && esp32Options?.token ? new RoomMemoryRecall(store, routes,
       (endpoint, speaker) => native.roomRecallSpeaker(endpoint, speaker),
-      async ({ id, text, deviceId, expiresAt }) => {
-        const result = await playOnEsp32({ id, text, device: deviceId, expiresAt: new Date(expiresAt).toISOString() },
+      async ({ id, text, deviceId, expiresAt, playbackAllowed }) => {
+        const check = playbackAllowed && playbackChecks?.register({ id, deviceId, expiresAt, allowed: playbackAllowed })
+        if (playbackAllowed && !check) return 'gone'
+        try {
+          const result = await playOnEsp32({ id, text, device: deviceId, expiresAt: new Date(expiresAt).toISOString(),
+            ...(check && { roomPlaybackCheck: check.proof }) },
           { bridgeUrl: esp32Options.url, token: esp32Options.token, localRoomRecall: true })
-        if (result.status === 'played') return 'sent'
-        if (result.status === 'disabled' || result.status === 'expired' || result.status === 'stale') return 'gone'
-        return 'unknown'
+          if (result.status === 'played') return 'sent'
+          if (result.status === 'disabled' || result.status === 'expired' || result.status === 'stale'
+            || (check && result.status === 'offline' && result.retryable !== false)) return 'gone'
+          return 'unknown'
+        } finally { check?.dispose() }
       },
       (credential, endpoint, speaker) => sourceAccess.isRoomRecallCredential(credential, endpoint, speaker), playbackDeadline) : undefined
   const roomRecallChannel = roomRecall?.channel()
@@ -278,6 +296,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterIngress?.()
       unregisterStructured?.()
       unregisterAudience?.()
+      unregisterPlaybackCheck?.()
       unregisterRoomAudio?.()
       unregisterRoomRecall?.()
       unregisterActivity?.()

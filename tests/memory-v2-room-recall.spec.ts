@@ -21,7 +21,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function setup() {
+function setup(shared = false) {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(now)
   const store = memory = new MemoryStore(':memory:')
@@ -52,17 +52,19 @@ function setup() {
   record('mixed-ancestor', '引用共有来源的台灯偏好', [principalId], ['shared'])
 
   const routes = new TerminalRoutes(store, ['esp32'])
-  const terminal = routes.bind({ scopeId, recipientId: principalId, channel: 'esp32', destination: endpointId })
+  const terminal = routes.bind({ scopeId, recipientId: principalId, channel: 'esp32', destination: endpointId,
+    ...(shared && { audienceEndpointId: 'room-presence' }) })
   const allowRoom = () => grant('room-playback', principalId, 'deliver', {
     channels: ['esp32'], routeIds: [terminal.id], sourceKeys: [roomSource], roomRecall: true,
   })
-  const current = { credential: true, bindingRevision: 1 }
+  const current = { credential: true, bindingRevision: 1, alone: true }
   const deliver = vi.fn<(request: RoomRecallDelivery) => Promise<'sent' | 'gone' | 'unknown'>>(async () => 'sent')
   const createRecall = () => new RoomMemoryRecall(store, routes,
     (endpoint, speaker) => endpoint === endpointId && speaker === speakerKey
       ? { ...context, sourceKey: roomSource, bindingRevision: current.bindingRevision } : undefined,
     deliver, (credential, endpoint, speaker) =>
-      current.credential && credential === credentialId && endpoint === endpointId && speaker === speakerKey)
+      current.credential && credential === credentialId && endpoint === endpointId && speaker === speakerKey,
+    (_route, _purpose, at) => current.alone ? at + 15_000 : undefined)
   const recall = createRecall()
   const notify = vi.fn<(message: OutboundMessage) => void>()
   const request = { endpointId, speakerKey, externalId: 'voice-query', credentialId, query: '台灯', capturedFrom: now }
@@ -116,5 +118,21 @@ describe('ESP32 room memory recall', () => {
     expect(deliver).toHaveBeenCalledOnce()
     expect(store.db.prepare('SELECT query,status FROM v2_room_recall_request WHERE id=?').get(outbound.id))
       .toEqual({ query: null, status: 'unknown' })
+  })
+
+  it.each(['audience', 'read grant'] as const)('rechecks the %s after producing the spoken reply', async changed => {
+    const { store, allowRoom, current, deliver, enqueue, pending, send } = setup(true)
+    allowRoom()
+    expect(enqueue()).toBe(true)
+    deliver.mockImplementationOnce(async request => {
+      expect(request.expiresAt).toBe(now + 15_000)
+      expect(request.playbackAllowed?.(now)).toBe(true)
+      if (changed === 'audience') current.alone = false
+      else store.revokeGrant(context.scopeId, 'read-' + context.principalId, now)
+      expect(request.playbackAllowed?.(now)).toBe(false)
+      return 'gone'
+    })
+    await expect(send(pending())).resolves.toBe('gone')
+    expect(deliver).toHaveBeenCalledOnce()
   })
 })
