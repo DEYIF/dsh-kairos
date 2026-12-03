@@ -156,6 +156,10 @@ function verifiedVocative(text: string, vocative?: string): string | undefined {
   if (vocative && isOpeningVocative(text, vocative)) return vocative
 }
 
+export function withoutVerifiedVocative(text: string, vocative: string): string | undefined {
+  if (verifiedVocative(text, vocative)) return text.trimStart().slice(vocative.length).replace(/^\s*[,，:：!！.。]\s*/u, '')
+}
+
 function directiveText(action: string): string {
   return action.replace(/^(?:(?:你|您)\s*|you\s+)/iu, '')
 }

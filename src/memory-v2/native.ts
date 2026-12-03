@@ -966,7 +966,10 @@ export class NativeIngress {
       try {
         const projection = await projectScopedEvidence(this.runtime, this.extractor, { ...input, episode, now }, {
           ...this.policy(binding, row.revision), active, clock: Date.now,
-          ...(job.source === 'room-dialogue' && { verifyRoomContinuations: true }),
+          ...(job.source === 'room-dialogue' && {
+            verifyRoomContinuations: true,
+            roomSourceBinding: { endpointId: job.endpoint_id, revision: row.revision },
+          }),
         })
         for (const id of projection.withdrawnActionIds ?? []) {
           try { this.withdrawOutbox?.(id) } catch { console.error('Kairos could not withdraw a previous agreement reminder') }

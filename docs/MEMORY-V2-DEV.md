@@ -35,6 +35,8 @@ node scripts/memory-v2-rollback-smoke.mjs --legacy-work-after-rollback
 
 `node scripts/memory-v2-legacy-voice-restart-smoke.mjs` 中断已保存的旧版 ESP32 话轮交付。重启后 Kairos 用同一个请求 ID 和原始采集时间向 Router 提交一次，复用已保存的转写。回放使用实际 WSS 网关、模拟板和本地 ASR 替身。
 
+`node scripts/memory-v2-legacy-duet-restart-smoke.mjs` 从 Duet 的实际连接入口提交测试转写，再模拟 Router 暂时不可用。重启后原请求只进入 Router 一次。回放以源话轮的香港时间 23:55 为锚点，通过记忆工具将「明天九点」解析为次日 09:00。
+
 ### 旧状态离线迁移演练
 
 ~~~powershell
@@ -95,6 +97,10 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 `node scripts/memory-v2-native-smoke.mjs --room-standing-amendment` 用合成输入和真实隔离 DSH 验证同一约定的版本递增、例外成立时保持静默以及条件满足且例外明确不成立时的单次本地投递。回放中模型对补充话轮返回空结果，系统仍能依据原话中完整的条件句和逐字相同的行为提取例外。
 
 同一对话链内，原说话人也可明确追加「今天可以做」的临时许可，随后用「今天还是不能做」撤销许可。已核实的原说话人在连续话轮中可省略「你」。系统核对受话人、正在修订的唯一约定和原行为，并按原话轮结束时间判断当天哪次说明较新。同一时刻有明确冲突时，按撤销许可处理。许可到成员所在时区的次日零点或原约定到期时结束，以较早者为准。期间系统撤回可撤回的待发提醒。
+
+另一次对话也可补充当天许可。例如原说话人稍后单独说「小雨，今天可以玩手机」。Kairos 要从原话中核实开头称呼，并能找到同一房间绑定、同一说话人与受话人之间唯一一条仍有效且行为明确匹配的约定。原约定缺少房间绑定记录时，继续沿用同一次对话中核实的关联。记忆 V2 面板会显示当前临时许可的截止时间和证据编号。
+
+运行 `powershell.exe -NoProfile -File tests/fixtures/fused-media/generate-room-stream-voices.ps1` 生成合成话轮，再用 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --independent-permission` 回放。它分别核对家长转述老师的话和直接补充许可，随后用新的活动验证撤回许可证据后的正常送达。
 
 转写的原字形保留在证据中。比较同一行为时，OpenCC 的繁简两个方向必须得出一致结果，例如「玩手機」与「玩手机」。`node scripts/memory-v2-native-smoke.mjs --room-temporary-permission` 用录音期间的安静约定验证同日许可。 [OpenCC JavaScript](https://github.com/nk2028/opencc-js)
 

@@ -232,6 +232,20 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     }
   }, 'dsh-kairos: duet voice front end')
   ctx.effect(() => registerDuetTools(ctx, host, duetVoice), 'dsh-kairos: duet voice tools')
+  ctx.effect(() => {
+    const controller = new AbortController()
+    const recover = async () => {
+      await source.ready
+      while (!controller.signal.aborted) {
+        await duetVoice.recoverPending(controller.signal)
+        await delay(5_000, undefined, { signal: controller.signal })
+      }
+    }
+    void recover().catch(error => {
+      if (!controller.signal.aborted) console.error('Kairos could not recover pending Duet voice turns', error)
+    })
+    return () => controller.abort()
+  }, 'dsh-kairos: recover duet voice turns')
 
   if (esp32) ctx.effect(() => {
     const controller = new AbortController()

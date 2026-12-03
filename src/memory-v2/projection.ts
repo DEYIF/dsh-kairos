@@ -7,7 +7,7 @@ import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type Noti
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 import { roomContinuationWindowMs, roomMaxTurns } from './room-conversation.ts'
-import { exactDayPermission, exactHandover, type HandoverCandidate } from './standing-extractor.ts'
+import { exactDayPermission, exactHandover, parseDayPermissionStatement, withoutVerifiedVocative, type HandoverCandidate } from './standing-extractor.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
 type CandidateIntent = SemanticExtractionResult['intents'][number]
@@ -44,6 +44,8 @@ export interface ScopedEvidenceProjectionPolicy {
   futureEpisodeWindowMs?: number
   /** Set only by the native room audio adapter, which supplies verified predecessor references. */
   verifyRoomContinuations?: true
+  /** Exact native room endpoint revision behind both the original rule and an explicit later address. */
+  roomSourceBinding?: { endpointId: string; revision: number }
   bindStandingConditions?: (candidate: CandidateIntent, authorizedRecipient: string, now: number) =>
     { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } | undefined
   rolesByPerson?: Readonly<Record<string, readonly string[]>>
@@ -125,6 +127,14 @@ const schema = `
     PRIMARY KEY (scope_id, evidence_id, purpose),
     FOREIGN KEY (scope_id, evidence_id, purpose) REFERENCES v2_evidence_projection(scope_id, evidence_id, purpose)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_room_standing_rule (
+    scope_id TEXT NOT NULL, intent_id TEXT NOT NULL, purpose TEXT NOT NULL, evidence_id TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL, binding_revision INTEGER NOT NULL, speaker_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
+    PRIMARY KEY (scope_id, intent_id),
+    FOREIGN KEY (scope_id,evidence_id,purpose) REFERENCES v2_evidence_projection(scope_id,evidence_id,purpose)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS v2_room_standing_parties ON v2_room_standing_rule
+    (scope_id,purpose,endpoint_id,binding_revision,speaker_id,recipient_id);
 `
 
 /** Applies a trusted source's excerpt to one scope and checks grants before inference and before committing. */
@@ -173,13 +183,10 @@ export async function projectScopedEvidence(
   const noScopedPredicates = observationPredicates !== undefined
     && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
   const standingContext = standingExceptionContext(runtime, input, policy, basis, input.now)
-  const dayStatement = standingContext && exactDayPermission({ task: 'standing_exception', text: excerpt,
-    originalText: standingContext.originalText, action: standingContext.candidate.message, conditions: [] })
+  const dayStatement = temporaryPermissionContext(runtime, input, policy, basis, input.now, standingContext)
   const handoverRoutes = policy.handoverSourceBinding && input.mode === 'ambient' && input.kind === 'asr'
     ? policy.ambientHandovers?.filter(route => route.speakerId === basis.speaker && route.addresseeId === basis.addressee) : undefined
-  const payload = basis.evidence.payload
-  const vocative = policy.verifyRoomContinuations && input.mode === 'ambient' && input.kind === 'asr'
-    && basis.addressee && payload && typeof payload === 'object' && !Array.isArray(payload) && payload.addresseeVocative
+  const vocative = roomVocative(input, policy, basis)
   const extractionInput: SemanticExtractionInput = {
     scopeId: policy.scopeId,
     timeZone: policy.timeZone,
@@ -260,8 +267,8 @@ export async function projectScopedEvidence(
     const withdrawnActionIds = result.standingException && standingContext
       ? applyStandingException(runtime, input, policy, basis, standingContext.intent, result.standingException, now)
       : []
-    if (dayStatement && standingContext) {
-      withdrawnActionIds.push(...applyTemporaryStandingPermission(runtime, input, policy, basis, basisAccess, standingContext.intent, now))
+    if (dayStatement) {
+      withdrawnActionIds.push(...applyTemporaryStandingPermission(runtime, input, policy, basis, basisAccess, dayStatement, now))
     }
     const intents = new Map<string, ProjectedIntent>()
     const handoverRoute = handover && handoverRoutes?.find(route => route.recipientId === handover.recipientPersonId)
@@ -281,6 +288,7 @@ export async function projectScopedEvidence(
         intents.set(id, { id, state: 'proposed', candidate, reason: activation })
       } else {
         runtime.putIntent(activation)
+        rememberRoomStandingRule(runtime, input, policy, basis, candidate, activation)
         intents.set(id, { id, state: 'active', candidate })
       }
     }
@@ -443,10 +451,89 @@ function citesBasis(candidate: { evidenceIds: string[] }, basis: Basis): boolean
   return candidate.evidenceIds.length === 1 && candidate.evidenceIds[0] === basis.evidence.id
 }
 
+type StandingContext = { intent: NoticeIntent; candidate: CandidateIntent; originalText: string }
+type DayPermissionContext = { intent: NoticeIntent; effect: 'allow' | 'revoke' }
+
+function roomVocative(input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis): string | undefined {
+  const { payload } = basis.evidence
+  if (!policy.verifyRoomContinuations || input.kind !== 'asr' || input.mode !== 'ambient' || !basis.addressee
+    || !payload || typeof payload !== 'object' || Array.isArray(payload)) return
+  if (typeof payload.addresseeVocative === 'string') return payload.addresseeVocative
+}
+
+function rememberRoomStandingRule(runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy,
+  basis: Basis, candidate: CandidateIntent, intent: NoticeIntent): void {
+  const room = policy.roomSourceBinding
+  const { evidence, speaker, addressee } = basis
+  if (!room || !policy.verifyRoomContinuations || input.kind !== 'asr' || input.mode !== 'ambient'
+    || !speaker || !addressee || basis.people.length !== 2 || evidence.occurredTo === undefined
+    || candidate.appliesTo !== 'future_episodes' || candidate.time || !candidate.when.length
+    || candidate.actor?.personId !== addressee || candidate.recipientPersonId !== addressee) return
+  runtime.store.db.prepare(`INSERT INTO v2_room_standing_rule
+    (scope_id,intent_id,purpose,evidence_id,endpoint_id,binding_revision,speaker_id,recipient_id) VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT DO NOTHING`).run(policy.scopeId, intent.rule.id, policy.purpose, evidence.id, room.endpointId, room.revision, speaker, addressee)
+}
+
+function temporaryPermissionContext(runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy,
+  basis: Basis, now: number, linked: StandingContext | undefined): DayPermissionContext | undefined {
+  const { evidence, speaker, addressee } = basis
+  const excerpt = evidenceText(evidence, 'asr')
+  const vocative = roomVocative(input, policy, basis)
+  const standalone = vocative ? withoutVerifiedVocative(excerpt, vocative) : undefined
+  const effectFor = (text: string, candidate: CandidateIntent, originalText: string) => exactDayPermission({
+    task: 'standing_exception', text, originalText, action: candidate.message, conditions: [],
+  })
+  if (linked) {
+    const effect = effectFor(standalone ?? excerpt, linked.candidate, linked.originalText)
+    if (effect) return { intent: linked.intent, effect }
+  }
+
+  const room = policy.roomSourceBinding
+  if (!room || !standalone || !parseDayPermissionStatement(standalone) || !speaker || !addressee || speaker === addressee
+    || basis.people.length !== 2 || evidence.parentIds?.length || evidence.occurredFrom === undefined) return
+  const configuredChannel = ownValue(ownValue(policy.ambientReminders?.channelsBySpeakerAndRecipient, speaker), addressee)
+  if (!configuredChannel) return
+  const terminal = runtime.terminalFor(policy.scopeId, addressee, configuredChannel)
+  if (configuredChannel !== 'local-file' && !terminal) return
+  if (!runtime.store.listGrants(policy.scopeId, now).some(grant =>
+    matchesDelivery(grant, addressee, configuredChannel, policy.purpose, evidence.sourceKey, true, terminal?.id))) return
+  const candidates = runtime.store.db.prepare(`SELECT intent_id,evidence_id FROM v2_room_standing_rule
+    WHERE scope_id=? AND purpose=? AND endpoint_id=? AND binding_revision=? AND speaker_id=? AND recipient_id=?`)
+    .all(policy.scopeId, policy.purpose, room.endpointId, room.revision, speaker, addressee) as { intent_id: string; evidence_id: string }[]
+  const historicalInput = { ...input, requesterPersonId: undefined, addresseePersonId: undefined, episode: undefined }
+  const isOriginalDirection = (source: Evidence): boolean => {
+    if (source.kind !== 'asr' || source.sourceKey !== evidence.sourceKey || source.occurredTo === undefined
+      || source.occurredTo > evidence.occurredFrom!) return false
+    const verified = authorize(runtime, historicalInput, policy, source, now)
+    return verified?.speaker === speaker && verified.addressee === addressee
+  }
+  let found: DayPermissionContext | undefined
+  for (const row of candidates) {
+    const intent = runtime.getIntent(policy.scopeId, row.intent_id)
+    if (!intent || intent.state !== 'active' || intent.rule.source !== 'ambient_claim' || intent.episodeId || intent.handoverRoute
+      || intent.recipientId !== addressee || intent.rule.actor?.person_id !== addressee || intent.purpose !== policy.purpose
+      || intent.channel !== configuredChannel || intent.rule.due_at !== undefined || !intent.rule.when?.length
+      || intent.rule.valid_until === undefined || intent.rule.valid_until <= now
+      || (intent.channel !== 'local-file' && (terminal?.id !== intent.terminal?.id || terminal?.revision !== intent.terminal?.revision))) continue
+    const original = runtime.store.getEvidence(policy.scopeId, row.evidence_id)
+    const currentBasis = intent.basisEvidenceId === row.evidence_id ? original : runtime.store.getEvidence(policy.scopeId, intent.basisEvidenceId)
+    if (!original || !isOriginalDirection(original) || !currentBasis || !isOriginalDirection(currentBasis)) continue
+    const projection = readProjection(runtime, original.id, policy)
+    const candidate = projection?.intents_json && (JSON.parse(projection.intents_json) as ProjectedIntent[])
+      .find(item => item.id === row.intent_id && item.state === 'active')?.candidate
+    if (!candidate || candidate.message !== intent.text) continue
+    const effect = effectFor(standalone, candidate, evidenceText(original, 'asr'))
+    if (!effect) continue
+    if (found) return
+    found = { intent, effect }
+  }
+  return found
+}
+
 /** Walk only ordered, admitted turns between the same two people in the same room and purpose. */
 function standingExceptionContext(
   runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis, now: number,
-): { intent: NoticeIntent; candidate: CandidateIntent; originalText: string } | undefined {
+): StandingContext | undefined {
   const { evidence, speaker, addressee } = basis
   if (!policy.verifyRoomContinuations || input.kind !== 'asr' || input.mode !== 'ambient'
     || !speaker || !addressee || basis.people.length !== 2 || evidence.occurredTo === undefined
@@ -523,14 +610,12 @@ function applyStandingException(
 
 function applyTemporaryStandingPermission(
   runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis,
-  access: EvidenceAccess, startingIntent: NoticeIntent, now: number,
+  access: EvidenceAccess, starting: DayPermissionContext, now: number,
 ): string[] {
-  const current = standingExceptionContext(runtime, input, policy, basis, now)
-  if (!current || current.intent.rule.id !== startingIntent.rule.id || current.intent.revision !== startingIntent.revision) return []
-  const { intent, candidate, originalText } = current
-  const effect = exactDayPermission({ task: 'standing_exception', text: evidenceText(basis.evidence, 'asr'), originalText,
-    action: candidate.message, conditions: [] })
-  if (!effect) return []
+  const current = temporaryPermissionContext(runtime, input, policy, basis, now, standingExceptionContext(runtime, input, policy, basis, now))
+  if (!current || current.intent.rule.id !== starting.intent.rule.id || current.intent.revision !== starting.intent.revision
+    || current.effect !== starting.effect) return []
+  const { intent, effect } = current
   const { occurredFrom, occurredTo } = basis.evidence
   if (occurredFrom === undefined || occurredTo === undefined || occurredTo > now) return []
   const from = Temporal.Instant.fromEpochMilliseconds(occurredFrom).toZonedDateTimeISO(policy.timeZone)

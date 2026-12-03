@@ -9,6 +9,7 @@ import type { NativeObservationEvidence, NativeObservationObserver } from '../sr
 import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
 import { DuetCaptureTime, capturedDuetRequestId } from '../scripts/duet-capture-time.mjs'
 import { findSourceTime } from '../src/source-time.ts'
+import { resolveTime } from '../src/time.ts'
 
 class MemoryState {
   private readonly values = new Map<string, unknown>()
@@ -145,6 +146,37 @@ describe('duet voice front end', () => {
     expect(retry).toEqual(result)
     expect(h.observations.list(5)).toHaveLength(1)
     expect(findSourceTime(h.state, h.observations, { kind: 'observation', id: result.observationId! })).toBe('2026-11-30T07:55:00.000Z')
+  })
+
+  it('recovers acknowledged requests by their original capture time and leaves removed evidence closed', async () => {
+    const h = harness({ promptsFail: true })
+    try {
+      const input = { text: '明天九点提醒我查看交接清单', requestId: 'across-midnight', at: '2026-11-30T23:55:00-08:00' }
+      const first = h.voice.accept(input)
+      const removed = h.voice.accept({ ...input, requestId: 'removed' })
+      h.observations.remove(removed.observationId!)
+      const reopened = createDuetVoice({
+        state: h.state, observations: h.observations, dataDir: h.dataDir, timeZone: 'America/Los_Angeles',
+        now: () => new Date('2026-12-01T10:00:00.000Z'),
+        host: { masterId: 'orchestrator-test',
+          sessions: { async prompt(_id: string, requestId: string, text: string) { h.prompts.push({ requestId, text }) } },
+        } as unknown as RuntimeLike,
+      })
+      const signal = new AbortController().signal
+      await reopened.recoverPending(signal)
+      await reopened.recoverPending(signal)
+      expect(reopened.accept({ ...input, requestId: 'removed' })).toMatchObject({ status: 'duplicate' })
+      expect(h.observations.list()).toHaveLength(1)
+      expect(h.prompts).toHaveLength(1)
+      expect(h.prompts[0]).toMatchObject({ requestId: input.requestId })
+      expect(h.prompts[0]!.text).toContain('"capturedAt":"2026-12-01T07:55:00.000Z"')
+      const origin = { kind: 'observation', id: first.observationId! } as const
+      expect(resolveTime({ kind: 'source_calendar', days: 1, localTime: '09:00', origin }, {
+        timeZone: 'America/Los_Angeles', findOrigin: ref => findSourceTime(h.state, h.observations, ref),
+      }).at).toBe('2026-12-01T17:00:00.000Z')
+    } finally {
+      rmSync(h.dataDir, { recursive: true, force: true })
+    }
   })
 
   it('correlates each delayed transcription to its own capture even when results arrive out of order', () => {

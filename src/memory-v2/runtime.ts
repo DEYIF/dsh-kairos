@@ -404,12 +404,12 @@ export class MemoryRuntime {
         || !this.canRemember(intent, evidenceId, access, now) || !this.allowed(intent, now, true)) return []
       const permission = { recipientId: intent.recipientId, purpose: intent.purpose,
         textDigest: createHash('sha256').update(intent.text).digest('hex'), effect, access }
-      const previousPermission = effect === 'revoke' ? this.temporaryStandingPermission(intent, now) : undefined
+      const previousPermission = effect === 'revoke' ? this.currentTemporaryStandingPermission(intent, now) : undefined
       const inserted = this.store.db.prepare(
         'INSERT INTO v2_temporary_standing_permission VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING',
       ).run(scopeId, id, evidenceId, from, until, JSON.stringify(permission))
       if (!inserted.changes) return []
-      const currentPermission = this.temporaryStandingPermission(intent, now)
+      const currentPermission = this.currentTemporaryStandingPermission(intent, now)
       if (effect === 'revoke') {
         if (previousPermission && !currentPermission && intent.state === 'active') {
           for (const episode of this.recentEpisodes(intent.rule, now)) {
@@ -419,7 +419,7 @@ export class MemoryRuntime {
         }
         return []
       }
-      if (this.mode !== 'active' || currentPermission !== evidenceId) return []
+      if (this.mode !== 'active' || currentPermission?.evidenceId !== evidenceId) return []
       const rows = this.store.db.prepare(`
         UPDATE v2_notice_action SET status='canceled'
         WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0 AND json_extract(payload,'$.revision')=?
@@ -431,13 +431,13 @@ export class MemoryRuntime {
     })
   }
 
-  private temporaryStandingPermission(intent: NoticeIntent, now: number): string | undefined {
+  currentTemporaryStandingPermission(intent: NoticeIntent, now: number): { evidenceId: string; validUntil: number } | undefined {
     if (intent.handoverRoute || intent.rule.source !== 'ambient_claim' || intent.episodeId !== undefined) return
     const rows = this.store.db.prepare(`
-      SELECT evidence_id AS evidenceId,payload FROM v2_temporary_standing_permission
+      SELECT evidence_id AS evidenceId,valid_until AS validUntil,payload FROM v2_temporary_standing_permission
       WHERE scope_id=? AND intent_id=? AND valid_from<=? AND valid_until>?
       ORDER BY valid_from DESC,CASE WHEN json_extract(payload,'$.effect')='revoke' THEN 0 ELSE 1 END,evidence_id
-    `).all(intent.rule.scope_id, intent.rule.id, now, now) as (PayloadRow & { evidenceId: string })[]
+    `).all(intent.rule.scope_id, intent.rule.id, now, now) as (PayloadRow & { evidenceId: string; validUntil: number })[]
     if (!rows.length) return
     const currentDigest = createHash('sha256').update(intent.text).digest('hex')
     for (const row of rows) {
@@ -446,7 +446,7 @@ export class MemoryRuntime {
       }>(row)
       if (recipientId !== intent.recipientId || purpose !== intent.purpose || textDigest !== currentDigest
         || !this.canRemember(intent, row.evidenceId, access, now)) continue
-      return effect === 'revoke' ? undefined : row.evidenceId
+      return effect === 'revoke' ? undefined : { evidenceId: row.evidenceId, validUntil: row.validUntil }
     }
   }
 
@@ -570,7 +570,7 @@ export class MemoryRuntime {
         || ((!rule.actor?.person_id && !rule.actor?.role) && intent.recipientId !== episode.actor?.person_id)
         || episodePredatesIntent(episode, rule)
         || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)
-        || this.temporaryStandingPermission(intent, now)) continue
+        || this.currentTemporaryStandingPermission(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
         if (predicate.connector || (accept && !accept(predicate))) continue
         if (predicate.observation && !matchesObservationBinding(predicate.observation, currentBinding)) continue
@@ -674,7 +674,7 @@ export class MemoryRuntime {
       const evidence = this.usableObservations(intent, observed, now)
       const authorized = this.allowed(intent, now)
       const permissionId = authorized && episode?.scope_id === scopeId && compareActor(intent.rule.actor, episode.actor) === 'match'
-        ? this.temporaryStandingPermission(intent, now) : undefined
+        ? this.currentTemporaryStandingPermission(intent, now)?.evidenceId : undefined
       let result = permissionId ? temporaryPermissionDecision(permissionId)
         : this.assessOpportunity(intent, now, authorized ? 'allowed' : 'denied', evidence, episode)
       if (result.kind === 'deliver' && intent.handoverRoute && this.hasHandoverAction(scopeId, id, occurrence)) {
@@ -887,7 +887,7 @@ export class MemoryRuntime {
     return intent?.state === 'active' && intent.revision === action.revision
       && (action.expiresAt === undefined || action.expiresAt > now)
       && (!usesEpisode(intent) || !this.episodeClosed(action.scopeId, occurrence))
-      && this.allowed(intent, now) && !this.temporaryStandingPermission(intent, now)
+      && this.allowed(intent, now) && !this.currentTemporaryStandingPermission(intent, now)
   }
 
   private decisionStillAllows(action: NoticeAction, occurrenceId: string, now: number): boolean {

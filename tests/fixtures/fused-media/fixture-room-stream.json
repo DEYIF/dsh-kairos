@@ -11,6 +11,8 @@
     "seconds": 12,
     "guardianAlias": "媽媽",
     "temporaryPermissionPath": ".tmp-dsh/two-voice-real-stream/guardian-permission-today.wav",
+    "independentPermissionPath": ".tmp-dsh/two-voice-real-stream/guardian-permission-independent.wav",
+    "reportedPermissionPath": ".tmp-dsh/two-voice-real-stream/guardian-permission-report.wav",
     "runtimePath": ".tmp-dsh/speaker-probe/npm/node_modules/sherpa-onnx-node",
     "modelPath": ".tmp-dsh/speaker-probe/campplus-pinned.onnx",
     "guardian": {

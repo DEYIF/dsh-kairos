@@ -52,6 +52,7 @@ export interface MemberIntentSummary {
   conditions?: MemberIntentPredicate[]
   exceptions?: MemberIntentPredicate[][]
   evidence?: MemberEvidenceSummary
+  temporaryPermission?: { validUntil: number; evidence?: MemberEvidenceSummary }
 }
 
 export interface MemberIntentActor {
@@ -178,6 +179,7 @@ function intentSummaries(runtime: MemoryRuntime, scopeId: string, people: Readon
   const rows = runtime.store.db.prepare(`SELECT payload FROM v2_notice_intent WHERE scope_id=?
     ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, rowid DESC LIMIT ?`)
     .all(scopeId, claimLimit) as Array<{ payload: string }>
+  const now = Date.now()
   return rows.map(({ payload }) => {
     const intent = JSON.parse(payload) as NoticeIntent
     const { id, source, due_at: dueAt, valid_from: validFrom, valid_until: validUntil } = intent.rule
@@ -185,10 +187,13 @@ function intentSummaries(runtime: MemoryRuntime, scopeId: string, people: Readon
     const available = evidence?.status === 'available'
     const title = available ? safePreview(intent.text, 160) : undefined
     const showRule = available && (intent.state === 'active' || intent.state === 'paused')
+    const permission = showRule && intent.state === 'active' && runtime.currentTemporaryStandingPermission(intent, now)
     return { id, source, dueAt, validFrom, validUntil, title, revision: intent.revision, state: intent.state,
       recipientPersonId: intent.recipientId, channel: intent.channel,
       ...(intent.prerequisiteReview && { prerequisiteReview: intent.prerequisiteReview }),
       ...(evidence && { evidence }),
+      ...(permission && { temporaryPermission: { validUntil: permission.validUntil,
+        evidence: intentEvidence(runtime, scopeId, permission.evidenceId) } }),
       ...(showRule && {
         actor: intentActor(intent.rule.actor?.person_id, intent.rule.actor?.role, people),
         conditions: intentPredicates(intent.rule.when ?? []),

@@ -47,6 +47,7 @@ export interface DuetVoice {
   accept(input: DuetUtteranceInput): DuetUtteranceResult
   /** Transcript in: record evidence, then hand the sentence to the Router. */
   utterance(input: DuetUtteranceInput): Promise<DuetUtteranceResult>
+  recoverPending(signal: AbortSignal): Promise<void>
   /** Reply out: queue one sentence on the duet Channel so the browser speaks it. */
   say(text: string): { ok: boolean; error?: string }
 }
@@ -55,7 +56,7 @@ export interface DuetVoiceDeps {
   host: RuntimeLike
   observations: ObservationStore
   dataDir: string
-  state: KeyValueState
+  state: KeyValueState & { transaction?<T>(work: () => T): T }
   timeZone?: string
   /** Delivers an OutboundMessage through the duet Channel; omitted when no Kairos Source can reach it. */
   notify?(message: OutboundMessage): void
@@ -99,6 +100,22 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
   const voiceDir = join(deps.dataDir, 'voice')
   const pending = new Set<string>()
 
+  async function queue(seenKey: string, requestId: string, observation: Observation): Promise<void> {
+    if (pending.has(seenKey)) return
+    pending.add(seenKey)
+    try {
+      emitNativeObservation(deps.onObservation, observation, {
+        source: 'duet', deviceId: DUET_KIND, externalId: requestId, mode: 'addressed_to_agent',
+      })
+      await deps.host.sessions.prompt(deps.host.masterId, requestId, routerPrompt(observation, deps.timeZone), 'queue')
+      deps.state.set<SeenUtterance>(seenKey, { observationId: observation.id, queued: true })
+    } catch {
+      // Retry the same Router request ID so acknowledgement loss cannot duplicate the prompt.
+    } finally {
+      pending.delete(seenKey)
+    }
+  }
+
   /**
    * The duplex host expects a synchronous confirmation for `duet.agent.request`, so everything that must be true before
    * we answer runs here: the artifact, the Observation, and the dedupe key. A retry after queue failure reuses the same evidence.
@@ -115,16 +132,25 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
       return { status: 'duplicate', requestId, observationId: seen.observationId }
     }
 
-    let observation = seen === undefined ? undefined : deps.observations.get(seen.observationId)
+    if (seen) {
+      const observation = deps.observations.get(seen.observationId)
+      if (observation?.device !== DUET_KIND || observation.trigger !== 'voice') {
+        // An acknowledged request cannot recreate removed evidence.
+        return { status: 'duplicate', requestId, observationId: seen.observationId }
+      }
+      void queue(seenKey, requestId, observation)
+      return { status: 'accepted', requestId, observationId: seen.observationId }
+    }
+
     try {
-      if (observation === undefined) {
-        const gatewayTime = capturedRequest.exec(requestId)?.[1]
-        const capturedAt = sourceTimestamp(input.at) ?? (gatewayTime === undefined ? undefined : new Date(Number(gatewayTime)).toISOString())
-        const recordedAt = now()
-        const artifactPath = join(voiceDir, `${stamp(recordedAt)}-${requestId}.txt`)
-        mkdirSync(voiceDir, { recursive: true })
-        writeFileSync(artifactPath, `${text}\n`, 'utf8')
-        observation = deps.observations.record({
+      const gatewayTime = capturedRequest.exec(requestId)?.[1]
+      const capturedAt = sourceTimestamp(input.at) ?? (gatewayTime === undefined ? undefined : new Date(Number(gatewayTime)).toISOString())
+      const recordedAt = now()
+      const artifactPath = join(voiceDir, `${stamp(recordedAt)}-${requestId}.txt`)
+      mkdirSync(voiceDir, { recursive: true })
+      writeFileSync(artifactPath, `${text}\n`, 'utf8')
+      const record = () => {
+        const observation = deps.observations.record({
           modality: 'audio',
           capturedAt,
           device: 'duet',
@@ -138,27 +164,14 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
           tags: ['duet', 'voice'],
         }, recordedAt)
         deps.state.set<SeenUtterance>(seenKey, { observationId: observation.id, queued: false })
-        emitNativeObservation(deps.onObservation, observation, {
-          source: 'duet', deviceId: DUET_KIND, externalId: requestId, mode: 'addressed_to_agent',
-        })
+        return observation
       }
+      const observation = deps.state.transaction ? deps.state.transaction(record) : record()
+      void queue(seenKey, requestId, observation)
+      return { status: 'accepted', requestId, observationId: observation.id }
     } catch {
       return { status: 'ignored', requestId }
     }
-
-    const observationId = observation.id
-    pending.add(seenKey)
-    void (async () => {
-      try {
-        await deps.host.sessions.prompt(deps.host.masterId, requestId, routerPrompt(observation, deps.timeZone), 'queue')
-        deps.state.set<SeenUtterance>(seenKey, { observationId, queued: true })
-      } catch {
-        // Keep evidence pending for the next delivery of the same request ID.
-      } finally {
-        pending.delete(seenKey)
-      }
-    })()
-    return { status: 'accepted', requestId, observationId }
   }
 
   return {
@@ -167,6 +180,18 @@ export function createDuetVoice(deps: DuetVoiceDeps): DuetVoice {
     /** Synchronous from the host's point of view: evidence is durable before `received: true` leaves the process. */
     async utterance(input) {
       return accept(input)
+    },
+
+    async recoverPending(signal) {
+      for (const key of deps.state.keys(SEEN_PREFIX)) {
+        if (signal.aborted) return
+        if (pending.has(key)) continue
+        const seen = deps.state.get<string | SeenUtterance>(key)
+        if (typeof seen !== 'object' || seen?.queued !== false) continue
+        const observation = deps.observations.get(seen.observationId)
+        if (observation?.device !== DUET_KIND || observation.trigger !== 'voice') continue
+        await queue(key, key.slice(SEEN_PREFIX.length), observation)
+      }
     },
 
     say(text) {

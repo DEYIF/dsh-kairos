@@ -228,6 +228,48 @@ describe('evidence projection', () => {
     expect(extractor).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['matched', 'missing-attestation', 'ambiguous', 'rebound', 'other-speaker', 'reported'] as const)(
+    'checks the exact room, member pair and one live rule before a standalone day amendment (%s)', async scenario => {
+      const runtime = setup('home', 'household', ['adult', 'child', 'other'], 'household')
+      const roomSourceBinding = { endpointId: 'room', revision: 1 }
+      const policy = { ...standingPolicy(86_400_000), verifyRoomContinuations: true as const, roomSourceBinding }
+      grantChannel(runtime, policy, 'child', 'room-audio')
+      const original = { ...standingBasis, now: now + 100, evidence: { ...standingBasis.evidence,
+        kind: 'asr', payload: { transcript: '苗苗，以後做作業時不要玩手機。' },
+      } }
+      const [candidate] = standingAgreement.intents
+      const rule = async (evidenceId: string) => ({ intents: [{ ...candidate!, evidenceIds: [evidenceId], message: '不要玩手機' }], facts: [] })
+      const projected = await projectScopedEvidence(runtime, () => rule('basis'), original, policy)
+      expect(projected.intents[0]?.state).toBe('active')
+      if (scenario === 'ambiguous') {
+        const another = await projectScopedEvidence(runtime, () => rule('second-rule'), { ...original, evidence: {
+          ...original.evidence, id: 'second-rule', externalId: 'second-rule',
+        } }, policy)
+        expect(another.intents[0]?.state).toBe('active')
+      }
+      const capture = now + 90_000
+      const amendment: ScopedEvidenceProjectionInput = { ...original, now: capture + 2,
+        subjectPersonIds: scenario === 'other-speaker' ? ['other', 'child'] : original.subjectPersonIds,
+        evidence: { ...original.evidence, id: 'new-day-statement', externalId: 'new-day-statement',
+          occurredFrom: capture, occurredTo: capture + 1, receivedAt: capture + 2,
+          payload: { transcript: scenario === 'reported' ? '苗苗，今天老师说可以玩手机。' : '苗苗。今天可以玩手机。',
+            ...(scenario !== 'missing-attestation' && { addresseeVocative: '苗苗' }) },
+          ...(scenario === 'other-speaker' && { participants: [{ ref: 'speaker', relation: 'speaker', personId: 'other' },
+            { ref: 'listener', relation: 'addressee', personId: 'child' }] }),
+        },
+      }
+      const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
+      const activePolicy = scenario === 'rebound' ? { ...policy, roomSourceBinding: { ...roomSourceBinding, revision: 2 } } : policy
+      const current = await projectScopedEvidence(runtime, extractor, amendment, activePolicy)
+      expect(current.status).toBe('projected')
+      expect(current.intents).toHaveLength(0)
+      const entries = runtime.store.db.prepare('SELECT intent_id, evidence_id, valid_from FROM v2_temporary_standing_permission').all()
+      expect(entries).toEqual(scenario === 'matched' ? [{ intent_id: projected.intents[0]!.id,
+        evidence_id: 'new-day-statement', valid_from: capture + 1 }] : [])
+      expect(extractor).toHaveBeenCalledTimes(scenario === 'matched' ? 0 : 1)
+    },
+  )
+
   it.each([false, true])('projects an overheard obligation and uses two independent observations with opt-in %s', async enabled => {
     const runtime = setup('home', 'household', ['adult', 'child'], 'household')
     grantChannel(runtime, homePolicy, 'child', 'room-audio')

@@ -128,6 +128,8 @@ $clips = @(
   @{ File = 'guardian-3'; Voice = $guardian; Text = '我们先把客厅的窗户打开，然后一起收拾餐桌。' }
   @{ File = 'guardian-test-tight'; Voice = $guardian; Text = '小雨，做作业的时候不要玩手机，可以查资料。' }
   @{ File = 'guardian-permission-today'; Voice = $guardian; Text = '你今天可以玩手机。' }
+  @{ File = 'guardian-permission-independent'; Voice = $guardian; Text = '小雨，今天可以玩手机。' }
+  @{ File = 'guardian-permission-report'; Voice = $guardian; Text = '小雨，今天老师说可以玩手机。' }
   @{ File = 'child-1'; Voice = $child; Text = '窗边的纸和铅笔已经准备好了。' }
   @{ File = 'child-2'; Voice = $child; Text = '我下午回来以后会整理书桌。' }
   @{ File = 'child-3'; Voice = $child; Text = '星期天我们一起去图书馆。' }
@@ -135,7 +137,9 @@ $clips = @(
 )
 foreach ($clip in $clips) {
   $pcm = Get-VoicePcm $clip.Voice $clip.Text
-  if ($clip.File -eq 'guardian-test-tight') { $pcm = Limit-GuardianPauses $pcm }
+  if ($clip.File -in @('guardian-test-tight', 'guardian-permission-independent', 'guardian-permission-report')) {
+    $pcm = Limit-GuardianPauses $pcm
+  }
   Write-PcmWave (Join-Path $directory ($clip.File + '.wav')) $pcm
 }
 Write-Output ('Generated ' + $clips.Count + ' synthetic WAVs in ' + $directory)

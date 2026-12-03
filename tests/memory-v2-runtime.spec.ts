@@ -174,9 +174,11 @@ describe('memory v2 persistent runtime', () => {
       observe(runtime, context, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
       const action = runtime.listActions('home')[0]!.action
       expect(statement('allow-first', now + 10, now + 10, 'allow')).toEqual([action.id])
+      expect(runtime.currentTemporaryStandingPermission(intent, now + 10)).toEqual({ evidenceId: 'allow-first', validUntil: now + 900 })
       expect(runtime.listActions('home')[0]?.status).toBe('canceled')
 
       expect(statement('revoke-first', now + 20, now + 20, 'revoke')).toEqual([])
+      expect(runtime.currentTemporaryStandingPermission(intent, now + 20)).toBeUndefined()
       expect(runtime.listActions('home')[0]).toMatchObject({ action: { id: action.id }, status: 'queued' })
       expect(statement('old-late', now + 15, now + 21, 'allow')).toEqual([])
       expect(statement('same-time', now + 20, now + 22, 'allow')).toEqual([])
