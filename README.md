@@ -4,7 +4,7 @@
 
 领导在飞书上说一句「今天 15:00 开个会讨论一下Kairos的下一步技术路线」，Kairos 会建立记忆，并形成提醒与材料准备的主动服务。为了判断用户所处的环境是否适合语音播报提醒，Kairos 可以先请 ESP32 采集 5 帧画面和 5 秒录音，再决定发文字、播语音或两者同时发送。收到一条评审安排时，它还可以根据会议时间查找已有材料，或派 Worker 准备报告，再把文件交给你。
 
-Kairos 是 DSH 的 Host 插件。Kairos 管理事件、主动服务、时间、感知和交付渠道。`dsh-superagent` 提供 Router 会话、任务准入、Ticket、Worker 与 Outbox。日常操作在 DSH 的 Router 会话完成，Kairos 面板可只读查看提醒、服务与忙碌时段。
+Kairos 是 DSH 的 Host 插件。Kairos 管理事件、主动服务、时间、感知和交付渠道。`dsh-superagent` 提供 Router 会话、任务准入、Ticket、Worker 与 Outbox。Kairos 面板按事件展示记忆及服务，支持删除单个事件，并提供手动刷新状态与启停控制。
 
 ## 当前能力
 
@@ -195,7 +195,7 @@ node --check scripts/wechat-bridge.mjs
 node --check scripts/esp32-device-gateway.mjs
 ```
 
-`pnpm check` 依次运行构建、类型检查和 Vitest。Host 入口为 `src/index.ts`，产物为 `lib/index.js`。`client.js` 是只读 DSH 面板；`config/` 是可编辑模板；`scripts/` 管理部署和桥接；`firmware/lckfb-szpi-idf-minimal/` 是板端源码。真实设备验收区分网关合成、音频下发、板端 `played` 和听到声音。持续音视频感知、唤醒词、长期声学稳定性和公网接入仍属后续工作。 [后续方向](docs/FUTURE-WORK.md)
+`pnpm check` 依次运行构建、类型检查和 Vitest。Host 入口为 `src/index.ts`，产物为 `lib/index.js`。`client.js` 是 DSH 内的事件与管理面板，`config/` 是可编辑模板，`scripts/` 管理部署和桥接，`firmware/lckfb-szpi-idf-minimal/` 是板端源码。真实设备验收区分网关合成、音频下发、板端 `played` 和听到声音。持续音视频感知、唤醒词、长期声学稳定性和公网接入仍属后续工作。 [后续方向](docs/FUTURE-WORK.md)
 
 ### 归档与回滚
 

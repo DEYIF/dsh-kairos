@@ -1,5 +1,10 @@
 Powershell 命令
 
+# 查看所有命令
+E:\dsh-kairos\scripts\kairos.cmd help
+
+# ⬇️常用命令⬇️
+
 # 启动
 E:\dsh-kairos\scripts\kairos.cmd start
 

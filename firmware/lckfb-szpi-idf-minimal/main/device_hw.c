@@ -517,11 +517,6 @@ static esp_err_t init_camera(void)
         .fb_location = CAMERA_FB_IN_PSRAM, .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
     };
     ESP_RETURN_ON_ERROR(esp_camera_init(&config), TAG, "GC0308 initialize");
-    sensor_t *sensor = esp_camera_sensor_get();
-    if (sensor != NULL) {
-        sensor->set_hmirror(sensor, 1);
-        sensor->set_vflip(sensor, 1);
-    }
     camera_lock = xSemaphoreCreateMutex();
     return camera_lock == NULL ? ESP_ERR_NO_MEM : ESP_OK;
 }

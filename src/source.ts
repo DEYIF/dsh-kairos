@@ -39,7 +39,7 @@ export interface WatchOptions {
   principal?: Principal
 }
 
-export function factThreadKey(fact: Fact): string { return `${MEMORY_KIND}:fact:${fact.id}` }
+export function factThreadKey(fact: Pick<Fact, 'id'>): string { return `${MEMORY_KIND}:fact:${fact.id}` }
 
 export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
   return primaryChannel(fact) ?? { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
@@ -75,7 +75,7 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: strin
   }
 }
 
-function describe(ctx: SourceContextLike, fact: Fact, status: string): void {
+function describe(ctx: SourceContextLike, fact: Pick<Fact, 'id' | 'subject' | 'dueAt'>, status: string): void {
   ctx.threads.describe(factThreadKey(fact), {
     label: `记忆：${fact.subject}`,
     facts: {
@@ -88,6 +88,7 @@ function describe(ctx: SourceContextLike, fact: Fact, status: string): void {
 
 /** Hands one fact to the Engine, records the outcome, and publishes the Thread description the panel shows. */
 export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: Fact, template?: string): Promise<'stored' | 'duplicate' | 'filtered'> {
+  if (!facts.get(fact.id)) return 'filtered'
   const guard = guardDelivery(factDelivery(fact), `${fact.subject}\n${fact.text}`)
   if (guard.blocked) {
     facts.update(fact.id, {
@@ -105,7 +106,7 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
   }
   const result = await ctx.receive(factTrigger(ctx, fact, template))
   const current = facts.get(fact.id)
-  if (current?.status === 'cancelled' || current?.deliveryVersion !== fact.deliveryVersion) return result
+  if (current === undefined || current.status === 'cancelled' || current.deliveryVersion !== fact.deliveryVersion) return result
   if (result === 'stored' || result === 'duplicate') {
     facts.markEmitted(fact.id)
     describe(ctx, fact, result === 'duplicate' ? '已交给 Router（重复投递）' : '已交给 Router 评估')
@@ -249,6 +250,20 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
 }
 
 const DELIVERED_PREFIX = 'kairos-memory:delivered:'
+const PENDING_COMPLETION_PREFIX = 'kairos-memory:pending-completion:'
+
+type CompletionFact = Pick<Fact, 'id' | 'subject' | 'delivery' | 'audience' | 'reportId' | 'attachments' | 'dueAt'>
+
+interface PendingCompletion extends Pick<CompletionFact, 'id' | 'subject' | 'delivery' | 'audience' | 'reportId'> {
+  ticketIds: string[]
+  channel?: FactChannel
+}
+
+interface CompletionThread {
+  subscriptions?: string[]
+  pending?: string[]
+  evaluating?: unknown
+}
 
 /** The ticket fields this Source reads to report a finished deliverable: assigned by the upstream domain, read structurally. */
 interface CompletedTicket {
@@ -318,12 +333,9 @@ function stageAttachments(attachments: OutboundAttachment[], ticketId: string, d
   })
 }
 
-export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
-  const thread = ctx.threads.get(factThreadKey(fact)) as { subscriptions?: string[] } | undefined
-  const ticketIds = thread?.subscriptions ?? []
-  if (ticketIds.length === 0) return
-  const trigger = ctx.triggers.latest(factThreadKey(fact)) as TriggerLike | undefined
-  if (!trigger?.channel) return
+function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, ticketIds: readonly string[], origin: FactChannel | undefined,
+  reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+  if (ticketIds.length === 0 || origin === undefined) return
   let destination: FactChannel
   try {
     // A completed ticket is a deliverable. Even if the ticket inherited the origin group as its
@@ -333,7 +345,7 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
     const resultAudience = principal !== undefined && isDeliverable(fact) && fact.audience !== 'owner_approved_group'
       ? { ...fact, audience: 'owner_private' as const }
       : fact
-    destination = resolveDeliveryChannels(resultAudience, principal, [trigger.channel])[0] as FactChannel
+    destination = resolveDeliveryChannels(resultAudience, principal, [origin])[0] as FactChannel
   } catch (error) {
     ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${fact.subject}”未投递：${String(error)}` })
     return
@@ -344,13 +356,14 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
     const summary = ticket?.assignments?.at(-1)?.report?.summary
     if (ticket?.ended?.outcome !== 'completed' || !summary) continue
     const attachments = stageAttachments(collectAttachments(ticket?.execution?.directory), ticket.id, dataDir)
-    if (reports !== undefined && fact.reportId !== undefined && attachments[0] !== undefined) {
+    if (reports !== undefined && fact.reportId !== undefined && attachments[0] !== undefined
+      && !reports.get(fact.reportId)?.versions.some(version => version.workerId === ticket.id)) {
       reports.record({
         id: fact.reportId,
         title: fact.subject,
         path: attachments[0].path,
         summary,
-        ...(trigger.channel.thread === undefined ? {} : { thread: trigger.channel.thread }),
+        ...(origin.thread === undefined ? {} : { thread: origin.thread }),
         workerId: ticket.id,
       })
     }
@@ -364,6 +377,74 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
     })
     ctx.state.set(`${DELIVERED_PREFIX}${id}`, true)
     describe(ctx, fact, '已完成，结果已交付')
+  }
+}
+
+export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+  const threadKey = factThreadKey(fact)
+  const thread = ctx.threads.get(threadKey) as CompletionThread | undefined
+  const ticketIds = thread?.subscriptions ?? []
+  if (ticketIds.length === 0) return
+  deliverTicketResults(ctx, fact, ticketIds, completionChannel(ctx, threadKey), reports, dataDir, principal)
+}
+
+function completionChannel(ctx: SourceContextLike, threadKey: string): FactChannel | undefined {
+  return (ctx.triggers.latest(threadKey) as TriggerLike | undefined)?.channel
+}
+
+function canAddTickets(thread: CompletionThread | undefined): boolean {
+  return Boolean(thread?.pending?.length || thread?.evaluating)
+}
+
+function outstandingTickets(ctx: SourceContextLike, ids: readonly string[]): string[] {
+  return ids.filter(id => {
+    if (ctx.state.get<boolean>(`${DELIVERED_PREFIX}${id}`)) return false
+    const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
+    return ticket?.ended === undefined || ticket.ended.outcome === 'completed'
+  })
+}
+
+/** Preserve only result delivery for work already accepted on this thread. Called in the Event deletion transaction. */
+export function retainPendingCompletion(ctx: SourceContextLike, fact: Fact): void {
+  const threadKey = factThreadKey(fact)
+  const thread = ctx.threads.get(threadKey) as CompletionThread | undefined
+  const ticketIds = outstandingTickets(ctx, thread?.subscriptions ?? [])
+  if (ticketIds.length === 0 && !canAddTickets(thread)) return
+
+  const channel = completionChannel(ctx, threadKey)
+  const pending: PendingCompletion = {
+    id: fact.id,
+    subject: fact.subject,
+    ticketIds,
+    // The privacy rule only needs the classification. The original Fact text and attachment paths can be removed.
+    ...(isDeliverable(fact) ? { delivery: 'ticket' } : {}),
+    ...(fact.audience === undefined ? {} : { audience: fact.audience }),
+    ...(fact.reportId === undefined ? {} : { reportId: fact.reportId }),
+    ...(channel === undefined ? {} : { channel }),
+  }
+  ctx.state.set(`${PENDING_COMPLETION_PREFIX}${fact.id}`, pending)
+}
+
+function deliverDeletedEventResults(ctx: SourceContextLike, reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+  for (const key of ctx.state.keys(PENDING_COMPLETION_PREFIX)) {
+    const pending = ctx.state.get<PendingCompletion>(key)
+    if (pending === undefined) continue
+    try {
+      const threadKey = factThreadKey(pending)
+      const thread = ctx.threads.get(threadKey) as CompletionThread | undefined
+      const ticketIds = outstandingTickets(ctx, [...new Set([...pending.ticketIds, ...(thread?.subscriptions ?? [])])])
+      const channel = pending.channel ?? completionChannel(ctx, threadKey)
+      // Persist newly assigned Tickets before attempting delivery so failed sends can still find them on the next poll.
+      if (pending.ticketIds.join() !== ticketIds.join() || channel !== pending.channel) {
+        ctx.state.set(key, { ...pending, ticketIds, ...(channel === undefined ? {} : { channel }) })
+      }
+      deliverTicketResults(ctx, pending, ticketIds, channel, reports, dataDir, principal)
+      if (thread !== undefined && !canAddTickets(thread) && outstandingTickets(ctx, ticketIds).length === 0) {
+        ctx.state.set(key, undefined)
+      }
+    } catch (error) {
+      ctx.report(MEMORY_HEALTH, { state: 'error', detail: `完成结果“${pending.subject}”未投递：${String(error)}` })
+    }
   }
 }
 
@@ -429,6 +510,7 @@ function factDecisionKey(fact: Fact): string {
 async function promptPlanDecision(
   ctx: SourceContextLike,
   host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
+  facts: FactStore,
   fact: Fact,
   availability?: string,
   workspaceDir?: string,
@@ -438,11 +520,15 @@ async function promptPlanDecision(
   const promptedAt = ctx.state.get<number>(key)
   if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
   try {
-    await host.sessions.prompt(host.masterId, 'kairos-plan:' + factDecisionKey(fact), planDecisionPrompt(fact, availability, workspaceDir, reports), 'queue')
+    await host.sessions.prompt(host.masterId, 'kairos-plan:' + factDecisionKey(fact), planDecisionPrompt(fact, availability, workspaceDir, reports), 'queue', () => {
+      if (facts.get(fact.id) === undefined) throw new Error('Fact was deleted')
+    })
+    if (facts.get(fact.id) === undefined) return false
     ctx.state.set(key, Date.now())
     describe(ctx, fact, '等待 Router 选择提醒、建单或跳过')
     return true
   } catch (error) {
+    if (facts.get(fact.id) === undefined) return false
     ctx.report(MEMORY_HEALTH, { state: 'error', detail: `主动服务“${fact.subject}”的计划决策未能唤起 Router：${String(error)}` })
     return false
   }
@@ -451,6 +537,7 @@ async function promptPlanDecision(
 async function promptDeliveryDecision(
   ctx: SourceContextLike,
   host: Pick<RuntimeLike, 'masterId' | 'sessions'>,
+  facts: FactStore,
   fact: Fact,
   availability?: string,
 ): Promise<boolean> {
@@ -458,11 +545,15 @@ async function promptDeliveryDecision(
   const promptedAt = ctx.state.get<number>(key)
   if (promptedAt !== undefined && Date.now() - promptedAt < DELIVERY_DECISION_RETRY_MS) return false
   try {
-    await host.sessions.prompt(host.masterId, 'kairos-delivery:' + factDecisionKey(fact), deliveryDecisionPrompt(fact, availability), 'queue')
+    await host.sessions.prompt(host.masterId, 'kairos-delivery:' + factDecisionKey(fact), deliveryDecisionPrompt(fact, availability), 'queue', () => {
+      if (facts.get(fact.id) === undefined) throw new Error('Fact was deleted')
+    })
+    if (facts.get(fact.id) === undefined) return false
     ctx.state.set(key, Date.now())
     describe(ctx, fact, '等待 Router 感知并选择投递渠道')
     return true
   } catch (error) {
+    if (facts.get(fact.id) === undefined) return false
     ctx.report(MEMORY_HEALTH, { state: 'error', detail: `提醒“${fact.subject}”的投递决策未能唤起 Router：${String(error)}` })
     return false
   }
@@ -519,9 +610,9 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           }
           if (factDelivery(fact) === 'notify') {
             if (fact.interruptionPolicy === 'sense' && host !== undefined) {
-              await promptDeliveryDecision(ctx, host, fact, availability?.render())
+              await promptDeliveryDecision(ctx, host, facts, fact, availability?.render())
             } else if (fact.interruptionPolicy === 'plan' && host !== undefined) {
-              await promptPlanDecision(ctx, host, fact, availability?.render(), workspaceDir, reports)
+              await promptPlanDecision(ctx, host, facts, fact, availability?.render(), workspaceDir, reports)
             } else {
               notifyFact(ctx, facts, fact, voiceMaxChars, principal)
             }
@@ -533,6 +624,7 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
           deliverCompleted(ctx, fact, reports, dataDir, principal)
         }
+        if (!signal.aborted && !busy) deliverDeletedEventResults(ctx, reports, dataDir, principal)
         const waiting = facts.list().filter(fact => fact.status === 'waiting').length
         ctx.report(MEMORY_HEALTH, { state: 'ready', detail: `${all.length} 条事实，${waiting} 条在等条件` })
       }

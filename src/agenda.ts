@@ -133,6 +133,7 @@ export async function watchAgenda({ ctx, host, facts, events: eventStore, signal
         } else {
           wait = intervalMs ?? Math.max(60_000, config.intervalSeconds * 1_000)
           const now = new Date()
+          const template = await readPrompt(ctx.deployment?.configDir ?? ctx.deployment?.stateDir, 'agenda')
           const candidates = agendaCandidates(
             facts.list(),
             config,
@@ -143,12 +144,16 @@ export async function watchAgenda({ ctx, host, facts, events: eventStore, signal
           } else {
             const ids = candidates.map(fact => `${fact.id}:${fact.updatedAt}`).join('|')
             const requestId = `kairos-agenda:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
-            const template = await readPrompt(ctx.deployment?.configDir ?? ctx.deployment?.stateDir, 'agenda')
             const related = candidates
               .flatMap(fact => fact.eventId === undefined || eventStore === undefined ? [] : [eventStore.get(fact.eventId)])
               .filter((event): event is EventMemory => event !== undefined)
-            await host.sessions.prompt(host.masterId, requestId, agendaPrompt(candidates, now, template, related, availability?.render(now)), 'queue')
-            for (const fact of candidates) ctx.state.set(reviewedKey(fact), true)
+            const stillCurrent = () => new Set(facts.list().map(reviewedKey))
+            await host.sessions.prompt(host.masterId, requestId, agendaPrompt(candidates, now, template, related, availability?.render(now)), 'queue', () => {
+              const keys = stillCurrent()
+              if (candidates.some(fact => !keys.has(reviewedKey(fact)))) throw new Error('Agenda candidates changed')
+            })
+            const keys = stillCurrent()
+            for (const fact of candidates) if (keys.has(reviewedKey(fact))) ctx.state.set(reviewedKey(fact), true)
             ctx.report(AGENDA_HEALTH, {
               state: 'ready',
               detail: `已请 Router 审视 ${candidates.length} 条长期记忆`,

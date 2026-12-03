@@ -7,6 +7,7 @@ import { FactStore } from './facts.ts'
 import { AvailabilityStore } from './availability.ts'
 import { ReportStore } from './reports.ts'
 import { EventStore } from './events.ts'
+import { registerEventDeleteApi, type EventDeleteApiHost } from './event-delete-api.ts'
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
@@ -59,7 +60,7 @@ interface PluginContext {
   on(event: 'agent/created', listener: (payload: { agent: { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } }) => void): (() => void) | void
   agents: { get(id: string): { id: string; ctx: { tools: { register(definition: Record<string, unknown>): () => void } } } | undefined }
   provide?(name: string, value: unknown): (() => void) | void
-  webServer: PanelApiHost & DeviceApiHost
+  webServer: PanelApiHost & DeviceApiHost & EventDeleteApiHost
 }
 
 /**
@@ -251,7 +252,18 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     },
     esp32Reply: esp32Voice.reply,
   }), 'dsh-kairos: Router fact tools')
-  ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability), 'dsh-kairos: read-only panel API')
+  const localPanel = ctx.webServer.host === '127.0.0.1'
+  const statusPort = Number(process.env.KAIROS_STATUS_PORT ?? 3084)
+  const statusUrl = localPanel && process.platform === 'win32' && Number.isInteger(statusPort) && statusPort > 0 && statusPort <= 65_535
+    ? `http://127.0.0.1:${statusPort}/`
+    : undefined
+  ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability, { events, units }, {
+    canDeleteEvents: localPanel,
+    ...(statusUrl === undefined ? {} : { statusUrl }),
+  }), 'dsh-kairos: panel overview API')
+  if (localPanel) {
+    ctx.effect(() => registerEventDeleteApi(ctx.webServer, { events, units, facts, state, source, outbox: host.outbox }), 'dsh-kairos: panel event deletion API')
+  }
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     utterance: esp32Voice.utterance,
     ...(process.env.KAIROS_DEVICE_GATEWAY_TOKEN === undefined ? {} : { gatewayToken: process.env.KAIROS_DEVICE_GATEWAY_TOKEN }),

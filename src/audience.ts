@@ -33,7 +33,9 @@ function ownerChannel(principal: Principal): FactChannel | undefined {
   return undefined
 }
 
-export function isDeliverable(fact: Fact): boolean {
+type AudienceFact = Pick<Fact, 'audience' | 'delivery' | 'reportId' | 'attachments'>
+
+export function isDeliverable(fact: AudienceFact): boolean {
   return fact.delivery === 'ticket' || fact.reportId !== undefined || (fact.attachments?.length ?? 0) > 0
 }
 
@@ -45,7 +47,7 @@ export function isDeliverable(fact: Fact): boolean {
  * audience without an owner binding throws instead of silently going public.
  */
 export function resolveDeliveryChannels(
-  fact: Fact,
+  fact: AudienceFact,
   principal: Principal | undefined,
   existing: readonly FactChannel[],
   fallback?: FactChannel,

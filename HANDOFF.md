@@ -6,7 +6,7 @@
 
 Kairos 是 DSH 上的个人主动服务 Agent。它从聊天、语音和按需感知整理证据，维护日程与需求，再安排提醒或准备交付物。典型路径是飞书群聊提到一场评审，Kairos 合并后续改期，安排会前提醒或材料任务，最终经授权渠道交给用户。`E:\ProactiveAgentDemo` 是场景原型，当前工程在 `E:\dsh-kairos`。
 
-- Kairos 持有 Inbox、Observation、Event、ProactiveUnit、Fact、可用性、报告版本与设备桥接，入口为 `src/index.ts`，只读面板为 `client.js`。
+- Kairos 持有 Inbox、Observation、Event、ProactiveUnit、Fact、可用性、报告版本与设备桥接，入口为 `src/index.ts`，DSH 面板为 `client.js`。面板以 Event 为单位，状态由事件时间和实际服务、Ticket 推导。
 - DSH / dsh-superagent 持有 Router 和 Worker Session、Source / Trigger / Thread、准入和 Eval、Ticket / Assignment、Outbox 与重试。插件通过 `src/contracts.ts` 中的结构契约调用宿主。本机上游源码在 `E:\dsh-superagent-prototype`，核对版本 `8c32a9d`。
 - Router 是 DSH orchestrator master Session，承担意图提取、记忆维护和投递决策，`kairos_*` 工具只在 master scope 注册。Worker 由 DSH 按 Ticket 派发，在工单工作目录交付材料，通过 `orchestrator_report` 回报。
 
@@ -63,6 +63,10 @@ Agenda / 事件重审 / 到期决策 ───────────┘       
 2. 本机 `%USERPROFILE%\.dsh\profiles\kairos` 下的 `package.json` 加载 `dsh-superagent` 和 `dsh-kairos`。两个 junction 指向本地源码。profile 的 `cordis.patch.yml` 设置宿主状态、Kairos 数据及配置、模型、owner 和可选 Duet 组件。插件的 `cordis.patch.yml` 装配 Host，`src/index.ts` 用 `orchestrator / agents / webServer` 注册。
 3. `scripts\kairos.cmd install` 注册手动 Task Scheduler 任务。用 `start / status / logs / stop` 联调。代码或进程配置更新后重新构建并重启相应宿主或桥接。Supervisor 在 Electron Node 模式启动 DSH `3083`，另管飞书 `8788`、可选 Duet `3080`、设备网关 HTTP `8790` 与热点 WSS `8791`。本机参照 `scripts/kairos.config.json`。`status` 输出的 DSH URL 可能带环回访问 token，汇报时使用健康字段和 PID。
 4. DSH UI 选择 orchestrator master，确认工具和 Sources，面板看 `GET /kairos/api/overview`。测试主动工单需启用 `kairos-memory`、合适 Policy 和 admission。需要由非真人 Trigger 形成候选时核对 Memory 行的 `unlistedUnaddressed`，先用 `observe` 验候选再用 `auto` 验 Worker。
+
+本机面板的「Kairos Status」可手动刷新并启停现有 Supervisor。独立监控器默认在 `http://127.0.0.1:3084/`，由 `Kairos-Supervisor-Status` 计划任务运行，进程异常退出后由计划任务重试。可用 `scripts\kairos.cmd status-ui` 打开，在 Kairos 停止期间也能启动它。`kairos.cmd status` 同时显示主服务和监控端口的健康状态。单个事件删除由 `src/event-delete-api.ts` 处理，事件和待执行服务在一次本地状态提交中移除。
+
+独立监控器可用 `kairos.cmd status-start`、`status-stop`、`status-state` 单独操作。`status-state` 显示 URL、HTTP 健康状态、计划任务状态和监听 PID。DSH 工作台的带 token 启动链接可用 `kairos.cmd profile-url` 查看。
 
 | 路径 | 用途 |
 | --- | --- |
