@@ -21,7 +21,9 @@ const temporaryPermission = args.includes('--temporary-permission')
 const homeAssistantAudience = args.includes('--home-assistant-audience')
 const restartAfterAgreement = args.includes('--restart-after-agreement')
 const boardReconnect = args.includes('--board-reconnect')
-const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement', '--board-reconnect']
+const androidOutageRecovery = args.includes('--android-outage-recovery')
+const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement',
+  '--board-reconnect', '--android-outage-recovery']
 const [fixturePath] = args.filter(arg => !fixtureOptions.includes(arg))
 assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.includes(option)).length,
   'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> ' + fixtureOptions.map(option => '[' + option + ']').join(' '))
@@ -31,6 +33,7 @@ const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homewo
   frameCount = 1, androidForeground = false, roomStream } = fixture
 assert(frameCount === 1 || (calendarActivity && frameCount === 3), 'Only the calendar replay has a three-frame variant')
 assert(typeof androidForeground === 'boolean' && (!androidForeground || (calendarActivity && frameCount === 1)))
+assert(!androidOutageRecovery || androidForeground, 'Android outage recovery requires the Android foreground fixture.')
 const burst = frameCount > 1
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
@@ -527,17 +530,21 @@ try {
     pollIntervalMs: 1_000, evidenceTtlMs: 12_000, fieldKey: androidField,
     packageCategories: { [androidPackages.entertainment]: 'entertainment', [androidPackages.research]: 'research' },
   }
-  async function publishPhone(token, id, category = 'entertainment') {
+  async function publishPhone(token, id, category = 'entertainment', observedAt) {
     if (android) {
       const packageName = androidPackages[category]
-      assert(packageName)
-      const result = await android.sampleAndPublish(androidConfig, { token, queryForeground: async () => [
-        'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)',
-        '  mResumedActivity: ActivityRecord{7d9900 u0 ' + packageName + '/.MainActivity t41}',
-      ].join('\n') })
+      assert(packageName || category === 'offline')
+      const result = await android.sampleAndPublish(androidConfig, { token, ...(observedAt !== undefined && { now: () => observedAt }),
+        queryForeground: async () => {
+          if (category === 'offline') throw new Error('Fixture Android disconnected')
+          return [
+            'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)',
+            '  mResumedActivity: ActivityRecord{7d9900 u0 ' + packageName + '/.MainActivity t41}',
+          ].join('\n')
+        } })
       assert(result.event, 'Every fixture sample, including unknown, must be sent through the Android adapter')
       assert(!JSON.stringify(result.event).includes('org.fixture.'))
-      if (category === 'unknown') {
+      if (category === 'unknown' || category === 'offline') {
         assert.equal(result.status, 'unknown')
         assert.deepEqual(result.event.unknownKeys, [androidField])
         assert.deepEqual(result.event.facts, [])
@@ -913,6 +920,7 @@ try {
   assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
   const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
   let androidUnknown
+  let androidRecovery
   try {
     const receipt = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
     assert.deepEqual(receipt.all(delivery.action.id).map(row => row.status), ['sent'])
@@ -935,7 +943,7 @@ try {
         'Android entertainment while DSH delivery is paused')
         assert.equal(getDecision(unknownEpisode.episodeId)?.reason, 'conditions_supported')
 
-        const unknown = await publishPhone(phoneAuth.token, 'android-unknown-sample', 'unknown')
+        const unknown = await publishPhone(phoneAuth.token, 'android-unknown-sample', androidOutageRecovery ? 'offline' : 'unknown')
         assert.equal(unknown.status, 'recorded')
         assert(Date.parse(unknown.event.capturedFrom) > Date.parse(initial.event.capturedFrom))
         assert(Date.parse(unknown.event.capturedFrom) < Date.parse(initial.event.validUntil),
@@ -944,12 +952,49 @@ try {
         await waitFor(async () => (await actions()).find(entry => entry.action.id === pending.action.id
           && entry.status === 'canceled'), 'pending reminder canceled by unknown phone state')
         assert.equal(receipt.get(pending.action.id), undefined, 'Withdraw the pending Outbox row before unpausing')
+        if (androidOutageRecovery) {
+          const delayedAt = Date.parse(unknown.event.capturedFrom) - 1
+          assert(delayedAt > Date.parse(initial.event.capturedFrom))
+          const delayed = await publishPhone(phoneAuth.token, 'android-delayed-entertainment', 'entertainment', delayedAt)
+          assert.equal(delayed.status, 'recorded')
+          assert.equal(getDecision(unknownEpisode.episodeId)?.reason, 'evidence_missing')
+          assert.equal(receipt.get(pending.action.id), undefined)
+          assert.equal((await submit(phoneAuth.token, delayed.event)).status, 'duplicate')
+          await delay(15)
+          const fresh = await publishPhone(phoneAuth.token, 'android-reconnected-same-activity')
+          assert.equal(fresh.status, 'recorded')
+          assert(Date.parse(fresh.event.capturedFrom) > Date.parse(unknown.event.capturedFrom))
+          assert.equal(getDecision(unknownEpisode.episodeId)?.reason, 'conditions_supported')
+          assert.equal((await actions()).find(entry => entry.action.id === pending.action.id)?.status, 'canceled')
+          assert.equal(receipt.get(pending.action.id), undefined)
+          androidRecovery = { outage: unknown.event.capturedFrom, lateSample: delayed.event.capturedFrom,
+            sameEpisodeFreshSample: fresh.event.capturedFrom, sameEpisodeDecision: 'conditions_supported', earlierReceipt: 'withdrawn' }
+        }
         await pause(false)
         await endEpisode('android-unknown')
         assert.equal(receipt.get(pending.action.id), undefined, 'The withdrawn Outbox row must remain absent')
         assert.equal(playback.length, 1)
         androidUnknown = { appReport: unknown.status, decision: 'evidence_missing', actionId: pending.action.id, receipt: 'withdrawn' }
       } finally { await pause(false) }
+      if (androidOutageRecovery) {
+        const name = 'android-reconnected-new-activity'
+        const { activity: recoveryEpisode } = await startEpisode(name, jpeg)
+        const fresh = await publishPhone(phoneAuth.token, name)
+        assert.equal(fresh.status, 'recorded')
+        const recoveredDecision = getDecision(recoveryEpisode.episodeId)
+        const expectedEvidence = 'native:' + createHash('sha256').update(JSON.stringify(
+          [scopeId, phone.source, phone.endpointId, fresh.event.externalId, 'connector'])).digest('hex')
+        assert.equal(recoveredDecision?.reason, 'conditions_supported')
+        assert(recoveredDecision.evidence_ids.includes(expectedEvidence))
+        const recovered = await waitFor(async () => (await actions()).find(entry => entry.action.id !== delivery.action.id
+          && entry.status === 'sent'), 'reminder using recovered Android source in a new activity')
+        assert.equal(receipt.get(recovered.action.id)?.status, 'sent')
+        assert.equal((await submit(phoneAuth.token, fresh.event)).status, 'duplicate')
+        assert.equal(playback.length, 2)
+        Object.assign(androidRecovery, { newEpisode: recoveryEpisode.episodeId, freshEvidence: expectedEvidence,
+          actionId: recovered.action.id, playbackCount: playback.length })
+        await endEpisode(name)
+      }
       const phoneEvidence = memory.prepare("SELECT payload_json FROM memory_evidence WHERE scope_id=? AND source_key=?")
         .all(scopeId, sourceKeys.phone)
       assert(phoneEvidence.length > 0)
@@ -969,7 +1014,7 @@ try {
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),
     ...(androidForeground && { androidForeground: { observation: 'synthetic dumpsys via the Android adapter',
-      fieldKey: androidField, researchDecision, unknown: androidUnknown } }),
+      fieldKey: androidField, researchDecision, unknown: androidUnknown, ...(androidRecovery && { recovery: androidRecovery }) } }),
     ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),
       incompleteBurst, evidenceForStudy: visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera).length,
       sourceIntervalMs: visual.capturedTo - visual.capturedFrom, scene: 'synthetic still replay' } }) }, null, 2))

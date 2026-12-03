@@ -25,13 +25,13 @@ async function harness(onObservation?: NativeObservationObserver) {
   const notify = vi.fn<(_: OutboundMessage) => void>()
   const dataDir = await mkdtemp(join(tmpdir(), 'kairos-esp32-voice-'))
   const transcribeAudio = vi.fn().mockResolvedValue({ transcript: '请提醒我下午开会' })
-  const voice = createEsp32Voice({
+  const createVoice = () => createEsp32Voice({
     observations, state, dataDir, notify, timeZone: 'Asia/Hong_Kong',
     host: { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike,
     perception: { transcribeAudio },
     onObservation,
   })
-  return { voice, observations, prompt, notify, dataDir, transcribeAudio, state }
+  return { voice: createVoice(), createVoice, observations, prompt, notify, dataDir, transcribeAudio, state }
 }
 
 describe('ESP32 voice turns', () => {
@@ -78,6 +78,31 @@ describe('ESP32 voice turns', () => {
       text: '看到有人 在说话',
       recordedAt: observations.get(result.observationId!)?.createdAt,
     })
+  })
+
+  it('resumes a persisted ESP32 turn using the same Router request and observation without a gateway retry', async () => {
+    const onObservation = vi.fn<NativeObservationObserver>()
+    const { voice, createVoice, observations, prompt, state } = await harness(onObservation)
+    const input = { deviceId: 'board-1', requestId: 'capture-1', turnId: 'turn-1', text: '记住我的交接清单',
+      at: '2026-12-01T17:04:20+08:00' }
+    prompt.mockRejectedValueOnce(new Error('Router unavailable'))
+    await expect(voice.utterance(input)).rejects.toThrow('Router unavailable')
+    const [observation] = observations.list()
+    const [key] = state.keys('kairos-esp32-voice:seen:')
+    expect(state.get(key!)).toMatchObject({ observationId: observation!.id, queued: false })
+
+    const rebooted = createVoice()
+    const { signal } = new AbortController()
+    await rebooted.recoverPending(signal)
+    await rebooted.recoverPending(signal)
+    expect(prompt).toHaveBeenCalledTimes(2)
+    expect(prompt.mock.calls[1]).toEqual(prompt.mock.calls[0])
+    expect(prompt.mock.calls[1]?.[2]).toContain('"capturedAt":"2026-12-01T09:04:20.000Z"')
+    expect(state.get(key!)).toMatchObject({ observationId: observation!.id, queued: true })
+    expect(observations.list()).toEqual([observation])
+    expect(onObservation.mock.calls[1]?.[0]).toMatchObject({ externalId: 'capture-1', sessionId: 'turn-1' })
+    await expect(rebooted.utterance(input)).resolves.toEqual({ status: 'duplicate', observationId: observation!.id })
+    expect(prompt).toHaveBeenCalledTimes(2)
   })
 
   it('transcribes gateway WAVs and reuses evidence after a failed Router wake-up', async () => {

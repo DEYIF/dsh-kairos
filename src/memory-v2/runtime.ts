@@ -65,13 +65,14 @@ type ObservationBindingIdentity = StructuredSourceIdentity & { source: Observati
 
 type StructuredState = { validUntil?: number; activityContext?: { key: string; value: SemanticValue } } & (
   | NonNullable<SemanticEvidence['connector']>
-    & { unknownKeys?: readonly string[] }
-  | { endpointId?: never; bindingRevision?: never; unknownKeys?: never }
+    & { unknownKeys?: readonly string[]; credentialId?: string }
+  | { endpointId?: never; bindingRevision?: never; unknownKeys?: never; credentialId?: never }
 )
 
 type StoredSemanticEvidence = SemanticEvidence & {
   access?: EvidenceAccess
   purpose?: string
+  credentialId?: string
 }
 
 export interface NoticeAction {
@@ -167,6 +168,12 @@ export class MemoryRuntime {
 
   setStructuredSourceCurrent(check: (source: StructuredSourceIdentity) => boolean): void {
     this.structuredSourceCurrent = check
+  }
+
+  private structuredCredentialCurrent?: (source: StructuredSourceIdentity, credentialId?: string) => boolean
+
+  setStructuredCredentialCurrent(check: (source: StructuredSourceIdentity, credentialId?: string) => boolean): void {
+    this.structuredCredentialCurrent = check
   }
 
   setObservationBindingCurrent(check: (binding: ObservationBindingIdentity) => boolean): void {
@@ -493,6 +500,7 @@ export class MemoryRuntime {
         ...(structured && { state_source: evidence.sourceKey, valid_until: structured.validUntil }),
         ...(structured?.endpointId !== undefined && {
           connector: { endpointId: structured.endpointId, bindingRevision: structured.bindingRevision },
+          ...(structured.credentialId && { credentialId: structured.credentialId }),
           ...(structured.unknownKeys?.length && { unknown_keys: structured.unknownKeys }),
         }),
       }
@@ -587,7 +595,14 @@ export class MemoryRuntime {
 
   private usableObservations(intent: NoticeIntent, observed: StoredSemanticEvidence[], now: number): StoredSemanticEvidence[] {
     return observed.filter(item => this.canUseObservation(intent, item, now)
-      && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity)))
+      && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity))).map(item => {
+      if (!item.connector || !item.state_source || (this.structuredCredentialCurrent === undefined && !item.credentialId)
+        || (!item.credentialId && item.facts.length > 0 && item.facts.every(fact => fact.scheduledContext === true))
+        || this.structuredCredentialCurrent?.({ scopeId: item.scope_id, sourceKey: item.state_source, ...item.connector }, item.credentialId)) return item
+      // An inaccessible update loses its facts but still supersedes older readings of these fields on the same binding.
+      const unknown = new Set([...(item.unknown_keys ?? []), ...item.facts.map(fact => fact.key)])
+      return { ...item, facts: [], unknown_keys: [...unknown] }
+    })
   }
 
   private assessOpportunity(intent: NoticeIntent, now: number, authorization: 'allowed' | 'denied',
@@ -838,7 +853,7 @@ export class MemoryRuntime {
       .get(action.scopeId, occurrenceId) as PayloadRow | undefined
     if (!episode) return false
     const evidence = this.usableObservations(intent, this.episodeEvidence(action.scopeId, occurrenceId), now)
-    const available = new Set(evidence.map(item => item.id))
+    const available = new Set(evidence.filter(item => item.facts.length > 0).map(item => item.id))
     // A later source report can supersede the proof that first set the action's expiry.
     return decision.result.evidence_ids.every(id => available.has(id))
       && this.assessOpportunity(intent, now, 'allowed', evidence, payload<SemanticEpisode>(episode)).kind === 'deliver'

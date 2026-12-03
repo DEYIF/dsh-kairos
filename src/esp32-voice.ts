@@ -11,6 +11,7 @@ import { emitNativeObservation, type NativeObservationObserver } from './sense-s
 import { observationSourceTime, sourceTimeInstruction, sourceTimestamp } from './source-time.ts'
 
 const identity = /^[A-Za-z0-9_.:-]+$/
+const seenPrefix = 'kairos-esp32-voice:seen:'
 const MAX_WAV_BYTES = 2 * 1024 * 1024
 const REPLY_TTL_MS = 2 * 60_000
 const deviceId = z.string().min(1).max(80).regex(identity)
@@ -36,7 +37,7 @@ interface VoiceDependencies {
   host: RuntimeLike
   observations: ObservationStore
   dataDir: string
-  state: KeyValueState
+  state: KeyValueState & { transaction?<T>(work: () => T): T }
   timeZone?: string
   perception?: PerceptionProvider
   onObservation?: NativeObservationObserver
@@ -46,10 +47,15 @@ interface VoiceDependencies {
 interface SeenUtterance {
   observationId: string
   queued: boolean
+  requestId?: string
 }
 
-function routerPrompt(input: Esp32UtteranceInput, observation: Observation, timeZone?: string): string {
-  const channel = esp32Channel(input.deviceId)
+function utteranceKey(deviceId: string, requestId: string): string {
+  return seenPrefix + createHash('sha256').update(JSON.stringify([deviceId, requestId])).digest('hex')
+}
+
+function routerPrompt(observation: Observation, timeZone?: string): string {
+  const channel = esp32Channel(observation.device)
   const observationId = observation.id
   const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
   return [
@@ -79,33 +85,56 @@ export function createEsp32Voice(deps: VoiceDependencies) {
   const root = join(deps.dataDir, 'voice', 'esp32')
   const pending = new Map<string, Promise<UtteranceResult>>()
 
+  function track(key: string, work: () => Promise<UtteranceResult>): Promise<UtteranceResult> {
+    const operation = Promise.resolve().then(work).finally(() => pending.delete(key))
+    pending.set(key, operation)
+    return operation
+  }
+
+  async function queue(key: string, observation: Observation, seen: SeenUtterance): Promise<UtteranceResult> {
+    const externalId = seen.requestId ?? observation.sessionId
+    if (externalId && utteranceKey(observation.device, externalId) === key) {
+      emitNativeObservation(deps.onObservation, observation, {
+        source: 'esp32-voice', deviceId: observation.device, externalId, mode: 'ambient',
+      })
+    }
+    const promptId = `esp32-utterance-${key.slice(-64)}`
+    await deps.host.sessions.prompt(deps.host.masterId, promptId, routerPrompt(observation, deps.timeZone), 'queue')
+    // An updated marker must be durable before an HTTP retry can observe it as queued.
+    const markQueued = () => deps.state.set<SeenUtterance>(key, { ...seen, queued: true })
+    if (deps.state.transaction) deps.state.transaction(markQueued)
+    else markQueued()
+    return { status: 'accepted', observationId: observation.id }
+  }
+
   async function receive(input: Esp32UtteranceInput, key: string): Promise<UtteranceResult> {
-    let seen = deps.state.get<SeenUtterance>(key)
+    const seen = deps.state.get<SeenUtterance>(key)
     if (seen?.queued) return { status: 'duplicate', observationId: seen.observationId }
-    let observation = seen === undefined ? undefined : deps.observations.get(seen.observationId)
-    if (observation === undefined) {
-      let text: string
-      let artifact: { path: string; bytes: number; contentType: string }
-      if ('audioPath' in input) {
-        const transcribe = deps.perception?.transcribeAudio
-        if (transcribe === undefined) throw new Error('Kairos 语音转写未配置')
-        const audio = await audioArtifact(root, input.audioPath)
-        try {
-          text = (await transcribe({ path: audio.path, contentType: 'audio/wav' })).transcript.trim()
-        } catch (error) {
-          if (error instanceof EmptyTranscriptError) return { status: 'no_content' }
-          throw error
-        }
-        artifact = { ...audio, contentType: 'audio/wav' }
-      } else {
-        text = input.text
-        const path = join(root, `${key.slice(-64)}.txt`)
-        await mkdir(root, { recursive: true })
-        await writeFile(path, text, 'utf8')
-        artifact = { path, bytes: Buffer.byteLength(text, 'utf8'), contentType: 'text/plain; charset=utf-8' }
+    const existing = seen && deps.observations.get(seen.observationId)
+    if (seen && existing) return queue(key, existing, { ...seen, requestId: input.requestId })
+    let text: string
+    let artifact: { path: string; bytes: number; contentType: string }
+    if ('audioPath' in input) {
+      const transcribe = deps.perception?.transcribeAudio
+      if (transcribe === undefined) throw new Error('Kairos 语音转写未配置')
+      const audio = await audioArtifact(root, input.audioPath)
+      try {
+        text = (await transcribe({ path: audio.path, contentType: 'audio/wav' })).transcript.trim()
+      } catch (error) {
+        if (error instanceof EmptyTranscriptError) return { status: 'no_content' }
+        throw error
       }
-      if (text === '') return { status: 'no_content' }
-      observation = deps.observations.record({
+      artifact = { ...audio, contentType: 'audio/wav' }
+    } else {
+      text = input.text
+      const path = join(root, `${key.slice(-64)}.txt`)
+      await mkdir(root, { recursive: true })
+      await writeFile(path, text, 'utf8')
+      artifact = { path, bytes: Buffer.byteLength(text, 'utf8'), contentType: 'text/plain; charset=utf-8' }
+    }
+    if (text === '') return { status: 'no_content' }
+    const store = () => {
+      const observation = deps.observations.record({
         modality: 'audio',
         capturedAt: sourceTimestamp(input.at),
         device: input.deviceId,
@@ -118,29 +147,35 @@ export function createEsp32Voice(deps: VoiceDependencies) {
         contentType: artifact.contentType,
         ...(artifact.contentType === 'audio/wav' ? { audioPath: artifact.path } : {}),
       })
-      seen = { observationId: observation.id, queued: false }
-      deps.state.set(key, seen)
-      emitNativeObservation(deps.onObservation, observation, {
-        source: 'esp32-voice', deviceId: input.deviceId, externalId: input.requestId, mode: 'ambient',
-      })
+      const marker = { observationId: observation.id, queued: false, requestId: input.requestId }
+      deps.state.set(key, marker)
+      return { observation, marker }
     }
-    const promptId = `esp32-utterance-${key.slice(-64)}`
-    await deps.host.sessions.prompt(deps.host.masterId, promptId, routerPrompt(input, observation, deps.timeZone), 'queue')
-    deps.state.set<SeenUtterance>(key, { observationId: observation.id, queued: true })
-    return { status: 'accepted', observationId: observation.id }
+    const { observation, marker } = deps.state.transaction ? deps.state.transaction(store) : store()
+    return queue(key, observation, marker)
   }
 
   return {
     utterance(input: Esp32UtteranceInput): Promise<UtteranceResult> {
-      const hash = createHash('sha256').update(JSON.stringify([input.deviceId, input.requestId])).digest('hex')
-      const key = `kairos-esp32-voice:seen:${hash}`
+      const key = utteranceKey(input.deviceId, input.requestId)
       const inflight = pending.get(key)
       if (inflight !== undefined) {
         return inflight.then(result => result.status === 'accepted' ? { ...result, status: 'duplicate' } : result)
       }
-      const operation = receive(input, key).finally(() => pending.delete(key))
-      pending.set(key, operation)
-      return operation
+      return track(key, () => receive(input, key))
+    },
+
+    async recoverPending(signal: AbortSignal): Promise<void> {
+      for (const key of deps.state.keys(seenPrefix)) {
+        if (signal.aborted) return
+        if (pending.has(key)) continue
+        const seen = deps.state.get<SeenUtterance>(key)
+        if (seen?.queued !== false) continue
+        const observation = deps.observations.get(seen.observationId)
+        if (observation?.trigger !== 'esp32-voice') continue
+        // Session delivery deduplicates the prompt across restarts. A failed attempt leaves the marker pending.
+        await track(key, () => queue(key, observation, seen)).catch(() => {})
+      }
     },
 
     reply(observationId: string, text: string): { ok: boolean; error?: string } {

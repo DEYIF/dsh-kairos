@@ -33,6 +33,8 @@ node scripts/memory-v2-rollback-smoke.mjs --legacy-work-after-rollback
 
 `node scripts/memory-v2-legacy-sense-smoke.mjs` 在独立 `active` DSH 中调用旧版 ESP32 手动 Sense 入口。模拟板通过实际 TLS 网关返回五帧 JPEG 与五秒合成 PCM。本机 SmolVLM 和 Whisper 生成两条 Observation，均关联原始 PerceptionSession。旧入口完成后把结果提交给 Router 队列。
 
+`node scripts/memory-v2-legacy-voice-restart-smoke.mjs` 中断已保存的旧版 ESP32 话轮交付。重启后 Kairos 用同一个请求 ID 和原始采集时间向 Router 提交一次，复用已保存的转写。回放使用实际 WSS 网关、模拟板和本地 ASR 替身。
+
 ### 旧状态离线迁移演练
 
 ~~~powershell
@@ -237,6 +239,8 @@ node scripts/memory-v2-native-smoke.mjs --ingress
 
 Kairos 依据凭据和活动窗口解析来源与成员，校验当时及当前的记忆授权，再将带时间和来源的结构化证据交给同一个决策层。同一活动里，同一来源对同一键值对的更新取最新观测时间，同一时刻相互冲突的断言继续保留为冲突。有效期和既有证据时效取更早的截止点。历史记录继续保留关联来源。响应的 `status` 为 `recorded`、`duplicate` 或 `ignored`。普通文本事件继续通过 `/ingress` 提交。
 
+外部结构化报告还保留签发凭据的 ID。凭据撤销或轮换后，相关旧报告失去支持提醒的资格。其时间仍用于阻止更早的读数回填同一字段。旧版未记录凭据的外部报告也需要新采样。使用新凭据提交的报告，其采集起点须在凭据签发时或之后。本地日程继续沿用其独立来源校验。
+
 管理员可在 `native-bind` 的 `connector` 配置中指定 `devicePersonId` 和原话目录 `predicateCatalog`，并给该成员批准相同用途的来源。以下是预报来源的目录片段。
 
 ~~~json
@@ -408,9 +412,13 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 
 接入前可运行 `node scripts/android-foreground-source.mjs --config .tmp-dsh/android-foreground.json --check`。命令通过 ADB 查询指定设备当前的 Android 用户，并向独立 Kairos 实例执行带凭据的 GET。输出的 `android` 和 `endpoint` 分别报告设备和来源状态，包括等待活动、授权失效及类别未登记。预检只返回状态码，不读取前台应用，也不写入证据。 [AOSP 当前用户查询](https://android.googlesource.com/platform/frameworks/base/+/08e20afd61c8/services/core/java/com/android/server/am/ActivityManagerShellCommand.java)
 
+ADB 读取从发起时开始计入证据有效期。一次读取占用部分时限时，类别只保留剩余的有效时间。读取已超过时限、无法完成或本机时钟倒退时，连接器上报未知状态。读取跨越已登记活动边界时，等下一条落在有效活动内的样本。
+
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-android` 使用 ADB 输出夹具和真实隔离 DSH，验证已登记的不同类别可以支持或反驳同一条件，未登记应用保持静默。相机证据和登记类别齐备后只投递一次。本机尚未发现可用于 USB ADB 联测的 Android 测试设备。
 
 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar-android.json` 通过同一适配器摄入合成 ADB 输出，联通本地日程、实际语音和视觉模型、DSH 发件队列和模拟 ESP32。验收还要求未知报告到达时旧类别尚未过期，Kairos 撤回基于旧类别的待发提醒。
+
+上述命令加 `--android-outage-recovery` 会让本地 Android 查询暂时失败，再经实际 DSH 接口补送一条较早的报告。已撤回的提醒保持撤回。相同活动重新收到当前手机状态后会更新判断，下一项独立活动在证据齐备时可提醒一次。
 
 ### 用真实模型串联语音、视觉和投递
 

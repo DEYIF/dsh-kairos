@@ -394,6 +394,8 @@ const structuredConnectorEvent = z.strictObject({
 
 export function registerStructuredConnector(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
   withdrawOutbox?: (id: string) => void): () => void {
+  native.setStructuredCredentialCurrent((endpointId, revision, credentialId) =>
+    access.allowsStructuredCredential(endpointId, revision, credentialId))
   return web.register({
     kind: 'exact', path: '/kairos/api/memory-v2/connector-evidence',
     async handler(request, response) {
@@ -412,7 +414,7 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
       catch { return send(response, { error: 'Invalid structured connector evidence' }, 400) }
       try {
         let closedActions: readonly string[] = []
-        const status = access.withCredential(token, 'connector', route => {
+        const status = access.withStructuredCredential(token, (route, credential) => {
           const allowed = route.evidence
           if (!allowed) return
           if (!event.facts.every(fact => allowed.some(field => field.key === fact.key && field.values.includes(fact.value)))
@@ -423,7 +425,7 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
           if (activity?.plan.providerActivityWindow) return 'local-provider'
           if (activity && event.unknownKeys?.includes(activity.predicate.key)) return 'unsupported'
           return native.recordStructuredConnector({ ...event, endpointId: route.endpointId }, Date.now(), activity,
-            ids => { closedActions = ids })
+            ids => { closedActions = ids }, credential)
         })
         if (!status) return send(response, { error: 'Unauthorized' }, 401)
         if (status === 'local-provider') return send(response, { error: 'Use the enrolled local provider for this activity' }, 403)

@@ -340,6 +340,11 @@ export class NativeIngress {
     return { revision: row.revision, peopleBySender }
   }
 
+  setStructuredCredentialCurrent(check: (endpointId: string, revision: number, credentialId?: string) => boolean): void {
+    this.runtime.setStructuredCredentialCurrent(({ endpointId, bindingRevision }, credentialId) =>
+      check(endpointId, bindingRevision, credentialId))
+  }
+
   audienceBinding(endpointId: string): NativeAudienceBinding | undefined {
     const row = this.binding('connector', endpointId)
     if (!row) return
@@ -742,7 +747,8 @@ export class NativeIngress {
     validUntil?: string; activityStartedAt?: string; activityEndsAt?: string; facts: readonly (SemanticFact & { truth: boolean })[],
     unknownKeys?: readonly string[],
   }, now = Date.now(), observedActivity?: ObservedConnectorActivity,
-  closedActions?: (ids: readonly string[]) => void): 'recorded' | 'duplicate' | 'ignored' {
+  closedActions?: (ids: readonly string[]) => void,
+  credential?: { id: string; issuedAt: number }): 'recorded' | 'duplicate' | 'ignored' {
     const actionIds: string[] = []
     const result = this.runtime.store.transaction(() => {
       const unknownKeys = new Set(input.unknownKeys)
@@ -755,7 +761,7 @@ export class NativeIngress {
       const capturedAt = millis(input.capturedFrom)
       const captureEnd = millis(input.capturedTo)
       let validUntil = millis(input.validUntil)
-      if (capturedAt === undefined || capturedAt > now || (input.capturedTo !== undefined &&
+      if (capturedAt === undefined || capturedAt > now || (credential && capturedAt < credential.issuedAt) || (input.capturedTo !== undefined &&
         (captureEnd === undefined || captureEnd <= capturedAt || captureEnd > now)) || (input.validUntil !== undefined &&
         (validUntil === undefined || validUntil <= (captureEnd ?? capturedAt)))) return 'ignored'
       const binding = JSON.parse(row.payload) as NativeBinding
@@ -811,6 +817,7 @@ export class NativeIngress {
       this.runtime.recordObservation(evidence, episode, input.facts, now, {
         access, purpose: binding.purpose, structuredState: {
           validUntil, endpointId: input.endpointId, bindingRevision: row.revision, activityContext,
+          credentialId: credential?.id,
           unknownKeys: [...unknownKeys],
         },
       }, unknownKeys.size > 0 ? actionIds : undefined)

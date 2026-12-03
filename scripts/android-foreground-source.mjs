@@ -98,15 +98,20 @@ export async function sampleAndPublish(input, {
   if (!sourceToken.test(token ?? '')) {
     throw new Error('An enrolled connector token is required')
   }
+  const startedAt = now()
   let dump
   try { dump = await queryForeground(config) } catch { /* An unavailable sensor invalidates the prior category. */ }
-  const capturedAt = now()
-  const foreground = parseAndroidForegroundPackage(dump, config.androidUserId)
+  const finishedAt = now()
+  const timely = finishedAt >= startedAt && finishedAt < startedAt + config.evidenceTtlMs
+  const foreground = timely ? parseAndroidForegroundPackage(dump, config.androidUserId) : undefined
   const facts = projectAndroidForegroundFacts(foreground, config)
   const unknown = facts.length === 0
+  // ADB does not timestamp its dump. Its earliest possible observation was when the read began.
+  const capturedAt = unknown ? finishedAt : startedAt
   const event = {
     externalId: 'android-foreground:' + randomUUID(),
     capturedFrom: new Date(capturedAt).toISOString(),
+    ...(!unknown && finishedAt > capturedAt && { capturedTo: new Date(finishedAt).toISOString() }),
     validUntil: new Date(capturedAt + config.evidenceTtlMs).toISOString(),
     facts,
     ...(unknown && { unknownKeys: [config.fieldKey] }),

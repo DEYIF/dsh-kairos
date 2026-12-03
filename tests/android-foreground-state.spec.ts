@@ -107,6 +107,27 @@ it('publishes a category sample without forwarding Android app or user identifie
   expect(payload).not.toContain('androidUserId')
 })
 
+it('bounds a slow Android read to its original acquisition interval and consumes its freshness budget', async () => {
+  const clock = vi.fn<() => number>().mockReturnValueOnce(now()).mockReturnValueOnce(now() + 3_500)
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'recorded' }, { status: 202 }))
+  const result = await sampleAndPublish(enrollment, { token, now: clock, fetchImpl, queryForeground: async () => current })
+  expect(result).toMatchObject({ status: 'recorded', event: { capturedFrom: new Date(now()).toISOString(),
+    capturedTo: new Date(now() + 3_500).toISOString(), validUntil: new Date(now() + 8_000).toISOString(),
+    facts: expect.arrayContaining([{ key: enrollment.fieldKey, value: 'entertainment', truth: true }]),
+  } })
+})
+
+it.each([8_000, 9_000, -100])('publishes only unknown when the read cannot be timed within the evidence window (%i ms)',
+  async duration => {
+    const clock = vi.fn<() => number>().mockReturnValueOnce(now()).mockReturnValueOnce(now() + duration)
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'recorded' }, { status: 202 }))
+    const result = await sampleAndPublish(enrollment, { token, now: clock, fetchImpl, queryForeground: async () => current })
+    expect(result).toMatchObject({ status: 'unknown', event: { capturedFrom: new Date(now() + duration).toISOString(),
+      facts: [], unknownKeys: [enrollment.fieldKey],
+    } })
+    expect(result.event).not.toHaveProperty('capturedTo')
+  })
+
 it.each([
   ['a different Android profile', async () => current.replace('u0', 'u10')],
   ['an unregistered app', async () => current.replace('dev.fixture.video/', 'dev.fixture.other/')],

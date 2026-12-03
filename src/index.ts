@@ -255,6 +255,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     return () => controller.abort()
   }, 'dsh-kairos: ESP32 output health')
 
+  if (esp32) ctx.effect(() => {
+    const controller = new AbortController()
+    const recover = async () => {
+      await esp32.ready
+      while (!controller.signal.aborted) {
+        await esp32Voice.recoverPending(controller.signal)
+        await delay(5_000, undefined, { signal: controller.signal })
+      }
+    }
+    void recover().catch(error => {
+      if (!controller.signal.aborted) console.error('Kairos could not recover pending ESP32 voice turns', error)
+    })
+    return () => controller.abort()
+  }, 'dsh-kairos: recover ESP32 voice turns')
+
   ctx.effect(() => {
     const controller = new AbortController()
     void watchMemory({

@@ -1,11 +1,17 @@
 import { mkdtempSync, rmdirSync, rmSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { DeviceApiHost } from '../src/device-api.ts'
+import { createNoticeChannel, NOTICE_KIND } from '../src/memory-v2/channel.ts'
+import { registerStructuredConnector } from '../src/memory-v2/control.ts'
 import type { SemanticExtractor } from '../src/memory-v2/extractor.ts'
 import { NativeIngress, nativeRoomUtteranceSchema, type NativeRoomUtterance, type NativeSignal } from '../src/memory-v2/native.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { compileStandingIntent, standingIntentInput } from '../src/memory-v2/standing-extractor.ts'
+import { SourceAccess } from '../src/memory-v2/source-access.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { ObservationStore } from '../src/observations.ts'
 import { PerceptionSessionStore } from '../src/perception-sessions.ts'
@@ -724,6 +730,79 @@ it('starts and ends an episode from ordered scoped structured observations', asy
   expect(second?.episodeId).not.toBe(first?.episodeId)
   expect(send('late-off', now + 8, false, now + 10)).toBe('ignored')
   expect(ingress.captureTarget('home', camera.endpointId, now + 10)).toEqual(second)
+})
+
+it('rejects a pending external-source reminder after credential rotation and waits for a new sample', async () => {
+  const field = { key: 'digital.foreground.category', value: 'entertainment' }
+  const visual = { key: 'visible.action', value: 'writing' }
+  const extractor: SemanticExtractor = async ({ evidence }) => ({ intents: [], facts: [{
+    ...visual, origin: 'observed', truth: true, personId: 'child', evidenceIds: [evidence[0]!.id],
+  }] })
+  const { db, runtime, ingress, now, plan, owner, camera } = connectorLifecycleSetup(extractor)
+  let clock = now
+  const date = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+  try {
+    const access = new SourceAccess(db, (source, id) => ingress.credentialBinding(source, id))
+    const enrollment = { ...owner, evidence: [{ key: field.key, values: [field.value] }] }
+    const original = access.issue(enrollment, now - 50)
+    const peer = access.issue(enrollment, now - 50)
+    const routes: Parameters<DeviceApiHost['register']>[0][] = []
+    registerStructuredConnector({ register(route) { routes.push(route); return () => {} } }, ingress, access)
+    async function report(token: string, externalId: string, at: number, truth = true) {
+      const request = Object.assign(Readable.from([Buffer.from(JSON.stringify({ externalId,
+        capturedFrom: new Date(at).toISOString(), facts: [{ ...field, truth }],
+      }))]), { method: 'POST', headers: { 'x-kairos-source-token': token } })
+      let status = 0
+      let body: unknown
+      await routes[0]!.handler(request as unknown as IncomingMessage, {
+        writeHead: (code: number) => { status = code }, end: (data: string) => { body = JSON.parse(data) },
+      } as unknown as ServerResponse)
+      return { status, body }
+    }
+    const opened = ingress.openConnectorActivity(plan, { activityId: 'trusted-window', startedAt: now - 20 }, now)
+    expect(opened.status).toBe('opened')
+    const endpoint = plan.endpoints.find(item => item.endpointId === owner.endpointId)!
+    runtime.putIntent({ rule: { scope_id: 'home', id: 'focus-notice', source: 'ambient_claim', actor: { person_id: 'child' },
+      when: [visual, { ...field, connector: { ...field, ...endpoint, sourceKey: 'phone-activity' } }],
+    }, basisEvidenceId: 'basis', recipientId: 'child', purpose: 'study', text: 'Stay focused', channel: 'local-file', revision: 1, state: 'active' })
+    expect(ingress.enqueue({ ...camera, externalId: 'frame', kind: 'vlm', mode: 'ambient',
+      text: 'A person is writing.', capturedFrom: new Date(now).toISOString(),
+    }, now)).toBe(true)
+    ingress.tick(now)
+    await ingress.idle()
+    expect(ingress.recordStructuredConnector({ endpointId: owner.endpointId, externalId: 'older-untagged',
+      capturedFrom: new Date(now).toISOString(), facts: [{ ...field, truth: true }],
+    }, now)).toBe('recorded')
+    expect(runtime.listActions('home')).toEqual([])
+
+    clock = now + 2
+    expect(await report(original.token, 'original', clock)).toEqual({ status: 202, body: { status: 'recorded' } })
+    await runtime.dispatchNext(() => 'submitted', clock)
+    const [receipt] = runtime.listActions('home')
+    expect(receipt?.status).toBe('submitted')
+    expect(JSON.parse(String(db.db.prepare(`SELECT payload FROM v2_semantic_observation
+      WHERE json_extract(payload,'$.credentialId')=?`).get(original.id)?.payload)).credentialId).toBe(original.id)
+
+    clock = now + 3
+    const replacement = access.rotate(original.id, clock)!
+    const terminal = vi.fn(async () => 'sent' as const)
+    const outbound = createNoticeChannel(runtime, terminal, () => clock)
+    const id = receipt!.action.id
+    expect(await outbound.channel!.send({} as never, { id, kind: 'notice', text: receipt!.action.text,
+      channel: { source: NOTICE_KIND, thread: id, address: { routeId: id } },
+    })).toBe('gone')
+    expect(terminal).not.toHaveBeenCalled()
+    expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+
+    expect(await report(replacement.token, 'relabelled-capture', now + 2)).toEqual({ status: 202, body: { status: 'ignored' } })
+    expect(await report(peer.token, 'late-peer', now + 1)).toEqual({ status: 202, body: { status: 'recorded' } })
+    const decision = () => JSON.parse(String(db.db.prepare('SELECT payload FROM v2_notice_decision ORDER BY rowid DESC LIMIT 1')
+      .get()?.payload)).result
+    expect(decision()).toMatchObject({ kind: 'observe', reason: 'evidence_missing' })
+    clock = now + 4
+    expect(await report(replacement.token, 'replacement', clock)).toEqual({ status: 202, body: { status: 'recorded' } })
+    expect(decision()).toMatchObject({ kind: 'deliver', reason: 'conditions_supported' })
+  } finally { date.mockRestore() }
 })
 
 it('withdraws a pending reminder when a current structured source reports its field as unknown', async () => {

@@ -84,10 +84,10 @@ interface StoredCredential {
   evidence_plan_json: string | null
 }
 
-interface RoomAudienceCredential {
-  id: string
+interface SourceCredentialProvenance { id: string; issuedAt: number }
+
+interface RoomAudienceCredential extends SourceCredentialProvenance {
   endpointId: string
-  issuedAt: number
 }
 
 interface StoredObservedCapture {
@@ -219,10 +219,7 @@ export class SourceAccess {
     token: string,
     expectedSource: S,
   ): Extract<SourceCredentialRoute, { source: S }> | undefined {
-    if (!tokenPattern.test(token)) return
-    // Index a digest of a random 256-bit token. Neither the prefix nor the UUID grants access.
-    const current = this.store.db.prepare(`${credentialSelection} WHERE token_digest = ? AND source = ? AND revoked_at IS NULL`)
-      .get(digest(token), expectedSource) as StoredCredential | undefined
+    const current = this.activeCredential(token, expectedSource)
     return (current && this.currentRoute(current)) as Extract<SourceCredentialRoute, { source: S }> | undefined
   }
 
@@ -237,6 +234,38 @@ export class SourceAccess {
       const route = this.authorize(token, expectedSource)
       if (route) return callback(route)
     })
+  }
+
+  withStructuredCredential<T>(token: string,
+    callback: (route: Extract<SourceCredentialRoute, { source: 'connector' }>, provenance: SourceCredentialProvenance) => T,
+  ): T | undefined {
+    if (!tokenPattern.test(token)) return
+    return this.store.transaction(() => {
+      const current = this.activeCredential(token, 'connector')
+      const route = current && this.currentRoute(current)
+      if (current && route?.source === 'connector' && route.evidence) {
+        return callback(route, { id: current.id, issuedAt: current.created_at })
+      }
+    })
+  }
+
+  private activeCredential(token: string, source: ExternalIngressSource): StoredCredential | undefined {
+    if (!tokenPattern.test(token)) return
+    // Index a digest of a random 256-bit token. Neither the prefix nor the UUID grants access.
+    return this.store.db.prepare(`${credentialSelection} WHERE token_digest = ? AND source = ? AND revoked_at IS NULL`)
+      .get(digest(token), source) as StoredCredential | undefined
+  }
+
+  allowsStructuredCredential(endpointId: string, bindingRevision: number, credentialId?: string): boolean {
+    const credentials = `SELECT 1 FROM v2_source_credential AS credential
+      JOIN v2_source_typed_evidence_permission AS typed ON typed.credential_id=credential.id
+      WHERE credential.source='connector' AND credential.endpoint_id=? AND credential.binding_revision=?`
+    if (credentialId === undefined) {
+      // Earlier external observations lack exact provenance and cannot prove current state after upgrade.
+      return !this.store.db.prepare(`${credentials} LIMIT 1`).get(endpointId, bindingRevision)
+    }
+    return this.store.db.prepare(`${credentials} AND credential.id=? AND credential.revoked_at IS NULL`)
+      .get(endpointId, bindingRevision, credentialId) !== undefined
   }
 
   withRoomAudienceCredential<T>(token: string, callback: (credential: RoomAudienceCredential) => T): T | undefined {
