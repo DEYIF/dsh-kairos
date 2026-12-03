@@ -743,6 +743,7 @@ node --experimental-transform-types scripts/memory-v2-media-bundle.mjs --bundle 
 - `import-legacy` 可以将独立实例的 Event、Fact、Observation 写入指定的 V2 scope。历史动作状态用于追溯。
 - 飞书收件箱和 ESP32 转写通过独立 DSH 实例复验。家庭约定跨活动生效、相机与数字状态合用、成员识别例外和撤权均有回归用例。
 - 单段合成普通话 WAV 已通过本机 Whisper base 及 Kairos ASR HTTP 适配器进入媒体回放。说话人和受话人来自人工填写的清单，视觉和语义采用受控响应。此样本在书桌信号单独到达时保持观察，手机信号补齐后排队一次提醒。
+- 用合成家庭对话、模拟设备和本机模型回放借来笔记本的收纳约定。带独立许可句的措辞通过转写和编译。SmolVLM 为手机与手持笔记本两张图生成了不同描述。Qwen 未将包含 `holding a notebook` 的正例描述投影为该成员的条件证据，端到端提醒未通过。
 - 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的六条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道、私聊报告和到期后复用既有工作区附件。复用路径无须新建 Worker，重启后仍只送达一次。取消项保持取消，重复导入无新增版本。
 - `node scripts/memory-v2-rollback-smoke.mjs --legacy-availability` 在独立 DSH 中检查忙碌期间的硬截止和弹性提醒。硬截止按时送达，弹性提醒保留原 `dueAt` 与延期时点，回退后仍处于等待。取消忙碌后，原提醒 ID 向本机私聊替身补发一次。
 - `node scripts/memory-v2-rollback-smoke.mjs --legacy-reminder-lost-ack` 验证私聊替身已接收但 DSH 尚未记入回执时的中断。切回旧模式后，DSH 用同一个消息 ID 重试，替身按 ID 只接受一次并返回回执。再次进入 active 后，同一条提醒被核对为已送达。
