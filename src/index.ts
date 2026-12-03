@@ -318,6 +318,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       timeZone: options.timeZone, signal: controller.signal,
       isPrivateMemberRequest: message => privateMemberRequest(message) !== undefined,
       ...(memoryV2Mode !== 'legacy' ? {
+        nativeReminderMode: memoryV2Mode,
         onAdmittedMessage: message => {
           const request = privateMemberRequest(message)
           if (request) {
@@ -329,6 +330,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
             source: 'inbox', endpointId: message.conversation, externalId: message.id, kind: 'message',
             mode: message.addressed ? 'addressed_to_agent' : 'ambient', text: message.text,
             capturedFrom: message.capturedAt, actorKey: message.sender,
+            legacyRequestHistory: message.legacyRequestHistory,
           })
         },
       } : {}),

@@ -629,6 +629,7 @@ window.__ModuleLoader__.load({
       time_unresolved: ['提醒时间或引用的时间点待核验', 'The reminder time or its reference needs verification'],
       time_outside_window: ['提醒时间超出约定的生效时段', 'The reminder time is outside the effective window'],
       condition_binding_unavailable: ['触发条件缺少可核验的来源绑定', 'The conditions lack a verified source binding'],
+      legacy_request_history: ['原请求归旧版提醒流程处理', 'This request belongs to the previous reminder flow'],
       current_episode: ['本次活动', 'Current activity'], future_episodes: ['未来同类活动', 'Future matching activities'],
       refresh: ['刷新', 'Refresh'], loading: ['正在读取记忆…', 'Loading memory…'], empty: ['暂无记录', 'No records yet'],
       noScopes: ['暂无可用的记忆作用域。', 'No memory scopes are available.'],

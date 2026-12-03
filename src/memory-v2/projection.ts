@@ -24,6 +24,8 @@ export interface ScopedEvidenceProjectionInput {
   addresseePersonId?: string
   episode?: SemanticEpisode
   timeOrigin?: TimeOrigin
+  /** An earlier Router lane may already have scheduled a direct reminder from this exact source message. */
+  legacyRequestHistory?: true
   now: number
 }
 
@@ -67,6 +69,7 @@ export const proposalActivationReasons = [
   'review_required', 'interaction_unverified', 'party_mismatch', 'conditions_missing',
   'standing_window_unavailable', 'standing_window_expired', 'episode_unverified',
   'channel_unavailable', 'delivery_not_authorized', 'time_unresolved', 'time_outside_window', 'condition_binding_unavailable',
+  'legacy_request_history',
 ] as const
 
 export type ProposalActivationReason = (typeof proposalActivationReasons)[number]
@@ -736,6 +739,7 @@ function activeNotice(
   }
   if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return 'conditions_missing'
   if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return 'time_outside_window'
+  if (!ambient && input.legacyRequestHistory && !prospectiveRequest) return 'legacy_request_history'
 
   let conditions: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } = candidate
   if (compiledStanding && policy.bindStandingConditions) {

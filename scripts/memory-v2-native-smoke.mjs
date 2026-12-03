@@ -24,7 +24,7 @@ const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
   '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
   '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment', '--room-temporary-permission',
-  '--room-temporary-reversal']
+  '--room-temporary-reversal', '--legacy-history']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -44,6 +44,7 @@ const withMemberPanel = args.includes('--member-panel')
 const withStructuredConnector = args.includes('--structured-connector')
 const withBoundConnector = args.includes('--bound-connector')
 const withObservedActivity = args.includes('--family-observed-activity')
+const withLegacyHistory = args.includes('--legacy-history')
 const withFamilyBoundConnector = args.includes('--family-bound-connector') || withObservedActivity
 const withHoldout = args.includes('--holdout') || withStructuredConnector || withBoundConnector
 assert(!args.some(arg => standaloneModes.includes(arg)) || args.length === 1,
@@ -54,7 +55,7 @@ if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIR
 const runId = randomUUID().slice(0, 8)
 const runtimeName = `native-smoke-${runId}`
 const devDir = join(repo, '.tmp-dsh', runtimeName)
-const port = withRoomTemporaryReversal ? 3186 : 3184
+const port = withLegacyHistory ? 3185 : withRoomTemporaryReversal ? 3186 : 3184
 const base = `http://127.0.0.1:${port}`
 const controlUrl = `${base}/kairos/api/memory-v2`
 const modelName = 'kairos-memory-fixture'
@@ -64,9 +65,14 @@ const purpose = 'native-smoke'
 const speaker = 'fixture-member'
 const chat = `oc_native${runId}`
 const sender = `ou_native${runId}`
+const historyOwner = `ou_fixture_history_${runId}`
 const addressedText = realModel ? '从我发送这条消息的时间算起，一分钟后请提醒我喝水。' : '请根据我发这条消息的时间提醒我喝水。'
 const ambientText = '我打算喝水，过会儿想起来就好。'
 const noticeText = '提醒你喝水。'
+const formerRequestText = '合成交接清单已经备好，请从这条消息发出的时间提醒我复查。'
+const formerNotice = '复查合成交接清单。'
+const legacyTransportCalls = []
+let legacyTransportError
 const voiceText = realModel ? '我今天喝了两杯水。' : '今天喝水以后睡得更好。'
 const voicePredicate = 'fixture.hydration_with_sleep'
 const deviceId = `fixture-esp32-${runId}`
@@ -98,7 +104,8 @@ function candidatesFor(excerpt) {
     return { intents: [], facts: [{ evidenceIds: [excerpt.id], personId: speaker,
       key: voicePredicate, value: true, truth: true, origin: 'reported' }] }
   }
-  const isAddressed = excerpt.text === addressedText
+  const historical = withLegacyHistory && excerpt.text === formerRequestText
+  const isAddressed = excerpt.text === addressedText || historical
   const isAmbient = excerpt.text === ambientText
   assert(isAddressed || isAmbient, 'Fixture accepts only the synthetic texts from this run.')
   assert.equal(excerpt.kind, 'message')
@@ -106,19 +113,32 @@ function candidatesFor(excerpt) {
   assert.equal(excerpt.timeOrigin.kind, 'message')
   assert(Number.isSafeInteger(excerpt.occurredAt), 'Native Inbox should carry its original timestamp.')
   // The model proposes the same reminder for both. The adapter must distinguish their addressing.
-  return { facts: [], intents: [{
+  const facts = historical ? [{ evidenceIds: [excerpt.id], personId: speaker, key: 'fixture.handover_prepared',
+    value: true, truth: true, origin: 'reported' }] : []
+  return { facts, intents: [{
     evidenceIds: [excerpt.id],
     actor: null,
     recipientPersonId: speaker,
     when: [],
     exceptions: [],
     time: { kind: 'after_source', minutes: 0, origin: excerpt.timeOrigin },
-    message: noticeText,
+    message: historical ? formerNotice : noticeText,
   }] }
 }
 
 const fixture = createServer(async (req, res) => {
   try {
+    if (withLegacyHistory && req.method === 'POST' && req.url === '/send') {
+      const envelope = await readJson(req)
+      legacyTransportCalls.push(envelope)
+      if (envelope.userId !== historyOwner || !envelope.text.endsWith('\n' + formerNotice)) {
+        legacyTransportError = new Error('Unexpected legacy transport envelope')
+        res.writeHead(400).end()
+        return
+      }
+      res.writeHead(200).end('{}')
+      return
+    }
     if ((withVoice || withTerminals) && req.method === 'GET' && req.url === '/health') {
       deviceHealthRequests++
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -163,8 +183,10 @@ const fixture = createServer(async (req, res) => {
   }
 })
 
-async function runLauncher(action, modelPort) {
+async function runLauncher(action, modelPort, mode = 'active') {
   const args = ['-NoProfile', '-File', launch, '-Action', action, '-Port', String(port), '-RuntimeName', runtimeName]
+  if (action === 'Start' && withLegacyHistory) args.push('-MemoryV2Mode', mode,
+    '-LegacyInboxFixturePort', String(modelPort), '-FixtureFeishuUserId', historyOwner)
   if (modelPort) args.push('-MemoryFixturePort', String(modelPort))
   if ((withVoice || withTerminals) && modelPort) args.push('-DeviceFixture')
   if (withTerminals && modelPort) args.push('-TerminalFixture')
@@ -214,21 +236,23 @@ async function waitFor(check, label) {
   throw new Error(`Timed out while waiting for ${label}.`)
 }
 
-function verifyOutbox(id) {
+function outboxReceipt(id) {
   const db = new DatabaseSync(join(devDir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
   try {
-    const items = db.prepare("SELECT json_extract(value, '$.status') AS status, json_extract(value, '$.channel.source') AS source FROM outbox WHERE id = ?").all(id)
-    assert.equal(items.length, 1)
-    assert.equal(items[0].status, 'sent')
-    assert.equal(items[0].source, 'kairos-action')
+    return db.prepare("SELECT json_extract(value, '$.status') AS status, json_extract(value, '$.channel.source') AS source FROM outbox WHERE id = ?").get(id)
   } finally {
     db.close()
   }
 }
 
+function verifyOutbox(id) {
+  assert.deepEqual({ ...outboxReceipt(id) }, { status: 'sent', source: 'kairos-action' })
+}
+
 function projectionFor(scopeId, source, payloadField, text) {
   const db = new DatabaseSync(join(devDir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_evidence_projection'").get()) return
     const projection = db.prepare(`SELECT e.id, e.occurred_from AS occurredAt, p.intents_json
       FROM v2_evidence_projection p JOIN memory_evidence e ON p.scope_id = e.scope_id AND p.evidence_id = e.id
       WHERE p.scope_id = ? AND p.purpose = ? AND e.source_key = ? AND json_extract(e.payload_json, ?) = ?`)
@@ -256,6 +280,74 @@ async function verifyDelivery(id, scopeId, expectedText, recipientId = speaker) 
   const delivery = JSON.parse(await readFile(deliveryPath, 'utf8'))
   assert.deepEqual(delivery, { id, scopeId, recipientId, text: expectedText })
   return deliveryPath
+}
+
+async function verifyLegacyHistory(command, scopeId) {
+  const historical = { id: 'om_former_' + runId, senderId: historyOwner, chatType: 'p2p', text: formerRequestText, occurredAt: Date.now() }
+  const fixturePort = fixture.address().port
+  await runLauncher('Stop')
+  await writeInbox(historical)
+  const stateFile = join(devDir, 'data', 'state.json')
+  const installFact = [
+    "import { JsonState } from './src/data.ts'",
+    "import { EventStore } from './src/events.ts'",
+    "import { FactStore } from './src/facts.ts'",
+    "import { UnitStore } from './src/units.ts'",
+    "import { MemoryGateway } from './src/memory.ts'",
+    "import { reminderOutboundId, reminderText } from './src/source.ts'",
+    'const [file, user, messageId, at, text] = process.argv.slice(1)',
+    'const state = new JsonState(file)',
+    'const origin = { kind:"message", id:"feishu:" + messageId }',
+    'const gateway = new MemoryGateway(new EventStore(state), new UnitStore(state), new FactStore(state),',
+    '  { timeZone:"Asia/Hong_Kong", findOrigin: ref => ref.kind === origin.kind && ref.id === origin.id ? at : undefined })',
+    'const result = state.transaction(() => gateway.apply({ event:{ eventKey:"fixture-legacy-history", title:"合成交接清单",',
+    '  timeIntent:{kind:"after_source", minutes:0, origin} },',
+    '  fallbackChannel:{source:"kairos-inbox", thread:"feishu:user:" + user, address:{ userId:user }},',
+    '  services:[{ serviceKey:"reminder", subject:"合成交接清单", text, kind:"schedule", timing:"hard",',
+    '    delivery:"notify", audience:"owner_private", dueIntent:{ kind:"before_event", minutes:0 } }] }))',
+    'const [fact] = result.facts',
+    'console.log(JSON.stringify({ id: reminderOutboundId(fact), text: reminderText(fact) }))',
+  ].join('\n')
+  const seed = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', installFact, '--',
+    stateFile, historyOwner, historical.id, new Date(historical.occurredAt).toISOString(), formerNotice],
+  { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
+  const seedClosed = once(seed, 'close')
+  const seedOutput = Buffer.concat(await Array.fromAsync(seed.stdout)).toString('utf8')
+  assert.equal((await seedClosed)[0], 0)
+  const { id: legacyId, text: legacyText } = JSON.parse(seedOutput)
+  assert.match(legacyId, /^kairos-reminder:/u)
+  await runLauncher('Start', fixturePort, 'legacy')
+  await waitFor(async () => {
+    if (legacyTransportError) throw legacyTransportError
+    const state = JSON.parse(await readFile(stateFile, 'utf8'))
+    if (state['kairos-inbox:seen:feishu:' + historical.id] === true && outboxReceipt(legacyId)?.status === 'sent') return true
+  }, 'legacy Router admission and sent receipt')
+  assert.deepEqual(legacyTransportCalls, [{ id: legacyId, userId: historyOwner, text: legacyText }])
+
+  await runLauncher('Stop')
+  await runLauncher('Start', fixturePort)
+  const projected = await waitFor(() => projectionFor(scopeId, sourceKey, 'text', historical.text),
+    'historical native evidence and candidate')
+  assert.equal(projected.occurredAt, historical.occurredAt)
+  assert.deepEqual(projected.intents.map(item => [item.state, item.reason]), [['proposed', 'legacy_request_history']])
+  assert.equal(intentDueAt(scopeId, projected.intents[0].id), undefined)
+  assert((await command('claims', { scopeId })).some(item =>
+    item.predicate === 'fixture.handover_prepared' && item.evidence.some(link => link.evidenceId === projected.id)))
+  assert.deepEqual(await command('actions', { scopeId }), [])
+
+  await writeInbox({ id: 'om_fresh_' + runId, senderId: historyOwner, chatType: 'p2p', text: addressedText, occurredAt: Date.now() })
+  const sent = await waitFor(async () => {
+    const actions = await command('actions', { scopeId })
+    assert(actions.every(item => item.action.intentId !== projected.intents[0].id))
+    return actions.find(item => item.status === 'sent')
+  }, 'fresh native direct reminder')
+  verifyOutbox(sent.action.id)
+  await verifyDelivery(sent.action.id, scopeId, noticeText)
+  assert.equal(legacyTransportCalls.length, 1)
+  assert.equal((await command('actions', { scopeId })).length, 1)
+  assert.deepEqual({ ...outboxReceipt(legacyId) }, { status: 'sent', source: 'kairos-inbox' })
+  console.log(JSON.stringify({ scopeId, legacyId, historicalEvidence: projected.id, historicalReason: projected.intents[0].reason,
+    legacyDeliveries: legacyTransportCalls.length, nativeDeliveries: 1, activeActionId: sent.action.id }, null, 2))
 }
 
 async function verifyVoice(command, grant, scopeId, timeZone) {
@@ -348,8 +440,10 @@ async function smoke() {
   await grant('deliver', { channels: ['local-file'], sourceKeys: [sourceKey] })
   await command('native-bind', { input: {
     source: 'inbox', endpointId: chat, sourceKey, scopeId, timeZone, purpose,
-    peopleBySender: { [sender]: speaker }, addressedReminders: { [speaker]: 'local-file' },
+    peopleBySender: { [sender]: speaker, ...(withLegacyHistory && { [historyOwner]: speaker }) },
+    addressedReminders: { [speaker]: 'local-file' },
   } })
+  if (withLegacyHistory) return verifyLegacyHistory(command, scopeId)
 
   const capturedAt = Date.now() - (realModel ? 57_000 : 0)
   const addressed = { id: `om_addressed${runId}`, chatType: 'p2p', text: addressedText, occurredAt: capturedAt }

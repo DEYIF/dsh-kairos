@@ -107,6 +107,7 @@ export interface NativeSignal {
   addresseeKey?: string
   addresseeVocative?: string
   attributionEvidenceId?: string
+  legacyRequestHistory?: true
 }
 const activityWindow = {
   episodeId: key,
@@ -1196,6 +1197,7 @@ export class NativeIngress {
     return {
       kind: signal.kind,
       mode: signal.mode,
+      ...(signal.source === 'inbox' && signal.legacyRequestHistory === true && { legacyRequestHistory: true }),
       subjectPersonIds,
       requesterPersonId: speaker,
       addresseePersonId: addressee,

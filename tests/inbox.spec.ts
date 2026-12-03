@@ -235,6 +235,40 @@ describe('chat inbox', () => {
     }
   })
 
+  it.each(['active', 'shadow'] as const)('classifies direct requests from an earlier Router mode in %s', async mode => {
+    const root = temp()
+    const ctx = fakeContext({ dir: root, batchSize: 8, intervalSeconds: 5 }, root)
+    const source = { conversation: 'oc_room', sender: 'ou_member', text: '请记下明天的安排', capturedAt: '2026-12-02T00:00:00Z' }
+    await writeInboxMessage(root, 'feishu', { ...source, id: 'om_seen', chat_type: 'p2p' })
+    await writeInboxMessage(root, 'feishu', { ...source, id: 'om_interrupted', chat_type: 'p2p' })
+    await writeInboxMessage(root, 'feishu', { ...source, id: 'om_live', chat_type: 'p2p', legacyRequestHistory: true })
+    await writeInboxMessage(root, 'feishu', { ...source, id: 'om_live_retry', chat_type: 'p2p' })
+    await writeInboxMessage(root, 'feishu', { ...source, id: 'om_group', chat_type: 'group' })
+    ctx.values.set('kairos-inbox:seen:feishu:om_seen', true)
+    ctx.values.set('kairos-inbox:seen:feishu:om_live_retry', true)
+    ctx.values.set('kairos-inbox:seen-in-active:feishu:om_live_retry', true)
+    ctx.values.set('kairos-inbox:pending', { requestId: 'old-request', messageKeys: ['feishu:om_interrupted'] })
+    ctx.values.set('kairos-inbox:seen:feishu:om_group', true)
+    const accepted = new Map<string, true | undefined>()
+    const controller = new AbortController()
+    const watching = watchInbox({
+      ctx: ctx as never, host: { masterId: 'master', sessions: { async prompt() {} } } as never,
+      signal: controller.signal, intervalMs: 5, nativeReminderMode: mode,
+      onAdmittedMessage: item => { accepted.set(item.id, item.legacyRequestHistory) },
+    })
+    try {
+      await vi.waitFor(() => expect(accepted.size).toBe(5))
+      expect(accepted.get('om_seen')).toBe(true)
+      expect(accepted.get('om_interrupted')).toBe(true)
+      expect(accepted.get('om_group')).toBeUndefined()
+      expect(accepted.get('om_live')).toBe(mode === 'shadow' ? true : undefined)
+      expect(accepted.get('om_live_retry')).toBe(mode === 'shadow' ? true : undefined)
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:seen:feishu:om_live')).toBe(true))
+      expect(ctx.values.get('kairos-inbox:seen-in-active:feishu:om_live')).toBe(mode === 'active' ? true : undefined)
+      expect(ctx.values.get('kairos-inbox:seen-in-active:feishu:om_interrupted')).toBeUndefined()
+    } finally { controller.abort(); await watching }
+  })
+
   it('keeps a private message pending until the private handler is available', async () => {
     const root = temp()
     const envelope = { conversation: 'oc_fixture', sender: 'ou_member', capturedAt: '2026-12-02T08:00:00Z', chat_type: 'p2p' }

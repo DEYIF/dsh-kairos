@@ -544,7 +544,7 @@ describe('evidence projection', () => {
     expect(result).toMatchObject({ claims: [{ predicate: 'activity', value: 'homework' }], intents: [{ state: 'active' }] })
   })
 
-  it('uses the same contract for a direct workspace reminder and anchors time to the source rather than ingestion', async () => {
+  it.each([undefined, true] as const)('anchors a workspace reminder to capture and applies the historical fence (%s)', async legacyRequestHistory => {
     const runtime = setup('office', 'workspace', ['operator'], 'operations')
     const policy: ScopedEvidenceProjectionPolicy = {
       scopeId: 'office', timeZone: 'Asia/Hong_Kong', purpose: 'operations', sourceKeys: ['work-chat'], acceptFacts: true,
@@ -561,15 +561,24 @@ describe('evidence projection', () => {
       facts: [{ evidenceIds: ['chat'], personId: 'operator', key: 'packing_completed', value: true, truth: true, origin: 'reported' }],
     })
     const result = await projectScopedEvidence(runtime, output.extract, {
-      kind: 'message', mode: 'addressed_to_agent', requesterPersonId: 'operator', subjectPersonIds: ['operator'], now,
+      kind: 'message', mode: 'addressed_to_agent', requesterPersonId: 'operator', subjectPersonIds: ['operator'],
+      legacyRequestHistory, now,
       evidence: {
         scopeId: 'office', id: 'chat', externalId: 'ext', sourceKey: 'work-chat', kind: 'message',
         occurredFrom: eventAt, occurredTo: eventAt + 1, receivedAt: now,
         payload: { text: '包裹已装好，Kairos，两分钟后提醒我复查标签。' },
       },
     }, policy)
-    expect(result.claims[0]?.perspectivePersonId).toBe('operator')
+    expect(result.claims[0]).toMatchObject({ perspectivePersonId: 'operator', predicate: 'packing_completed' })
+    expect(runtime.store.getEvidence('office', 'chat')?.occurredFrom).toBe(eventAt)
     const active = runtime.getIntent('office', result.intents[0]!.id)
+    if (legacyRequestHistory) {
+      expect(result.intents[0]).toMatchObject({ state: 'proposed', reason: 'legacy_request_history' })
+      expect(active).toBeUndefined()
+      expect(runtime.evaluateDue(dueAt)).toEqual([])
+      expect(runtime.listActions('office')).toEqual([])
+      return
+    }
     expect(active?.rule.due_at).toBe(dueAt)
     expect(runtime.evaluateDue(dueAt - 1)).toEqual([])
     expect(runtime.evaluateDue(dueAt).map(decision => decision.kind)).toEqual(['deliver'])

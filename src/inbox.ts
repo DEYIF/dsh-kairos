@@ -28,6 +28,7 @@ export type AdmittedInboxMessage = Readonly<{
   sender: string
   capturedAt?: string
   addressed?: 'direct' | 'mention'
+  legacyRequestHistory?: true
   text: string
 }>
 
@@ -53,9 +54,11 @@ export interface InboxWatchOptions {
   isPrivateMemberRequest?: (message: InboxMessage) => boolean
   /** Accepts a connector record without waiting for the legacy Router. False leaves it pending. */
   onAdmittedMessage?: (message: AdmittedInboxMessage) => false | void | Promise<false | void>
+  nativeReminderMode?: 'shadow' | 'active'
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
+const SEEN_IN_ACTIVE_PREFIX = 'kairos-inbox:seen-in-active:'
 const PENDING_BATCH = 'kairos-inbox:pending'
 const ADMITTED_PREFIX = 'kairos-inbox:admitted:'
 const PRIVATE_RECALL_PREFIX = 'kairos-inbox:private-recall:'
@@ -102,11 +105,15 @@ function seenKey(message: InboxMessage): string {
 interface PendingInboxBatch {
   requestId: string
   messageKeys: string[]
+  submittedInActive?: true
 }
 
-function finishInboxBatch(state: SourceContextLike['state'], seen: readonly string[]): void {
+function finishInboxBatch(state: SourceContextLike['state'], seen: readonly string[], submittedInActive?: true): void {
   const finish = () => {
-    for (const key of seen) state.set(SEEN_PREFIX + key, true)
+    for (const key of seen) {
+      state.set(SEEN_PREFIX + key, true)
+      if (submittedInActive && key.startsWith('feishu:')) state.set(SEEN_IN_ACTIVE_PREFIX + key, true)
+    }
     state.set(PENDING_BATCH, undefined)
   }
   if (state.transaction) state.transaction(finish)
@@ -343,7 +350,7 @@ export async function watchInbox(options: InboxWatchOptions): Promise<void> {
 }
 
 async function watchAdmittedInbox(
-  { ctx, signal, intervalMs }: InboxWatchOptions,
+  { ctx, signal, intervalMs, nativeReminderMode }: InboxWatchOptions,
   accept: NonNullable<InboxWatchOptions['onAdmittedMessage']>,
 ): Promise<void> {
   await ctx.ready
@@ -364,7 +371,13 @@ async function watchAdmittedInbox(
           if (signal.aborted) break
           cursor = key
           try {
-            if (await accept(message) === false) continue
+            const legacyBatch = ctx.state.get<PendingInboxBatch>(PENDING_BATCH)
+            const acceptedInLegacy = ctx.state.get<boolean>(SEEN_PREFIX + key) === true
+              && ctx.state.get<boolean>(SEEN_IN_ACTIVE_PREFIX + key) !== true
+            const pendingInLegacy = legacyBatch && !legacyBatch.submittedInActive && legacyBatch.messageKeys.includes(key)
+            const legacyRequestHistory = message.addressed && (nativeReminderMode === 'shadow'
+              || (nativeReminderMode === 'active' && (acceptedInLegacy || pendingInLegacy)))
+            if (await accept(legacyRequestHistory ? { ...message, legacyRequestHistory: true } : message) === false) continue
             ctx.state.set(ADMITTED_PREFIX + key, true)
           } catch {
             ctx.report(INBOX_HEALTH, { state: 'error', detail: '消息证据入队失败，稍后重试' })
@@ -385,6 +398,7 @@ async function watchAdmittedInbox(
  */
 async function watchLegacyInbox({
   ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateMemberRequest,
+  nativeReminderMode,
 }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
@@ -418,7 +432,7 @@ async function watchLegacyInbox({
             // A removed or newly private item must not be copied into a shared prompt on retry.
             if (!host.sessions.holds) throw new Error('无法核对缺少来源的待处理批次')
             const accepted = await host.sessions.holds(host.masterId, pending.requestId)
-            finishInboxBatch(ctx.state, accepted ? pending.messageKeys : [])
+            finishInboxBatch(ctx.state, accepted ? pending.messageKeys : [], pending.submittedInActive)
           } else if (fresh.length === 0 && !pending) {
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
@@ -469,13 +483,15 @@ async function watchLegacyInbox({
               ].join('\n')
             const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, timeZone, ...(principal === undefined ? {} : { principal }), ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}${unlinkedSection}`
             if (signal.aborted) break
+            const entry: PendingInboxBatch = pending ?? { requestId, messageKeys,
+              ...(nativeReminderMode === 'active' && { submittedInActive: true }) }
             if (!pending) {
-              const save = () => ctx.state.set(PENDING_BATCH, { requestId, messageKeys })
+              const save = () => ctx.state.set(PENDING_BATCH, entry)
               if (ctx.state.transaction) ctx.state.transaction(save)
               else save()
             }
             await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
-            finishInboxBatch(ctx.state, messageKeys)
+            finishInboxBatch(ctx.state, messageKeys, entry.submittedInActive)
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
               detail: `已把 ${batch.length} 条消息交给 Router 整理；${fresh.filter(message => !batchIds.has(inboxMessageKey(message))).length} 条等待下一批`,
