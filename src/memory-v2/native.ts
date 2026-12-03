@@ -12,6 +12,8 @@ import { isTimeZone } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
 
 const key = z.string().min(1).max(200)
+const audienceDeviceId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u)
+  .refine(id => id !== 'local' && id !== 'kairos-szpi')
 const source = z.enum(['inbox', 'duet', 'esp32-voice', 'esp32-sense', 'connector', 'room-dialogue'])
 const episodeSource = z.enum(['esp32-sense', 'connector'])
 const observationPredicateSchema = z.strictObject({
@@ -36,6 +38,7 @@ export const nativeBindingSchema = z.strictObject({
   purpose: key,
   peopleBySender: z.record(key, key).optional(),
   devicePersonId: key.optional(),
+  audienceDeviceId: audienceDeviceId.optional(),
   predicateCatalog: connectorPredicateCatalogSchema.optional(),
   observationPredicates: observationPredicatesSchema.optional(),
   observationCompositions: observationCompositionsSchema.optional(),
@@ -48,6 +51,16 @@ export const nativeBindingSchema = z.strictObject({
 
 type NativeBinding = z.infer<typeof nativeBindingSchema>
 type NativeSource = z.infer<typeof source>
+export interface NativeAudienceBinding {
+  endpointId: string
+  bindingRevision: number
+  scopeId: string
+  sourceKey: string
+  purpose: string
+  recipientId: string
+  deviceId: string
+}
+
 export interface NativeSignal {
   source: NativeSource
   endpointId: string
@@ -285,9 +298,22 @@ export class NativeIngress {
     return { revision: row.revision, peopleBySender }
   }
 
+  audienceBinding(endpointId: string): NativeAudienceBinding | undefined {
+    const row = this.binding('connector', endpointId)
+    if (!row) return
+    const binding = JSON.parse(row.payload) as NativeBinding
+    if (!binding.audienceDeviceId || !binding.devicePersonId) return
+    return { endpointId, bindingRevision: row.revision, scopeId: binding.scopeId, sourceKey: binding.sourceKey,
+      purpose: binding.purpose, recipientId: binding.devicePersonId, deviceId: binding.audienceDeviceId }
+  }
+
   bind(input: NativeBinding): void {
     const { source, endpointId, scopeId } = input
     const people = new Set(Object.values(input.peopleBySender ?? {}))
+    if (input.audienceDeviceId !== undefined && (source !== 'connector' || !input.devicePersonId
+      || !audienceDeviceId.safeParse(input.audienceDeviceId).success)) {
+      throw new Error('Room audience requires a connector, an enrolled member and the exact board ID')
+    }
     if (source === 'room-dialogue' && input.devicePersonId) throw new Error('Room dialogue requires enrolled participant principals')
     if (input.predicateCatalog?.length && (source !== 'connector' || !input.devicePersonId)) {
       throw new Error('Connector conditions require an enrolled member')

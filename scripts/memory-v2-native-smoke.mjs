@@ -16,14 +16,14 @@ import { boundStandingFixture, holdoutCandidates, holdoutSmoke } from './memory-
 import { familyBoundCandidates, familyBoundSmoke, familyStandingFixture } from './memory-v2-family-bound-smoke.mjs'
 import { createRoomAudioFixture, createRoomDialogueTurnsFixture, createRoomSpeakerFixture, createRoomStandingAmendmentFixture,
   roomAcknowledgementCandidates, roomAudioModel, roomDialogueTurnsSmoke, roomStandingAmendment,
-  roomStandingAmendmentCandidates } from './memory-v2-room-audio-smoke.mjs'
+  roomStandingAmendmentCandidates, roomTemporaryPermission } from './memory-v2-room-audio-smoke.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
   '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
-  '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment']
+  '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment', '--room-temporary-permission']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -31,7 +31,9 @@ const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
 const withRoomSpeaker = args.includes('--room-speaker')
 const withRoomDialogueTurns = args.includes('--room-dialogue-turns')
-const withRoomStandingAmendment = args.includes('--room-standing-amendment')
+const withRoomTemporaryPermission = args.includes('--room-temporary-permission')
+const withRoomStandingAmendment = args.includes('--room-standing-amendment') || withRoomTemporaryPermission
+const roomContinuation = withRoomTemporaryPermission ? roomTemporaryPermission : roomStandingAmendment
 const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker || withRoomDialogueTurns || withRoomStandingAmendment
 const withHousehold = args.includes('--household') || withIngress || withRoomAudio
 const withTerminals = args.includes('--terminals')
@@ -70,7 +72,7 @@ const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
 const roomSpeaker = withRoomSpeaker ? await createRoomSpeakerFixture(householdContinuation, repo) : undefined
-const roomAudioFixture = withRoomStandingAmendment ? createRoomStandingAmendmentFixture()
+const roomAudioFixture = withRoomStandingAmendment ? createRoomStandingAmendmentFixture(roomContinuation)
   : withRoomDialogueTurns ? createRoomDialogueTurnsFixture(householdContinuation)
   : roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
 
@@ -311,7 +313,8 @@ async function smoke() {
 
   if (withRoomDialogueTurns || withRoomStandingAmendment) return roomDialogueTurnsSmoke({
     base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture: roomAudioFixture,
-    continuation: withRoomStandingAmendment ? roomStandingAmendment : householdContinuation, amendment: withRoomStandingAmendment,
+    continuation: withRoomStandingAmendment ? roomContinuation : householdContinuation, amendment: withRoomStandingAmendment,
+    temporary: withRoomTemporaryPermission,
   })
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined,

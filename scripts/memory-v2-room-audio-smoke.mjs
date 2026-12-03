@@ -10,6 +10,7 @@ const dialogueDeskText = '书桌观察记录。参与者在写作业。'
 const dialoguePhoneText = '手机状态记录。娱乐短视频正在播放。课程查阅状态为关闭。'
 const originalRuleText = '苗苗，每次写作业的时候不要用手机。'
 export const roomStandingAmendment = '你如果要查资料，可以用手机。'
+export const roomTemporaryPermission = '你今天可以用手机。'
 const originalAction = '不要用手机'
 const homeworkCondition = '写作业'
 const phoneCondition = '用手机'
@@ -242,8 +243,8 @@ export function roomAcknowledgementCandidates(excerpt) {
   return { facts: [], intents: [] }
 }
 
-export function createRoomStandingAmendmentFixture() {
-  return createRoomDialogueTurnsFixture(roomStandingAmendment, originalRuleText)
+export function createRoomStandingAmendmentFixture(continuation = roomStandingAmendment) {
+  return createRoomDialogueTurnsFixture(continuation, originalRuleText)
 }
 
 export function roomStandingAmendmentCandidates(request) {
@@ -274,7 +275,7 @@ export function roomStandingAmendmentCandidates(request) {
 }
 
 export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery,
-  fixture, continuation, amendment = false }) {
+  fixture, continuation, amendment = false, temporary = false }) {
   const scenario = amendment ? 'room-standing-amendment' : 'room-dialogue-turns'
   const scopeId = 'household-' + (amendment ? 'standing-amendment' : 'dialogue-turns') + '-' + runId
   const timeZone = 'Asia/Hong_Kong'
@@ -389,11 +390,11 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
     const intent = readCurrent(intentId)
     assert.equal(intent.state, 'active')
     if (amendment) {
-      assert.equal(intent.revision, initial.revision + 1)
+      assert.equal(intent.revision, initial.revision + (temporary ? 0 : 1))
       assert.equal(intent.recipientId, child)
-      assert.equal(intent.basisEvidenceId, agreement.id)
+      assert.equal(intent.basisEvidenceId, temporary ? anchor.id : agreement.id)
       assert.deepEqual(intent.rule.when, initial.rule.when)
-      assert.deepEqual(intent.rule.exceptions, [[quotedCondition(researchException)]])
+      assert.deepEqual(intent.rule.exceptions, temporary ? [] : [[quotedCondition(researchException)]])
       const asrCalls = fixture.requests
       assert.deepEqual(await turn('guardian-continued', fixture.wav, guardianToken, 12_000, 'child-acknowledged'), { queued: false })
       assert.equal(fixture.requests, asrCalls)
@@ -427,7 +428,24 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
     const readDecision = db.prepare(`
       SELECT payload FROM v2_notice_decision WHERE scope_id = ? AND occurrence_id = ? ORDER BY sequence DESC LIMIT 1
     `)
-    if (amendment) {
+    if (temporary) {
+      const window = db.prepare('SELECT valid_from AS startsAt, valid_until AS endsAt FROM v2_temporary_standing_permission WHERE scope_id=? AND intent_id=?')
+        .get(scopeId, intentId)
+      assert.equal(window.startsAt, startsAt + 17_000)
+      assert.equal(new Date(window.endsAt + 8 * 3600_000).toISOString().slice(11), '00:00:00.000Z')
+      const exceptionEpisode = 'dialogue-permission-today'
+      await attachActivity(exceptionEpisode)
+      await publishObservation(exceptionEpisode, sources[0])
+      await publishObservation(exceptionEpisode, sources[1])
+      assert.deepEqual(JSON.parse(readDecision.get(scopeId, exceptionEpisode).payload).result,
+        { kind: 'silent', reason: 'temporary_exception_applies', evidence_ids: [agreement.id] })
+      assert.deepEqual(await command('actions', { scopeId }), [])
+      const withdrawal = await command('evidence-withdraw', { scopeId, evidenceId: agreement.id })
+      assert.deepEqual(withdrawal.evidenceIds, [agreement.id])
+      assert.equal(db.prepare('SELECT 1 FROM v2_temporary_standing_permission WHERE scope_id=? AND evidence_id=?')
+        .get(scopeId, agreement.id), undefined)
+      assert.deepEqual(readCurrent(intentId), initial)
+    } else if (amendment) {
       const exceptionEpisode = 'dialogue-research-exception'
       await attachActivity(exceptionEpisode)
       await publishObservation(exceptionEpisode, sources[0])
@@ -457,8 +475,10 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
     assert.equal(db.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id = ? AND source_key = ?').get(scopeId, roomSource).count, 3)
     console.log(JSON.stringify({ scopeId, roomTurns: [anchor.id, acknowledgement.id, agreement.id],
       evidence: [desk.id, phone.id], recipient: child, actionId: dispatched.action.id, outbox: 'sent', delivered,
-      ...(amendment && { amendedIntent: intentId, revisions: [initial.revision, intent.revision],
+      ...(amendment && !temporary && { amendedIntent: intentId, revisions: [initial.revision, intent.revision],
         exception: researchException, exceptionDecision: 'exception_applies', replay: 'duplicate' }),
+      ...(temporary && { unchangedRevision: intent.revision, exceptionDecision: 'temporary_exception_applies',
+        withdrawnPermission: agreement.id }),
       silent: ['missing_context', 'different_conversation', 'unrelated_speaker'] }, null, 2))
   } finally {
     db.close()

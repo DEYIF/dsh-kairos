@@ -289,6 +289,12 @@ function execute(runtime: MemoryRuntime, input: z.infer<typeof commands>, option
     case 'work-subscription': return options.automaticWork?.get(input.scopeId, input.id)
     case 'terminal-bind': {
       if (!options.routes) throw new Error('Terminal configuration is unavailable')
+      const terminal = input.input
+      if (terminal.channel === 'esp32' && terminal.audienceEndpointId) {
+        const audience = options.native?.audienceBinding(terminal.audienceEndpointId)
+        if (!audience || audience.scopeId !== terminal.scopeId || audience.recipientId !== terminal.recipientId
+          || audience.deviceId !== terminal.destination) throw new Error('Room audience source does not match the terminal')
+      }
       return options.routes.bind(input.input)
     }
     case 'terminal-disable': return { disabled: options.routes?.disable(input.scopeId, input.id) ?? false }

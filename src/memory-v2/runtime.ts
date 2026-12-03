@@ -94,6 +94,11 @@ const SCHEMA = `
     PRIMARY KEY (scope_id, purpose, recipient_id, intent_id),
     FOREIGN KEY (scope_id,intent_id) REFERENCES v2_notice_intent(scope_id,id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_temporary_standing_permission (
+    scope_id TEXT NOT NULL, intent_id TEXT NOT NULL, evidence_id TEXT NOT NULL,
+    valid_from INTEGER NOT NULL, valid_until INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (scope_id, intent_id, evidence_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_semantic_observation (
     scope_id TEXT NOT NULL, episode_id TEXT NOT NULL, evidence_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (scope_id, episode_id, evidence_id)
@@ -333,6 +338,51 @@ export class MemoryRuntime {
       RETURNING id`).all(scopeId, id, revision).map(row => String(row.id))
   }
 
+  /** The linked dialogue has established a bounded permission for this exact standing rule. */
+  addTemporaryStandingPermission(scopeId: string, id: string, expectedRevision: number,
+    evidenceId: string, access: EvidenceAccess, from: number, until: number, now: number): string[] {
+    return this.store.transaction(() => {
+      const intent = this.getIntent(scopeId, id)
+      if (!intent || intent.revision !== expectedRevision || intent.state === 'canceled'
+        || intent.rule.source !== 'ambient_claim' || intent.episodeId !== undefined || !intent.rule.when?.length
+        || !Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from > now || until <= now
+        || evidenceId === intent.basisEvidenceId || !this.store.getEvidence(scopeId, evidenceId, false)
+        || !this.canRemember(intent, evidenceId, access, now) || !this.allowed(intent, now, true)) return []
+      const permission = { recipientId: intent.recipientId, purpose: intent.purpose,
+        textDigest: createHash('sha256').update(intent.text).digest('hex'), access }
+      const inserted = this.store.db.prepare(
+        'INSERT INTO v2_temporary_standing_permission VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+      ).run(scopeId, id, evidenceId, from, until, JSON.stringify(permission))
+      if (!inserted.changes || this.mode !== 'active') return []
+      const rows = this.store.db.prepare(`
+        UPDATE v2_notice_action SET status='canceled'
+        WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0 AND json_extract(payload,'$.revision')=?
+          AND status IN ('queued','dispatching','submitted','unknown')
+        RETURNING id, occurrence_id
+      `).all(scopeId, id, intent.revision)
+      for (const row of rows) this.recordDecision(intent, String(row.occurrence_id), now, temporaryPermissionDecision(evidenceId))
+      return rows.map(row => String(row.id))
+    })
+  }
+
+  private temporaryStandingPermission(intent: NoticeIntent, now: number): string | undefined {
+    if (intent.rule.source !== 'ambient_claim' || intent.episodeId !== undefined) return
+    const rows = this.store.db.prepare(`
+      SELECT evidence_id AS evidenceId,payload FROM v2_temporary_standing_permission
+      WHERE scope_id=? AND intent_id=? AND valid_from<=? AND valid_until>?
+      ORDER BY valid_from DESC,evidence_id
+    `).all(intent.rule.scope_id, intent.rule.id, now, now) as (PayloadRow & { evidenceId: string })[]
+    if (!rows.length) return
+    const currentDigest = createHash('sha256').update(intent.text).digest('hex')
+    for (const row of rows) {
+      const { recipientId, purpose, textDigest, access } = payload<{
+        recipientId: string; purpose: string; textDigest: string; access: EvidenceAccess
+      }>(row)
+      if (recipientId === intent.recipientId && purpose === intent.purpose && textDigest === currentDigest
+        && this.canRemember(intent, row.evidenceId, access, now)) return row.evidenceId
+    }
+  }
+
   /** A trusted end event is final for this occurrence. Duplicate and later end events are idempotent. */
   closeEpisode(scopeId: string, episodeId: string, endedAt: number, now = Date.now()): SemanticDecision[] {
     if (!episodeId.trim() || !Number.isSafeInteger(endedAt) || !Number.isSafeInteger(now) || endedAt > now) {
@@ -451,7 +501,8 @@ export class MemoryRuntime {
       if (intent.purpose !== purpose || compareActor(rule.actor, episode.actor) !== 'match'
         || ((!rule.actor?.person_id && !rule.actor?.role) && intent.recipientId !== episode.actor?.person_id)
         || episodePredatesIntent(episode, rule)
-        || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)) continue
+        || (rule.valid_until !== undefined && now >= rule.valid_until) || !this.allowed(intent, now)
+        || this.temporaryStandingPermission(intent, now)) continue
       for (const predicate of [...(rule.when ?? []), ...(rule.exceptions ?? []).flat()]) {
         if (predicate.connector || (accept && !accept(predicate))) continue
         if (predicate.observation && !matchesObservationBinding(predicate.observation, currentBinding)) continue
@@ -508,12 +559,15 @@ export class MemoryRuntime {
         return closed
       }
       const evidence = observed.filter(item => this.canUseObservation(intent, item, now))
-      const result = evaluateOpportunity({
+      const authorized = this.allowed(intent, now)
+      const permissionId = authorized && episode?.scope_id === scopeId && compareActor(intent.rule.actor, episode.actor) === 'match'
+        ? this.temporaryStandingPermission(intent, now) : undefined
+      const result = permissionId ? temporaryPermissionDecision(permissionId) : evaluateOpportunity({
         intent: intent.rule,
         episode,
         evidence,
         now,
-        authorization: this.allowed(intent, now) ? 'allowed' : 'denied',
+        authorization: authorized ? 'allowed' : 'denied',
       })
       const sequence = this.recordDecision(intent, occurrence, now, result)
       if (result.kind === 'deliver' && this.mode === 'active') {
@@ -568,10 +622,10 @@ export class MemoryRuntime {
     `).run(id, scopeId, intentId, occurrence, JSON.stringify(action))
   }
 
-  private allowed(intent: NoticeIntent, now: number): boolean {
+  private allowed(intent: NoticeIntent, now: number, ignoreMute = false): boolean {
     if (intent.prerequisiteReview === 'required'
       || this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
-    if (this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
+    if (!ignoreMute && this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
       .get(intent.rule.scope_id, intent.purpose, intent.recipientId, intent.rule.id)) return false
     if (intent.channel !== 'local-file'
       && !this.routes?.resolve(intent.rule.scope_id, intent.recipientId, intent.channel, intent.terminal)) return false
@@ -701,7 +755,7 @@ export class MemoryRuntime {
     return intent?.state === 'active' && intent.revision === action.revision
       && (action.expiresAt === undefined || action.expiresAt > now)
       && (!usesEpisode(intent) || !this.episodeClosed(action.scopeId, occurrence))
-      && this.allowed(intent, now)
+      && this.allowed(intent, now) && !this.temporaryStandingPermission(intent, now)
   }
 
   private decisionStillAllows(action: NoticeAction, occurrenceId: string, now: number): boolean {
@@ -744,6 +798,10 @@ export class MemoryRuntime {
 
 function usesEpisode(intent: NoticeIntent): boolean {
   return Boolean(intent.rule.when?.length || intent.rule.exceptions?.length)
+}
+
+function temporaryPermissionDecision(evidenceId: string): SemanticDecision {
+  return { kind: 'silent', reason: 'temporary_exception_applies', evidence_ids: [evidenceId] }
 }
 
 export function canRememberEvidence(grant: Grant, subject: string, purpose: string, sourceKey: string, kind: string): boolean {

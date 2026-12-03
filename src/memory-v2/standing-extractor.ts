@@ -173,6 +173,27 @@ function trimSentence(text: string): string {
   return text.trim().replace(/[。！？.!?；;]+$/u, '').trimEnd()
 }
 
+/** A linked speaker can give the listener today's permission for the same prohibited behavior. */
+export function exactTemporaryStandingPermission(input: StandingExceptionInput): 'today' | undefined {
+  const { text } = input
+  if (unquotedText(text) !== text) return
+  const clauses = speechClauses(text).filter(clause => Boolean(clause.trim()))
+  const [clause] = clauses
+  if (!clause || clauses.length !== 1 || /[?？]/u.test(clause)) return
+  const speech = trimSentence(clause).replace(neutralContinuation, '')
+  const chinese = /^(?:你|您)\s*今天\s*(?:可以|[允准準][许許])\s*(.+)$/u.exec(speech)
+  const english = /^you\s+(?:(today)\s+)?(?:may|can|are (?:allowed|permitted) to)\s+(.+?)(?:\s+(today))?$/iu.exec(speech)
+  const permitted = chinese?.[1] ?? (english && (english[1] || english[3]) ? english[2] : undefined)
+  const action = trimSentence(input.action)
+  const restricted = directiveText(action).replace(prohibition, '')
+  const original = unquotedText(input.originalText)
+  if (!permitted || !restricted || !prohibition.test(directiveText(action))
+    || (chinese ? permitted !== restricted : permitted.toLowerCase() !== restricted.toLowerCase())
+    || !speechClauses(original).some(part => citesText(part, action)
+      && !reportedPrefix.test(part.slice(0, part.indexOf(action))))) return
+  return 'today'
+}
+
 function permissionPrerequisites(clause: string, restrictedBehavior: string, explicitOnly: boolean): string | undefined {
   const text = trimSentence(clause).replace(neutralContinuation, '')
   const explicit = chinesePermissionCondition.exec(text)

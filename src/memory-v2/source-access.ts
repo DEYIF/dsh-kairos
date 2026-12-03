@@ -5,6 +5,7 @@ import { connectorActivitySetupSchema, type ConnectorActivityPlan, type Observed
 
 const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+export const roomAudiencePredicate = 'room.recipient_alone'
 const typedFactKey = z.string().trim().min(1).max(120)
 const typedFactValue = z.union([z.boolean(), z.number(), z.string().trim().min(1).max(400)])
 const activityPredicate = z.strictObject({ key: typedFactKey, value: typedFactValue })
@@ -72,6 +73,8 @@ export interface IssuedSourceCredential {
 }
 
 interface StoredCredential {
+  id: string
+  created_at: number
   source: ExternalIngressSource
   endpoint_id: string
   binding_revision: number
@@ -79,6 +82,12 @@ interface StoredCredential {
   addressee_key: string | null
   audio_plan_json: string | null
   evidence_plan_json: string | null
+}
+
+interface RoomAudienceCredential {
+  id: string
+  endpointId: string
+  issuedAt: number
 }
 
 interface StoredObservedCapture {
@@ -118,7 +127,7 @@ const schema = `
   ) STRICT;
 `
 
-const credentialSelection = `SELECT source, endpoint_id, binding_revision, speaker_key, addressee_key,
+const credentialSelection = `SELECT credential.id, credential.created_at, source, endpoint_id, binding_revision, speaker_key, addressee_key,
   audio.plan_json AS audio_plan_json, typed.plan_json AS evidence_plan_json FROM v2_source_credential AS credential
   LEFT JOIN v2_source_room_audio_permission AS audio ON audio.credential_id=credential.id
   LEFT JOIN v2_source_typed_evidence_permission AS typed ON typed.credential_id=credential.id`
@@ -228,6 +237,31 @@ export class SourceAccess {
       const route = this.authorize(token, expectedSource)
       if (route) return callback(route)
     })
+  }
+
+  withRoomAudienceCredential<T>(token: string, callback: (credential: RoomAudienceCredential) => T): T | undefined {
+    if (!tokenPattern.test(token)) return
+    return this.store.transaction(() => {
+      const row = this.store.db.prepare(`${credentialSelection}
+        WHERE token_digest=? AND source='connector' AND revoked_at IS NULL`)
+        .get(digest(token)) as StoredCredential | undefined
+      if (row && this.allowsRoomAudience(row)) {
+        return callback({ id: row.id, endpointId: row.endpoint_id, issuedAt: row.created_at })
+      }
+    })
+  }
+
+  isRoomAudienceCredential(id: string, endpointId: string): boolean {
+    const row = this.store.db.prepare(`${credentialSelection}
+      WHERE credential.id=? AND endpoint_id=? AND source='connector' AND revoked_at IS NULL`)
+      .get(id, endpointId) as StoredCredential | undefined
+    return row !== undefined && this.allowsRoomAudience(row)
+  }
+
+  private allowsRoomAudience(row: StoredCredential): boolean {
+    const route = this.currentRoute(row)
+    return route?.source === 'connector' && route.evidence?.some(({ key, values }) =>
+      key === roomAudiencePredicate && values.includes(true) && values.includes(false)) === true
   }
 
   roomRecallCredential(token: string): string | undefined {

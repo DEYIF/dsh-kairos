@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
 import { affirmationNeedsCitation, groundingWindows, onlyReportsVisualSetup, refutationNeedsCitation } from './grounding-citations.ts'
 import {
-  compileStandingException, compileStandingIntent, exactStandingException, standingExceptionInput, standingExceptionJsonSchema,
+  compileStandingException, compileStandingIntent, exactStandingException, exactTemporaryStandingPermission, standingExceptionInput, standingExceptionJsonSchema,
   standingExceptionPrompt, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt,
 } from './standing-extractor.ts'
 
@@ -143,6 +143,7 @@ export type SemanticExtractionResult = Omit<z.output<typeof extractionResult>, '
   standingReviewRequired?: 'conditional' | 'future_episodes'
   compiledStanding?: true
   standingException?: { exceptions: Array<Array<{ key: string; value: string }>> }
+  temporaryStandingPermission?: 'today'
 }
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
 
@@ -221,6 +222,8 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
 
     const exception = options.compactStanding ? standingExceptionInput(parsedInput) : undefined
     if (exception) {
+      const temporaryStandingPermission = exactTemporaryStandingPermission(exception)
+      if (temporaryStandingPermission) return { intents: [], facts: [], temporaryStandingPermission }
       const raw = await complete(standingExceptionPrompt, exception, 'kairos_standing_exception', standingExceptionJsonSchema)
         .catch(() => undefined)
       const compiled = (raw === undefined ? undefined : compileStandingException(exception, raw)) ?? exactStandingException(exception)

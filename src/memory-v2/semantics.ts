@@ -107,7 +107,7 @@ export type SemanticDecision =
   | {
     kind: 'silent'
     reason: 'invalid_intent' | 'scope_mismatch' | 'expired' | 'episode_outside_validity'
-      | 'actor_mismatch' | 'condition_refuted' | 'exception_applies'
+      | 'actor_mismatch' | 'condition_refuted' | 'exception_applies' | 'temporary_exception_applies'
       | 'authorization_pending' | 'authorization_denied'
     evidence_ids: string[]
   }

@@ -19,7 +19,11 @@ import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtime = 'esp32-recall-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtime)
-const port = 3184
+const options = process.argv.slice(2)
+assert(options.every(option => ['--whisper', '--shared-audience'].includes(option)) && new Set(options).size === options.length,
+  'Usage: node scripts/memory-v2-esp32-recall-smoke.mjs [--whisper] [--shared-audience]')
+const sharedAudience = options.includes('--shared-audience')
+const port = sharedAudience ? 3186 : 3184
 const baseUrl = 'http://127.0.0.1:' + port
 const deviceId = 'esp32-recall-fixture'
 const scopeId = runtime
@@ -33,9 +37,6 @@ const noteSource = 'approved-note-fixture'
 const query = '凯罗斯，查记忆：台灯'
 const rawNote = 'SYNTHETIC_NOTE_ONLY_' + runtime
 const stub = 'Kairos room memory reply'
-const options = process.argv.slice(2)
-assert(options.length === 0 || (options.length === 1 && options[0] === '--whisper'),
-  'Usage: node scripts/memory-v2-esp32-recall-smoke.mjs [--whisper]')
 const realAsr = options.includes('--whisper')
 const listedValue = realAsr ? '紫色台燈' : '紫色台灯'
 const excludedValue = realAsr ? '紅色台燈' : '红色台灯'
@@ -276,7 +277,25 @@ try {
   }
   await command('native-bind', { input: { scopeId, timeZone: 'Asia/Hong_Kong', purpose, source: 'room-dialogue', endpointId: deviceId,
     sourceKey: roomSource, peopleBySender: { [speakerKey]: speakerId, [listenerKey]: listenerId } } })
-  const terminal = await command('terminal-bind', { input: { scopeId, recipientId: speakerId, channel: 'esp32', destination: deviceId } })
+  const audienceEndpointId = 'fixture-room-presence'
+  let audienceCredential
+  if (sharedAudience) {
+    await command('native-bind', { input: { scopeId, timeZone: 'Asia/Hong_Kong', purpose, source: 'connector',
+      endpointId: audienceEndpointId, sourceKey: audienceEndpointId, devicePersonId: speakerId, audienceDeviceId: deviceId } })
+    await grant(speakerId, 'remember', { sourceKeys: [audienceEndpointId], kinds: ['room-audience'] }, 'kairos', 'audience-remember')
+    audienceCredential = await command('source-credential-issue', { input: { source: 'connector', endpointId: audienceEndpointId,
+      evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
+  }
+  const terminal = await command('terminal-bind', { input: { scopeId, recipientId: speakerId, channel: 'esp32', destination: deviceId,
+    ...(sharedAudience && { audienceEndpointId }) } })
+  const reportAudience = async (recipientAlone, observedAt = Date.now(), expected = 'recorded', status = 202) => {
+    const response = await fetch(baseUrl + '/kairos/api/memory-v2/room-audience', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-kairos-source-token': audienceCredential.token },
+      body: JSON.stringify({ recipientAlone, observedAt: new Date(observedAt).toISOString() }), signal: AbortSignal.timeout(8_000),
+    })
+    assert.equal(response.status, status, await response.clone().text())
+    if (status === 202) assert.equal((await response.json()).status, expected)
+  }
   async function roomCredential(recall) {
     return command('source-credential-issue', { input: { source: 'room-dialogue', endpointId: deviceId, speakerKey,
       addresseeKey: listenerKey, audio: { addressees: [{ key: listenerKey, aliases: ['苗苗'] }], ...(recall ? { recall: true } : {}) } } })
@@ -325,6 +344,7 @@ try {
 
   const restrictions = { channels: ['esp32'], routeIds: [terminal.id], sourceKeys: [roomSource], roomRecall: true }
   await grant(speakerId, 'deliver', restrictions)
+  if (sharedAudience) await reportAudience(true)
   await sample(asset.known, 'queued')
   const first = await waitFor(() => receipts()[0]?.status === 'sent' ? receipts()[0] : undefined, 'real ESP32 playback receipt')
   assert.equal(first.text, stub)
@@ -339,12 +359,62 @@ try {
   const second = await waitFor(() => receipts()[1]?.status === 'pending' ? receipts()[1] : undefined, 'queued authorization recheck')
   assert.equal(second.text, stub)
   assert.deepEqual(second.channel.address, { routeId: second.id })
-  await command('revoke', { scopeId, id: speakerId + '-deliver' })
+  if (sharedAudience) await reportAudience(false)
+  else await command('revoke', { scopeId, id: speakerId + '-deliver' })
   await pause(false)
-  const final = await waitFor(() => receipts()[1]?.status === 'dropped' ? receipts()[1] : undefined, 'revoked playback withdrawal')
+  const final = await waitFor(() => receipts()[1]?.status === 'dropped' ? receipts()[1] : undefined, 'blocked room playback')
   assert.equal(final.id, second.id)
   assert.equal(playback.size, 1)
   assert.equal(receipts().length, 2)
+
+  let audienceControls
+  if (sharedAudience) {
+    await grant(speakerId, 'deliver', { channels: ['esp32'], routeIds: [terminal.id], sourceKeys: [noteSource] },
+      'kairos', 'notice-deliver')
+    const createNotice = id => command('intent', { input: {
+      rule: { id, scope_id: scopeId, source: 'explicit_request', due_at: Date.now() }, basisEvidenceId: 'approval',
+      recipientId: speakerId, purpose, text: 'Synthetic private reminder', channel: 'esp32', revision: 1, state: 'active',
+    } })
+    const action = async id => (await command('actions', { scopeId })).find(row => row.action.intentId === id)
+    const noticeReceipt = id => outbox.prepare("SELECT json_extract(value, '$.status') AS status FROM outbox WHERE id=?")
+      .get(id)?.status
+    async function waitNotice(id, status) {
+      return waitFor(async () => {
+        const row = await action(id)
+        return row && noticeReceipt(row.action.id) === status ? row : undefined
+      }, id + ' notice receipt ' + status)
+    }
+    await pause(true)
+    await createNotice('becomes-unknown')
+    await waitNotice('becomes-unknown', 'pending')
+    const knownAt = Date.now()
+    await reportAudience(true, knownAt)
+    await reportAudience(null, knownAt)
+    await pause(false)
+    await waitNotice('becomes-unknown', 'dropped')
+    assert.equal(playback.size, 1)
+
+    await pause(true)
+    await createNotice('credential-revoked')
+    await waitNotice('credential-revoked', 'pending')
+    const confirmedAt = Date.now()
+    await reportAudience(true, confirmedAt)
+    await reportAudience(false, confirmedAt - 10, 'ignored')
+    await command('source-credential-revoke', { id: audienceCredential.id })
+    await reportAudience(true, Date.now(), undefined, 401)
+    await pause(false)
+    await waitNotice('credential-revoked', 'dropped')
+    assert.equal(playback.size, 1)
+
+    audienceCredential = await command('source-credential-issue', { input: { source: 'connector', endpointId: audienceEndpointId,
+      evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
+    await reportAudience(true)
+    await createNotice('recognized-alone')
+    await waitNotice('recognized-alone', 'sent')
+    assert.equal(playback.size, 2)
+    audienceControls = { visitorBeforeRecall: 'dropped', uncertainBeforeNotice: 'dropped',
+      revokedBeforeNotice: 'dropped', knownAloneNotice: 'sent', playbackCount: playback.size }
+  }
 
   const archive = await readArchive()
   const memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
@@ -359,8 +429,9 @@ try {
   }
   assert.deepEqual(await readdir(join(dir, 'data', 'voice', 'esp32')), [])
   console.log(JSON.stringify({ runtime, asr: realAsr ? 'local Whisper base' : 'loopback transcript fixture',
-    speakerMatcher: 'CAM++', captures, uploads, playedSamples: played.bytes / 2, receipt: first.id, revokedReceipt: final.id,
-    replayQuiet: true, unknownStayedLocal: true, noRoomEvidence: true, sharedArchiveExcluded: true, onePlayback: true }))
+    speakerMatcher: 'CAM++', captures, uploads, playedSamples: played.bytes / 2, receipt: first.id, blockedReceipt: final.id,
+    replayQuiet: true, unknownStayedLocal: true, noRoomEvidence: true, sharedArchiveExcluded: true,
+    ...(sharedAudience ? { audienceControls } : { onePlayback: true }) }))
 } finally {
   outbox?.close()
   board?.terminate()

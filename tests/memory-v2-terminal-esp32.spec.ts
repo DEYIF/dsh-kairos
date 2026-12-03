@@ -76,6 +76,17 @@ test('keeps the exact route, action ID and earlier deadline on the gateway call'
   expect(play).toHaveBeenCalledOnce()
   expect(await transport(notice())).toBe('sent')
   expect(play.mock.lastCall?.[0].expiresAt).toBe(new Date(at + 90_000).toISOString())
+
+  const audienceBound = createEsp32NoticeTransport({
+    resolveRoute: () => ({ ...route, expiresAt: at + 800 }), play, now: () => at,
+  })
+  expect(await audienceBound(action)).toBe('sent')
+  expect(play.mock.lastCall?.[0].expiresAt).toBe(new Date(at + 800).toISOString())
+  const expiredAudience = createEsp32NoticeTransport({
+    resolveRoute: () => ({ ...route, expiresAt: at }), play, now: () => at,
+  })
+  expect(await expiredAudience(action)).toBe('gone')
+  expect(play).toHaveBeenCalledTimes(3)
 })
 
 test('distinguishes unavailable hardware from uncertain playback', async () => {

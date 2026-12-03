@@ -68,6 +68,69 @@ function observeArrival(runtime: MemoryRuntime, scopeId: string, id: string) {
 }
 
 describe('memory v2 persistent runtime', () => {
+  it('keeps scoped temporary permission through restart and restores the standing rule on expiry or withdrawal', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-temporary-permission-'))
+    try {
+      const path = join(directory, 'memory.sqlite')
+      let runtime = setup('active', path)
+      installAmbientRule(runtime)
+      const baseRule = runtime.getIntent('home', 'study')!
+      const record = { scopeId: 'home', id: 'today-permission', externalId: 'today-permission', kind: 'asr',
+        sourceKey: 'room-audio', receivedAt: now, occurredFrom: now - 100, occurredTo: now }
+      const access = { kind: 'asr' as const, subjectIds: ['guardian', 'child'] }
+      for (const personId of access.subjectIds) {
+        runtime.store.putGrant({ scopeId: 'home', id: 'remember-' + personId, operation: 'remember',
+          grantedByPersonId: personId, subjectPersonId: personId, purpose: baseRule.purpose, granteeRef: 'kairos',
+          confirmationEvidenceId: 'talk', validFrom: now - 1, restrictions: { sourceKeys: ['room-audio'], kinds: ['asr'] },
+        })
+      }
+      runtime.store.appendEvidence(record)
+      const deliverable = episode('pending')
+      observe(runtime, deliverable, 'activity', [{ key: 'activity', value: 'homework' }])
+      observe(runtime, deliverable, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
+      const pending = runtime.listActions('home')[0]!.action
+      await runtime.dispatchNext(() => 'submitted', now)
+      expect(runtime.addTemporaryStandingPermission('home', 'study', 1, record.id, access, now, now + 500, now)).toEqual([pending.id])
+      const stored = runtime.store.db.prepare('SELECT payload FROM v2_temporary_standing_permission WHERE evidence_id=?').get(record.id)
+      expect(JSON.parse(String(stored?.payload))).toMatchObject({ textDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) })
+      expect(String(stored?.payload)).not.toContain(baseRule.text)
+      expect(runtime.validateDelivery(pending.id, pending.id, pending.text, now)).toBeUndefined()
+      expect(runtime.getIntent('home', 'study')).toEqual(baseRule)
+
+      runtime.store.close()
+      db = new MemoryStore(path)
+      runtime = new MemoryRuntime(db, 'active')
+      const facts = [...baseRule.rule.when!]
+      const proof = (name: string, at: number) => {
+        const context = { ...episode(name), event_at: at }
+        return ['activity', 'phone'].flatMap(sourceKey => runtime.recordObservation({
+          scopeId: 'home', id: name + ':' + sourceKey, externalId: name + ':' + sourceKey,
+          kind: 'observation', sourceKey, receivedAt: at, occurredFrom: at, occurredTo: at + 1,
+        }, context, facts, at)).at(-1)
+      }
+      expect(proof('while-permitted', now + 499)).toMatchObject({
+        kind: 'silent', reason: 'temporary_exception_applies', evidence_ids: [record.id],
+      })
+      expect(proof('next-window', now + 500)).toMatchObject({ kind: 'deliver' })
+
+      const corrected = { ...record, id: 'permission-to-withdraw', externalId: 'permission-to-withdraw' }
+      runtime.store.appendEvidence(corrected)
+      runtime.addTemporaryStandingPermission('home', 'study', 1, corrected.id, access, now + 500, now + 900, now + 500)
+      expect(proof('before-withdrawal', now + 501)).toMatchObject({ reason: 'temporary_exception_applies' })
+      expect(withdrawMemoryEvidence(runtime, 'home', corrected.id, now + 502).evidenceIds).toEqual([corrected.id])
+      expect(runtime.store.db.prepare('SELECT 1 FROM v2_temporary_standing_permission WHERE evidence_id=?').get(corrected.id))
+        .toBeUndefined()
+      expect(runtime.getIntent('home', 'study')).toEqual(baseRule)
+      expect(proof('after-withdrawal', now + 503)).toMatchObject({ kind: 'deliver' })
+      withdrawMemoryEvidence(runtime, 'home', baseRule.basisEvidenceId, now + 504)
+      expect(runtime.store.db.prepare('SELECT 1 FROM v2_temporary_standing_permission WHERE scope_id=?').get('home')).toBeUndefined()
+    } finally {
+      db?.close()
+      db = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('withdraws pending actions from a derived basis and preserves a sending receipt', async () => {
     const runtime = setup()
     const publish = (id: string, evidenceId: string) => runtime.putIntent({

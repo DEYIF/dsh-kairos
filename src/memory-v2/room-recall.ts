@@ -5,7 +5,7 @@ import { queryMemory } from './query.ts'
 import { renderMemoryRecall } from './recall-text.ts'
 import type { MemoryStore } from './store.ts'
 import { ESP32_NOTICE_CHANNEL } from './terminal-esp32.ts'
-import type { TerminalRef, TerminalRoutes } from './terminal-routes.ts'
+import type { TerminalBinding, TerminalRef, TerminalRoutes } from './terminal-routes.ts'
 
 const kind = 'kairos-room-recall'
 const stub = 'Kairos room memory reply'
@@ -71,6 +71,7 @@ export class RoomMemoryRecall {
     private readonly resolveSpeaker: (endpointId: string, speakerKey: string) => RoomRecallSpeaker | undefined,
     private readonly deliver: (request: RoomRecallDelivery) => Promise<DeliveryResult>,
     private readonly currentCredential: (credentialId: string, endpointId: string, speakerKey: string) => boolean,
+    private readonly playbackDeadline?: (binding: TerminalBinding, purpose: string, now: number) => number | undefined,
   ) { store.db.exec(schema) }
 
   enqueue(input: RoomRecallInput, source: Pick<SourceContextLike, 'notify'>, now = Date.now()): boolean {
@@ -153,7 +154,11 @@ export class RoomMemoryRecall {
       if (row?.status !== 'pending') return 'gone'
       const basis = JSON.parse(row.payload) as RecallBasis
       const current = this.authorize(basis, now)
-      if (row.expires_at <= now || row.query === null || JSON.stringify(current) !== row.payload) {
+      const route = this.routes.resolve(basis.scopeId, basis.principalId, ESP32_NOTICE_CHANNEL, basis.terminal)
+      const allowedUntil = route?.channel === 'esp32' && route.audienceEndpointId
+        ? this.playbackDeadline?.(route, basis.purpose, now) : Infinity
+      const expiresAt = Math.min(row.expires_at, allowedUntil ?? now)
+      if (expiresAt <= now || row.query === null || JSON.stringify(current) !== row.payload) {
         this.store.db.prepare("UPDATE v2_room_recall_request SET query=NULL,status='gone' WHERE id=?").run(id)
         return 'gone'
       }
@@ -162,7 +167,7 @@ export class RoomMemoryRecall {
       // The gateway bounds UTF-16 length. Keep the first complete item if a second one would exceed it.
       const text = answer.length <= 600 ? answer : answer.split('\n')[0]!
       this.store.db.prepare("UPDATE v2_room_recall_request SET status='sending' WHERE id=?").run(id)
-      return { id, text, deviceId: basis.endpointId, expiresAt: row.expires_at }
+      return { id, text, deviceId: basis.endpointId, expiresAt }
     })
     if (typeof delivery === 'string') return delivery
     let result: DeliveryResult = 'unknown'

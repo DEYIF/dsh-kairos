@@ -17,7 +17,7 @@ import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
 import { legacyTicketResultId, type LegacyReminderAttempt } from '../source.ts'
 import type { ReportStore } from '../reports.ts'
-import { TerminalRoutes, type ExternalChannel } from './terminal-routes.ts'
+import { TerminalRoutes, type ExternalChannel, type TerminalBinding } from './terminal-routes.ts'
 import { createFeishuNoticeTransport, FEISHU_NOTICE_CHANNEL } from './terminal-feishu.ts'
 import { createEsp32NoticeTransport, ESP32_NOTICE_CHANNEL } from './terminal-esp32.ts'
 import { SourceAccess } from './source-access.ts'
@@ -27,6 +27,7 @@ import { CalendarFeedSource } from './calendar-source.ts'
 import { registerMemberPanel, type MemberPanelConnection } from './member-panel.ts'
 import { MemberQueryAccess, registerMemberQuery } from './member-query-api.ts'
 import { RoomMemoryRecall } from './room-recall.ts'
+import { registerRoomAudience, RoomAudience } from './room-audience.ts'
 import { playOnEsp32 } from '../esp32-kind.ts'
 import { FeishuMemoryRecall, type FeishuMemberRequest, type FeishuRecallDelivery } from './feishu-recall.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
@@ -115,6 +116,12 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))
+  const roomAudience = options.mode === 'active' && native && sourceAccess ? new RoomAudience(store, native, sourceAccess) : undefined
+  const playbackDeadline = (binding: TerminalBinding, purpose: string, now: number): number | undefined => {
+    if (binding.channel !== 'esp32' || !binding.audienceEndpointId) return Infinity
+    return roomAudience ? roomAudience.expiresAt({ endpointId: binding.audienceEndpointId, scopeId: binding.scopeId,
+      recipientId: binding.recipientId, deviceId: binding.destination, purpose }, now) : undefined
+  }
   const calendar = options.mode === 'active' && native && sourceAccess
     ? new CalendarFeedSource(store, native, sourceAccess, options.calendarFeedsFile) : undefined
   const calendarReady = calendar && Promise.withResolvers<boolean>()
@@ -136,7 +143,12 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const esp32 = esp32Options && createEsp32NoticeTransport({
     resolveRoute(action) {
       const binding = routes.resolve(action.scopeId, action.recipientId, action.channel, action.terminal)
-      if (binding) return { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token }
+      const intent = runtime.getIntent(action.scopeId, action.intentId)
+      if (!binding || !intent) return
+      const expiresAt = playbackDeadline(binding, intent.purpose, Date.now())
+      if (expiresAt !== undefined) {
+        return { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token, expiresAt }
+      }
     },
   })
   const channel = createNoticeChannel(runtime, async action => {
@@ -175,7 +187,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
         if (result.status === 'disabled' || result.status === 'expired' || result.status === 'stale') return 'gone'
         return 'unknown'
       },
-      (credential, endpoint, speaker) => sourceAccess.isRoomRecallCredential(credential, endpoint, speaker)) : undefined
+      (credential, endpoint, speaker) => sourceAccess.isRoomRecallCredential(credential, endpoint, speaker), playbackDeadline) : undefined
   const roomRecallChannel = roomRecall?.channel()
   const unregisterRoomRecall = roomRecallChannel && host.sources.register(roomRecallChannel)
   const roomRecallSource = roomRecallChannel && host.context(roomRecallChannel)
@@ -187,6 +199,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     }) : undefined
   const unregisterIngress = sourceAccess && native && registerMemoryIngress(web, native, sourceAccess)
   const unregisterStructured = sourceAccess && native && registerStructuredConnector(web, native, sourceAccess, withdrawOutbox)
+  const unregisterAudience = roomAudience && registerRoomAudience(web, roomAudience)
   const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
     ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio, roomRecall && roomRecallSource
       ? input => roomRecall.enqueue(input, roomRecallSource) : undefined) : undefined
@@ -264,6 +277,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       unregisterControl?.()
       unregisterIngress?.()
       unregisterStructured?.()
+      unregisterAudience?.()
       unregisterRoomAudio?.()
       unregisterRoomRecall?.()
       unregisterActivity?.()

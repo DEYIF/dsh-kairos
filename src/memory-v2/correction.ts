@@ -42,8 +42,12 @@ export function withdrawMemoryEvidence(runtime: MemoryRuntime, scopeId: string, 
     const affectedIntents = db.prepare(`SELECT id FROM v2_notice_intent WHERE scope_id=?
       AND json_extract(payload,'$.basisEvidenceId') IN (SELECT value FROM json_each(?))`)
       .all(scopeId, ids).map(row => String(row.id))
+    const intentIds = JSON.stringify(affectedIntents)
     db.prepare(`UPDATE v2_notice_intent SET state='canceled',payload=json_set(payload,'$.text','','$.state','canceled')
-      WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))`).run(scopeId, JSON.stringify(affectedIntents))
+      WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))`).run(scopeId, intentIds)
+    db.prepare(`DELETE FROM v2_temporary_standing_permission WHERE scope_id=? AND (
+      evidence_id IN (SELECT value FROM json_each(?)) OR intent_id IN (SELECT value FROM json_each(?))
+    )`).run(scopeId, ids, intentIds)
 
     const affected = new Set(evidenceIds)
     const rows = db.prepare('SELECT id,intent_id,occurrence_id,status,payload FROM v2_notice_action WHERE scope_id=?')

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { Temporal } from '@js-temporal/polyfill'
 import { resolveTime } from '../time.ts'
 import type { TimeOrigin } from '../time.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
@@ -6,6 +7,7 @@ import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type Noti
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 import { roomContinuationWindowMs, roomMaxTurns } from './room-conversation.ts'
+import { exactTemporaryStandingPermission } from './standing-extractor.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
 type CandidateIntent = SemanticExtractionResult['intents'][number]
@@ -236,6 +238,9 @@ export async function projectScopedEvidence(
     const withdrawnActionIds = result.standingException && standingContext
       ? applyStandingException(runtime, input, policy, basis, standingContext.intent, result.standingException, now)
       : []
+    if (result.temporaryStandingPermission === 'today' && standingContext) {
+      withdrawnActionIds.push(...applyTemporaryStandingPermission(runtime, input, policy, basis, basisAccess, standingContext.intent, now))
+    }
     const intents = new Map<string, ProjectedIntent>()
     for (const candidate of result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
@@ -487,6 +492,26 @@ function applyStandingException(
   }
   if (exceptions.length === previousExceptions.length) return []
   return runtime.reviseStandingExceptions(policy.scopeId, intent.rule.id, intent.revision, basis.evidence.id, exceptions)?.withdrawnActionIds ?? []
+}
+
+function applyTemporaryStandingPermission(
+  runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput, policy: ScopedEvidenceProjectionPolicy, basis: Basis,
+  access: EvidenceAccess, startingIntent: NoticeIntent, now: number,
+): string[] {
+  const current = standingExceptionContext(runtime, input, policy, basis, now)
+  if (!current || current.intent.rule.id !== startingIntent.rule.id || current.intent.revision !== startingIntent.revision) return []
+  const { intent, candidate, originalText } = current
+  if (!exactTemporaryStandingPermission({ task: 'standing_exception', text: evidenceText(basis.evidence, 'asr'), originalText,
+    action: candidate.message, conditions: [] })) return []
+  const { occurredFrom, occurredTo } = basis.evidence
+  if (occurredFrom === undefined || occurredTo === undefined || occurredTo > now) return []
+  const from = Temporal.Instant.fromEpochMilliseconds(occurredFrom).toZonedDateTimeISO(policy.timeZone)
+  const to = Temporal.Instant.fromEpochMilliseconds(occurredTo).toZonedDateTimeISO(policy.timeZone)
+  if (!from.toPlainDate().equals(to.toPlainDate())) return []
+  const midnight = to.add({ days: 1 }).startOfDay().epochMilliseconds
+  const expires = Math.min(midnight, intent.rule.valid_until ?? Infinity)
+  return runtime.addTemporaryStandingPermission(policy.scopeId, intent.rule.id, intent.revision,
+    basis.evidence.id, access, occurredTo, expires, now)
 }
 
 function validCandidatePeople(candidate: CandidateIntent, known: Set<string>, policy: ScopedEvidenceProjectionPolicy): boolean {

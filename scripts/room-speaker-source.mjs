@@ -12,7 +12,10 @@ import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
 import { createRoomTurnSegmenter } from './room-audio-turns.mjs'
 
 const maxWavBytes = 2 * 1024 * 1024
+const maxCheckBytes = 4096
 const tokenFormat = /^kairos-src-[A-Za-z0-9_-]{43}$/u
+const gatewayTokenFormat = /^[!-~]{1,512}$/u
+const deviceIdFormat = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const key = z.string().regex(/^[!-~]{1,200}$/u)
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/u)
 const captureTime = z.iso.datetime({ offset: true })
@@ -56,15 +59,84 @@ const speakerConfig = z.strictObject({
 }).refine(config => new Set(config.people.map(person => person.speakerId)).size === config.people.length
   && new Set(config.people.map(person => person.tokenEnv.toUpperCase())).size === config.people.length)
 
-function roomAudioUrl(baseUrl) {
+function sourceEndpoint(baseUrl, path, label) {
   let base
-  try { base = new URL(baseUrl) } catch { throw new Error('Configure a valid Kairos room source URL') }
+  try { base = new URL(baseUrl) } catch { throw new Error(`Configure a valid ${label} URL`) }
   const isLocalHttp = base.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname)
   if ((!isLocalHttp && base.protocol !== 'https:') || base.username || base.password
     || base.pathname !== '/' || base.search || base.hash) {
-    throw new Error('Kairos room source URL must be an HTTPS or loopback HTTP origin')
+    throw new Error(`${label} URL must be an HTTPS or loopback HTTP origin`)
   }
-  return new URL('/kairos/api/memory-v2/room-audio', base).href
+  return new URL(path, base).href
+}
+
+function roomAudioUrl(baseUrl) {
+  return sourceEndpoint(baseUrl, '/kairos/api/memory-v2/room-audio', 'Kairos room source')
+}
+
+async function readCheck(url, fetchImpl, headers = {}) {
+  try {
+    const response = await fetchImpl(url, { method: 'GET', redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.timeout(5_000), headers: { accept: 'application/json', ...headers } })
+    if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > maxCheckBytes) {
+      await response.body?.cancel().catch(() => {})
+      return { status: response.status }
+    }
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body) {
+      size += chunk.byteLength
+      if (size > maxCheckBytes) return { status: response.status }
+      chunks.push(chunk)
+    }
+    return { status: response.status, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  } catch {
+    return { status: 0 }
+  }
+}
+
+async function checkRoomCredential(endpoint, deviceId, token, fetchImpl) {
+  if (!token) return 'credential_missing'
+  if (typeof token !== 'string' || !tokenFormat.test(token)) return 'credential_invalid'
+  const { status, body } = await readCheck(endpoint, fetchImpl, { 'x-kairos-source-token': token })
+  if (status === 401) return 'credential_rejected'
+  if (status === 403) return 'permission_denied'
+  if (typeof body?.endpointId !== 'string' || Object.keys(body).length !== 1) return 'unavailable'
+  return body.endpointId === deviceId ? 'authorized' : 'different_room'
+}
+
+async function checkRoomGateway(gateway, fetchImpl) {
+  if (!deviceIdFormat.test(gateway.deviceId)) return 'configuration_invalid'
+  let endpoint
+  try { endpoint = sourceEndpoint(gateway.url, '/health', 'Room gateway') }
+  catch { return 'configuration_invalid' }
+  const { body } = await readCheck(endpoint, fetchImpl)
+  if (body?.ok !== true || body.backend !== 'device-gateway' || typeof body.connected !== 'boolean') return 'unavailable'
+  if (!body.connected) return 'device_disconnected'
+  if (body.deviceId !== gateway.deviceId) return 'different_device'
+  if (body.autonomous !== true) return 'autonomous_disabled'
+  if (body.audio !== true) return 'audio_unavailable'
+  if (gateway.continuousAudio && body.roomPcmClock !== true) return 'clock_unavailable'
+  return 'ready'
+}
+
+/** Check the room authorization and advertised gateway state without submitting or acquiring audio. */
+export async function checkRoomSpeakerSetup({ baseUrl, gateway, people }, tokenFor, gatewayToken, fetchImpl = fetch) {
+  if (!gateway) return { ready: false, gateway: { status: 'not_configured' }, speakers: [] }
+  const endpoint = roomAudioUrl(baseUrl)
+  const [status, speakers] = await Promise.all([
+    checkRoomGateway(gateway, fetchImpl),
+    Promise.all(people.map(async ({ speakerId }) => ({
+      speakerId, status: await checkRoomCredential(endpoint, gateway.deviceId, tokenFor(speakerId), fetchImpl),
+    }))),
+  ])
+  // Gateway health is public. This can check the local token's format, while capture validates it.
+  const validGatewayToken = typeof gatewayToken === 'string' && gatewayTokenFormat.test(gatewayToken)
+  const credential = !gatewayToken ? 'missing' : validGatewayToken ? 'format_valid' : 'invalid'
+  const captureSpeakerConfigured = speakers.some(({ speakerId }) => speakerId === gateway.captureSpeakerId)
+  return { ready: status === 'ready' && credential === 'format_valid' && captureSpeakerConfigured
+    && speakers.every(speaker => speaker.status === 'authorized'),
+    gateway: { status, credential, captureSpeakerConfigured }, speakers }
 }
 
 /** The enrolled match controls credential selection. The caller supplies only source time and audio. */
@@ -172,15 +244,7 @@ async function runCapture(config, source, tokenFor, until) {
   } finally { process.off('SIGINT', cancel) }
 }
 
-async function main() {
-  const { values } = parseArgs({ options: { config: { type: 'string' }, capture: { type: 'boolean' }, until: { type: 'string' } } })
-  if (!values.config || (values.capture !== true && values.until)) {
-    throw new Error('Supply --config and send room turns on stdin, or use --capture with --until')
-  }
-  const path = resolve(values.config)
-  const directory = dirname(path)
-  const config = await loadConfig(path)
-  roomAudioUrl(config.baseUrl)
+async function loadMatcher(config, directory) {
   const modelPath = resolve(directory, config.modelPath)
   if (config.modelSha256) await verifyModel(modelPath, config.modelSha256)
   const enrollments = []
@@ -192,10 +256,39 @@ async function main() {
     }
     enrollments.push({ speakerId: person.speakerId, clips })
   }
-  const matchSpeaker = createRoomSpeakerMatcher({ modelPath, runtimePath: resolve(directory, config.runtimePath), enrollments,
+  return createRoomSpeakerMatcher({ modelPath, runtimePath: resolve(directory, config.runtimePath), enrollments,
     minScore: config.minScore, minMargin: config.minMargin })
+}
+
+async function main() {
+  const { values } = parseArgs({ options: { config: { type: 'string' }, capture: { type: 'boolean' },
+    until: { type: 'string' }, check: { type: 'boolean' } } })
+  if (!values.config || (values.capture !== true && values.until) || (values.check && values.capture)) {
+    throw new Error('Supply --config and use stdin, --capture with --until, or --check')
+  }
+  const path = resolve(values.config)
+  let config
+  let matchSpeaker
+  let configured = false
+  try {
+    config = await loadConfig(path)
+    roomAudioUrl(config.baseUrl)
+    configured = true
+    matchSpeaker = await loadMatcher(config, dirname(path))
+  } catch (error) {
+    if (!values.check) throw error
+    process.exitCode = 1
+    console.log(JSON.stringify({ ready: false, localEnrollment: configured ? 'unavailable' : 'configuration_invalid' }))
+    return
+  }
   const credentialNames = new Map(config.people.map(person => [person.speakerId, person.tokenEnv]))
   const tokenFor = speakerId => process.env[credentialNames.get(speakerId)]
+  if (values.check) {
+    const result = await checkRoomSpeakerSetup(config, tokenFor, config.gateway && process.env[config.gateway.tokenEnv])
+    console.log(JSON.stringify({ localEnrollment: 'ready', ...result }))
+    if (!result.ready) process.exitCode = 1
+    return
+  }
   const connector = createRoomSpeakerSource({ baseUrl: config.baseUrl, matchSpeaker, tokenFor })
   if (values.capture) return runCapture(config, connector, tokenFor, values.until)
 

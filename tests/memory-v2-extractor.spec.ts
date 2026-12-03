@@ -294,6 +294,36 @@ describe('semantic extraction', () => {
     },
   )
 
+  it.each([
+    ['苗苗，每次录音的时候不要讲话。', '不要讲话', '你今天可以讲话。'],
+    ['Lin, when recording, do not speak.', 'do not speak', 'You may speak today.'],
+  ])('recognizes a complete same-behavior day permission without a model request',
+    async (originalText, action, text) => {
+      const fetchImpl = vi.fn<typeof fetch>()
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', compactStanding: true, fetchImpl })
+      await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }],
+        standingException: { originalText, action, conditions: [] } })).resolves.toEqual({
+        intents: [], facts: [], temporaryStandingPermission: 'today',
+      })
+      expect(fetchImpl).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['你今天可以讲话？', '你今天不可以讲话。', '你今天可以上网。', '别人说：“你今天可以讲话。”', '你下次可以讲话。'])(
+    'does not treat %s as today’s permission',
+    async text => {
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+        const request = JSON.parse(String(init?.body))
+        return completion(request.response_format.json_schema.name === 'kairos_standing_exception' ? { amendment: null } : { intents: [], facts: [] })
+      })
+      const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+        responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+      await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }],
+        standingException: { originalText: '苗苗，每次录音的时候不要讲话。', action: '不要讲话', conditions: [] } }))
+        .resolves.toEqual({ intents: [], facts: [], standingReviewRequired: 'future_episodes' })
+    },
+  )
+
   it('compiles literal permission and trigger quotes against the verified household listener', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
       const { messages, response_format: format } = JSON.parse(String(init?.body))

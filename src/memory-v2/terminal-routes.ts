@@ -11,7 +11,8 @@ export const terminalBindingSchema = z.discriminatedUnion('channel', [
     destination: z.string().regex(/^ou_[A-Za-z0-9_-]{1,150}$/u) }),
   z.strictObject({ scopeId: id, recipientId: id, channel: z.literal('esp32'),
     destination: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u)
-      .refine(value => value !== 'local' && value !== 'kairos-szpi', 'Use the board ID from the gateway') }),
+      .refine(value => value !== 'local' && value !== 'kairos-szpi', 'Use the board ID from the gateway'),
+    audienceEndpointId: id.optional() }),
 ])
 
 type TerminalInput = z.output<typeof terminalBindingSchema>
@@ -30,6 +31,10 @@ export class TerminalRoutes {
       ON v2_terminal_route(scope_id,recipient_id,channel) WHERE active=1;
     CREATE UNIQUE INDEX IF NOT EXISTS v2_terminal_destination
       ON v2_terminal_route(scope_id,channel,destination) WHERE active=1;`)
+    const columns = store.db.prepare('PRAGMA table_info(v2_terminal_route)').all()
+    if (!columns.some(column => column.name === 'audience_endpoint_id')) {
+      store.db.exec('ALTER TABLE v2_terminal_route ADD COLUMN audience_endpoint_id TEXT')
+    }
   }
 
   bind(input: TerminalInput): TerminalBinding {
@@ -41,11 +46,15 @@ export class TerminalRoutes {
     ])).digest('hex')
     return this.store.transaction(() => {
       const previous = this.find(target.scopeId, target.recipientId, target.channel)
-      if (previous?.id === id) return previous
-      if (previous) this.disable(target.scopeId, previous.id)
-      this.store.db.prepare(`INSERT INTO v2_terminal_route VALUES (?, ?, ?, ?, ?, 1, 1)
-        ON CONFLICT(id) DO UPDATE SET active=1, revision=v2_terminal_route.revision+1`)
-        .run(id, target.scopeId, target.recipientId, target.channel, target.destination)
+      const audienceEndpointId = target.channel === 'esp32' ? target.audienceEndpointId : undefined
+      const previousEndpoint = previous?.channel === 'esp32' ? previous.audienceEndpointId : undefined
+      if (previous?.id === id && previousEndpoint === audienceEndpointId) return previous
+      if (previous && previous.id !== id) this.disable(target.scopeId, previous.id)
+      this.store.db.prepare(`INSERT INTO v2_terminal_route
+        (id, scope_id, recipient_id, channel, destination, revision, active, audience_endpoint_id)
+        VALUES (?, ?, ?, ?, ?, 1, 1, ?) ON CONFLICT(id) DO UPDATE SET active=1,
+        revision=v2_terminal_route.revision+1, audience_endpoint_id=excluded.audience_endpoint_id`)
+        .run(id, target.scopeId, target.recipientId, target.channel, target.destination, audienceEndpointId ?? null)
       return this.find(target.scopeId, target.recipientId, target.channel)!
     })
   }
@@ -57,10 +66,11 @@ export class TerminalRoutes {
 
   find(scopeId: string, recipientId: string, channel: string): TerminalBinding | undefined {
     if (!this.supported.includes(channel as ExternalChannel)) return
-    const fields = this.store.db.prepare(`SELECT id,destination,revision FROM v2_terminal_route
+    const fields = this.store.db.prepare(`SELECT id,destination,revision,audience_endpoint_id FROM v2_terminal_route
       WHERE scope_id=? AND recipient_id=? AND channel=? AND active=1`).get(scopeId, recipientId, channel)
     if (!fields) return
-    const input = terminalBindingSchema.parse({ scopeId, recipientId, channel, destination: fields.destination })
+    const input = terminalBindingSchema.parse({ scopeId, recipientId, channel, destination: fields.destination,
+      ...(fields.audience_endpoint_id !== null && { audienceEndpointId: fields.audience_endpoint_id }) })
     return { ...input, id: String(fields.id), revision: Number(fields.revision), active: true }
   }
 

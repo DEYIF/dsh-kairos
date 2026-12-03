@@ -11,6 +11,7 @@ export interface Esp32NoticeRoute {
   deviceId: string
   bridgeUrl?: string
   token?: string
+  expiresAt?: number
 }
 
 export type Esp32NoticeResult = 'sent' | 'gone' | 'unknown'
@@ -32,14 +33,13 @@ export function createEsp32NoticeTransport(options: Esp32NoticeOptions): (action
     if (!text || text.length > 600) return 'gone'
 
     const at = now()
-    const deadline = Math.min(action.expiresAt ?? Infinity, at + gatewayWindowMs)
-    if (!Number.isSafeInteger(deadline) || deadline <= at) return 'gone'
-
     const route = options.resolveRoute(action)
     if (!route || !deviceId.test(route.deviceId) || route.deviceId === 'local' || route.deviceId === 'kairos-szpi') {
       // The gateway treats "local" and "kairos-szpi" as fallback aliases.
       return 'gone'
     }
+    const deadline = Math.min(action.expiresAt ?? Infinity, route.expiresAt ?? Infinity, at + gatewayWindowMs)
+    if (!Number.isSafeInteger(deadline) || deadline <= at) return 'gone'
 
     try {
       const result = await play({

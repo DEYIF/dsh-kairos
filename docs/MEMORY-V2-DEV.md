@@ -81,6 +81,8 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 
 `node scripts/memory-v2-native-smoke.mjs --room-standing-amendment` 用合成输入和真实隔离 DSH 验证同一约定的版本递增、例外成立时保持静默以及条件满足且例外明确不成立时的单次本地投递。回放中模型对补充话轮返回空结果，系统仍能依据原话中完整的条件句和逐字相同的行为提取例外。
 
+同一对话链内，原说话人也可明确追加「今天可以做」的临时许可。系统核对受话人、正在修订的唯一约定和原行为，许可从该话轮结束生效，到成员所在时区的次日零点或原约定到期时结束，以较早者为准。期间系统撤回可撤回的待发提醒。许可证据撤回后，后续活动根据原约定评估。`node scripts/memory-v2-native-smoke.mjs --room-temporary-permission` 用录音期间约定保持安静和同日许可验证这条路径。
+
 ### 本机说话人识别连接器
 
 `scripts/room-speaker-source.mjs` 接收房间采集端已分段的 16 kHz 单声道 PCM16 WAV，并在本地调用 Sherpa-ONNX。每位已登记成员至少提供两段可用样本，系统以样本嵌入的中心作比较。录音太短、近似静音、最高相似度不足或前两名分差不足时，连接器只输出 `unattributed`。成功匹配后，连接器从对应成员的环境变量读取房间凭据，再把原始 WAV 和采集区间送入房间音频入口。原始录音的分段由采集端负责，嵌入在连接器进程启动时计算并保留于内存。
@@ -109,6 +111,8 @@ $kairosRoomSourceConfig = 'C:/path/to/room-source.json'
 Get-Content -LiteralPath 'C:/path/to/room-turns.ndjson' | node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig
 node scripts/memory-v2-native-smoke.mjs --room-speaker
 ~~~
+
+`node scripts/room-speaker-source.mjs --config $kairosRoomSourceConfig --check` 在采音之前检查本地声纹登记是否可用、各成员凭据的房间授权、开发板身份和已启用的采样能力。它只使用只读网络请求，输出一条 JSON。预检失败返回退出码 `1`。网关凭据预检检查格式，网关在实际采集时核验凭据。
 
 `--room-speaker` 在隔离 DSH profile 中使用真实 CAM++ 权重和留出的合成声音。本地夹具默认位于 `.tmp-dsh/speaker-probe`，可以通过 `KAIROS_SPEAKER_FIXTURE_DIR` 指向同结构的目录。它需要 `campplus-pinned.onnx`、`npm/node_modules/sherpa-onnx-node`，以及 `english-slt-0.wav` 到 `english-slt-5.wav`、`english-rms-0.wav` 到 `english-rms-2.wav` 和 `english-awb-3.wav`。验证覆盖已知声音选择正确凭据、未知声音在上传前拒识，以及约定由后续观测触发一次 DSH 本地送达。转写、语义抽取和观测使用测试替身。
 
@@ -540,6 +544,10 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 扬声器播报须为该成员配置同一房间设备的 `esp32` 终端。该成员还需为自己签发独立的 `deliver` 授权，`granteeRef` 为 `kairos`，用途与房间来源一致，限制为 `{"channels":["esp32"],"routeIds":["终端 ID"],"sourceKeys":["房间来源键"],"roomRecall":true}`。播报只使用查询者获准读取且证据主体全部为本人的记忆，最多播报两条。请求从原采音时间起最多有效 90 秒，后台投递前重新检查读取授权、播报授权、说话人凭据与终端版本。
 
 房间查询由独立路径处理，共享 Router 不接收其转写或回复。DSH 发件队列保存请求引用，网关只在仍配对同一设备且设备自主模式开启时走本机 Windows 语音合成。设备返回 `played` 后才记为送达。普通 ESP32 对话保留既有入口。
+
+共享 ESP32 可要求确认收件人独处后再播报 V2 主动提醒和房间记忆查询。先登记一个 `connector` 来源，使用 `devicePersonId` 绑定收件人，用 `audienceDeviceId` 绑定实际板 ID。为同一成员和用途授予该来源的 `remember`，`kinds` 填 `room-audience`。用 `source-credential-issue` 为该来源登记 `evidence: [{"key":"room.recipient_alone","values":[true,false]}]`。在 `terminal-bind` 中将 `audienceEndpointId` 设为该连接器的端点。更新该设置会增加终端绑定版本，之前引用旧版本的待发动作会失效。
+
+状态来源向 `POST /kairos/api/memory-v2/room-audience` 提交 `observedAt` 和 `recipientAlone`，使用该连接器的 `x-kairos-source-token`。状态使用 `true`、`false` 或 `null`，采集时间为带偏移的 ISO 时间。每个来源只保留最新状态，同一时刻报告冲突时保持未知。发送前复核房间、收件人、用途、来源凭据和记忆授权。确认独处的最长有效期为 15 秒，到期会限制网关启动播报。真实试用需要能独立确认在场状态的已登记来源。`node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 用合成状态、实际 DSH 和模拟板验证放行与静默。
 
 ~~~powershell
 node scripts/memory-v2-esp32-recall-smoke.mjs
