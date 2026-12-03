@@ -48,6 +48,12 @@ param(
   [int] $LegacyInboxFixturePort,
   [ValidatePattern('^ou_fixture_[a-z0-9_]+$')]
   [string] $FixtureFeishuUserId,
+  [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')]
+  [string] $FeishuProfile,
+  [ValidatePattern('^oc_[A-Za-z0-9_-]+$')]
+  [string] $FeishuChat,
+  [ValidateRange(1024, 65535)]
+  [int] $FeishuPort = 18888,
   [switch] $DeviceFixture,
   [switch] $TerminalFixture,
   [switch] $DeviceGateway,
@@ -82,6 +88,15 @@ if ($Action -eq 'Start' -and $LegacyInboxFixturePort -and
 if ($Action -eq 'Start' -and $FixtureFeishuUserId -and -not $LegacyInboxFixturePort) {
   throw 'Supply the local inbox fixture port with a fixture Feishu identity.'
 }
+if ($Action -eq 'Start' -and ($FeishuProfile -or $FeishuChat)) {
+  if (!$RuntimeName -or !$FeishuProfile -or !$FeishuChat -or $TerminalFixture -or $LegacyInboxFixturePort) {
+    throw 'Live Feishu requires a named development runtime, a dedicated CLI profile and one chat ID.'
+  }
+  if ($FeishuPort -in ($reservedPorts + @($Port, $StatusPort, $MemoryFixturePort)) -or
+      ($DeviceGateway -and $FeishuPort -in @($GatewayHttpPort, $GatewayWssPort))) {
+    throw 'Select a distinct development bridge port outside the production Kairos ports.'
+  }
+}
 $repoDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $devDir = Join-Path $repoDir '.tmp-dsh'
 if ($RuntimeName) { $devDir = Join-Path $devDir $RuntimeName }
@@ -97,6 +112,8 @@ $hostLockDir = "$hostStateDir.lock"
 $hostFixtureDir = Join-Path $devDir 'superagent-bundle'
 $runtimeFile = Join-Path $runDir 'server.json'
 $gatewayRuntimeFile = Join-Path $runDir 'gateway.json'
+$feishuRuntimeFile = Join-Path $runDir 'feishu.json'
+$feishuTokenPath = Join-Path $runDir 'feishu.token'
 $gatewayPairingDir = Join-Path $dataDir "device-gateway/$GatewayBind"
 $gatewayTokenPath = Join-Path $gatewayPairingDir 'device.token'
 $gatewayCertPath = Join-Path $gatewayPairingDir 'server.cert.pem'
@@ -111,6 +128,7 @@ $cli = Join-Path $DshInstallDir 'resources/runtime/cli/bin/dsh.cmd'
 $cliEntry = Join-Path $DshInstallDir 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
 
 . (Join-Path $PSScriptRoot 'kairos-dev-gateway.ps1')
+. (Join-Path $PSScriptRoot 'kairos-dev-feishu.ps1')
 
 $deviceBridgeUrl = if ($DeviceGateway) {
   "http://127.0.0.1:$GatewayHttpPort/say"
@@ -249,6 +267,7 @@ function Initialize-DevProfile {
   } elseif ($DeviceGateway) {
     "    memoryV2Esp32BridgeUrl: '$deviceBridgeUrl'"
   } else { '' }
+  if ($FeishuProfile) { $terminalPatch += "`n    memoryV2FeishuBridgeUrl: 'http://127.0.0.1:$FeishuPort/send'" }
   $fixturePrincipalPatch = if ($FixtureFeishuUserId) { "    feishuUserId: '$FixtureFeishuUserId'" }
   $deviceEnabled = ($DeviceFixture -or $DeviceGateway).ToString().ToLowerInvariant()
   @"
@@ -281,6 +300,7 @@ $modeWasExplicit = $PSBoundParameters.ContainsKey('MemoryV2Mode')
 $runtimeOperation = {
 $running = Get-OwnedProcess $runtimeFile
 $runningGateway = Get-OwnedProcess $gatewayRuntimeFile
+$runningFeishu = Get-OwnedProcess $feishuRuntimeFile
 if ($StatusPort) {
   if ($Port -eq $StatusPort -or $Port -in $reservedPorts -or $StatusPort -in $reservedPorts) {
     throw 'Select distinct development profile and status ports outside the production Kairos ports.'
@@ -324,22 +344,29 @@ if ($Action -in @('StatusJson', 'ProfileUrl')) {
     }
     services = @{
       server = @{ enabled = $true; ready = $ready; alive = [bool]$running; pid = [int]$running.Id; port = $Port }
-      feishu = @{ enabled = $false; ready = $false; alive = $false; pid = 0; port = 0 }
+      feishu = Get-DevFeishuStatus $runningFeishu
       voice = @{ enabled = $false; ready = $false; alive = $false; pid = 0; port = 0 }
       esp32 = @{ enabled = [bool]$runningGateway; ready = $gatewayReady; alive = [bool]$runningGateway
         pid = [int]$runningGateway.Id; port = $gatewayPort }
     }
-    canStart = [bool](-not $running -and -not $runningGateway -and -not $listeners)
-    canStop = [bool]($running -or $runningGateway)
+    canStart = [bool](-not $running -and -not $runningGateway -and -not $runningFeishu -and -not $listeners)
+    canStop = [bool]($running -or $runningGateway -or $runningFeishu)
     canOpenKairos = [bool]$url
   } | ConvertTo-Json -Depth 5 -Compress
   return
 }
 
 if ($Action -eq 'Stop') {
+  Stop-DevFeishu $runningFeishu
   Stop-OwnedProcess $runningGateway
   Stop-OwnedProcess $running
   return
+}
+if ($FeishuProfile -and $running) {
+  $feishuMeta = if ($runningFeishu) { Get-Content -LiteralPath $feishuRuntimeFile -Raw | ConvertFrom-Json }
+  if (!$feishuMeta -or $feishuMeta.profile -cne $FeishuProfile -or $feishuMeta.chat -cne $FeishuChat -or $feishuMeta.port -ne $FeishuPort) {
+    throw 'Stop this development runtime before changing its Feishu configuration.'
+  }
 }
 
 if ($Action -eq 'Start' -and $RoomAudioGateway -and -not $DeviceGateway) {
@@ -367,8 +394,8 @@ if ($Action -eq 'Status' -or $running) {
   return
 }
 
-if ($runningGateway) {
-  throw 'Stop the gateway owned by this runtime before restarting the dev host.'
+if ($runningGateway -or $runningFeishu) {
+  throw 'Stop the bridges owned by this runtime before restarting the dev host.'
 }
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
   throw "Port $Port is already in use."
@@ -428,9 +455,12 @@ while (Test-Path -LiteralPath $hostLockDir) {
 }
 $process = $null
 $gatewayProcess = $null
+$feishuProcess = $null
 try {
   if ($DeviceGateway) { $gatewayProcess = Start-DevGateway }
+  if ($FeishuProfile) { $feishuProcess = Start-DevFeishu }
   $physicalDeviceToken = if ($DeviceGateway) { [System.IO.File]::ReadAllText($gatewayTokenPath).Trim() }
+  $feishuToken = if ($feishuProcess) { [System.IO.File]::ReadAllText($feishuTokenPath).Trim() }
   $processParams = @{
     FilePath = $electron
     ArgumentList = @('--expose-internals', ('"{0}"' -f $cliEntry), '--profile', $profile, '--patch', ('"{0}"' -f $patchPath), '--no-open')
@@ -445,11 +475,13 @@ try {
       KAIROS_STATUS_PORT = if ($StatusPort) { [string]$StatusPort } else { $null }
       KAIROS_DEVICE_GATEWAY_TOKEN = if ($DeviceFixture) { [System.IO.File]::ReadAllText($deviceTokenPath).Trim() } else { $physicalDeviceToken }
       KAIROS_ESP32_BRIDGE_URL = $deviceBridgeUrl
-      KAIROS_LEGACY_INBOX_BRIDGE_URL = if ($LegacyInboxFixturePort) { "http://127.0.0.1:$LegacyInboxFixturePort/send" } else { $null }
+      KAIROS_LEGACY_INBOX_BRIDGE_URL = if ($feishuProcess) { "http://127.0.0.1:$FeishuPort/send" } elseif ($LegacyInboxFixturePort) { "http://127.0.0.1:$LegacyInboxFixturePort/send" }
+      KAIROS_LEGACY_INBOX_BRIDGE_TOKEN = $feishuToken
+      KAIROS_LEGACY_INBOX_REQUIRE_BRIDGE = '1'
       KAIROS_MEMORY_V2_CONTROL_TOKEN = [System.IO.File]::ReadAllText($controlTokenPath).Trim()
       KAIROS_MEMORY_V2_CALENDAR_FEEDS_FILE = $env:KAIROS_DEV_CALENDAR_FEEDS_FILE
       KAIROS_MEMORY_V2_MODEL_API_KEY = if ($RealModel) { $env:KAIROS_DEV_MODEL_API_KEY } else { $null }
-      KAIROS_MEMORY_V2_FEISHU_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($feishuTerminalTokenPath).Trim() } else { $null }
+      KAIROS_MEMORY_V2_FEISHU_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($feishuTerminalTokenPath).Trim() } else { $feishuToken }
       KAIROS_MEMORY_V2_ESP32_TOKEN = if ($TerminalFixture) { [System.IO.File]::ReadAllText($esp32TerminalTokenPath).Trim() } else { $physicalDeviceToken }
       KAIROS_ASR_API_KEY = if ($asrModel) { $env:KAIROS_DEV_ASR_API_KEY } else { $null }
       KAIROS_VLM_API_KEY = if ($vlmModel) { $env:KAIROS_DEV_VLM_API_KEY } else { $null }
@@ -473,6 +505,7 @@ try {
       if ($overview.stateDir -eq $dataDir -and $listener.OwningProcess -eq $process.Id) {
         Write-Output "Kairos Dev ready at http://127.0.0.1:$Port (PID $($process.Id), data $dataDir)"
         Write-GatewayStatus $gatewayProcess
+        if ($feishuProcess) { Write-Output "Kairos Dev Feishu bridge at http://127.0.0.1:$FeishuPort/health" }
         return
       }
     } catch { }
@@ -480,6 +513,7 @@ try {
   } while ([DateTime]::UtcNow -lt $readyDeadline)
   throw "Kairos Dev failed its readiness check. Check $(Join-Path $runDir 'server.err.log')."
 } catch {
+  Stop-DevFeishu $feishuProcess
   Stop-OwnedProcess $gatewayProcess
   Stop-OwnedProcess $process
   throw

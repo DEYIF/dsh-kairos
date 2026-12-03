@@ -189,6 +189,48 @@ it('uses the pinned route and source order when correcting an already owned inbo
   expect(runtime.getIntent('home', id)).toMatchObject({ revision: 3, state: 'canceled' })
 })
 
+it('anchors calendar creation and correction to each verified Feishu message across local midnight', () => {
+  const { db, runtime, ingress, grant } = setup(async () => ({ intents: [], facts: [] }))
+  const origin = '2026-12-02T15:59:30.000Z'
+  const editedAt = '2026-12-02T16:00:30.000Z'
+  const processing = Date.parse('2026-12-02T16:01:00.000Z')
+  const authorization = { ...grant, validFrom: Date.parse(origin) - 1 }
+  db.putGrant({ ...authorization, restrictions: { sourceKeys: ['personal-inbox'], kinds: ['message'] } })
+  db.putGrant({ ...authorization, id: 'deliver', operation: 'deliver', restrictions: { sourceKeys: ['personal-inbox'], channels: ['local-file'] } })
+  ingress.bind({ source: 'inbox', endpointId: 'chat', scopeId: 'home', sourceKey: 'personal-inbox',
+    purpose: 'assist', timeZone: 'Asia/Hong_Kong', peopleBySender: { sender: 'actor' }, addressedReminders: { actor: 'local-file' } })
+  const request: NativeSignal = { source: 'inbox', endpointId: 'chat', kind: 'message', mode: 'addressed_to_agent',
+    externalId: 'calendar-original', actorKey: 'sender', capturedFrom: origin, text: '明天上午九点提醒我喝水。' }
+  expect(ingress.inboxReminderOwnership(request, processing)).toBe('v2')
+  const [created] = runtime.listRecipientNotices('home', 'actor', 'assist')
+  const id = created!.intent.rule.id
+  expect(created?.intent.rule.due_at).toBe(Date.parse('2026-12-03T01:00:00.000Z'))
+
+  const correction = { ...request, externalId: 'calendar-change', capturedFrom: editedAt, text: '把喝水提醒改到明天晚上九点。' }
+  expect(ingress.inboxReminderOwnership(correction, processing)).toBe('v2')
+  expect(runtime.getIntent('home', id)).toMatchObject({ revision: 2, rule: { due_at: Date.parse('2026-12-04T13:00:00.000Z') } })
+  expect(ingress.inboxReminderOwnership({ ...request, externalId: 'already-past', text: '今天上午八点提醒我记账。' }, processing)).toBe('legacy')
+  expect(runtime.listRecipientNotices('home', 'actor', 'assist')).toHaveLength(1)
+})
+
+it('lets invalid or ambiguous local clock times fall through without scheduling a native action', () => {
+  const { db, runtime, ingress, grant } = setup(async () => ({ intents: [], facts: [] }))
+  const origin = '2026-03-07T20:00:00.000Z'
+  const now = Date.parse(origin)
+  const authorization = { ...grant, validFrom: now - 1 }
+  db.putGrant({ ...authorization, restrictions: { sourceKeys: ['personal-inbox'], kinds: ['message'] } })
+  db.putGrant({ ...authorization, id: 'deliver', operation: 'deliver', restrictions: { sourceKeys: ['personal-inbox'], channels: ['local-file'] } })
+  db.putScope({ id: 'home', kind: 'household', timeZone: 'America/New_York' })
+  ingress.bind({ source: 'inbox', endpointId: 'chat', scopeId: 'home', sourceKey: 'personal-inbox',
+    purpose: 'assist', timeZone: 'America/New_York', peopleBySender: { sender: 'actor' }, addressedReminders: { actor: 'local-file' } })
+  const request: NativeSignal = { source: 'inbox', endpointId: 'chat', kind: 'message', mode: 'addressed_to_agent',
+    externalId: 'clock-gap', actorKey: 'sender', capturedFrom: origin, text: '明天02:30提醒我喝水。' }
+  expect(ingress.inboxReminderOwnership(request, now)).toBe('legacy')
+  expect(ingress.inboxReminderOwnership({ ...request, externalId: 'clock-year', text: '2026年3月9日08:00提醒我喝水。' }, now)).toBe('v2')
+  const [created] = runtime.listRecipientNotices('home', 'actor', 'assist')
+  expect(created?.intent.rule.due_at).toBe(Date.parse('2026-03-09T12:00:00.000Z'))
+})
+
 it.each(['live', 'expired', 'replaced'] as const)('rechecks a recovered observation against the %s activity', async situation => {
   const directory = mkdtempSync(join(tmpdir(), 'kairos-recovered-observation-'))
   const path = join(directory, 'memory.sqlite')

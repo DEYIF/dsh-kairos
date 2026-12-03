@@ -8,12 +8,12 @@ import {
   inboxReminderBasis, inboxReminderRoute, initializeInboxReminderOwnership, ownsInboxReminderBasis, recordInboxReminderOwnership,
   storedInboxReminderOwnership, type InboxReminderOwner,
 } from './inbox-reminder-ownership.ts'
-import { parseInboxReminder, parseInboxReminderChange } from './inbox-reminder-text.ts'
+import { parseInboxReminder, parseInboxReminderChange, type ParsedInboxReminderTime } from './inbox-reminder-text.ts'
 import { canRememberEvidence, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics.ts'
 import { noticeChannel as channel } from './terminal-routes.ts'
-import { isTimeZone } from '../time.ts'
+import { isTimeZone, resolveTime, type TimeIntent } from '../time.ts'
 import { sourceTimestamp } from '../source-time.ts'
 import type { AudienceTarget } from './room-audience.ts'
 
@@ -267,6 +267,13 @@ function millis(time: string | undefined): number | undefined {
   const canonical = sourceTimestamp(time)
   const value = canonical === undefined ? undefined : Date.parse(canonical)
   return value !== undefined && value >= 0 ? value : undefined
+}
+
+function inboxTimeIntent(time: ParsedInboxReminderTime, evidenceId: string): TimeIntent {
+  const origin = { kind: 'message' as const, id: evidenceId }
+  if ('minutes' in time) return { kind: 'after_source', minutes: time.minutes, origin }
+  if ('days' in time) return { kind: 'source_calendar', days: time.days, localTime: time.localTime, origin }
+  return { kind: 'calendar', date: time.date, localTime: time.localTime, origin }
 }
 
 function own<T>(map: Record<string, T> | undefined, name: string | undefined): T | undefined {
@@ -775,13 +782,23 @@ export class NativeIngress {
     const route = inboxReminderRoute(signal.endpointId, signal.actorKey)
     const policy = this.policy(binding)
     if (request) {
-      const reminder = putVerifiedInboxReminder(this.runtime, input, policy, request, route)
+      const reminder = putVerifiedInboxReminder(this.runtime, input, policy, {
+        message: request.message, time: inboxTimeIntent(request, input.evidence.id),
+      }, route)
       if (reminder) return { scopeId: binding.scopeId, intentId: reminder.rule.id, evidenceId: input.evidence.id }
     }
     if (!change || !canProjectEvidence(this.runtime, input, policy)) return
     const reminder = this.findInboxClock(binding, recipient, channel, route, change.target)
     if (!reminder) return
-    const dueAt = change.action === 'reschedule' ? observedAt + change.minutes * 60_000 : undefined
+    let dueAt: number | undefined
+    if (change.action === 'reschedule') {
+      try {
+        const time = inboxTimeIntent(change, input.evidence.id)
+        dueAt = Date.parse(resolveTime(time, {
+          timeZone: binding.timeZone, findOrigin: () => new Date(observedAt).toISOString(),
+        }).at)
+      } catch { return }
+    }
     const retired = this.runtime.reviseInboxClock(reminder, { ...input.evidence, occurredFrom: observedAt }, route,
       dueAt, now, this.outboxStatus)
     if (!retired) return

@@ -110,17 +110,20 @@ describe('fact channels', () => {
   })
 
   it('sends guarded legacy private replies to the configured loopback bridge without following redirects', async () => {
-    const requests: Array<{ path?: string; method?: string; body: unknown }> = []
+    const requests: Array<{ path?: string; method?: string; token?: string | string[]; body: unknown }> = []
+    const sendToken = 'test-legacy-bridge-token'
     const server = createServer(async (req, res) => {
       const body = Buffer.concat(await Array.fromAsync(req)).toString()
-      requests.push({ path: req.url, method: req.method, body: body && JSON.parse(body) })
-      if (requests.length === 1) res.writeHead(200).end()
-      else res.writeHead(302, { location: '/unexpected' }).end()
+      requests.push({ path: req.url, method: req.method, token: req.headers['x-kairos-token'], body: body && JSON.parse(body) })
+      if (req.headers['x-kairos-token'] !== sendToken) res.writeHead(401).end()
+      else if (requests.length === 1) res.writeHead(200).end()
+      else if (requests.length === 2) res.writeHead(302, { location: '/unexpected' }).end()
+      else res.writeHead(403).end('Private bridge diagnostics')
     }).listen(0, '127.0.0.1')
     await once(server, 'listening')
     try {
       const sendUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/send'
-      const guarded = createInboxKind(message => message.id !== 'blocked', { sendUrl })
+      const guarded = createInboxKind(message => message.id !== 'blocked', { sendUrl, sendToken, requireBridge: true })
       const message = {
         id: 'kairos-result:isolated',
         kind: 'reply' as const,
@@ -133,21 +136,49 @@ describe('fact channels', () => {
       expect(requests).toEqual([])
       await expect(guarded.channel!.send(host, message)).resolves.toBe('sent')
       expect(requests).toEqual([{
-        path: '/send', method: 'POST', body: {
+        path: '/send', method: 'POST', token: sendToken, body: {
           id: message.id, userId: 'ou_fixture', text: message.text, files: ['E:/isolated/report.md'],
         },
       }])
       await expect(guarded.channel!.send(host, message)).rejects.toThrow()
-      expect(requests.map(request => request.path)).toEqual(['/send', '/send'])
+      await expect(guarded.channel!.send(host, message)).rejects.toThrow(/^Feishu bridge send failed: 403$/u)
+      expect(requests.map(request => request.path)).toEqual(['/send', '/send', '/send'])
     } finally {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     }
+  })
+
+  it('denies legacy output when an isolated profile has no explicit bridge', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const kind = createInboxKind(undefined, { requireBridge: true })
+      const message = {
+        id: 'isolated-legacy-reminder', kind: 'notice' as const, text: '隔离提醒',
+        channel: { source: INBOX_KIND, thread: 'oc_fixture',
+          address: { chatId: 'oc_fixture', bridgeUrl: INBOX_SEND_URL } },
+      }
+      await expect(kind.channel!.send({ commands: {} } as never, message)).resolves.toBe('gone')
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rejects a token without an isolated URL and rejects malformed token headers', () => {
+    expect(() => createInboxKind(undefined, { sendToken: 'test-token' }))
+      .toThrow('KAIROS_LEGACY_INBOX_BRIDGE_TOKEN')
+    expect(() => createInboxKind(undefined, { sendUrl: 'http://127.0.0.1:9812/send', sendToken: 'line\nbreak' }))
+      .toThrow('KAIROS_LEGACY_INBOX_BRIDGE_TOKEN')
+    expect(() => createInboxKind(undefined, { sendUrl: 'http://127.0.0.1:9812/send', sendToken: 'trailing\n' }))
+      .toThrow('KAIROS_LEGACY_INBOX_BRIDGE_TOKEN')
   })
 
   it.each([
     '', 'http://127.0.0.1/send', 'http://127.0.0.1:65536/send', 'http://localhost:9812/send',
     'http://127.0.0.1:9812/send?target=real', 'http://127.0.0.1:9812/send#x',
     'http://token@127.0.0.1:9812/send', 'https://127.0.0.1:9812/send', 'http://127.0.0.1:9812/not-send',
+    'http://127.0.0.1:9812/send\n',
   ])('rejects invalid legacy bridge override %s', sendUrl => {
     expect(() => createInboxKind(undefined, { sendUrl })).toThrow('KAIROS_LEGACY_INBOX_BRIDGE_URL')
   })

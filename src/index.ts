@@ -110,6 +110,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const configuredInboxKind = createInboxKind(message =>
     allowsStoredLegacyDelivery(dataDir, message, getLegacyFact, hasLegacyClaim(message.id)), {
     sendUrl: process.env.KAIROS_LEGACY_INBOX_BRIDGE_URL,
+    sendToken: process.env.KAIROS_LEGACY_INBOX_BRIDGE_TOKEN,
+    requireBridge: process.env.KAIROS_LEGACY_INBOX_REQUIRE_BRIDGE === '1',
   })
   ctx.effect(() => host.sources.register(configuredInboxKind), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')

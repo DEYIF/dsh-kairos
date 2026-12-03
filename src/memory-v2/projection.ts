@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Temporal } from '@js-temporal/polyfill'
 import { resolveTime } from '../time.ts'
-import type { TimeOrigin } from '../time.ts'
+import type { TimeIntent, TimeOrigin } from '../time.ts'
 import type { InboxReminderOwner } from './inbox-reminder-ownership.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
 import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent, type ObservationBinding } from './runtime.ts'
@@ -144,18 +144,19 @@ const schema = `
 
 /** Schedules a complete source-verified clock request inside the caller's ownership transaction. */
 export function putVerifiedInboxReminder(runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput,
-  policy: ScopedEvidenceProjectionPolicy, request: { minutes: number; message: string }, route: string): NoticeIntent | undefined {
+  policy: ScopedEvidenceProjectionPolicy, request: { time: TimeIntent; message: string }, route: string): NoticeIntent | undefined {
   const basis = authorize(runtime, input, policy, input.evidence, input.now)
   if (!basis?.speaker || basis.people.length !== 1 || basis.addressee) return
   const origin = { kind: 'message' as const, id: basis.evidence.id }
   const candidate: CandidateIntent = {
     evidenceIds: [basis.evidence.id], actor: { personId: basis.speaker }, recipientPersonId: basis.speaker,
-    when: [], exceptions: [], time: { kind: 'after_source', minutes: request.minutes, origin }, message: request.message,
+    when: [], exceptions: [], time: request.time, message: request.message,
   }
   const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
   const intent = activeNotice(runtime, input, policy, basis, { kind: 'message', subjectIds: [basis.speaker] },
     candidate, origin, undefined, id, input.now, false)
-  if (typeof intent === 'string') return
+  if (typeof intent === 'string' || intent.rule.due_at === undefined || basis.evidence.occurredFrom === undefined
+    || intent.rule.due_at <= basis.evidence.occurredFrom) return
   runtime.store.appendEvidence(input.evidence)
   const pinned = { ...intent, inboxReminderRoute: route }
   runtime.putIntent(pinned)

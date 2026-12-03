@@ -15,7 +15,7 @@ const inboxSchema = z.object({
 
 export type InboxConfig = z.infer<typeof inboxSchema> & Record<string, unknown>
 
-async function sendInboxMessage(message: OutboundMessage, override?: string): Promise<'gone' | 'sent'> {
+async function sendInboxMessage(message: OutboundMessage, override?: string, sendToken?: string): Promise<'gone' | 'sent'> {
   const chatId = message.channel.address.chatId
   const userId = message.channel.address.userId
   if (chatId !== undefined && chatId !== '' && !chatId.startsWith('oc_')) return 'gone'
@@ -24,7 +24,7 @@ async function sendInboxMessage(message: OutboundMessage, override?: string): Pr
   const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
   const response = await fetch(override ?? INBOX_SEND_URL, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...(sendToken && { 'x-kairos-token': sendToken }) },
     body: JSON.stringify({
       id: message.id,
       ...(chatId && { chatId }),
@@ -36,7 +36,13 @@ async function sendInboxMessage(message: OutboundMessage, override?: string): Pr
     signal: AbortSignal.timeout(60_000),
   })
   if (response.status === 400 || response.status === 404) return 'gone'
-  if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
+  if (!response.ok) {
+    if (override) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`Feishu bridge send failed: ${response.status}`)
+    }
+    throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
+  }
   return 'sent'
 }
 
@@ -107,19 +113,23 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
 }
 
 export function createInboxKind(allowDelivery?: (message: OutboundMessage) => boolean,
-  { sendUrl }: { sendUrl?: string } = {}): SourceKindLike<InboxConfig> {
+  { sendUrl, sendToken, requireBridge }: { sendUrl?: string; sendToken?: string; requireBridge?: boolean } = {}): SourceKindLike<InboxConfig> {
   if (sendUrl !== undefined) {
     const format = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/send$/u.exec(sendUrl)
-    if (!format || Number(format[1]) > 65_535) {
+    if (!format || format[0] !== sendUrl || Number(format[1]) > 65_535) {
       throw new Error('KAIROS_LEGACY_INBOX_BRIDGE_URL requires an explicit IPv4 loopback HTTP /send URL')
     }
   }
-  if (!allowDelivery && sendUrl === undefined) return inboxKind
+  if (sendToken !== undefined && (sendUrl === undefined || !sendToken || sendToken.length > 512 || /[^!-~]/u.test(sendToken))) {
+    throw new Error('KAIROS_LEGACY_INBOX_BRIDGE_TOKEN requires a visible ASCII token and an explicit bridge URL')
+  }
+  if (!allowDelivery && sendUrl === undefined && !requireBridge) return inboxKind
   const channel = inboxKind.channel!
   return { ...inboxKind, channel: { ...channel,
     async send(_host, message) {
+      if (requireBridge && sendUrl === undefined) return 'gone'
       if (allowDelivery && !allowDelivery(message)) return 'gone'
-      return sendInboxMessage(message, sendUrl)
+      return sendInboxMessage(message, sendUrl, sendToken)
     },
   } }
 }

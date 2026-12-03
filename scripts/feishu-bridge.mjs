@@ -9,6 +9,9 @@
  * Usage:
  *   node scripts/feishu-bridge.mjs --inbox C:\Users\me\.dsh\state\kairos\kairos-inbox
  *   KAIROS_INBOX=... LARK_CLI=lark-cli node scripts/feishu-bridge.mjs
+ *   --lark-profile or KAIROS_FEISHU_LARK_PROFILE selects the CLI app for both receive and send.
+ *   --users or KAIROS_FEISHU_USERS limits private sends to a comma-separated list of open IDs.
+ *   --group-only restricts sends to the configured --chats and disables private sends.
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -20,6 +23,11 @@ import { isoTime, writeInboxMessage } from './inbox-file.mjs'
 function option(name) {
   const index = process.argv.indexOf(name)
   return index >= 0 ? process.argv[index + 1] : undefined
+}
+
+function isolationOption(name, environment) {
+  const index = process.argv.indexOf(name)
+  return index < 0 ? process.env[environment] : process.argv[index + 1] ?? ''
 }
 
 const inboxArg = option('--inbox') ?? process.env.KAIROS_INBOX
@@ -34,12 +42,28 @@ const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const MAX_ATTACHMENTS = 5
 
 const larkCli = process.env.LARK_CLI || 'lark-cli'
-const args = ['event', 'consume', 'im.message.receive_v1', '--as', 'bot']
+const larkProfile = isolationOption('--lark-profile', 'KAIROS_FEISHU_LARK_PROFILE')
 const listOption = (value) => (value ?? '').split(',').map(item => item.trim()).filter(Boolean)
 const allowedChats = new Set(listOption(option('--chats') ?? process.env.KAIROS_FEISHU_CHATS))
+const groupOnly = process.argv.includes('--group-only')
+const userList = isolationOption('--users', 'KAIROS_FEISHU_USERS')
+const allowedUsers = userList === undefined ? undefined : new Set(listOption(userList))
 const allowedTypes = new Set(listOption(option('--types') ?? process.env.KAIROS_FEISHU_TYPES ?? 'text'))
 const sendPort = Number(option('--send-port') ?? process.env.KAIROS_FEISHU_SEND_PORT ?? 8788)
 const sendToken = option('--send-token') ?? process.env.KAIROS_FEISHU_SEND_TOKEN
+if (larkProfile !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u.test(larkProfile)) {
+  console.error('无效的 --lark-profile；请填写已经登记的 CLI profile 名。')
+  process.exit(2)
+}
+if (allowedUsers && (!allowedUsers.size || [...allowedUsers].some(user => !/^ou_[A-Za-z0-9_-]+$/u.test(user)))) {
+  console.error('无效的 --users；请填写以逗号分隔的飞书收件人 OpenID。')
+  process.exit(2)
+}
+if (groupOnly && (larkProfile === undefined || !allowedChats.size
+  || [...allowedChats].some(chat => !/^oc_[A-Za-z0-9_-]+$/u.test(chat)))) {
+  console.error('--group-only 需要明确的 --lark-profile 和有效的 --chats 群会话白名单。')
+  process.exit(2)
+}
 if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65_535) {
   console.error('无效的 --send-port；需要 1–65535 的整数。')
   process.exit(2)
@@ -120,12 +144,16 @@ function larkEntry() {
   return undefined
 }
 
+function spawnLark(args, options, entry) {
+  const argv = larkProfile === undefined ? args : ['--profile', larkProfile, ...args]
+  return entry
+    ? spawn(process.execPath, [entry, ...argv], { ...options, windowsHide: true })
+    : spawn(larkCli, argv, { ...options, windowsHide: true, shell: process.platform === 'win32' })
+}
+
 function runLark(args, cwd) {
-  const entry = larkEntry()
   return new Promise((resolvePromise, reject) => {
-    const child = entry
-      ? spawn(process.execPath, [entry, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      : spawn(larkCli, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: process.platform === 'win32' })
+    const child = spawnLark(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }, larkEntry())
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
@@ -241,6 +269,10 @@ function startSendServer() {
         if (body.length > 64 * 1024) throw new Error('body too large')
       }
       const payload = JSON.parse(body)
+      if (groupOnly && Object.hasOwn(payload, 'userId')) {
+        sendJson(response, 403, { ok: false, error: 'private delivery is disabled by --group-only' })
+        return
+      }
       const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
       const userId = typeof payload.userId === 'string' ? payload.userId : ''
       const text = typeof payload.text === 'string' ? payload.text : ''
@@ -254,6 +286,10 @@ function startSendServer() {
       }
       if (chatId && allowedChats.size > 0 && !allowedChats.has(chatId)) {
         sendJson(response, 403, { ok: false, error: 'chat is not in --chats' })
+        return
+      }
+      if (userId && allowedUsers && !allowedUsers.has(userId)) {
+        sendJson(response, 403, { ok: false, error: 'user is not in --users' })
         return
       }
       const result = await sendReply({ chatId, userId, text, id, files })
@@ -275,12 +311,11 @@ function startSendServer() {
 
 function start() {
   if (stopping) return
+  const args = ['event', 'consume', 'im.message.receive_v1', '--as', 'bot']
+  const explicitEntry = process.env.LARK_CLI_ENTRY
   // Keep stdin open: `lark-cli event consume` treats stdin EOF as a shutdown signal.
-  child = spawn(larkCli, args, {
-    stdio: ['pipe', 'pipe', 'inherit'],
-    windowsHide: true,
-    shell: process.platform === 'win32',
-  })
+  child = spawnLark(args, { stdio: ['pipe', 'pipe', 'inherit'] },
+    explicitEntry && existsSync(explicitEntry) ? explicitEntry : undefined)
   console.log(`[feishu-bridge] 启动 ${larkCli} ${args.join(' ')}`)
   let buffer = ''
   child.stdout.setEncoding('utf8')
