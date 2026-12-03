@@ -3,7 +3,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { SemanticExtractor } from './extractor.ts'
 import { bindConnectorPredicate, connectorPredicateCatalogSchema, matchesPredicateAlias, matchingConnectorPredicates, type ConnectorPredicateTarget } from './connector-predicates.ts'
-import { canProjectEvidence, projectScopedEvidence, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
+import { canProjectEvidence, projectScopedEvidence, putVerifiedInboxReminder, type ScopedEvidenceProjectionInput, type ScopedEvidenceProjectionPolicy } from './projection.ts'
+import { initializeInboxReminderOwnership, recordInboxReminderOwnership, storedInboxReminderOwnership, type InboxReminderOwner } from './inbox-reminder-ownership.ts'
+import { parseInboxReminder } from './inbox-reminder-text.ts'
 import { canRememberEvidence, type MemoryRuntime, type NoticeIntent } from './runtime.ts'
 import type { EvidenceParticipant } from './types.ts'
 import type { SemanticFact, SemanticPredicate, SemanticValue } from './semantics.ts'
@@ -108,6 +110,7 @@ export interface NativeSignal {
   addresseeVocative?: string
   attributionEvidenceId?: string
   legacyRequestHistory?: true
+  inboxOneShotOwner?: InboxReminderOwner
 }
 const activityWindow = {
   episodeId: key,
@@ -304,6 +307,7 @@ export class NativeIngress {
     runtime.store.transaction(() => {
       const { db } = runtime.store
       db.exec(schema)
+      initializeInboxReminderOwnership(runtime.store)
       const columns = db.prepare('PRAGMA table_info(v2_connector_observed_activity)').all()
       if (!columns.some(column => column.name === 'opening_credential_id')) {
         db.exec('ALTER TABLE v2_connector_observed_activity ADD COLUMN opening_credential_id TEXT')
@@ -719,6 +723,38 @@ export class NativeIngress {
     if (allowed) return binding
   }
 
+  inboxReminderOwnership(signal: NativeSignal, now = Date.now()): InboxReminderOwner {
+    const { store } = this.runtime
+    return store.transaction(() => {
+      const owner = storedInboxReminderOwnership(store, signal)
+      if (owner) return owner
+      const reminder = this.verifiedInboxReminder(signal, now)
+      return recordInboxReminderOwnership(store, signal, reminder && {
+        scopeId: reminder.rule.scope_id, intentId: reminder.rule.id, evidenceId: reminder.basisEvidenceId,
+      })
+    })
+  }
+
+  private verifiedInboxReminder(signal: NativeSignal, now: number): NoticeIntent | undefined {
+    if (this.runtime.mode !== 'active' || signal.source !== 'inbox' || signal.kind !== 'message'
+      || signal.mode !== 'addressed_to_agent' || signal.legacyRequestHistory || !signal.actorKey) return
+    const request = parseInboxReminder(signal.text)
+    const observedAt = millis(signal.capturedFrom)
+    if (!request || observedAt === undefined || observedAt > now || now - observedAt >= 300_000) return
+    const row = this.binding('inbox', signal.endpointId)
+    if (!row) return
+    const binding = JSON.parse(row.payload) as NativeBinding
+    const recipient = own(binding.peopleBySender, signal.actorKey)
+    if (!recipient) return
+    const channel = own(binding.addressedReminders, recipient)
+    if (channel !== 'local-file' && (channel !== 'feishu-private'
+      || !this.runtime.terminalFor(binding.scopeId, recipient, channel, signal.actorKey))) return
+    const input = this.normalize(binding, signal, now)
+    if (!input || this.runtime.store.getEvidence(binding.scopeId, input.evidence.id)
+      || this.runtime.store.db.prepare('SELECT 1 FROM v2_native_event_receipt WHERE id=?').get(input.evidence.id)) return
+    return putVerifiedInboxReminder(this.runtime, input, this.policy(binding), request)
+  }
+
   enqueue(signal: NativeSignal, now = Date.now()): boolean {
     return this.runtime.store.transaction(() => {
       const row = this.binding(signal.source, signal.endpointId)
@@ -728,7 +764,9 @@ export class NativeIngress {
       if (!normalized || !canProjectEvidence(this.runtime, normalized, this.policy(binding))) return false
       const db = this.runtime.store.db
       const id = normalized.evidence.id
-      if (this.runtime.store.getEvidence(binding.scopeId, id)) return false
+      const verifiedReminderBasis = signal.source === 'inbox' && signal.inboxOneShotOwner === 'v2'
+        && storedInboxReminderOwnership(this.runtime.store, signal) === 'v2'
+      if (this.runtime.store.getEvidence(binding.scopeId, id) && !verifiedReminderBasis) return false
       const receipt = db.prepare('INSERT INTO v2_native_event_receipt VALUES (?) ON CONFLICT DO NOTHING').run(id)
       if (receipt.changes !== 1) return false
       const result = db.prepare('INSERT INTO v2_native_job VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT DO NOTHING')
@@ -1198,6 +1236,7 @@ export class NativeIngress {
       kind: signal.kind,
       mode: signal.mode,
       ...(signal.source === 'inbox' && signal.legacyRequestHistory === true && { legacyRequestHistory: true }),
+      ...(signal.source === 'inbox' && signal.inboxOneShotOwner && { inboxOneShotOwner: signal.inboxOneShotOwner }),
       subjectPersonIds,
       requesterPersonId: speaker,
       addresseePersonId: addressee,

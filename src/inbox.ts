@@ -29,13 +29,14 @@ export type AdmittedInboxMessage = Readonly<{
   capturedAt?: string
   addressed?: 'direct' | 'mention'
   legacyRequestHistory?: true
+  inboxOneShotOwner?: 'v2' | 'legacy'
   text: string
 }>
 
 type ProviderMessage = InboxMessage & { admitted?: AdmittedInboxMessage }
 
 export interface InboxScan {
-  messages: InboxMessage[]
+  messages: ProviderMessage[]
   invalid: number
 }
 
@@ -52,6 +53,8 @@ export interface InboxWatchOptions {
   intervalMs?: number
   /** Identifies private member requests before building any shared Router context. */
   isPrivateMemberRequest?: (message: InboxMessage) => boolean
+  /** Resolves the same direct message before either watcher dispatches work. */
+  routeDirectReminder?: (message: AdmittedInboxMessage, alreadySubmitted: boolean) => 'v2' | 'legacy'
   /** Accepts a connector record without waiting for the legacy Router. False leaves it pending. */
   onAdmittedMessage?: (message: AdmittedInboxMessage) => false | void | Promise<false | void>
   nativeReminderMode?: 'shadow' | 'active'
@@ -192,7 +195,7 @@ async function readProvider(dir: string, directory: string, invalid: { count: nu
  * Reads one JSON file per chat message. The layout is `<root>/<source>/<message>.json`; a JSON file directly under the
  * root is also accepted and must name its own `source`.
  */
-export async function scanInbox(root: string): Promise<InboxScan> {
+export async function scanInbox(root: string, admitFeishu = false): Promise<InboxScan> {
   const invalid = { count: 0 }
   let entries: import('node:fs').Dirent[]
   try {
@@ -201,10 +204,10 @@ export async function scanInbox(root: string): Promise<InboxScan> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { messages: [], invalid: 0 }
     throw error
   }
-  const messages: InboxMessage[] = []
+  const messages: ProviderMessage[] = []
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      messages.push(...await readProvider(join(root, entry.name), entry.name, invalid))
+      messages.push(...await readProvider(join(root, entry.name), entry.name, invalid, admitFeishu && entry.name === 'feishu'))
       continue
     }
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) continue
@@ -349,8 +352,18 @@ export async function watchInbox(options: InboxWatchOptions): Promise<void> {
   await Promise.all([watchLegacyInbox(options), ...(admitted ? [watchAdmittedInbox(options, admitted)] : [])])
 }
 
+function directReminderOwner(ctx: SourceContextLike, message: AdmittedInboxMessage,
+  route: InboxWatchOptions['routeDirectReminder'], pending = ctx.state.get<PendingInboxBatch>(PENDING_BATCH)): 'v2' | 'legacy' | undefined {
+  if (message.addressed !== 'direct' || !route) return
+  const key = inboxMessageKey(message)
+  const alreadySubmitted = ctx.state.get<boolean>(SEEN_PREFIX + key) === true
+    || ctx.state.get<boolean>(ADMITTED_PREFIX + key) === true
+    || pending?.messageKeys.includes(key) === true
+  return route(message, alreadySubmitted)
+}
+
 async function watchAdmittedInbox(
-  { ctx, signal, intervalMs, nativeReminderMode }: InboxWatchOptions,
+  { ctx, signal, intervalMs, nativeReminderMode, routeDirectReminder, isPrivateMemberRequest }: InboxWatchOptions,
   accept: NonNullable<InboxWatchOptions['onAdmittedMessage']>,
 ): Promise<void> {
   await ctx.ready
@@ -377,7 +390,10 @@ async function watchAdmittedInbox(
             const pendingInLegacy = legacyBatch && !legacyBatch.submittedInActive && legacyBatch.messageKeys.includes(key)
             const legacyRequestHistory = message.addressed && (nativeReminderMode === 'shadow'
               || (nativeReminderMode === 'active' && (acceptedInLegacy || pendingInLegacy)))
-            if (await accept(legacyRequestHistory ? { ...message, legacyRequestHistory: true } : message) === false) continue
+            const owner = isPrivateMemberRequest?.(message) ? undefined : directReminderOwner(ctx, message, routeDirectReminder, legacyBatch)
+            const routed: AdmittedInboxMessage = { ...message, ...(owner && { inboxOneShotOwner: owner }),
+              ...(legacyRequestHistory && { legacyRequestHistory: true }) }
+            if (await accept(routed) === false) continue
             ctx.state.set(ADMITTED_PREFIX + key, true)
           } catch {
             ctx.report(INBOX_HEALTH, { state: 'error', detail: '消息证据入队失败，稍后重试' })
@@ -398,7 +414,7 @@ async function watchAdmittedInbox(
  */
 async function watchLegacyInbox({
   ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, isPrivateMemberRequest,
-  nativeReminderMode,
+  nativeReminderMode, routeDirectReminder,
 }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
@@ -413,16 +429,19 @@ async function watchLegacyInbox({
           ctx.report(INBOX_HEALTH, { state: 'starting', detail: '消息收件箱未启用' })
         } else {
           const root = inboxDir(ctx.deployment.stateDir, config)
-          const scan = await scanInbox(root)
+          const scan = await scanInbox(root, routeDirectReminder !== undefined)
+          const pending = ctx.state.get<PendingInboxBatch>(PENDING_BATCH)
           const legacyMessages = scan.messages.filter(message => {
             const key = PRIVATE_RECALL_PREFIX + inboxMessageKey(message)
             if (ctx.state.get<boolean>(key)) return false
-            if (!isPrivateMemberRequest?.(message)) return true
-            ctx.state.set(key, true)
-            return false
+            if (isPrivateMemberRequest?.(message)) {
+              ctx.state.set(key, true)
+              return false
+            }
+            return !message.admitted || ctx.state.get<boolean>(seenKey(message)) === true
+              || directReminderOwner(ctx, message.admitted, routeDirectReminder, pending) !== 'v2'
           })
           const fresh = legacyMessages.filter(message => !ctx.state.get<boolean>(seenKey(message)))
-          const pending = ctx.state.get<PendingInboxBatch>(PENDING_BATCH)
           const available = pending && new Map(legacyMessages.map(message => [inboxMessageKey(message), message]))
           const recovered = pending?.messageKeys.flatMap(key => {
             const message = available?.get(key)

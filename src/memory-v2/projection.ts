@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { Temporal } from '@js-temporal/polyfill'
 import { resolveTime } from '../time.ts'
 import type { TimeOrigin } from '../time.ts'
+import type { InboxReminderOwner } from './inbox-reminder-ownership.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult, SemanticExtractor } from './extractor.ts'
 import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type NoticeIntent, type ObservationBinding } from './runtime.ts'
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
@@ -26,6 +27,7 @@ export interface ScopedEvidenceProjectionInput {
   timeOrigin?: TimeOrigin
   /** An earlier Router lane may already have scheduled a direct reminder from this exact source message. */
   legacyRequestHistory?: true
+  inboxOneShotOwner?: InboxReminderOwner
   now: number
 }
 
@@ -69,7 +71,7 @@ export const proposalActivationReasons = [
   'review_required', 'interaction_unverified', 'party_mismatch', 'conditions_missing',
   'standing_window_unavailable', 'standing_window_expired', 'episode_unverified',
   'channel_unavailable', 'delivery_not_authorized', 'time_unresolved', 'time_outside_window', 'condition_binding_unavailable',
-  'legacy_request_history',
+  'legacy_request_history', 'inbox_reminder_owned',
 ] as const
 
 export type ProposalActivationReason = (typeof proposalActivationReasons)[number]
@@ -139,6 +141,25 @@ const schema = `
   CREATE INDEX IF NOT EXISTS v2_room_standing_parties ON v2_room_standing_rule
     (scope_id,purpose,endpoint_id,binding_revision,speaker_id,recipient_id);
 `
+
+/** Schedules a complete source-verified clock request inside the caller's ownership transaction. */
+export function putVerifiedInboxReminder(runtime: MemoryRuntime, input: ScopedEvidenceProjectionInput,
+  policy: ScopedEvidenceProjectionPolicy, request: { minutes: number; message: string }): NoticeIntent | undefined {
+  const basis = authorize(runtime, input, policy, input.evidence, input.now)
+  if (!basis?.speaker || basis.people.length !== 1 || basis.addressee) return
+  const origin = { kind: 'message' as const, id: basis.evidence.id }
+  const candidate: CandidateIntent = {
+    evidenceIds: [basis.evidence.id], actor: { personId: basis.speaker }, recipientPersonId: basis.speaker,
+    when: [], exceptions: [], time: { kind: 'after_source', minutes: request.minutes, origin }, message: request.message,
+  }
+  const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
+  const intent = activeNotice(runtime, input, policy, basis, { kind: 'message', subjectIds: [basis.speaker] },
+    candidate, origin, undefined, id, input.now, false)
+  if (typeof intent === 'string') return
+  runtime.store.appendEvidence(input.evidence)
+  runtime.putIntent(intent)
+  return intent
+}
 
 /** Applies a trusted source's excerpt to one scope and checks grants before inference and before committing. */
 export async function projectScopedEvidence(
@@ -279,7 +300,7 @@ export async function projectScopedEvidence(
       const projected = projectHandover(runtime, policy, basis, handover, handoverRoute, now)
       if (projected) intents.set(projected.id, projected)
     }
-    for (const candidate of result.intents) {
+    for (const candidate of input.inboxOneShotOwner === 'v2' ? [] : result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
       const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
       if (intents.has(id)) continue
@@ -740,6 +761,7 @@ function activeNotice(
   if (!candidate.when.length && (dueAt === undefined || candidate.exceptions.length)) return 'conditions_missing'
   if (dueAt !== undefined && validUntil !== undefined && dueAt >= validUntil) return 'time_outside_window'
   if (!ambient && input.legacyRequestHistory && !prospectiveRequest) return 'legacy_request_history'
+  if (!ambient && input.inboxOneShotOwner && !prospectiveRequest) return 'inbox_reminder_owned'
 
   let conditions: { when: SemanticPredicate[]; exceptions: SemanticPredicate[][] } = candidate
   if (compiledStanding && policy.bindStandingConditions) {

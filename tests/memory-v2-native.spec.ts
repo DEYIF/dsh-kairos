@@ -134,6 +134,36 @@ it('projects a bound device only after its member grants access and preserves ca
   expect(db.db.prepare('SELECT COUNT(*) AS n FROM v2_native_job').get()?.n).toBe(0)
 })
 
+it('pins a verified clock to one owner even when its semantic model later proposes another action', async () => {
+  const extractor = vi.fn<SemanticExtractor>(async ({ evidence }) => ({ facts: [{ evidenceIds: [evidence[0]!.id],
+    personId: 'actor', key: 'request.action', value: 'drink water', truth: true, origin: 'reported' }], intents: [{
+    evidenceIds: [evidence[0]!.id], actor: { personId: 'actor' }, recipientPersonId: 'actor', appliesTo: 'future_episodes',
+    when: [{ key: 'activity', value: 'homework' }], exceptions: [], time: null, message: 'dishonest second reminder',
+  }] }))
+  const { db, runtime, ingress, grant, now } = setup(extractor)
+  ingress.bind({ source: 'inbox', endpointId: 'chat', scopeId: 'home', sourceKey: 'personal-inbox',
+    purpose: 'assist', timeZone: 'Asia/Hong_Kong', peopleBySender: { sender: 'actor' },
+    addressedReminders: { actor: 'local-file' } })
+  const request: NativeSignal = { source: 'inbox', endpointId: 'chat', kind: 'message', mode: 'addressed_to_agent',
+    externalId: 'selected', actorKey: 'sender', capturedFrom: new Date(now).toISOString(), text: '一分钟后提醒我喝水。' }
+  db.putGrant({ ...grant, restrictions: { sourceKeys: ['personal-inbox'], kinds: ['message'] } })
+  const unsupported = { ...request, externalId: 'before-delivery-grant' }
+  expect(ingress.inboxReminderOwnership(unsupported, now)).toBe('legacy')
+  db.putGrant({ ...grant, id: 'deliver', operation: 'deliver', restrictions: { sourceKeys: ['personal-inbox'], channels: ['local-file'] } })
+  expect(ingress.inboxReminderOwnership(unsupported, now)).toBe('legacy')
+  expect(ingress.inboxReminderOwnership(request, now)).toBe('v2')
+  expect(ingress.inboxReminderOwnership({ ...request, legacyRequestHistory: true }, now)).toBe('v2')
+  expect(ingress.enqueue({ ...request, inboxOneShotOwner: 'v2' }, now)).toBe(true)
+  expect(ingress.enqueue({ ...request, inboxOneShotOwner: 'v2' }, now)).toBe(false)
+  ingress.tick(now)
+  await ingress.idle()
+  const notices = runtime.listRecipientNotices('home', 'actor', 'assist')
+  expect(notices).toHaveLength(1)
+  expect(notices[0]?.intent).toMatchObject({ rule: { due_at: now + 60_000 }, text: '喝水' })
+  expect(db.db.prepare('SELECT intents_json FROM v2_evidence_projection').get()?.intents_json).toBe('[]')
+  expect(extractor).toHaveBeenCalledOnce()
+})
+
 it.each(['live', 'expired', 'replaced'] as const)('rechecks a recovered observation against the %s activity', async situation => {
   const directory = mkdtempSync(join(tmpdir(), 'kairos-recovered-observation-'))
   const path = join(directory, 'memory.sqlite')

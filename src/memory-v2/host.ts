@@ -9,6 +9,7 @@ import { registerMemoryActivity, registerMemoryControl, registerMemoryIngress, r
 import { NativeIngress, type NativeSignal } from './native.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
+import { hasStoredInboxReminderOwnership, initializeInboxReminderOwnership, recordInboxReminderOwnership, storedInboxReminderOwnership, type InboxReminderOwner } from './inbox-reminder-ownership.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
 import { allowsCurrentLegacyReminder, LegacyNoticeHandoff } from './legacy-notices.ts'
@@ -114,6 +115,7 @@ export function legacyWorkContinuity(dataDir: string, source: SourceContextLike,
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {
   ingest(signal: NativeSignal): void
+  inboxReminderOwnership(signal: NativeSignal): InboxReminderOwner
   feishuMemberEnabled: boolean
   handleFeishuMember(message: AdmittedInboxMessage, request: FeishuMemberRequest): void
   handoffReminder(attempt: LegacyReminderAttempt): boolean
@@ -147,6 +149,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const reconcileLegacyDeletions = () => reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [], withdrawOutbox)
   reconcileLegacyMemoryDeletions(runtime, options.legacy?.deletions?.() ?? [])
   const native = options.extractor ? new NativeIngress(runtime, options.extractor, options.mode === 'active' ? withdrawOutbox : undefined) : undefined
+  if (!native) initializeInboxReminderOwnership(store)
   const sourceAccess = native && new SourceAccess(store,
     (source, endpointId) => native.credentialBinding(source, endpointId),
     input => native.resolveConnectorActivityPlan(input))
@@ -302,6 +305,11 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   return {
     ingest(signal) {
       if (running) native?.enqueue(signal)
+    },
+    inboxReminderOwnership(signal) {
+      if (!running) return hasStoredInboxReminderOwnership(options.dataDir, signal) ? 'v2' : 'legacy'
+      if (native) return native.inboxReminderOwnership(signal)
+      return store.transaction(() => storedInboxReminderOwnership(store, signal) ?? recordInboxReminderOwnership(store, signal))
     },
     feishuMemberEnabled: Boolean(feishuRecall),
     handleFeishuMember(message, request) {

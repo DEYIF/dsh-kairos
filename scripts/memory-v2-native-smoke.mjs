@@ -66,7 +66,7 @@ const speaker = 'fixture-member'
 const chat = `oc_native${runId}`
 const sender = `ou_native${runId}`
 const historyOwner = `ou_fixture_history_${runId}`
-const addressedText = realModel ? '从我发送这条消息的时间算起，一分钟后请提醒我喝水。' : '请根据我发这条消息的时间提醒我喝水。'
+const addressedText = '一分钟后请提醒我喝水。'
 const ambientText = '我打算喝水，过会儿想起来就好。'
 const noticeText = '提醒你喝水。'
 const formerRequestText = '合成交接清单已经备好，请从这条消息发出的时间提醒我复查。'
@@ -335,14 +335,14 @@ async function verifyLegacyHistory(command, scopeId) {
     item.predicate === 'fixture.handover_prepared' && item.evidence.some(link => link.evidenceId === projected.id)))
   assert.deepEqual(await command('actions', { scopeId }), [])
 
-  await writeInbox({ id: 'om_fresh_' + runId, senderId: historyOwner, chatType: 'p2p', text: addressedText, occurredAt: Date.now() })
+  await writeInbox({ id: 'om_fresh_' + runId, senderId: historyOwner, chatType: 'p2p', text: addressedText, occurredAt: Date.now() - 59_500 })
   const sent = await waitFor(async () => {
     const actions = await command('actions', { scopeId })
     assert(actions.every(item => item.action.intentId !== projected.intents[0].id))
     return actions.find(item => item.status === 'sent')
   }, 'fresh native direct reminder')
   verifyOutbox(sent.action.id)
-  await verifyDelivery(sent.action.id, scopeId, noticeText)
+  await verifyDelivery(sent.action.id, scopeId, '喝水')
   assert.equal(legacyTransportCalls.length, 1)
   assert.equal((await command('actions', { scopeId })).length, 1)
   assert.deepEqual({ ...outboxReceipt(legacyId) }, { status: 'sent', source: 'kairos-inbox' })
@@ -445,7 +445,7 @@ async function smoke() {
   } })
   if (withLegacyHistory) return verifyLegacyHistory(command, scopeId)
 
-  const capturedAt = Date.now() - (realModel ? 57_000 : 0)
+  const capturedAt = Date.now() - 59_500
   const addressed = { id: `om_addressed${runId}`, chatType: 'p2p', text: addressedText, occurredAt: capturedAt }
   await writeInbox(addressed)
   const sent = await waitFor(async () => {
@@ -454,11 +454,10 @@ async function smoke() {
     return actions.find(item => item.status === 'sent')
   }, 'native Inbox reminder')
   verifyOutbox(sent.action.id)
-  const addressedProjection = projectionFor(scopeId, sourceKey, 'text', addressedText)
+  const addressedProjection = await waitFor(() => projectionFor(scopeId, sourceKey, 'text', addressedText), 'addressed Inbox projection commit')
   assert.equal(addressedProjection?.occurredAt, capturedAt)
-  assert.equal(intentDueAt(scopeId, sent.action.intentId), capturedAt + (realModel ? 60_000 : 0))
-  if (realModel) assert.match(sent.action.text, /喝水|饮水/)
-  else assert.equal(sent.action.text, noticeText)
+  assert.equal(intentDueAt(scopeId, sent.action.intentId), capturedAt + 60_000)
+  assert.equal(sent.action.text, '喝水')
   const delivered = await verifyDelivery(sent.action.id, scopeId, sent.action.text)
 
   await writeInbox(addressed)

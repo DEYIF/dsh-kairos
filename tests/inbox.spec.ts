@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
+import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type AdmittedInboxMessage, type InboxMessage } from '../src/inbox.ts'
 import { EventStore } from '../src/events.ts'
 import { JsonState } from '../src/data.ts'
 import { FactStore } from '../src/facts.ts'
@@ -267,6 +267,62 @@ describe('chat inbox', () => {
       expect(ctx.values.get('kairos-inbox:seen-in-active:feishu:om_live')).toBe(mode === 'active' ? true : undefined)
       expect(ctx.values.get('kairos-inbox:seen-in-active:feishu:om_interrupted')).toBeUndefined()
     } finally { controller.abort(); await watching }
+  })
+
+  it('uses one direct reminder owner for both watchers and rechecks it during rollback', async () => {
+    const root = temp()
+    const seed = { conversation: 'oc_room', sender: 'ou_member', capturedAt: '2026-12-02T00:00:00Z', chat_type: 'p2p' }
+    const add = (id: string, text: string, chatType = 'p2p') => writeInboxMessage(root, 'feishu', { ...seed, id, text, chat_type: chatType })
+    await add('om_owned', '一分钟后提醒我查看合成清单。')
+    await add('om_fallback', '检查清单并准备一份文档。')
+    await add('om_mixed', '一分钟后提醒我查看清单，然后准备测试报告。')
+    await add('om_group', '一分钟后提醒我查看群消息。', 'group')
+    await add('om_private', '我的提醒')
+    const stateFile = join(root, 'state.json')
+    const config = { dir: root, batchSize: 8, intervalSeconds: 5 }
+    const preexisting = new JsonState(stateFile)
+    preexisting.set('kairos-inbox:seen:feishu:om_fallback', true)
+    preexisting.set('kairos-inbox:seen-in-active:feishu:om_fallback', true)
+    const sentToRouter = vi.fn(async (_session: string, _request: string, _text: string) => {})
+    const route = vi.fn((message: AdmittedInboxMessage, _alreadySubmitted: boolean) => message.id === 'om_owned' ? 'v2' as const : 'legacy' as const)
+    const accept = vi.fn((_message: AdmittedInboxMessage) => {})
+    const active = new AbortController()
+    const watching = watchInbox({ ctx: { ...fakeContext(config, root), state: preexisting } as never,
+      host: { masterId: 'master', sessions: { prompt: sentToRouter } } as never, signal: active.signal, intervalMs: 5,
+      nativeReminderMode: 'active', routeDirectReminder: route, onAdmittedMessage: accept,
+      isPrivateMemberRequest: message => message.id === 'om_private',
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(accept).toHaveBeenCalledTimes(5)
+        expect(sentToRouter).toHaveBeenCalledOnce()
+      })
+      expect(preexisting.get('kairos-inbox:seen:feishu:om_owned')).toBeUndefined()
+      expect(accept).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_owned', inboxOneShotOwner: 'v2' }))
+      expect(accept).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_fallback', inboxOneShotOwner: 'legacy' }))
+      expect(accept).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_mixed', inboxOneShotOwner: 'legacy' }))
+      expect(route).toHaveBeenCalledWith(expect.objectContaining({ id: 'om_fallback' }), true)
+      expect(route.mock.calls.filter(([message]) => message.id === 'om_owned').length).toBeGreaterThanOrEqual(2)
+      expect(route.mock.calls.some(([message]) => ['om_private', 'om_group'].includes(message.id))).toBe(false)
+      expect(sentToRouter.mock.calls[0]?.[2]).toContain('一分钟后提醒我查看群消息')
+      expect(sentToRouter.mock.calls[0]?.[2]).toContain('一分钟后提醒我查看清单，然后准备测试报告')
+      expect(sentToRouter.mock.calls[0]?.[2]).not.toContain('一分钟后提醒我查看合成清单')
+    } finally { active.abort(); await watching }
+
+    await add('om_after_restart', '请处理这条普通消息。')
+    const restored = new JsonState(stateFile)
+    const rollback = new AbortController()
+    const restarted = watchInbox({ ctx: { ...fakeContext(config, root), state: restored } as never,
+      host: { masterId: 'master', sessions: { prompt: sentToRouter } } as never,
+      signal: rollback.signal, intervalMs: 5, routeDirectReminder: route,
+    })
+    try {
+      await vi.waitFor(() => expect(restored.get('kairos-inbox:seen:feishu:om_after_restart')).toBe(true))
+      expect(restored.get('kairos-inbox:seen:feishu:om_owned')).toBeUndefined()
+      expect(sentToRouter).toHaveBeenCalledTimes(2)
+      expect(sentToRouter.mock.calls[1]?.[2]).toContain('请处理这条普通消息')
+      expect(sentToRouter.mock.calls[1]?.[2]).not.toContain('一分钟后提醒我查看合成清单')
+    } finally { rollback.abort(); await restarted }
   })
 
   it('keeps a private message pending until the private handler is available', async () => {

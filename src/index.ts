@@ -13,7 +13,7 @@ import { watchAgenda } from './agenda.ts'
 import { createInboxKind, inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { ESP32_HEALTH, ESP32_KIND, createEsp32Kind, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
-import { watchInbox, type InboxMessage } from './inbox.ts'
+import { watchInbox, type AdmittedInboxMessage, type InboxMessage } from './inbox.ts'
 import { hasStoredFeishuPrivateRoute } from './memory-v2/feishu-private-route.ts'
 import { parseFeishuMemberRequest } from './memory-v2/feishu-recall.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
@@ -33,6 +33,8 @@ import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
 import { allowsStoredLegacyDelivery, hasStoredLegacyReminderOwnership, legacyWorkContinuity, startMemoryHost } from './memory-v2/host.ts'
+import { hasStoredInboxReminderOwnership } from './memory-v2/inbox-reminder-ownership.ts'
+import type { NativeSignal } from './memory-v2/native.ts'
 import { allowsCurrentLegacyReminder, legacyReminderFactId } from './memory-v2/legacy-notices.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
@@ -313,10 +315,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       const request = parseFeishuMemberRequest(message.text)
       if (request && (memoryHost?.feishuMemberEnabled || hasStoredFeishuPrivateRoute(dataDir, message.conversation))) return request
     }
+    const inboxSignal = (message: AdmittedInboxMessage): NativeSignal => ({
+      source: 'inbox', endpointId: message.conversation, externalId: message.id, kind: 'message',
+      mode: message.addressed ? 'addressed_to_agent' : 'ambient', text: message.text,
+      capturedFrom: message.capturedAt, actorKey: message.sender,
+      legacyRequestHistory: message.legacyRequestHistory, inboxOneShotOwner: message.inboxOneShotOwner,
+    })
     void watchInbox({
       ctx: inbox, host, events, observations, facts, availability, principal,
       timeZone: options.timeZone, signal: controller.signal,
       isPrivateMemberRequest: message => privateMemberRequest(message) !== undefined,
+      routeDirectReminder: (message, alreadySubmitted) => {
+        const signal = { ...inboxSignal(message), ...(alreadySubmitted && { legacyRequestHistory: true as const }) }
+        return memoryHost?.inboxReminderOwnership(signal)
+          ?? (hasStoredInboxReminderOwnership(dataDir, signal) ? 'v2' : 'legacy')
+      },
       ...(memoryV2Mode !== 'legacy' ? {
         nativeReminderMode: memoryV2Mode,
         onAdmittedMessage: message => {
@@ -326,12 +339,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
             memoryHost.handleFeishuMember(message, request)
             return
           }
-          memoryHost?.ingest({
-            source: 'inbox', endpointId: message.conversation, externalId: message.id, kind: 'message',
-            mode: message.addressed ? 'addressed_to_agent' : 'ambient', text: message.text,
-            capturedFrom: message.capturedAt, actorKey: message.sender,
-            legacyRequestHistory: message.legacyRequestHistory,
-          })
+          memoryHost?.ingest(inboxSignal(message))
         },
       } : {}),
     })

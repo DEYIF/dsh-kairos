@@ -189,9 +189,9 @@ export class MemoryRuntime {
     this.handoverRouteCurrent = check
   }
 
-  terminalFor(scopeId: string, recipientId: string, channel: string): TerminalRef | undefined {
+  terminalFor(scopeId: string, recipientId: string, channel: string, destination?: string): TerminalRef | undefined {
     const route = this.routes?.find(scopeId, recipientId, channel)
-    if (route) return { id: route.id, revision: route.revision }
+    if (route && (destination === undefined || route.destination === destination)) return { id: route.id, revision: route.revision }
   }
 
   putIntent(input: NoticeIntent): void {
