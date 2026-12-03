@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
-import { exactHandover } from '../src/memory-v2/standing-extractor.ts'
+import { exactDayPermission, exactHandover } from '../src/memory-v2/standing-extractor.ts'
 import { resolveTime } from '../src/time.ts'
 
 const input: SemanticExtractionInput = {
@@ -373,6 +373,8 @@ describe('semantic extraction', () => {
 
   it.each([
     ['苗苗，每次录音的时候不要讲话。', '不要讲话', '你今天可以讲话。'],
+    ['苗苗，做作業的時候不要玩手機。', '不要玩手機', '今天可以玩手机。'],
+    ['苗苗，做作業的時候不要玩手機。', '不要玩手機', '今天你可以玩手机。'],
     ['Lin, when recording, do not speak.', 'do not speak', 'You may speak today.'],
   ])('recognizes a complete same-behavior day permission without a model request',
     async (originalText, action, text) => {
@@ -385,6 +387,11 @@ describe('semantic extraction', () => {
       expect(fetchImpl).not.toHaveBeenCalled()
     },
   )
+
+  it('keeps distinct actions distinct when simplified conversion alone would merge them', () => {
+    expect(exactDayPermission({ task: 'standing_exception', originalText: '操作儀器時不要開發。',
+      action: '不要開發', text: '今天還是不能開髮。', conditions: [] })).toBeUndefined()
+  })
 
   it.each(['你今天可以讲话？', '你今天不可以讲话。', '你今天可以上网。', '别人说：“你今天可以讲话。”', '你下次可以讲话。'])(
     'does not treat %s as today’s permission',

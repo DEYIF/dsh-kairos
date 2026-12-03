@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { access, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 
 export const roomAudioModel = 'kairos-room-audio-fixture'
 export const roomAudioAnchor = '苗苗，我想跟你说一件事。'
@@ -11,6 +12,7 @@ const dialoguePhoneText = '手机状态记录。娱乐短视频正在播放。�
 const originalRuleText = '苗苗，每次写作业的时候不要用手机。'
 export const roomStandingAmendment = '你如果要查资料，可以用手机。'
 export const roomTemporaryPermission = '你今天可以用手机。'
+const roomTemporaryReversal = '今天還是不能用手機。'
 const originalAction = '不要用手机'
 const homeworkCondition = '写作业'
 const phoneCondition = '用手机'
@@ -48,7 +50,8 @@ export function createRoomAudioFixture(transcript, clips) {
   const anchorWav = clips?.anchorWav ?? syntheticAudio(330)
   const anchorText = clips?.anchorText ?? roomAudioAnchor
   const acknowledgementWav = clips?.acknowledgementWav
-  const maxWavBytes = Math.max(wav.length, unclearWav.length, anchorWav.length, acknowledgementWav?.length ?? 0)
+  const reversalWav = clips?.reversalWav
+  const maxWavBytes = Math.max(wav.length, unclearWav.length, anchorWav.length, acknowledgementWav?.length ?? 0, reversalWav?.length ?? 0)
   let asrRequests = 0
 
   return {
@@ -57,6 +60,7 @@ export function createRoomAudioFixture(transcript, clips) {
     unclearWav,
     anchorWav,
     acknowledgementWav,
+    reversalWav,
     async handle(request, response) {
       if (request.url !== '/v1/audio/transcriptions') return false
       assert.equal(request.method, 'POST')
@@ -79,7 +83,8 @@ export function createRoomAudioFixture(transcript, clips) {
       const bytes = Buffer.from(await file.arrayBuffer())
       const text = bytes.equals(wav) ? transcript : bytes.equals(anchorWav) ? anchorText
         : bytes.equals(unclearWav) ? '苗苗、小宇，大家先停一停。'
-          : acknowledgementWav && bytes.equals(acknowledgementWav) ? roomAcknowledgement : undefined
+          : acknowledgementWav && bytes.equals(acknowledgementWav) ? roomAcknowledgement
+            : reversalWav && bytes.equals(reversalWav) ? roomTemporaryReversal : undefined
       assert(text, 'The room upload changed before reaching ASR.')
       asrRequests++
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -243,8 +248,10 @@ export function roomAcknowledgementCandidates(excerpt) {
   return { facts: [], intents: [] }
 }
 
-export function createRoomStandingAmendmentFixture(continuation = roomStandingAmendment) {
-  return createRoomDialogueTurnsFixture(continuation, originalRuleText)
+export function createRoomStandingAmendmentFixture(continuation = roomStandingAmendment, reversal = false) {
+  return createRoomAudioFixture(continuation, {
+    acknowledgementWav: syntheticAudio(550), anchorText: originalRuleText, ...(reversal && { reversalWav: syntheticAudio(770) }),
+  })
 }
 
 export function roomStandingAmendmentCandidates(request) {
@@ -275,9 +282,9 @@ export function roomStandingAmendmentCandidates(request) {
 }
 
 export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery,
-  fixture, continuation, amendment = false, temporary = false }) {
-  const scenario = amendment ? 'room-standing-amendment' : 'room-dialogue-turns'
-  const scopeId = 'household-' + (amendment ? 'standing-amendment' : 'dialogue-turns') + '-' + runId
+  fixture, continuation, amendment = false, temporary = false, reversal = false }) {
+  const scenario = reversal ? 'room-temporary-reversal' : amendment ? 'room-standing-amendment' : 'room-dialogue-turns'
+  const scopeId = 'household-' + (reversal ? 'temporary-reversal' : amendment ? 'standing-amendment' : 'dialogue-turns') + '-' + runId
   const timeZone = 'Asia/Hong_Kong'
   const purpose = scenario
   const endpointId = 'paired-room'
@@ -324,7 +331,7 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
   const childToken = await roomCredential(child, guardian)
   const bystanderToken = await roomCredential(bystander, guardian)
   const stamp = value => new Date(value).toISOString()
-  const startsAt = Date.now() - 24_000
+  const startsAt = Date.now() - (reversal ? 18_000 : 24_000)
   const turn = (externalId, wav, token, offset, previousId, thread = conversationId) => {
     const from = startsAt + offset
     return postRoomAudio(base, { externalId, wav, token, previousId, conversationId: thread,
@@ -401,7 +408,8 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
       assert.equal(readCurrent(intentId).revision, intent.revision)
       assert.equal(db.prepare('SELECT count(*) AS count FROM v2_notice_intent WHERE scope_id = ?').get(scopeId).count, 1)
     }
-    assert.deepEqual(await turn('bystander-reply', fixture.acknowledgementWav, bystanderToken, 18_000, 'guardian-continued'),
+    assert.deepEqual(await turn('bystander-reply', fixture.acknowledgementWav, bystanderToken, reversal ? 12_000 : 18_000,
+      'guardian-continued', reversal ? 'bystander-thread' : conversationId),
       { queued: false })
     assert.deepEqual(await command('actions', { scopeId }), [])
 
@@ -428,6 +436,10 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
     const readDecision = db.prepare(`
       SELECT payload FROM v2_notice_decision WHERE scope_id = ? AND occurrence_id = ? ORDER BY sequence DESC LIMIT 1
     `)
+    let episodeId = 'dialogue-confirmed-study'
+    let desk
+    let phone
+    let reversed
     if (temporary) {
       const window = db.prepare('SELECT valid_from AS startsAt, valid_until AS endsAt FROM v2_temporary_standing_permission WHERE scope_id=? AND intent_id=?')
         .get(scopeId, intentId)
@@ -435,15 +447,35 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
       assert.equal(new Date(window.endsAt + 8 * 3600_000).toISOString().slice(11), '00:00:00.000Z')
       const exceptionEpisode = 'dialogue-permission-today'
       await attachActivity(exceptionEpisode)
-      await publishObservation(exceptionEpisode, sources[0])
-      await publishObservation(exceptionEpisode, sources[1])
+      const allowedDesk = await publishObservation(exceptionEpisode, sources[0])
+      const allowedPhone = await publishObservation(exceptionEpisode, sources[1])
       assert.deepEqual(JSON.parse(readDecision.get(scopeId, exceptionEpisode).payload).result,
         { kind: 'silent', reason: 'temporary_exception_applies', evidence_ids: [agreement.id] })
       assert.deepEqual(await command('actions', { scopeId }), [])
-      const withdrawal = await command('evidence-withdraw', { scopeId, evidenceId: agreement.id })
-      assert.deepEqual(withdrawal.evidenceIds, [agreement.id])
-      assert.equal(db.prepare('SELECT 1 FROM v2_temporary_standing_permission WHERE scope_id=? AND evidence_id=?')
-        .get(scopeId, agreement.id), undefined)
+      if (reversal) {
+        const offset = Date.now() - startsAt
+        await delay(5_000)
+        const reverse = () => turn('guardian-reversed', fixture.reversalWav, guardianToken, offset, 'guardian-continued')
+        assert.deepEqual(await reverse(), { queued: true })
+        reversed = await waitFor(() => roomProjection(roomTemporaryReversal), 'guardian reversed the day permission')
+        assertRoles(reversed.id, guardian, child)
+        assertParent(reversed.id, agreement.id)
+        const permission = db.prepare(`SELECT json_extract(payload,'$.effect') AS effect,
+          valid_from AS startsAt FROM v2_temporary_standing_permission WHERE scope_id=? AND intent_id=? AND evidence_id=?`)
+          .get(scopeId, intentId, reversed.id)
+        assert.deepEqual({ ...permission }, { effect: 'revoke', startsAt: startsAt + offset + 5_000 })
+        const asrCalls = fixture.requests
+        assert.deepEqual(await reverse(), { queued: false })
+        assert.equal(fixture.requests, asrCalls)
+        episodeId = exceptionEpisode
+        desk = allowedDesk
+        phone = allowedPhone
+      } else {
+        const withdrawal = await command('evidence-withdraw', { scopeId, evidenceId: agreement.id })
+        assert.deepEqual(withdrawal.evidenceIds, [agreement.id])
+        assert.equal(db.prepare('SELECT 1 FROM v2_temporary_standing_permission WHERE scope_id=? AND evidence_id=?')
+          .get(scopeId, agreement.id), undefined)
+      }
       assert.deepEqual(readCurrent(intentId), initial)
     } else if (amendment) {
       const exceptionEpisode = 'dialogue-research-exception'
@@ -455,11 +487,12 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
       assert.deepEqual(result, { kind: 'silent', reason: 'exception_applies', evidence_ids: [research.id] })
       assert.deepEqual(await command('actions', { scopeId }), [])
     }
-    const episodeId = 'dialogue-confirmed-study'
-    await attachActivity(episodeId)
-    const desk = await publishObservation(episodeId, sources[0])
-    assert.deepEqual(await command('actions', { scopeId }), [])
-    const phone = await publishObservation(episodeId, sources[1])
+    if (!reversal) {
+      await attachActivity(episodeId)
+      desk = await publishObservation(episodeId, sources[0])
+      assert.deepEqual(await command('actions', { scopeId }), [])
+      phone = await publishObservation(episodeId, sources[1])
+    }
     const { revision, result } = JSON.parse(readDecision.get(scopeId, episodeId).payload)
     assert.equal(revision, intent.revision)
     assert.deepEqual(result, { kind: 'deliver', reason: 'conditions_supported', evidence_ids: [desk.id, phone.id].sort() })
@@ -472,13 +505,16 @@ export async function roomDialogueTurnsSmoke({ base, command, devDir, runId, wai
     verifyOutbox(dispatched.action.id)
     const delivered = await verifyDelivery(dispatched.action.id, scopeId, amendment ? originalAction : '先把作业写完。', child)
     assert.deepEqual(await command('actions', { scopeId }), [dispatched])
-    assert.equal(db.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id = ? AND source_key = ?').get(scopeId, roomSource).count, 3)
-    console.log(JSON.stringify({ scopeId, roomTurns: [anchor.id, acknowledgement.id, agreement.id],
+    const roomTurns = [anchor.id, acknowledgement.id, agreement.id, ...(reversed ? [reversed.id] : [])]
+    assert.equal(db.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id = ? AND source_key = ?').get(scopeId, roomSource).count,
+      roomTurns.length)
+    console.log(JSON.stringify({ scopeId, roomTurns,
       evidence: [desk.id, phone.id], recipient: child, actionId: dispatched.action.id, outbox: 'sent', delivered,
       ...(amendment && !temporary && { amendedIntent: intentId, revisions: [initial.revision, intent.revision],
         exception: researchException, exceptionDecision: 'exception_applies', replay: 'duplicate' }),
       ...(temporary && { unchangedRevision: intent.revision, exceptionDecision: 'temporary_exception_applies',
-        withdrawnPermission: agreement.id }),
+        ...(reversal ? { reversedPermission: agreement.id, reversalEvidence: reversed.id, activity: episodeId, replay: 'duplicate' }
+          : { withdrawnPermission: agreement.id }) }),
       silent: ['missing_context', 'different_conversation', 'unrelated_speaker'] }, null, 2))
   } finally {
     db.close()

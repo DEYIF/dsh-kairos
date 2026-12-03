@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EmptyTranscriptError, type PerceptionProvider } from '../perception.ts'
 import type { RoomAttribution } from './room-conversation.ts'
+import { parseDayPermissionStatement } from './standing-extractor.ts'
 
 export const MAX_ROOM_WAV_BYTES = 2 * 1024 * 1024
 const maxTranscriptLength = 4000
@@ -117,6 +118,7 @@ export function resolveRoomAddressee(transcript: string, aliases: readonly RoomA
 export function classifyRoomAttribution(transcript: string, aliases: readonly RoomAlias[], speakerKey: string): RoomAttribution {
   const explicit = findRoomVocative(transcript, aliases, speakerKey)
   if (explicit) return explicit
+  if (parseDayPermissionStatement(transcript)) return { kind: 'daily_permission' }
   const normalized = transcript.normalize('NFKC').trim()
   const standalone = normalized.replace(/[.!。]+$/u, '').trim()
   if (/^(?:(?:好的?,?\s*)?我(?:知道|明白)了|i understand|i got it|got it)$/iu.test(standalone)) {

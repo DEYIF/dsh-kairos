@@ -68,6 +68,60 @@ function observeArrival(runtime: MemoryRuntime, scopeId: string, id: string) {
 }
 
 describe('memory v2 persistent runtime', () => {
+  it('re-evaluates a current episode after an ordered reversal and honors reversal withdrawal across restart', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-day-permission-order-'))
+    try {
+      const path = join(directory, 'memory.sqlite')
+      let runtime = setup('active', path)
+      installAmbientRule(runtime)
+      const intent = runtime.getIntent('home', 'study')!
+      const access = { kind: 'asr', subjectIds: ['guardian', 'child'] }
+      for (const personId of access.subjectIds) runtime.store.putGrant({ scopeId: 'home', id: 'remember-' + personId,
+        operation: 'remember', grantedByPersonId: personId, subjectPersonId: personId, purpose: intent.purpose,
+        granteeRef: 'kairos', confirmationEvidenceId: 'talk', validFrom: now - 100,
+        restrictions: { sourceKeys: ['room-audio'], kinds: ['asr'] },
+      })
+      const statement = (id: string, from: number, at: number, effect: 'allow' | 'revoke') => {
+        runtime.store.appendEvidence({ id, scopeId: 'home', externalId: id, sourceKey: 'room-audio', kind: 'asr',
+          occurredFrom: from - 1, occurredTo: from, receivedAt: at })
+        return runtime.addTemporaryStandingPermission('home', 'study', 1, id, access, from, now + 900, at, effect)
+      }
+      const context = episode('same-activity')
+      observe(runtime, context, 'camera', [{ key: 'activity', value: 'homework' }])
+      observe(runtime, context, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
+      const action = runtime.listActions('home')[0]!.action
+      expect(statement('allow-first', now + 10, now + 10, 'allow')).toEqual([action.id])
+      expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+
+      expect(statement('revoke-first', now + 20, now + 20, 'revoke')).toEqual([])
+      expect(runtime.listActions('home')[0]).toMatchObject({ action: { id: action.id }, status: 'queued' })
+      expect(statement('old-late', now + 15, now + 21, 'allow')).toEqual([])
+      expect(statement('same-time', now + 20, now + 22, 'allow')).toEqual([])
+      expect(runtime.listActions('home')[0]?.status).toBe('queued')
+
+      runtime.store.close()
+      db = new MemoryStore(path)
+      runtime = new MemoryRuntime(db, 'active')
+      expect(runtime.evaluateEpisode(context, now + 23)[0]?.kind).toBe('deliver')
+      expect(withdrawMemoryEvidence(runtime, 'home', 'revoke-first', now + 24).evidenceIds).toEqual(['revoke-first'])
+      expect(runtime.evaluateEpisode(context, now + 24)[0]).toMatchObject({ reason: 'temporary_exception_applies', evidence_ids: ['same-time'] })
+      expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+
+      statement('revoke-later', now + 25, now + 25, 'revoke')
+      await runtime.dispatchNext(() => 'submitted', now + 26)
+      expect(runtime.validateDelivery(action.id, action.id, action.text, now + 26)?.id).toBe(action.id)
+      runtime.markDelivered(action.id)
+      statement('allow-later', now + 27, now + 27, 'allow')
+      statement('revoke-again', now + 28, now + 28, 'revoke')
+      expect(runtime.listActions('home')).toMatchObject([{ status: 'sent', action: { id: action.id } }])
+      expect(await runtime.dispatchNext(() => 'submitted', now + 29)).toBe(false)
+    } finally {
+      db?.close()
+      db = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('keeps scoped temporary permission through restart and restores the standing rule on expiry or withdrawal', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kairos-temporary-permission-'))
     try {

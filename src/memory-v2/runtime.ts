@@ -355,9 +355,10 @@ export class MemoryRuntime {
       RETURNING id`).all(scopeId, id, revision).map(row => String(row.id))
   }
 
-  /** The linked dialogue has established a bounded permission for this exact standing rule. */
+  /** The linked dialogue has established or reversed a permission for this exact standing rule. */
   addTemporaryStandingPermission(scopeId: string, id: string, expectedRevision: number,
-    evidenceId: string, access: EvidenceAccess, from: number, until: number, now: number): string[] {
+    evidenceId: string, access: EvidenceAccess, from: number, until: number, now: number,
+    effect: 'allow' | 'revoke' = 'allow'): string[] {
     return this.store.transaction(() => {
       const intent = this.getIntent(scopeId, id)
       if (!intent || intent.revision !== expectedRevision || intent.state === 'canceled'
@@ -366,11 +367,23 @@ export class MemoryRuntime {
         || evidenceId === intent.basisEvidenceId || !this.store.getEvidence(scopeId, evidenceId, false)
         || !this.canRemember(intent, evidenceId, access, now) || !this.allowed(intent, now, true)) return []
       const permission = { recipientId: intent.recipientId, purpose: intent.purpose,
-        textDigest: createHash('sha256').update(intent.text).digest('hex'), access }
+        textDigest: createHash('sha256').update(intent.text).digest('hex'), effect, access }
+      const previousPermission = effect === 'revoke' ? this.temporaryStandingPermission(intent, now) : undefined
       const inserted = this.store.db.prepare(
         'INSERT INTO v2_temporary_standing_permission VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING',
       ).run(scopeId, id, evidenceId, from, until, JSON.stringify(permission))
-      if (!inserted.changes || this.mode !== 'active') return []
+      if (!inserted.changes) return []
+      const currentPermission = this.temporaryStandingPermission(intent, now)
+      if (effect === 'revoke') {
+        if (previousPermission && !currentPermission && intent.state === 'active') {
+          for (const episode of this.recentEpisodes(intent.rule, now)) {
+            if (compareActor(intent.rule.actor, episode.actor) !== 'match') continue
+            this.evaluate(intent, episode.id, now, this.episodeEvidence(scopeId, episode.id), episode)
+          }
+        }
+        return []
+      }
+      if (this.mode !== 'active' || currentPermission !== evidenceId) return []
       const rows = this.store.db.prepare(`
         UPDATE v2_notice_action SET status='canceled'
         WHERE scope_id=? AND intent_id=? AND terminal_uncertain=0 AND json_extract(payload,'$.revision')=?
@@ -387,16 +400,17 @@ export class MemoryRuntime {
     const rows = this.store.db.prepare(`
       SELECT evidence_id AS evidenceId,payload FROM v2_temporary_standing_permission
       WHERE scope_id=? AND intent_id=? AND valid_from<=? AND valid_until>?
-      ORDER BY valid_from DESC,evidence_id
+      ORDER BY valid_from DESC,CASE WHEN json_extract(payload,'$.effect')='revoke' THEN 0 ELSE 1 END,evidence_id
     `).all(intent.rule.scope_id, intent.rule.id, now, now) as (PayloadRow & { evidenceId: string })[]
     if (!rows.length) return
     const currentDigest = createHash('sha256').update(intent.text).digest('hex')
     for (const row of rows) {
-      const { recipientId, purpose, textDigest, access } = payload<{
-        recipientId: string; purpose: string; textDigest: string; access: EvidenceAccess
+      const { recipientId, purpose, textDigest, effect, access } = payload<{
+        recipientId: string; purpose: string; textDigest: string; effect?: 'allow' | 'revoke'; access: EvidenceAccess
       }>(row)
-      if (recipientId === intent.recipientId && purpose === intent.purpose && textDigest === currentDigest
-        && this.canRemember(intent, row.evidenceId, access, now)) return row.evidenceId
+      if (recipientId !== intent.recipientId || purpose !== intent.purpose || textDigest !== currentDigest
+        || !this.canRemember(intent, row.evidenceId, access, now)) continue
+      return effect === 'revoke' ? undefined : row.evidenceId
     }
   }
 
@@ -550,15 +564,19 @@ export class MemoryRuntime {
         if (!usesEpisode(intent)) {
           return [this.evaluate(intent, 'clock:' + intent.rule.due_at, now, [])]
         }
-        const { scope_id: scopeId, max_evidence_age_ms: age = DEFAULT_MAX_EVIDENCE_AGE_MS } = intent.rule
-        const episodes = this.store.db.prepare(`SELECT context.payload FROM v2_episode_context AS context
-          WHERE context.scope_id=? AND context.last_event_at>=? AND NOT EXISTS (
-            SELECT 1 FROM v2_episode_closure AS closure WHERE closure.scope_id=context.scope_id AND closure.episode_id=context.episode_id
-          ) ORDER BY context.last_event_at DESC`).all(scopeId, now - age) as PayloadRow[]
-        return episodes.map(row => payload<SemanticEpisode>(row))
+        return this.recentEpisodes(intent.rule, now)
           .filter(episode => intent.episodeId === undefined || intent.episodeId === episode.id)
-          .map(episode => this.evaluate(intent, episode.id, now, this.episodeEvidence(scopeId, episode.id), episode))
+          .map(episode => this.evaluate(intent, episode.id, now, this.episodeEvidence(intent.rule.scope_id, episode.id), episode))
       })
+  }
+
+  private recentEpisodes(rule: SemanticIntent, now: number): SemanticEpisode[] {
+    const age = rule.max_evidence_age_ms ?? DEFAULT_MAX_EVIDENCE_AGE_MS
+    const rows = this.store.db.prepare(`SELECT context.payload FROM v2_episode_context AS context
+      WHERE context.scope_id=? AND context.last_event_at>=? AND NOT EXISTS (
+        SELECT 1 FROM v2_episode_closure AS closure WHERE closure.scope_id=context.scope_id AND closure.episode_id=context.episode_id
+      ) ORDER BY context.last_event_at DESC`).all(rule.scope_id, now - age) as PayloadRow[]
+    return rows.map(row => payload<SemanticEpisode>(row))
   }
 
   private episodeEvidence(scopeId: string, episodeId: string): StoredSemanticEvidence[] {

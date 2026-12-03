@@ -23,7 +23,8 @@ const launch = join(repo, 'scripts', 'kairos-dev.ps1')
 const args = process.argv.slice(2)
 const standaloneModes = ['--household', '--ingress', '--terminals', '--correction', '--member-panel', '--holdout',
   '--structured-connector', '--bound-connector', '--family-bound-connector', '--family-observed-activity',
-  '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment', '--room-temporary-permission']
+  '--room-audio', '--room-speaker', '--room-dialogue-turns', '--room-standing-amendment', '--room-temporary-permission',
+  '--room-temporary-reversal']
 assert(args.every(arg => ['--voice', '--real-model', ...standaloneModes].includes(arg)),
   'Usage: node scripts/memory-v2-native-smoke.mjs [--voice] [--real-model], or one of ' + standaloneModes.join(', '))
 const withVoice = args.includes('--voice')
@@ -31,7 +32,8 @@ const realModel = args.includes('--real-model')
 const withIngress = args.includes('--ingress')
 const withRoomSpeaker = args.includes('--room-speaker')
 const withRoomDialogueTurns = args.includes('--room-dialogue-turns')
-const withRoomTemporaryPermission = args.includes('--room-temporary-permission')
+const withRoomTemporaryReversal = args.includes('--room-temporary-reversal')
+const withRoomTemporaryPermission = args.includes('--room-temporary-permission') || withRoomTemporaryReversal
 const withRoomStandingAmendment = args.includes('--room-standing-amendment') || withRoomTemporaryPermission
 const roomContinuation = withRoomTemporaryPermission ? roomTemporaryPermission : roomStandingAmendment
 const withRoomAudio = args.includes('--room-audio') || withRoomSpeaker || withRoomDialogueTurns || withRoomStandingAmendment
@@ -52,7 +54,7 @@ if (realModel && (!process.env.KAIROS_DEV_MODEL_URL?.trim() || !process.env.KAIR
 const runId = randomUUID().slice(0, 8)
 const runtimeName = `native-smoke-${runId}`
 const devDir = join(repo, '.tmp-dsh', runtimeName)
-const port = 3184
+const port = withRoomTemporaryReversal ? 3186 : 3184
 const base = `http://127.0.0.1:${port}`
 const controlUrl = `${base}/kairos/api/memory-v2`
 const modelName = 'kairos-memory-fixture'
@@ -72,7 +74,7 @@ const observedRequests = []
 let deviceHealthRequests = 0
 const terminalFixture = withTerminals ? createTerminalFixture(devDir) : undefined
 const roomSpeaker = withRoomSpeaker ? await createRoomSpeakerFixture(householdContinuation, repo) : undefined
-const roomAudioFixture = withRoomStandingAmendment ? createRoomStandingAmendmentFixture(roomContinuation)
+const roomAudioFixture = withRoomStandingAmendment ? createRoomStandingAmendmentFixture(roomContinuation, withRoomTemporaryReversal)
   : withRoomDialogueTurns ? createRoomDialogueTurnsFixture(householdContinuation)
   : roomSpeaker?.fixture ?? (withRoomAudio ? createRoomAudioFixture(householdContinuation) : undefined)
 
@@ -314,7 +316,7 @@ async function smoke() {
   if (withRoomDialogueTurns || withRoomStandingAmendment) return roomDialogueTurnsSmoke({
     base, command, devDir, runId, waitFor, verifyOutbox, verifyDelivery, fixture: roomAudioFixture,
     continuation: withRoomStandingAmendment ? roomContinuation : householdContinuation, amendment: withRoomStandingAmendment,
-    temporary: withRoomTemporaryPermission,
+    temporary: withRoomTemporaryPermission, reversal: withRoomTemporaryReversal,
   })
   if (withHousehold) return householdSmoke({ command, devDir, runId, waitFor, verifyOutbox, observedRequests,
     ingress: withIngress ? { base, controlUrl } : undefined,

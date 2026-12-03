@@ -127,6 +127,7 @@ $clips = @(
   @{ File = 'guardian-2'; Voice = $guardian; Text = '这个星期我要准备学校的读书报告，先找一下资料。' }
   @{ File = 'guardian-3'; Voice = $guardian; Text = '我们先把客厅的窗户打开，然后一起收拾餐桌。' }
   @{ File = 'guardian-test-tight'; Voice = $guardian; Text = '小雨，做作业的时候不要玩手机，可以查资料。' }
+  @{ File = 'guardian-permission-today'; Voice = $guardian; Text = '你今天可以玩手机。' }
   @{ File = 'child-1'; Voice = $child; Text = '窗边的纸和铅笔已经准备好了。' }
   @{ File = 'child-2'; Voice = $child; Text = '我下午回来以后会整理书桌。' }
   @{ File = 'child-3'; Voice = $child; Text = '星期天我们一起去图书馆。' }

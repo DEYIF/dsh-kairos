@@ -86,7 +86,11 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 
 `node scripts/memory-v2-native-smoke.mjs --room-standing-amendment` 用合成输入和真实隔离 DSH 验证同一约定的版本递增、例外成立时保持静默以及条件满足且例外明确不成立时的单次本地投递。回放中模型对补充话轮返回空结果，系统仍能依据原话中完整的条件句和逐字相同的行为提取例外。
 
-同一对话链内，原说话人也可明确追加「今天可以做」的临时许可。系统核对受话人、正在修订的唯一约定和原行为，许可从该话轮结束生效，到成员所在时区的次日零点或原约定到期时结束，以较早者为准。期间系统撤回可撤回的待发提醒。许可证据撤回后，后续活动根据原约定评估。`node scripts/memory-v2-native-smoke.mjs --room-temporary-permission` 用录音期间约定保持安静和同日许可验证这条路径。
+同一对话链内，原说话人也可明确追加「今天可以做」的临时许可，随后用「今天还是不能做」撤销许可。已核实的原说话人在连续话轮中可省略「你」。系统核对受话人、正在修订的唯一约定和原行为，并按原话轮结束时间判断当天哪次说明较新。同一时刻有明确冲突时，按撤销许可处理。许可到成员所在时区的次日零点或原约定到期时结束，以较早者为准。期间系统撤回可撤回的待发提醒。
+
+转写的原字形保留在证据中。比较同一行为时，OpenCC 的繁简两个方向必须得出一致结果，例如「玩手機」与「玩手机」。`node scripts/memory-v2-native-smoke.mjs --room-temporary-permission` 用录音期间的安静约定验证同日许可。 [OpenCC JavaScript](https://github.com/nk2028/opencc-js)
+
+`node scripts/memory-v2-native-smoke.mjs --room-temporary-reversal` 在独立 DSH 中回放四轮对话。活动先因当天许可保持静默。原说话人撤销许可后，原约定依据该活动中仍有效的两路观察发送一次提醒，重放同一个话轮保持去重。
 
 ### 家庭一次性交接
 
@@ -425,6 +429,8 @@ node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-
 
 在第二条命令末尾加 `--shared-camera`，可同时检查共享摄像头归因。成员未知或目标成员并非独处时不取帧。取帧期间在场状态变化时，已取得的画面不写入记忆。
 
+在第二条命令末尾加 `--temporary-permission`，可回放家长在孩子回应后追加的「你今天可以玩手机」。脚本核对两种字形的真实转写、许可的原始时间和后续静默，并验证撤回许可证据后，下一次活动可按原约定提醒。
+
 房间称呼允许逗号或冒号。长期约定编译接受简繁体时间标记和指令，同时保留原始转写字形作为引文。手机目录中的简体和繁体别名按各自原词登记。
 
 ### 使用专用模型复验
@@ -648,4 +654,5 @@ node --experimental-transform-types scripts/memory-v2-media-bundle.mjs --bundle 
 - 单段合成普通话 WAV 已通过本机 Whisper base 及 Kairos ASR HTTP 适配器进入媒体回放。说话人和受话人来自人工填写的清单，视觉和语义采用受控响应。此样本在书桌信号单独到达时保持观察，手机信号补齐后排队一次提醒。
 - 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的六条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道、私聊报告和到期后复用既有工作区附件。复用路径无须新建 Worker，重启后仍只送达一次。取消项保持取消，重复导入无新增版本。
 - `node scripts/memory-v2-rollback-smoke.mjs --legacy-availability` 在独立 DSH 中检查忙碌期间的硬截止和弹性提醒。硬截止按时送达，弹性提醒保留原 `dueAt` 与延期时点，回退后仍处于等待。取消忙碌后，原提醒 ID 向本机私聊替身补发一次。
+- `node scripts/memory-v2-rollback-smoke.mjs --legacy-reminder-lost-ack` 验证私聊替身已接收但 DSH 尚未记入回执时的中断。切回旧模式后，DSH 用同一个消息 ID 重试，替身按 ID 只接受一次并返回回执。再次进入 active 后，同一条提醒被核对为已送达。
 - 在途旧工单的只读接入已覆盖 DSH 重启与保留同一份库回退到旧模式。生产发件权切换、真机与真实模型的联合归因以及实体终端送达仍待现场验收。

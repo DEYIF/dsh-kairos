@@ -14,15 +14,16 @@ const legacyWorkAfterRollback = process.argv.length === 3 && process.argv[2] ===
 const legacyWork = (process.argv.length === 3 && process.argv[2] === '--legacy-work') || legacyWorkAfterRollback
 const legacyReminderReschedule = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-reschedule'
 const legacyAvailability = process.argv.length === 3 && process.argv[2] === '--legacy-availability'
-assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule || legacyAvailability,
-  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule | --legacy-availability]')
+const legacyReminderLostAck = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-lost-ack'
+assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck,
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
 const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
-const port = legacyWork || legacyReminderReschedule || legacyAvailability ? 3185 : 3184
+const port = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -39,6 +40,9 @@ const workerDir = join(dir, 'fixture-worker')
 const reportText = '旧工单私聊完成件。'
 const attachmentName = 'approved.md'
 const attachmentText = '# Synthetic review notes from the existing Worker'
+const peerReceiptPath = join(dir, 'fixture-private-terminal.json')
+let acceptedWithoutAck = false
+let firstResponseLost = false
 
 // Keep the only transport in this rehearsal on an ephemeral loopback listener.
 const transport = createServer(async (request, response) => {
@@ -54,6 +58,16 @@ const transport = createServer(async (request, response) => {
     assert.deepEqual(Object.keys(body).sort(), legacyWork ? ['files', 'id', 'text', 'userId'] : ['id', 'text', 'userId'])
     assert.equal(body.userId, userId)
     prepared.push(body)
+    if (legacyReminderLostAck) {
+      if (prepared.length === 1) {
+        response.once('close', () => { firstResponseLost = !response.writableEnded })
+        await writeFile(peerReceiptPath, JSON.stringify(body), { flag: 'wx' })
+        acceptedWithoutAck = true
+        return
+      }
+      const accepted = JSON.parse(await readFile(peerReceiptPath, 'utf8'))
+      assert.deepEqual(body, accepted, 'The same delivery ID and payload must reach the idempotent terminal')
+    }
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end('{"ok":true}')
   } catch (error) {
@@ -375,11 +389,7 @@ async function verifyLegacyWork(stateFile) {
     nativeStatus: 'dropped', resultId, canonicalPreparedIn: preparedIn, resultStatus: 'sent', privateBridgeCalls: prepared.length }, null, 2))
 }
 
-async function verifyLegacyReminderReschedule(stateFile) {
-  const apply = dueAt => fixture('apply-reminder', { stateFile, channel, dueAt: new Date(dueAt).toISOString() })
-  const original = await apply(Date.now() + 55_000)
-  assert.equal(original.deliveryVersion, undefined)
-  await launch('Start', 'active')
+async function enrollFixtureReminder(factId) {
   token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
   await pause(true)
   await command('scope', { input: scope })
@@ -391,9 +401,19 @@ async function verifyLegacyReminderReschedule(stateFile) {
     grantedByPersonId: person, granteeRef: 'kairos', confirmationEvidenceId: consentId, validFrom: consentAt,
     restrictions: { channels: ['kairos-inbox'], feishuUserId: userId },
   } })
-  const enrollInput = id => ({ factId: original.factId, input: { scopeId, recipientId: person, grantId: id, purpose, channel } })
+  const enrollInput = id => ({ factId, input: { scopeId, recipientId: person, grantId: id, purpose, channel } })
   await grant(grantId)
-  assert.equal((await command('legacy-enroll-reminder', enrollInput(grantId))).outboundId, original.outboundId)
+  const { outboundId } = await command('legacy-enroll-reminder', enrollInput(grantId))
+  return { grant, enrollInput, outboundId }
+}
+
+async function verifyLegacyReminderReschedule(stateFile) {
+  const apply = dueAt => fixture('apply-reminder', { stateFile, channel, dueAt: new Date(dueAt).toISOString() })
+  const original = await apply(Date.now() + 55_000)
+  assert.equal(original.deliveryVersion, undefined)
+  await launch('Start', 'active')
+  const { grant, enrollInput, outboundId } = await enrollFixtureReminder(original.factId)
+  assert.equal(outboundId, original.outboundId)
   await waitFor(() => nativeReceipt(original.outboundId) === 'pending', 'original actual DSH pending receipt')
   const approved = await command('legacy-reminder-status', { scopeId, outboundId: original.outboundId })
   assert.equal(approved.owner, 'v2')
@@ -505,6 +525,49 @@ async function verifyLegacyAvailability(stateFile) {
     privateBridgeCalls: prepared.length }, null, 2))
 }
 
+async function verifyLegacyReminderLostAck(stateFile) {
+  await writeFile(stateFile, '{}\n', { flag: 'wx' })
+  const reminder = await fixture('apply-reminder', { stateFile, channel, dueAt: new Date(Date.now() + 25_000).toISOString() })
+  await launch('Start', 'active')
+  const { outboundId } = await enrollFixtureReminder(reminder.factId)
+  assert.equal(outboundId, reminder.outboundId)
+  await waitFor(() => nativeReceipt(outboundId) === 'pending', 'new managed reminder queued before sending')
+  await pause(false)
+  await waitFor(() => acceptedWithoutAck, 'private terminal persisted the reminder without acknowledging it')
+  const expected = { id: outboundId, userId, text: reminder.text }
+  const readPeerReceipt = async () => JSON.parse(await readFile(peerReceiptPath, 'utf8'))
+  assert.deepEqual(await readPeerReceipt(), expected)
+  assert.deepEqual(prepared, [expected])
+  assert.equal(nativeReceipt(outboundId), 'pending')
+  const managed = () => command('legacy-reminder-status', { scopeId, outboundId })
+  assert.equal((await managed()).state, 'submitted')
+  await launch('Stop')
+  await waitFor(() => firstResponseLost, 'original host disconnected with HTTP acknowledgement outstanding')
+  assert.equal(nativeReceipt(outboundId), 'pending')
+  assert.equal(await readPeerReceipt().then(entry => entry.id), outboundId)
+  assert.deepEqual(prepared, [expected])
+
+  await launch('Start', 'legacy')
+  await waitFor(() => nativeReceipt(outboundId) === 'sent', 'same legacy Outbox row resettled after the lost acknowledgement')
+  assert.deepEqual(prepared, [expected, expected])
+  assert.deepEqual(await readPeerReceipt(), expected)
+  assert.deepEqual(receipts().map(row => [row.id, row.status]), [[outboundId, 'sent']])
+  assert.equal(nextReply(outboundId), undefined)
+  await launch('Stop')
+
+  await launch('Start', 'active')
+  token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  const reconciled = await waitFor(async () => {
+    const notice = await managed()
+    return notice.state === 'sent' ? notice : undefined
+  }, 'V2 reactivated and reconciled the same sent receipt')
+  assert.equal(reconciled.owner, 'v2')
+  assert.deepEqual(prepared, [expected, expected])
+  console.log(JSON.stringify({ scopeId, factId: reminder.factId, outboundId, interruptedAfterTerminalAccepted: true,
+    receiptAtInterruption: 'pending', wireAttempts: prepared.length, terminalEffects: 1, finalReceipt: 'sent',
+    restoredV2: reconciled.state }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -518,6 +581,7 @@ try {
   if (legacyWork) await verifyLegacyWork(stateFile)
   else if (legacyReminderReschedule) await verifyLegacyReminderReschedule(stateFile)
   else if (legacyAvailability) await verifyLegacyAvailability(stateFile)
+  else if (legacyReminderLostAck) await verifyLegacyReminderLostAck(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')

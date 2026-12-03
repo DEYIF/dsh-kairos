@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { sameWrittenBehavior } from './chinese-script.ts'
 import { matchesPredicateAlias } from './connector-predicates.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult } from './extractor.ts'
 
@@ -276,25 +277,44 @@ export function exactHandover(input: SemanticExtractionInput): HandoverCandidate
     recipientPersonId: named.personId, when: [{ key: 'condition', value: condition }], message }
 }
 
-/** A linked speaker can give the listener today's permission for the same prohibited behavior. */
-export function exactTemporaryStandingPermission(input: StandingExceptionInput): 'today' | undefined {
-  const { text } = input
-  if (unquotedText(text) !== text) return
+const chineseDayPermission = /^(?:(?:你|您)\s*今天\s*[,，]?|今天\s*[,，]?\s*(?:你|您)?)\s*([还還]是\s*)?(不可以|不能|不[准準]|不[允准準][许許]|可以|[允准準][许許])\s*(.+)$/u
+const englishDayPermission = /^(?:(today)\s*,?\s*)?you\s+(?:(today)\s+)?(?:still\s+)?(may not|must not|cannot|can['’]t|are not (?:allowed|permitted) to|may|can|are (?:allowed|permitted) to)\s+(.+?)(?:\s+(today))?$/iu
+const dayPermissionAmbiguity = /[,，:：]|(?:[听聽据據][说說]|[他她][说說]|有人[说說]|如果|假如|要是|只要|除非|或者|也[许許]|可能|好像|大概)|[吗嗎吧么麼]$|\b(?:if|unless|provided that|whether|or|maybe|perhaps|probably|said|says|told|heard|according to)\b/iu
+
+/** Recognizes one asserted permission or reversal lasting through today. */
+export function parseDayPermissionStatement(text: string): { kind: 'allow' | 'revoke'; behavior: string } | undefined {
+  if (unquotedText(text) !== text || /[?？“”「」『』"]/u.test(text)) return
   const clauses = speechClauses(text).filter(clause => Boolean(clause.trim()))
   const [clause] = clauses
-  if (!clause || clauses.length !== 1 || /[?？]/u.test(clause)) return
+  if (!clause || clauses.length !== 1) return
   const speech = trimSentence(clause).replace(neutralContinuation, '')
-  const chinese = /^(?:你|您)\s*今天\s*(?:可以|[允准準][许許])\s*(.+)$/u.exec(speech)
-  const english = /^you\s+(?:(today)\s+)?(?:may|can|are (?:allowed|permitted) to)\s+(.+?)(?:\s+(today))?$/iu.exec(speech)
-  const permitted = chinese?.[1] ?? (english && (english[1] || english[3]) ? english[2] : undefined)
+  const chinese = chineseDayPermission.exec(speech)
+  const english = chinese ? undefined : englishDayPermission.exec(speech)
+  const behavior = (chinese?.[3] ?? (english && (english[1] || english[2] || english[5]) ? english[4] : undefined))?.trim()
+  if (!behavior || behavior.length > 450 || dayPermissionAmbiguity.test(behavior)) return
+  const modal = chinese?.[2] ?? english?.[3]
+  const revoked = Boolean(modal && /^(?:不|cannot|can['’]t)|\bnot\b/iu.test(modal))
+  if (chinese?.[1] && !revoked) return
+  return { kind: revoked ? 'revoke' : 'allow', behavior }
+}
+
+/** Grounds the statement against the original prohibition instead of trusting an alternate topic. */
+export function exactDayPermission(input: StandingExceptionInput): 'allow' | 'revoke' | undefined {
+  const statement = parseDayPermissionStatement(input.text)
+  if (!statement) return
   const action = trimSentence(input.action)
   const restricted = directiveText(action).replace(prohibition, '')
   const original = unquotedText(input.originalText)
-  if (!permitted || !restricted || !prohibition.test(directiveText(action))
-    || (chinese ? permitted !== restricted : permitted.toLowerCase() !== restricted.toLowerCase())
+  if (!restricted || !prohibition.test(directiveText(action))
+    || !sameWrittenBehavior(statement.behavior, restricted)
     || !speechClauses(original).some(part => citesText(part, action)
       && !reportedPrefix.test(part.slice(0, part.indexOf(action))))) return
-  return 'today'
+  return statement.kind
+}
+
+/** Exposes legacy allow-only extraction for callers that use the extraction API directly. */
+export function exactTemporaryStandingPermission(input: StandingExceptionInput): 'today' | undefined {
+  if (exactDayPermission(input) === 'allow') return 'today'
 }
 
 function permissionPrerequisites(clause: string, restrictedBehavior: string, explicitOnly: boolean): string | undefined {

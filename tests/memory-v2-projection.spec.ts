@@ -192,6 +192,42 @@ describe('evidence projection', () => {
     expect(runtime.getIntent('home', initial.id)?.state).toBe('canceled')
   })
 
+  it('applies and reverses a day permission only within the original members’ linked dialogue', async () => {
+    const runtime = setup('home', 'household', ['adult', 'child'], 'household')
+    const policy = { ...standingPolicy(60_000), verifyRoomContinuations: true as const }
+    grantChannel(runtime, policy, 'child', 'room-audio')
+    const original = { ...standingBasis, now: now + 100, evidence: { ...standingBasis.evidence,
+      kind: 'asr', payload: { transcript: '苗苗，以後做作業時不要玩手機。' },
+    } }
+    const [candidate] = standingAgreement.intents
+    const initial = (await projectScopedEvidence(runtime, async () => ({ intents: [{ ...candidate!, message: '不要玩手機' }], facts: [] }),
+      original, policy)).intents[0]!
+    const extractor = vi.fn<SemanticExtractor>(async () => ({ intents: [], facts: [] }))
+    const follow = (id: string, parent: string, at: number, transcript: string, originalSpeaker = true) =>
+      projectScopedEvidence(runtime, extractor, { ...original, now: at + 2, evidence: { ...original.evidence,
+        id, externalId: id, parentIds: [parent], occurredFrom: at, occurredTo: at + 1, receivedAt: at + 2,
+        payload: { transcript },
+        ...(!originalSpeaker && { participants: [{ ref: 'speaker', relation: 'speaker', personId: 'child' },
+          { ref: 'listener', relation: 'addressee', personId: 'adult' }] }),
+      } }, policy)
+    const proof = async (suffix: string, at: number) => {
+      await observe(runtime, 'room-camera', 'camera-' + suffix, 'activity', 'homework', suffix, at)
+      return (await observe(runtime, 'study-app', 'activity-' + suffix, 'phone_activity', 'short_video', suffix, at + 1)).decisions[0]
+    }
+    expect((await follow('allow', 'basis', now + 200, '今天可以玩手机。')).status).toBe('projected')
+    expect(await proof('initial-allowance', now + 300)).toMatchObject({ reason: 'temporary_exception_applies', evidence_ids: ['allow'] })
+    expect((await follow('wrong-speaker', 'allow', now + 400, '你今天还是不能玩手机。', false)).status).toBe('projected')
+    expect((await follow('wrong-behavior', 'wrong-speaker', now + 500, '你今天还是不能开平板。')).status).toBe('projected')
+    expect(extractor.mock.calls.map(([input]) => input.evidence[0]?.id)).toEqual(['wrong-speaker', 'wrong-behavior'])
+    expect(await proof('still-allowed', now + 600)).toMatchObject({ reason: 'temporary_exception_applies', evidence_ids: ['allow'] })
+    const revoked = await follow('revoke', 'wrong-behavior', now + 700, '你今天還是不能玩手機。')
+    expect(revoked.status).toBe('projected')
+    expect(revoked.intents).toHaveLength(0)
+    expect(runtime.getIntent('home', initial.id)?.revision).toBe(1)
+    expect(await proof('restored', now + 800)).toMatchObject({ kind: 'deliver', reason: 'conditions_supported' })
+    expect(extractor).toHaveBeenCalledTimes(2)
+  })
+
   it.each([false, true])('projects an overheard obligation and uses two independent observations with opt-in %s', async enabled => {
     const runtime = setup('home', 'household', ['adult', 'child'], 'household')
     grantChannel(runtime, homePolicy, 'child', 'room-audio')

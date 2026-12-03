@@ -271,6 +271,32 @@ describe('room audio intake', () => {
     expect(h.db.isEvidenceWithdrawn(scopeId, continuation!.id)).toBe(true)
   })
 
+  it('attributes a subjectless same-day permission only to the speaker who started the linked dialogue', async () => {
+    const permission = '今天可以玩手机。'
+    const reversal = '今天還是不能玩手機。'
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript })
+      .mockResolvedValueOnce({ transcript: acknowledgement }).mockResolvedValueOnce({ transcript: permission })
+      .mockResolvedValueOnce({ transcript: reversal }).mockResolvedValueOnce({ transcript: reversal })
+    const h = setup(asr)
+    h.grantAll()
+    const childToken = issueAudioSpeaker(h.access, addresseeKey, speakerKey, '妈妈')
+    const post = postConversationTurn(h, h.now - 15_000)
+    expect(await post('anchor', 0)).toMatchObject({ body: { queued: true } })
+    expect(await post('ack', 1000, 'anchor', childToken)).toMatchObject({ body: { queued: true } })
+    expect(await post('allow', 2000, 'ack')).toMatchObject({ body: { queued: true } })
+    expect(await post('reverse', 3000, 'allow')).toMatchObject({ body: { queued: true } })
+    expect(await post('child-reverse', 4000, 'reverse', childToken)).toMatchObject({ body: { queued: false } })
+
+    for (let turn = 0; turn < 4; turn++) await h.drain()
+    const [anchor, ack, allow, reverse] = h.extractor.mock.calls.map(([input]) => input.evidence[0]!)
+    expect(h.extractor).toHaveBeenCalledTimes(4)
+    expect(allow).toMatchObject({ text: permission, speakerPersonId: speaker, addresseePersonId: first })
+    expect(reverse).toMatchObject({ text: reversal, speakerPersonId: speaker, addresseePersonId: first })
+    expect(h.db.getEvidence(scopeId, ack!.id)?.parentIds).toEqual([anchor!.id])
+    expect(h.db.getEvidence(scopeId, allow!.id)?.parentIds).toEqual([ack!.id])
+    expect(h.db.getEvidence(scopeId, reverse!.id)?.parentIds).toEqual([allow!.id])
+  })
+
   it.each([
     { name: 'an enrolled child credential without the original speaker as an approved addressee', from: addresseeKey, to: secondKey, alias: '森森', reply: acknowledgement },
     { name: 'a credential from an unrelated enrolled participant', from: secondKey, to: speakerKey, alias: '妈妈', reply: acknowledgement },

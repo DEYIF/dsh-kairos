@@ -7,7 +7,7 @@ import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type Noti
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 import { roomContinuationWindowMs, roomMaxTurns } from './room-conversation.ts'
-import { exactHandover, exactTemporaryStandingPermission, type HandoverCandidate } from './standing-extractor.ts'
+import { exactDayPermission, exactHandover, type HandoverCandidate } from './standing-extractor.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
 type CandidateIntent = SemanticExtractionResult['intents'][number]
@@ -173,6 +173,8 @@ export async function projectScopedEvidence(
   const noScopedPredicates = observationPredicates !== undefined
     && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
   const standingContext = standingExceptionContext(runtime, input, policy, basis, input.now)
+  const dayStatement = standingContext && exactDayPermission({ task: 'standing_exception', text: excerpt,
+    originalText: standingContext.originalText, action: standingContext.candidate.message, conditions: [] })
   const handoverRoutes = policy.handoverSourceBinding && input.mode === 'ambient' && input.kind === 'asr'
     ? policy.ambientHandovers?.filter(route => route.speakerId === basis.speaker && route.addresseeId === basis.addressee) : undefined
   const payload = basis.evidence.payload
@@ -210,7 +212,7 @@ export async function projectScopedEvidence(
     } }),
   }
   const handover = exactHandover(extractionInput)
-  const result: SemanticExtractionResult = handover ? { intents: [], facts: [] }
+  const result: SemanticExtractionResult = handover || dayStatement ? { intents: [], facts: [] }
     : noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' } : await extractor(extractionInput)
 
   return store.transaction(() => {
@@ -258,7 +260,7 @@ export async function projectScopedEvidence(
     const withdrawnActionIds = result.standingException && standingContext
       ? applyStandingException(runtime, input, policy, basis, standingContext.intent, result.standingException, now)
       : []
-    if (result.temporaryStandingPermission === 'today' && standingContext) {
+    if (dayStatement && standingContext) {
       withdrawnActionIds.push(...applyTemporaryStandingPermission(runtime, input, policy, basis, basisAccess, standingContext.intent, now))
     }
     const intents = new Map<string, ProjectedIntent>()
@@ -526,8 +528,9 @@ function applyTemporaryStandingPermission(
   const current = standingExceptionContext(runtime, input, policy, basis, now)
   if (!current || current.intent.rule.id !== startingIntent.rule.id || current.intent.revision !== startingIntent.revision) return []
   const { intent, candidate, originalText } = current
-  if (!exactTemporaryStandingPermission({ task: 'standing_exception', text: evidenceText(basis.evidence, 'asr'), originalText,
-    action: candidate.message, conditions: [] })) return []
+  const effect = exactDayPermission({ task: 'standing_exception', text: evidenceText(basis.evidence, 'asr'), originalText,
+    action: candidate.message, conditions: [] })
+  if (!effect) return []
   const { occurredFrom, occurredTo } = basis.evidence
   if (occurredFrom === undefined || occurredTo === undefined || occurredTo > now) return []
   const from = Temporal.Instant.fromEpochMilliseconds(occurredFrom).toZonedDateTimeISO(policy.timeZone)
@@ -536,7 +539,7 @@ function applyTemporaryStandingPermission(
   const midnight = to.add({ days: 1 }).startOfDay().epochMilliseconds
   const expires = Math.min(midnight, intent.rule.valid_until ?? Infinity)
   return runtime.addTemporaryStandingPermission(policy.scopeId, intent.rule.id, intent.revision,
-    basis.evidence.id, access, occurredTo, expires, now)
+    basis.evidence.id, access, occurredTo, expires, now, effect)
 }
 
 function validCandidatePeople(candidate: CandidateIntent, known: Set<string>, policy: ScopedEvidenceProjectionPolicy): boolean {

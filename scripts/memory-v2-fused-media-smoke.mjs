@@ -6,6 +6,7 @@ import { readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
+import { Temporal } from '@js-temporal/polyfill'
 import WebSocket from 'ws'
 import { createRoomTurnSegmenter } from './room-audio-turns.mjs'
 import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
@@ -14,9 +15,10 @@ import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 
 const args = process.argv.slice(2)
 const sharedCamera = args.includes('--shared-camera')
-const [fixturePath] = args.filter(arg => arg !== '--shared-camera')
-assert(fixturePath && args.length === (sharedCamera ? 2 : 1),
-  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera]')
+const temporaryPermission = args.includes('--temporary-permission')
+const [fixturePath] = args.filter(arg => arg !== '--shared-camera' && arg !== '--temporary-permission')
+assert(fixturePath && args.length === 1 + Number(sharedCamera) + Number(temporaryPermission),
+  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera] [--temporary-permission]')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
   frameCount = 1, androidForeground = false, roomStream } = fixture
@@ -27,6 +29,8 @@ assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
 assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
 assert(typeof calendarActivity === 'boolean' && (!calendarActivity || homeworkComposition))
+assert(!temporaryPermission || (roomStream?.temporaryPermissionPath && homeworkComposition),
+  'The temporary permission replay requires a third spoken turn and a homework composition.')
 if (homeworkComposition) {
   assert(typeof homeworkComposition.withoutWritingJpegPath === 'string' && homeworkComposition.withoutWritingJpegPath.length > 0)
   assert(Array.isArray(homeworkComposition.aliases) && homeworkComposition.aliases.length > 0)
@@ -73,6 +77,7 @@ const timeZone = 'Asia/Hong_Kong'
 const purpose = 'assist'
 const shared = { scopeId, timeZone, purpose }
 const roomPcmBytesPerSecond = 32_000
+const roomCaptureSeconds = temporaryPermission ? 16 : roomStream?.seconds
 
 function pcm16Mono(wav) {
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
@@ -101,9 +106,9 @@ function pcm16Mono(wav) {
 }
 
 async function loadRoomFixture(config) {
-  assert(Number.isSafeInteger(config.seconds) && config.seconds >= 4 && config.seconds <= 24)
+  assert(Number.isSafeInteger(roomCaptureSeconds) && roomCaptureSeconds >= 4 && roomCaptureSeconds <= 24)
   assert(typeof config.guardianAlias === 'string' && config.guardianAlias.length > 0)
-  const pcm = Buffer.alloc(config.seconds * roomPcmBytesPerSecond)
+  const pcm = Buffer.alloc(roomCaptureSeconds * roomPcmBytesPerSecond)
   const [guardian, child] = await Promise.all([speaker, actor].map(async speakerId => {
     const { clipPath, offsetMs, enrollmentPaths } = config[speakerId]
     assert(Number.isSafeInteger(offsetMs) && offsetMs >= 200)
@@ -113,9 +118,13 @@ async function loadRoomFixture(config) {
   }))
   assert(guardian.start + guardian.audio.length + 400 * roomPcmBytesPerSecond / 1_000 <= child.start,
     'Fixture speakers must be separated by quiet PCM.')
-  assert(child.start + child.audio.length + 400 * roomPcmBytesPerSecond / 1_000 <= pcm.length,
+  const turns = [guardian, child]
+  if (temporaryPermission) turns.push({ start: child.start + child.audio.length + 800 * roomPcmBytesPerSecond / 1_000,
+    audio: pcm16Mono(await readFile(config.temporaryPermissionPath)) })
+  const lastTurn = turns.at(-1)
+  assert(lastTurn.start + lastTurn.audio.length + 400 * roomPcmBytesPerSecond / 1_000 <= pcm.length,
     'The streamed fixture needs a quiet tail.')
-  for (const voice of [guardian, child]) voice.audio.copy(pcm, voice.start)
+  for (const turn of turns) turn.audio.copy(pcm, turn.start)
   const matchSpeaker = createRoomSpeakerMatcher({
     runtimePath: resolve(config.runtimePath), modelPath: resolve(config.modelPath),
     enrollments: [guardian, child].map(({ speakerId, clips }) => ({ speakerId, clips })),
@@ -155,7 +164,7 @@ const at = epoch => new Date(epoch).toISOString()
 async function sendRoomCapture(event, socket) {
   assert(!roomCapture, 'Expected one authorized room sound capture.')
   assert.equal(event.frames, 0)
-  assert.equal(event.seconds, roomStream.seconds)
+  assert.equal(event.seconds, roomCaptureSeconds)
   assert.equal(event.roomPcmClock, true)
   const capture = { id: event.id, startedAt: Date.now() }
   roomCapture = capture
@@ -364,27 +373,39 @@ try {
     const tokens = new Map([[speaker, credentials.token], [actor, childCredentials.token]])
     const source = createRoomSpeakerSource({ baseUrl: base, matchSpeaker: roomFixture.matchSpeaker, tokenFor: id => tokens.get(id) })
     const capture = createRoomSpeakerCapture({ baseUrl: base, gatewayUrl: 'http://127.0.0.1:' + gatewayPort,
-      gatewayToken: deviceToken, captureToken: credentials.token, deviceId, seconds: roomStream.seconds,
+      gatewayToken: deviceToken, captureToken: credentials.token, deviceId, seconds: roomCaptureSeconds,
       continuousAudio: true, streamAudio: true, source, segmenter: createRoomTurnSegmenter(),
     })
     const result = await capture.sample()
     assert.equal(result.status, 'segmented')
     assert.deepEqual(result.turns.map(({ status, speakerId }) => ({ status, speakerId })), [
       { status: 'queued', speakerId: speaker }, { status: 'queued', speakerId: actor },
+      ...(temporaryPermission ? [{ status: 'queued', speakerId: speaker }] : []),
     ])
     assert(roomCapture.endedAt, 'The streaming board must finish the authorized capture.')
     const evidenceFor = externalId => 'native:' + createHash('sha256').update(JSON.stringify(
       [scopeId, room.source, room.endpointId, externalId, 'asr'])).digest('hex')
-    const [guardianEvidenceId, replyEvidenceId] = result.turns.map(turn => evidenceFor(turn.externalId))
+    const [guardianEvidenceId, replyEvidenceId, permissionEvidenceId] = result.turns.map(turn => evidenceFor(turn.externalId))
     const linked = memory.prepare('SELECT parent_id AS parentId FROM memory_evidence_parent WHERE scope_id = ? AND evidence_id = ?')
     const parent = await waitFor(() => linked.get(scopeId, replyEvidenceId), 'durable child conversation reply')
     assert.equal(parent.parentId, guardianEvidenceId)
-    const reply = memory.prepare(`SELECT evidence.payload_json AS payload, participants.person_id AS speaker
+    const spokenEvidence = memory.prepare(`SELECT evidence.payload_json AS payload, participants.person_id AS speaker,
+      evidence.occurred_to AS endedAt
       FROM memory_evidence AS evidence JOIN memory_evidence_participant AS participants
         ON evidence.scope_id = participants.scope_id AND evidence.id = participants.evidence_id
-      WHERE evidence.scope_id = ? AND evidence.id = ? AND participants.relation = 'speaker'`).get(scopeId, replyEvidenceId)
+      WHERE evidence.scope_id = ? AND evidence.id = ? AND participants.relation = 'speaker'`)
+    const reply = spokenEvidence.get(scopeId, replyEvidenceId)
     assert.equal(reply.speaker, actor)
-    streamedRoom = { guardianEvidenceId, replyEvidenceId, reply: JSON.parse(reply.payload).transcript, seconds: roomStream.seconds }
+    streamedRoom = { guardianEvidenceId, replyEvidenceId, reply: JSON.parse(reply.payload).transcript, seconds: roomCaptureSeconds }
+    if (permissionEvidenceId) {
+      const permission = await waitFor(() => spokenEvidence.get(scopeId, permissionEvidenceId), 'verified spoken permission')
+      assert.equal(permission.speaker, speaker)
+      assert.equal(linked.get(scopeId, permissionEvidenceId)?.parentId, replyEvidenceId)
+      const original = JSON.parse(spokenEvidence.get(scopeId, guardianEvidenceId).payload).transcript
+      const permissionTranscript = JSON.parse(permission.payload).transcript
+      console.log(JSON.stringify({ scopeId, original, reply: streamedRoom.reply, permissionTranscript }))
+      streamedRoom.permission = { evidenceId: permissionEvidenceId, transcript: permissionTranscript, endedAt: permission.endedAt }
+    }
   } else {
     assert.deepEqual(await sourcePost('room-audio', credentials.token, wav, { 'content-type': 'audio/wav',
       'x-kairos-source-event-id': 'approved-synthetic-wav', 'x-kairos-captured-from': at(from),
@@ -574,6 +595,32 @@ try {
   }
   const countVisualEvidence = () => memory.prepare("SELECT count(*) AS total FROM memory_evidence WHERE scope_id=? AND source_key=? AND kind='vlm'")
     .get(scopeId, sourceKeys.camera).total
+  if (temporaryPermission) {
+    const permission = streamedRoom.permission
+    const row = memory.prepare(`SELECT valid_from AS startsAt, valid_until AS endsAt FROM v2_temporary_standing_permission
+      WHERE scope_id=? AND intent_id=? AND evidence_id=?`)
+    const window = await waitFor(() => row.get(scopeId, intent.rule.id, permission.evidenceId), 'temporary permission from verified audio')
+    assert.equal(window.startsAt, permission.endedAt)
+    const captureDay = Temporal.Instant.fromEpochMilliseconds(permission.endedAt).toZonedDateTimeISO(timeZone)
+    const midnight = captureDay.add({ days: 1 }).startOfDay().epochMilliseconds
+    assert.equal(window.endsAt, Math.min(midnight, intent.rule.valid_until))
+    const episodeName = 'allowed-today'
+    const { activity, visual } = await startEpisode(episodeName, jpeg, [{ ...homework, truth: true }])
+    // While today's permission applies, the rule does not request visual predicate grounding.
+    const { summary: visualSummary } = JSON.parse(visual.payload_json)
+    assert(visualSummary, 'The vision provider must describe the same JPEG used after withdrawal.')
+    assert.equal((await publishPhone(phoneAuth.token, episodeName + '-entertainment')).status, 'recorded')
+    const decision = getDecision(activity.episodeId)
+    assert.deepEqual(decision, { kind: 'silent', reason: 'temporary_exception_applies', evidence_ids: [permission.evidenceId] })
+    assert.deepEqual(await actions(), [])
+    assert.equal(playback.length, 0)
+    await endEpisode(episodeName)
+    const withdrawal = await command('evidence-withdraw', { scopeId, evidenceId: permission.evidenceId })
+    assert.deepEqual(withdrawal.evidenceIds, [permission.evidenceId])
+    assert.equal(row.get(scopeId, intent.rule.id, permission.evidenceId), undefined)
+    assert.deepEqual(payload("SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?", scopeId, intent.rule.id), intent)
+    Object.assign(permission, { ...window, visualSummary, decision: decision.reason, withdrawal: 'restored standing rule' })
+  }
   let incompleteBurst
   if (burst) {
     const { activity } = await startEpisode('incomplete-vision', jpeg, [], { incomplete: true })

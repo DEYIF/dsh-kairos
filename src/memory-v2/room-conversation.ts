@@ -6,6 +6,7 @@ const maxRooms = 128
 export type RoomAttribution =
   | { kind: 'explicit'; addresseeKey: string; vocative: string }
   | { kind: 'follow_up' }
+  | { kind: 'daily_permission' }
   | { kind: 'acknowledgement' }
   | { kind: 'ambiguous' }
 
@@ -33,6 +34,7 @@ interface DirectedTurn {
   addresseeKey: string
   evidenceId: string
   anchorEndedAt: number
+  anchorSpeakerKey: string
   turnCount: number
   credentials: ReadonlyMap<string, string>
 }
@@ -67,10 +69,11 @@ export class RoomConversation {
       || turn.capturedTo - directed.anchorEndedAt > roomContinuationWindowMs || directed.turnCount >= roomMaxTurns) return
     const priorCredential = directed.credentials.get(turn.speakerKey)
     if (priorCredential && priorCredential !== turn.credentialKey) return
+    if (attribution.kind === 'daily_permission' && turn.speakerKey !== directed.anchorSpeakerKey) return
     const sameSpeaker = turn.speakerKey === previous.speakerKey
     const isReply = turn.speakerKey === directed.addresseeKey
     const addresseeKey = isReply ? previous.speakerKey
-      : sameSpeaker && attribution.kind === 'follow_up' ? directed.addresseeKey : undefined
+      : sameSpeaker && (attribution.kind === 'follow_up' || attribution.kind === 'daily_permission') ? directed.addresseeKey : undefined
     if (!addresseeKey || !turn.allowedAddresseeKeys.includes(addresseeKey)) return
     return { addresseeKey, evidenceId: directed.evidenceId }
   }
@@ -93,7 +96,8 @@ export class RoomConversation {
       const credentials = new Map(parent?.credentials)
       credentials.set(turn.speakerKey, turn.credentialKey)
       directed = { addresseeKey: resolution.addresseeKey, evidenceId, credentials,
-        anchorEndedAt: parent?.anchorEndedAt ?? turn.capturedTo, turnCount: (parent?.turnCount ?? 0) + 1 }
+        anchorEndedAt: parent?.anchorEndedAt ?? turn.capturedTo, anchorSpeakerKey: parent?.anchorSpeakerKey ?? turn.speakerKey,
+        turnCount: (parent?.turnCount ?? 0) + 1 }
     }
     this.rooms.delete(turn.key)
     this.rooms.set(turn.key, { speakerKey: turn.speakerKey, credentialKey: turn.credentialKey, externalId: turn.externalId,
