@@ -24,8 +24,9 @@ const restartAfterAgreement = args.includes('--restart-after-agreement')
 const boardReconnect = args.includes('--board-reconnect')
 const androidOutageRecovery = args.includes('--android-outage-recovery')
 const withdrawCameraProof = args.includes('--withdraw-camera-proof')
+const terminalRebind = args.includes('--terminal-rebind')
 const fixtureOptions = ['--shared-camera', '--temporary-permission', '--independent-permission', '--home-assistant-audience', '--restart-after-agreement',
-  '--board-reconnect', '--android-outage-recovery', '--withdraw-camera-proof']
+  '--board-reconnect', '--android-outage-recovery', '--withdraw-camera-proof', '--terminal-rebind']
 const [fixturePath] = args.filter(arg => !fixtureOptions.includes(arg))
 assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.includes(option)).length,
   'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> ' + fixtureOptions.map(option => '[' + option + ']').join(' '))
@@ -45,6 +46,7 @@ assert(!temporaryPermission || (roomStream?.temporaryPermissionPath && homeworkC
   'The temporary permission replay requires a third spoken turn and a homework composition.')
 assert(!independentPermission || (!temporaryPermission && roomStream?.independentPermissionPath
   && roomStream?.reportedPermissionPath && homeworkComposition), 'An independent permission replay needs its two extra spoken clips.')
+assert(!terminalRebind || (sharedCamera && roomStream), 'Terminal rebind requires the shared-camera room-stream fixture.')
 if (homeworkComposition) {
   assert(typeof homeworkComposition.withoutWritingJpegPath === 'string' && homeworkComposition.withoutWritingJpegPath.length > 0)
   assert(Array.isArray(homeworkComposition.aliases) && homeworkComposition.aliases.length > 0)
@@ -242,7 +244,7 @@ async function waitFor(read, label) {
   throw new Error('Timed out waiting for ' + label)
 }
 
-async function connectSimulatedBoard(pair, deviceToken, bootId) {
+async function connectSimulatedBoard(pair, deviceToken, bootId, destination = deviceId) {
   const socket = new WebSocket('wss://127.0.0.1:' + (gatewayPort + 1) + '/device', {
     ca: await readFile(join(pair, 'server.cert.pem')), headers: { authorization: 'Bearer ' + deviceToken },
   })
@@ -292,13 +294,13 @@ async function connectSimulatedBoard(pair, deviceToken, bootId) {
         assert(samples > 0)
         assert.equal(event.samples, samples)
         socket.send(JSON.stringify({ type: 'play.done', id: event.id, status: 'played', samples }))
-        playback.push({ id: event.id, samples })
+        playback.push({ id: event.id, samples, destination })
       }
     } catch (error) { observedError = error }
   })
   await once(socket, 'open')
   const hello = once(socket, 'message')
-  socket.send(JSON.stringify({ type: 'hello', version: 2, deviceId, bootId, autonomous: true, audio: true, opus: false,
+  socket.send(JSON.stringify({ type: 'hello', version: 2, deviceId: destination, bootId, autonomous: true, audio: true, opus: false,
     ...(roomStream && { roomPcmClock: true }) }))
   assert.equal(JSON.parse((await hello)[0].toString()).type, 'hello.ack')
   return socket
@@ -346,8 +348,6 @@ try {
     return command('grant', { input: { scopeId, id, grantedByPersonId: personId, subjectPersonId: personId,
       granteeRef: 'kairos', purpose, operation, confirmationEvidenceId: 'fixture-consent', validFrom: now - 60_000, restrictions } })
   }
-  const route = await command('terminal-bind', { input: { scopeId, recipientId: actor, channel: 'esp32', destination: deviceId } })
-  await grant('play', actor, 'deliver', { sourceKeys: [sourceKeys.room], channels: ['esp32'], routeIds: [route.id] })
   for (const person of [speaker, actor]) {
     for (const operation of ['capture', 'remember']) {
       await grant(person + '-' + operation, person, operation, { sourceKeys: [sourceKeys.room], kinds: ['asr'] })
@@ -372,6 +372,9 @@ try {
     audienceAuth = await command('source-credential-issue', { input: { ...audience,
       evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
   }
+  const route = await command('terminal-bind', { input: { scopeId, recipientId: actor, channel: 'esp32', destination: deviceId,
+    ...(terminalRebind && { audienceEndpointId: audience.endpointId }) } })
+  await grant('play', actor, 'deliver', { sourceKeys: [sourceKeys.room], channels: ['esp32'], routeIds: [route.id] })
   let pollHomeAssistant
   let roster
   if (homeAssistantAudience) {
@@ -440,6 +443,7 @@ try {
   memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
   let streamedRoom
   let captureIndependentTurn
+  let captureNewAgreement
   if (roomStream) {
     const childCredentials = await issueRoomCredential(actor, speaker, [roomStream.guardianAlias])
     const tokens = new Map([[speaker, credentials.token], [actor, childCredentials.token]])
@@ -457,6 +461,16 @@ try {
     assert(roomCapture.endedAt, 'The streaming board must finish the authorized capture.')
     const evidenceFor = externalId => 'native:' + createHash('sha256').update(JSON.stringify(
       [scopeId, room.source, room.endpointId, externalId, 'asr'])).digest('hex')
+    if (terminalRebind) {
+      captureNewAgreement = async () => {
+        roomAudio = { seconds: roomCaptureSeconds, pcm: roomFixture.pcm }
+        const captured = await createCapture(roomCaptureSeconds).sample()
+        assert.equal(captured.status, 'segmented')
+        assert.deepEqual(captured.turns.map(({ status, speakerId }) => ({ status, speakerId })),
+          [{ status: 'queued', speakerId: speaker }, { status: 'queued', speakerId: actor }])
+        return evidenceFor(captured.turns[0].externalId)
+      }
+    }
     const [guardianEvidenceId, replyEvidenceId, permissionEvidenceId] = result.turns.map(turn => evidenceFor(turn.externalId))
     const linked = memory.prepare('SELECT parent_id AS parentId FROM memory_evidence_parent WHERE scope_id = ? AND evidence_id = ?')
     const parent = await waitFor(() => linked.get(scopeId, replyEvidenceId), 'durable child conversation reply')
@@ -1022,6 +1036,7 @@ try {
   const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
   let androidUnknown
   let androidRecovery
+  let changedTerminal
   try {
     const receipt = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
     assert.deepEqual(receipt.all(delivery.action.id).map(row => row.status), ['sent'])
@@ -1094,6 +1109,67 @@ try {
       assert(phoneEvidence.length > 0)
       assert(phoneEvidence.every(evidence => !evidence.payload_json.includes('org.fixture.')))
     }
+    if (terminalRebind) {
+      const name = 'before-terminal-change'
+      const context = homeworkComposition ? [{ ...homework, truth: true }] : []
+      const { activity: beforeChange } = await startEpisode(name, jpeg, context)
+      const pendingPlaybackCount = playback.length
+      const newDestination = deviceId + '-successor'
+      const newAudience = { source: 'connector', endpointId: audience.endpointId + '-successor' }
+      let replacement
+      let blocked
+      let newAudienceAuth
+      await pauseExecutor(true)
+      try {
+        assert.equal((await publishPhone(phoneAuth.token, name + '-phone')).status, 'recorded')
+        blocked = await waitFor(async () => (await actions()).find(row => row.status === 'submitted'
+          && receipt.get(row.action.id)?.status === 'pending'), 'pending DSH action on old recipient terminal')
+        assert.deepEqual(blocked.action.terminal, { id: route.id, revision: route.revision })
+        await bindMember(newAudience, newAudience.endpointId, { audienceDeviceId: newDestination })
+        await grant('replacement-audience-remember', actor, 'remember', { sourceKeys: [newAudience.endpointId], kinds: ['room-audience'] })
+        newAudienceAuth = await command('source-credential-issue', { input: { ...newAudience,
+          evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
+        replacement = await command('terminal-bind', { input: { scopeId, recipientId: actor, channel: 'esp32',
+          destination: newDestination, audienceEndpointId: newAudience.endpointId } })
+        assert.notEqual(replacement.id, route.id)
+        await grant('replacement-play', actor, 'deliver', { sourceKeys: [sourceKeys.room], channels: ['esp32'], routeIds: [replacement.id] })
+        const retired = memory.prepare('SELECT active FROM v2_terminal_route WHERE id=?').get(route.id)
+        assert.equal(retired?.active, 0)
+      } finally { await pauseExecutor(false) }
+      await waitFor(async () => {
+        const status = receipt.get(blocked.action.id)?.status
+        return status === 'dropped' || status === undefined && (await actions()).find(row => row.action.id === blocked.action.id)?.status === 'canceled'
+      }, 'old terminal action dropped')
+      assert.equal(playback.length, pendingPlaybackCount)
+      assert.equal(playback.at(-1)?.destination, deviceId)
+      await endEpisode(name)
+
+      const nextBasis = await captureNewAgreement()
+      const revised = await waitFor(() => payload('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND state=? '
+        + 'AND json_extract(payload,\'$.basisEvidenceId\')=?', scopeId, 'active', nextBasis), 'agreement authorized on the new terminal')
+      assert.deepEqual(revised.terminal, { id: replacement.id, revision: replacement.revision })
+      assert.notEqual(revised.rule.id, intent.rule.id)
+      const later = 'after-terminal-change'
+      const { activity: afterChange } = await startEpisode(later, jpeg, context)
+      const closed = once(board, 'close')
+      board.terminate()
+      await closed
+      board = await connectSimulatedBoard(pair, deviceToken, runtime + '-successor', newDestination)
+      assert.deepEqual(await sourcePost('room-audience', newAudienceAuth.token,
+        JSON.stringify({ observedAt: at(Date.now()), recipientAlone: true })), { status: 'recorded' })
+      const freshPhone = await publishPhone(phoneAuth.token, later + '-phone')
+      assert.equal(freshPhone.status, 'recorded')
+      const sent = await waitFor(async () => (await actions()).find(row => row.action.intentId === revised.rule.id
+        && row.status === 'sent' && receipt.get(row.action.id)?.status === 'sent'), 'sent to the new recipient terminal')
+      assert.deepEqual(sent.action.terminal, revised.terminal)
+      assert.equal(playback.length, pendingPlaybackCount + 1)
+      assert.equal(playback.at(-1)?.destination, newDestination)
+      assert.notEqual(beforeChange.episodeId, afterChange.episodeId)
+      assert.equal((await submit(phoneAuth.token, freshPhone.event)).status, 'duplicate')
+      changedTerminal = { oldDestination: deviceId, newDestination, oldActionId: blocked.action.id,
+        oldReceipt: receipt.get(blocked.action.id)?.status ?? 'removed', newActionId: sent.action.id, newReceipt: 'sent' }
+      await endEpisode(later)
+    }
   } finally { dsh.close() }
   console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
     basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
@@ -1105,6 +1181,7 @@ try {
     ...(continuity && { continuity }),
     ...(boardContinuity && { boardReconnect: boardContinuity }),
     ...(cameraWithdrawal && { cameraWithdrawal }),
+    ...(changedTerminal && { terminalRebind: changedTerminal }),
     ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),

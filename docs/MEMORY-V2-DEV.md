@@ -15,6 +15,8 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 停止命名开发实例后，可用同一个 `-RuntimeName` 和 `-Port` 启动并指定 `-MemoryV2Mode legacy`、`shadow` 或 `active`。三种模式复用该实例的旧数据、V2 SQLite 和 DSH Outbox。启用 `-LegacyInboxFixturePort` 可把该实例的旧私聊投递指向独立回环测试端点。
 
+同一 `RuntimeName` 的启动和停止会按顺序执行。两个并发启动命令若分别指定 `active` 和 `shadow`，后一个会等前一个完成并报告当前模式冲突。`-MemoryFixturePort` 也会拒绝生产保留端口和当前实例监听端口。
+
 ~~~powershell
 node scripts/memory-v2-rollback-smoke.mjs --native-shadow
 ~~~
@@ -660,6 +662,8 @@ node scripts/memory-v2-esp32-recall-smoke.mjs --whisper
 - ESP32 使用开发 profile 的 `memoryV2Esp32BridgeUrl` 和 `KAIROS_MEMORY_V2_ESP32_TOKEN`。绑定使用网关报告的实际板端 ID。设备返回完整播放回执时，Kairos 标记送达。
 - `terminal-bind` 将收件人、渠道和终端登记于同一作用域。外部投递授权的 `routeIds` 必须含返回的绑定 ID。已排队动作固定了绑定版本。换绑、撤回原路由或撤权会在发送前重新校验。桥接结果不确定时，Kairos 动作保留 `unknown`，Outbox 终止该次尝试。
 
+使用带凭据的 ESP32 网关时，设备在开始播报前及播报期间会再次核对作用域、成员和终端绑定。共享终端同时核对当前在场状态。使用 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience --terminal-rebind` 复验旧终端在线时的换绑，原待发提醒撤回，新确认的约定由当前终端完成一次播报。
+
 `node scripts/memory-v2-native-smoke.mjs --terminals` 在临时开发实例中启动飞书与 ESP32 桥接替身，同时读取 Kairos 和 DSH 的投递状态。测试覆盖正常确认、回执不全以及不重复发送。
 
 ### 查看和更正提醒依据
@@ -683,6 +687,8 @@ node scripts/memory-v2-esp32-recall-smoke.mjs --whisper
 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience --withdraw-camera-proof` 在共享设备回放里撤回实际取帧证据。台前视觉依据被撤回后，当前待发提醒取消。下一次已授权活动用新画面和数字状态完成一次投递。
 
 `node scripts/memory-v2-rollback-smoke.mjs --legacy-device-correction` 核对旧版设备提醒跨模式切换的版本。回退前已改期或取消的过期回执在网关出站前丢弃，当前版本仍可播放。
+
+`node scripts/memory-v2-rollback-smoke.mjs --legacy-feishu-correction` 对普通飞书群提醒做同样的回退验证。Outbox 保留旧投递记录供核对，桥只收到当前版本。
 
 在「未来提醒与约定」中展开「触发条件与来源」，可在第一次投递前检查行为涉及的成员、触发条件、例外和证据元数据。触发条件需全部满足，每组例外中的条件同时满足时该组生效。「待确认约定」列出当前作用域内仍留在证据投影的候选。新投影会记录最先阻止激活的原因，例如对话来源、成员归属、有效时段、投递授权或条件绑定。历史投影缺少原因时显示「尚未激活」。此处供检查，约定仍经现有证据投影和授权流程启用。
 

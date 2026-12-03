@@ -69,6 +69,11 @@ $reservedPorts = @(3080, 3083, 3084, 8788, 8790, 8791)
 if ($Action -eq 'Start' -and $Port -in $reservedPorts) {
   throw 'Select a development port outside the production Kairos ports.'
 }
+if ($Action -eq 'Start' -and $MemoryFixturePort -and
+    ($MemoryFixturePort -in $reservedPorts -or $MemoryFixturePort -in @($Port, $StatusPort) -or
+      ($DeviceGateway -and $MemoryFixturePort -in @($GatewayHttpPort, $GatewayWssPort)))) {
+  throw 'Select a separate non-production port for the memory fixture.'
+}
 if ($Action -eq 'Start' -and $LegacyInboxFixturePort -and
     ($LegacyInboxFixturePort -in $reservedPorts -or $LegacyInboxFixturePort -eq $Port -or
       ($DeviceGateway -and $LegacyInboxFixturePort -in @($GatewayHttpPort, $GatewayWssPort)))) {
@@ -272,6 +277,8 @@ $terminalPatch
 "@ | Set-Content -LiteralPath $patchPath -Encoding utf8
 }
 
+$modeWasExplicit = $PSBoundParameters.ContainsKey('MemoryV2Mode')
+$runtimeOperation = {
 $running = Get-OwnedProcess $runtimeFile
 $runningGateway = Get-OwnedProcess $gatewayRuntimeFile
 if ($StatusPort) {
@@ -348,7 +355,7 @@ if ($Action -eq 'Start' -and $DeviceGateway -and $running -and -not $runningGate
 if ($Action -eq 'Status' -or $running) {
   if ($running) {
     $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
-    if ($Action -eq 'Start' -and $PSBoundParameters.ContainsKey('MemoryV2Mode') -and
+    if ($Action -eq 'Start' -and $modeWasExplicit -and
         ($runtime.memoryV2Mode ?? 'active') -ne $MemoryV2Mode) {
       throw 'Stop this development profile before changing its Memory V2 mode.'
     }
@@ -476,4 +483,26 @@ try {
   Stop-OwnedProcess $gatewayProcess
   Stop-OwnedProcess $process
   throw
+}
+}
+
+if ($Action -notin @('Start', 'Stop')) {
+  & $runtimeOperation
+  return
+}
+
+# Serialize profile setup, readiness and shutdown for the same runtime directory.
+$runtimeIdentity = [System.IO.Path]::GetFullPath($devDir).ToUpperInvariant()
+$runtimeHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData(
+  [System.Text.Encoding]::UTF8.GetBytes($runtimeIdentity)))
+$runtimeMutex = [System.Threading.Mutex]::new($false, "KairosDev-$runtimeHash")
+$ownsRuntime = $false
+try {
+  try { $ownsRuntime = $runtimeMutex.WaitOne([TimeSpan]::FromSeconds(75)) }
+  catch [System.Threading.AbandonedMutexException] { $ownsRuntime = $true }
+  if (-not $ownsRuntime) { throw 'A start or stop operation is still running for this development profile.' }
+  & $runtimeOperation
+} finally {
+  if ($ownsRuntime) { $runtimeMutex.ReleaseMutex() }
+  $runtimeMutex.Dispose()
 }

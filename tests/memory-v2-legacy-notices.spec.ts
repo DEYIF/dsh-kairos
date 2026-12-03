@@ -25,10 +25,14 @@ const approval = { scopeId: 'office', recipientId: 'owner', purpose: 'office-rem
 
 it('holds a previously claimed reminder when its local V2 approval record is missing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kairos-legacy-notice-missing-'))
-  const message = { id: 'kairos-reminder:missing', kind: 'notice', channel, text: 'Keep the original notice' } as const
-  const getFact = () => undefined
+  const text = 'Keep the original notice'
+  const fact = new FactStore({ get: () => undefined, set() {}, keys: () => [] })
+    .record({ kind: 'schedule', subject: 'Cleanup', text, delivery: 'notify', channel })
+  const message = { id: reminderOutboundId(fact), kind: 'notice', channel, text } as const
+  const getFact = (id: string) => id === fact.id ? fact : undefined
   try {
     expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact)).toBe(true)
+    expect(allowsStoredLegacyNoticeDelivery(dir, message, () => undefined)).toBe(false)
     expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact, true)).toBe(false)
     const memoryDir = join(dir, 'memory-v2')
     mkdirSync(memoryDir)
@@ -36,6 +40,8 @@ it('holds a previously claimed reminder when its local V2 approval record is mis
     try {
       new LegacyNoticeHandoff(store, () => undefined)
       expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact)).toBe(true)
+      expect(allowsStoredLegacyNoticeDelivery(dir, message, () => ({ ...fact, deliveryVersion: 1 }))).toBe(false)
+      expect(allowsStoredLegacyNoticeDelivery(dir, message, () => ({ ...fact, status: 'cancelled' }))).toBe(false)
       expect(allowsStoredLegacyNoticeDelivery(dir, message, getFact, true)).toBe(false)
     } finally { store.close() }
   } finally { rmSync(dir, { recursive: true, force: true }) }

@@ -19,11 +19,14 @@ const legacyReminderLostAck = process.argv.length === 3 && process.argv[2] === '
 const legacyEventDelete = process.argv.length === 3 && process.argv[2] === '--legacy-event-delete'
 const expectStaleDevicePlayback = process.argv.length === 3 && process.argv[2] === '--expect-stale-device-playback'
 const legacyDeviceCorrection = (process.argv.length === 3 && process.argv[2] === '--legacy-device-correction') || expectStaleDevicePlayback
-const legacyTest = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck || legacyEventDelete || legacyDeviceCorrection
+const expectStaleFeishuDelivery = process.argv.length === 3 && process.argv[2] === '--expect-stale-feishu-delivery'
+const legacyFeishuCorrection = (process.argv.length === 3 && process.argv[2] === '--legacy-feishu-correction') || expectStaleFeishuDelivery
+const legacyTest = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck || legacyEventDelete
+  || legacyDeviceCorrection || legacyFeishuCorrection
 assert(process.argv.length === 2 || nativeShadow || legacyTest,
   'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback'
   + ' | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack | --legacy-event-delete'
-  + ' | --legacy-device-correction | --expect-stale-device-playback]')
+  + ' | --legacy-device-correction | --expect-stale-device-playback | --legacy-feishu-correction | --expect-stale-feishu-delivery]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
@@ -45,6 +48,7 @@ const grantId = 'handoff-delivery'
 const consentId = 'fixture-confirmation'
 const prepared = []
 const originalRoom = { source: 'kairos-inbox', thread: 'oc_fixture_work', address: { chatId: 'oc_fixture_work' } }
+const correctionRoom = { source: 'kairos-inbox', thread: 'oc_fixture_correction', address: { chatId: 'oc_fixture_correction' } }
 const workerDir = join(dir, 'fixture-worker')
 const reportText = '旧工单私聊完成件。'
 const attachmentName = 'approved.md'
@@ -64,8 +68,13 @@ const transport = createServer(async (request, response) => {
     assert.equal(request.method, 'POST')
     assert.equal(request.url, '/send')
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'))
-    assert.deepEqual(Object.keys(body).sort(), legacyWork ? ['files', 'id', 'text', 'userId'] : ['id', 'text', 'userId'])
-    assert.equal(body.userId, userId)
+    if (legacyFeishuCorrection) {
+      assert.deepEqual(Object.keys(body).sort(), ['chatId', 'id', 'text'])
+      assert.equal(body.chatId, correctionRoom.address.chatId)
+    } else {
+      assert.deepEqual(Object.keys(body).sort(), legacyWork ? ['files', 'id', 'text', 'userId'] : ['id', 'text', 'userId'])
+      assert.equal(body.userId, userId)
+    }
     prepared.push(body)
     if (legacyReminderLostAck) {
       if (prepared.length === 1) {
@@ -661,28 +670,32 @@ async function verifyLegacyEventDelete(stateFile) {
     retainedReceipt: neighbor.outboundId, privateBridgeCalls: prepared.length }, null, 2))
 }
 
-async function verifyLegacyDeviceCorrection(stateFile) {
+async function stageLegacyCorrection(stateFile, destination, tag) {
   await writeFile(stateFile, '{}\n', { flag: 'wx' })
-  const device = 'fixture-correction-board'
-  const deviceChannel = { source: 'kairos-esp32', thread: 'esp32:' + device, address: { device } }
-  const apply = (eventKey, text, dueAt) => fixture('apply-reminder', { stateFile, channel: deviceChannel,
-    audience: 'origin_thread', eventKey, text, dueAt: new Date(dueAt).toISOString() })
+  const apply = (eventKey, text, dueAt) => fixture('apply-reminder', { stateFile, channel: destination,
+    audience: 'origin_thread', eventKey: tag + '-' + eventKey, text, dueAt: new Date(dueAt).toISOString() })
   const due = Date.now() + 25_000
-  const original = await apply('device-reschedule', '旧版本。', due)
-  const canceled = await apply('device-cancel', '已取消。', due)
+  const original = await apply('reschedule', '旧版本。', due)
+  const canceled = await apply('cancel', '已取消。', due)
   await launch('Start', 'active')
   await pause(true)
-  await waitFor(() => [original, canceled].every(item => nativeReceipt(item.outboundId) === 'pending'), 'original device reminders pending')
+  await waitFor(() => [original, canceled].every(item => nativeReceipt(item.outboundId) === 'pending'), 'original reminders pending')
   await launch('Stop')
 
   // Keep pre-existing Outbox rows to model a correction whose companion withdrawals did not survive.
-  const revised = await apply('device-reschedule', '新版本。', Date.now() + 2_000)
+  const revised = await apply('reschedule', '新版本。', Date.now() + 2_000)
   assert.equal(revised.factId, original.factId)
   assert.equal(revised.outboundId, original.outboundId + ':v1')
   await fixture('cancel-reminder', { stateFile, factId: canceled.factId })
   assert.equal(nativeReceipt(original.outboundId), 'pending')
   assert.equal(nativeReceipt(canceled.outboundId), 'pending')
+  return { original, canceled, revised }
+}
 
+async function verifyLegacyDeviceCorrection(stateFile) {
+  const device = 'fixture-correction-board'
+  const deviceChannel = { source: 'kairos-esp32', thread: 'esp32:' + device, address: { device } }
+  const { original, canceled, revised } = await stageLegacyCorrection(stateFile, deviceChannel, 'device')
   await launch('Start', 'legacy')
   const pairing = join(dataDir, 'device-gateway', '127.0.0.1')
   const [tokenFile, ca] = await Promise.all([readFile(join(pairing, 'device.token'), 'utf8'), readFile(join(pairing, 'server.cert.pem'))])
@@ -731,6 +744,21 @@ async function verifyLegacyDeviceCorrection(stateFile) {
   } finally { board.terminate() }
 }
 
+async function verifyLegacyFeishuCorrection(stateFile) {
+  const { original, canceled, revised } = await stageLegacyCorrection(stateFile, correctionRoom, 'feishu')
+  await launch('Start', 'legacy')
+  await pause(false)
+  const staleStatus = expectStaleFeishuDelivery ? 'sent' : 'dropped'
+  const expected = expectStaleFeishuDelivery ? [original, canceled, revised] : [revised]
+  await waitFor(() => [original, canceled].every(item => nativeReceipt(item.outboundId) === staleStatus)
+    && nativeReceipt(revised.outboundId) === 'sent', 'corrected Feishu receipts')
+  const actual = prepared.map(body => [body.id, body.text]).sort(([a], [b]) => a.localeCompare(b))
+  const envelopes = expected.map(item => [item.outboundId, item.text]).sort(([a], [b]) => a.localeCompare(b))
+  assert.deepEqual(actual, envelopes)
+  console.log(JSON.stringify({ scopeId, oldVersion: staleStatus, canceled: staleStatus,
+    revised: nativeReceipt(revised.outboundId), feishuBridgeCalls: actual.length, mode: 'legacy' }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -747,6 +775,7 @@ try {
   else if (legacyReminderLostAck) await verifyLegacyReminderLostAck(stateFile)
   else if (legacyEventDelete) await verifyLegacyEventDelete(stateFile)
   else if (legacyDeviceCorrection) await verifyLegacyDeviceCorrection(stateFile)
+  else if (legacyFeishuCorrection) await verifyLegacyFeishuCorrection(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')

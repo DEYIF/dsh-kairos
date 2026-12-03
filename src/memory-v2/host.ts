@@ -11,7 +11,7 @@ import { MemoryRuntime } from './runtime.ts'
 import { MemoryStore } from './store.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
-import { LegacyNoticeHandoff } from './legacy-notices.ts'
+import { allowsCurrentLegacyReminder, LegacyNoticeHandoff } from './legacy-notices.ts'
 import { allowsStoredLegacyWorkDelivery, LegacyWorkIndex, storedLegacyWorkChannel } from './legacy-work.ts'
 import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
@@ -53,6 +53,7 @@ interface MemoryHostOptions extends Pick<MemoryControlOptions, 'extractor' | 'le
 export function allowsStoredLegacyNoticeDelivery(dataDir: string, message: OutboundMessage,
   getFact: FactStore['get'], previouslyClaimed = false): boolean {
   if (!message.id.startsWith('kairos-reminder:')) return true
+  if (!allowsCurrentLegacyReminder(message.id, getFact)) return false
   const path = join(dataDir, 'memory-v2', 'kairos.sqlite')
   if (!existsSync(path)) return !previouslyClaimed
   const store = new MemoryStore(path, { readOnly: true })
@@ -187,8 +188,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
       const expiresAt = playbackDeadline(binding, intent.purpose, Date.now())
       if (expiresAt === undefined) return
       const transport = { deviceId: binding.destination, bridgeUrl: esp32Options.url, token: esp32Options.token, expiresAt }
-      if (binding.channel !== 'esp32' || !binding.audienceEndpointId) return transport
-      if (!playbackChecks) return
+      if (!playbackChecks) return binding.channel === 'esp32' && binding.audienceEndpointId ? undefined : transport
       return { ...transport, playbackCheck: (deadline: number) => playbackChecks.register({
         id: action.id, deviceId: binding.destination, expiresAt: deadline,
         allowed: now => runtime.allowsSendingPlayback(action, now) && (playbackDeadline(binding, intent.purpose, now) ?? 0) > now,
