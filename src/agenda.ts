@@ -21,10 +21,29 @@ export interface AgendaWatchOptions {
 }
 
 const REVIEWED_PREFIX = 'kairos-agenda:reviewed:'
+const PENDING_BATCH = 'kairos-agenda:pending'
 const DEFAULT_INTERVAL_MS = 15 * 60_000
+
+interface PendingAgendaBatch { requestId: string; reviewKeys: string[] }
 
 export function reviewedKey(fact: Fact): string {
   return `${REVIEWED_PREFIX}${fact.id}:${fact.updatedAt}`
+}
+
+function isReviewable(fact: Fact): boolean {
+  return fact.status === 'stored' && fact.delivery !== 'notify' && fact.dueAt === undefined
+}
+
+function writeAgendaState(state: SourceContextLike['state'], update: () => void): void {
+  if (state.transaction) state.transaction(update)
+  else update()
+}
+
+function finishAgendaBatch(state: SourceContextLike['state'], reviewed: readonly string[]): void {
+  writeAgendaState(state, () => {
+    for (const key of reviewed) state.set(key, true)
+    state.set(PENDING_BATCH, undefined)
+  })
 }
 
 /**
@@ -37,7 +56,7 @@ export function agendaCandidates(
   reviewed: (fact: Fact) => boolean,
 ): Fact[] {
   return facts
-    .filter(fact => fact.status === 'stored' && fact.delivery !== 'notify' && !reviewed(fact))
+    .filter(fact => isReviewable(fact) && !reviewed(fact))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, Math.max(1, config.maxFacts))
 }
@@ -115,9 +134,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Periodically asks the Router to review undated long-lived facts. A review is marked only after `sessions.prompt`
- * accepts it, so a failed prompt is retried on the next tick. Updating a fact changes its `updatedAt` and therefore its
- * review key, which makes it eligible again.
+ * Freeze the eligible fact revisions before handing a review to DSH, so recovery retries the same request.
  */
 export async function watchAgenda({ ctx, host, facts, events: eventStore, signal, intervalMs, availability }: AgendaWatchOptions): Promise<void> {
   await ctx.ready
@@ -134,26 +151,35 @@ export async function watchAgenda({ ctx, host, facts, events: eventStore, signal
           wait = intervalMs ?? Math.max(60_000, config.intervalSeconds * 1_000)
           const now = new Date()
           const template = await readPrompt(ctx.deployment?.configDir ?? ctx.deployment?.stateDir, 'agenda')
-          const candidates = agendaCandidates(
-            facts.list(),
-            config,
-            fact => Boolean(ctx.state.get<boolean>(reviewedKey(fact))),
-          )
+          const current = () => new Map(facts.list().filter(isReviewable).map(fact => [reviewedKey(fact), fact]))
+          let available = current()
+          let pending = ctx.state.get<PendingAgendaBatch>(PENDING_BATCH)
+          if (pending && pending.reviewKeys.some(key => !available.has(key))) {
+            if (!host.sessions.holds) throw new Error('无法核对已变更事实的待审视批次')
+            const accepted = await host.sessions.holds(host.masterId, pending.requestId)
+            available = current()
+            finishAgendaBatch(ctx.state, accepted ? pending.reviewKeys.filter(key => available.has(key)) : [])
+            pending = undefined
+          }
+          const candidates = pending ? pending.reviewKeys.map(key => available.get(key)!)
+            : agendaCandidates([...available.values()], config, fact => Boolean(ctx.state.get<boolean>(reviewedKey(fact))))
           if (candidates.length === 0) {
             ctx.report(AGENDA_HEALTH, { state: 'ready', detail: '没有待审视的长期记忆' })
           } else {
-            const ids = candidates.map(fact => `${fact.id}:${fact.updatedAt}`).join('|')
-            const requestId = `kairos-agenda:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
+            const reviewKeys = candidates.map(reviewedKey)
+            const requestId = pending?.requestId ?? `kairos-agenda:${createHash('sha1')
+              .update(reviewKeys.map(key => key.slice(REVIEWED_PREFIX.length)).join('|')).digest('hex').slice(0, 16)}`
             const related = candidates
               .flatMap(fact => fact.eventId === undefined || eventStore === undefined ? [] : [eventStore.get(fact.eventId)])
               .filter((event): event is EventMemory => event !== undefined)
-            const stillCurrent = () => new Set(facts.list().map(reviewedKey))
+            if (signal.aborted) break
+            if (!pending) writeAgendaState(ctx.state, () => ctx.state.set(PENDING_BATCH, { requestId, reviewKeys }))
             await host.sessions.prompt(host.masterId, requestId, agendaPrompt(candidates, now, template, related, availability?.render(now)), 'queue', () => {
-              const keys = stillCurrent()
-              if (candidates.some(fact => !keys.has(reviewedKey(fact)))) throw new Error('Agenda candidates changed')
+              const latest = current()
+              if (reviewKeys.some(key => !latest.has(key))) throw new Error('Agenda candidates changed')
             })
-            const keys = stillCurrent()
-            for (const fact of candidates) if (keys.has(reviewedKey(fact))) ctx.state.set(reviewedKey(fact), true)
+            const latest = current()
+            finishAgendaBatch(ctx.state, reviewKeys.filter(key => latest.has(key)))
             ctx.report(AGENDA_HEALTH, {
               state: 'ready',
               detail: `已请 Router 审视 ${candidates.length} 条长期记忆`,

@@ -70,6 +70,8 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 
 `node scripts/memory-v2-legacy-inbox-restart-smoke.mjs` 在独立 DSH 内暂停旧收件箱的已读标记写入，保留实际 Router 收件记录。脚本在停机期间追加一条带原时间的迟到消息，重启后核对两个来源各交给 Router 一次。
 
+`node scripts/memory-v2-legacy-agenda-restart-smoke.mjs` 在旧议程审视批次被 Router 接收后中断本地状态写入。切回 legacy 后，原批次按同一个请求 ID 恢复，停机期间补录的长期记忆在下一次审视时交给 Router。实际会话归档中两条各出现一次，已排程事项不进入议程审视。
+
 ### 房间原始音频接入
 
 语义提取和 ASR 都配置后，Kairos 注册 `POST /kairos/api/memory-v2/room-audio`。开发实例可用 `-RealModel -DevicePerception` 启动。房间采集端须先确认这一段的说话人，再选择绑定到该人的来源凭据。`native-bind` 为同一房间登记设备侧的说话人和可能受话人键，键对应同一家庭分区中的成员。
@@ -344,6 +346,8 @@ node --experimental-transform-types scripts/memory-v2-semantic-eval.mjs --config
 
 为真实设备登记 `esp32-sense` 来源和已确认活动，再为该成员登记同一用途的 `capture` 和 `remember` 授权。定时采集的授权限制使用 `sourceKeys` 和 `kinds:['vlm']`。调用 `capture-schedule-arm` 时传入 `scopeId`、`endpointId`、`grantId`、`startsAt`、`endsAt` 和 `intervalMs`。采集计划必须落在已登记的活动窗口内。设备处于自主模式且 ID 匹配时，每次默认采集一帧，音频请求为零秒。`capture-schedule-status` 查看结果，`capture-schedule-stop` 停止采集。设备解绑、活动关闭、授权结束或撤销也会使采集失效。
 
+停止计划会中断当前取帧请求。活动、授权或在场条件在取帧期间失效时，Kairos 会关闭请求，网关随即取消该次采集。关闭 Kairos 宿主也会取消当前请求，重启后再按已保存的计划和届时的授权判断是否继续。
+
 需要短时序对照时，在 `capture-schedule-arm` 或来源凭据的 `activity.capture` 指定 `frameCount` 为 `2` 或 `3`，并在成员采集授权的 `restrictions.maxFrames` 明确允许相应帧数。网关沿用 ESP32 的 `sense` 协议，严格检查同一设备会话返回的帧数和网关接收时间。Kairos 按相对首帧的时间顺序将一个完整序列交给视觉模型，用实际首尾时间记录为一条证据。缺帧、时间重复或越过采集窗口的序列会被拒绝，JPEG 通过内存处理。服从来源独立性条件的规则仍将这一序列视为同一个来源。
 
 ~~~powershell
@@ -607,6 +611,8 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience` 用 Home Assistant 本地接口替身、实际 DSH 和本地模型验证此链路。状态未知、其他人在场或名单过期时不取帧。在场状态取帧途中改变时不保留视觉证据。独处状态连续刷新时，已经采到的帧仍然有效。
 
 再加 `--restart-after-agreement` 会在原始房间约定和说话人证据入库后停掉 DSH 和网关，并用同一独立资料目录启动。回放沿用原约定和证据 ID，在新活动中收到全部当前证据后只提醒一次。恢复的取帧和连接器任务还会核对当前活动及结束时间。遇到已结束的活动或被替换的活动，待处理任务退出，模型调用已经发出时也会在写入前复核。
+
+也可在共享摄像头回放加入 `--board-reconnect`。旧连接先上传帧，随后在采集确认完成前断开。新连接补发旧请求的数据时，Kairos 只采用新请求的完整证据。回放使用实际 DSH、网关和本地模型，板端为模拟设备。
 
 `node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 使用合成在场状态、实际 DSH 和模拟板验证放行、静默和播放中断。模拟板延迟确认播放完成，在最后一帧发送后经在场连接器上报来访者，验证收到停止命令和 DSH 非送达回执。添加 `--whisper` 使用本机 Whisper 转写合成语音。
 

@@ -20,7 +20,8 @@ const sharedCamera = args.includes('--shared-camera')
 const temporaryPermission = args.includes('--temporary-permission')
 const homeAssistantAudience = args.includes('--home-assistant-audience')
 const restartAfterAgreement = args.includes('--restart-after-agreement')
-const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement']
+const boardReconnect = args.includes('--board-reconnect')
+const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement', '--board-reconnect']
 const [fixturePath] = args.filter(arg => !fixtureOptions.includes(arg))
 assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.includes(option)).length,
   'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> ' + fixtureOptions.map(option => '[' + option + ']').join(' '))
@@ -252,12 +253,12 @@ async function connectSimulatedBoard(pair, deviceToken, bootId) {
         assert.equal(event.seconds, 0)
         captures++
         const image = currentJpeg
-        const request = { id: event.id, startedAt: Date.now(), sentAt: [] }
+        const request = { id: event.id, bootId, startedAt: Date.now(), sentAt: [] }
         captureRequests.push(request)
         if (beforeVisionFrame) {
           const beforeFrame = beforeVisionFrame
           beforeVisionFrame = undefined
-          await beforeFrame()
+          await beforeFrame(socket, request)
         }
         const count = frameCount - Number(omitLastFrame)
         for (let index = 0; index < count; index++) {
@@ -271,9 +272,11 @@ async function connectSimulatedBoard(pair, deviceToken, bootId) {
         if (afterVisionFrames) {
           const afterFrames = afterVisionFrames
           afterVisionFrames = undefined
-          await afterFrames()
+          await afterFrames(socket, request)
         }
-        socket.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
+        }
       }
       if (event.type === 'play.end') {
         const samples = received.get(event.id)
@@ -599,8 +602,10 @@ try {
     assert.equal(captures, 0)
   }
   let homeAssistantHeartbeat
+  let boardContinuity
   async function startEpisode(name, frame, contextFacts = [],
-    { incomplete = false, roomState = true, inFlightChange = false, staleRoomState = false, refreshRoomState = false } = {}) {
+    { incomplete = false, roomState = true, inFlightChange = false, staleRoomState = false, refreshRoomState = false,
+      reconnectDuringCapture = false, replayOldRequest = false } = {}) {
     currentJpeg = frame
     omitLastFrame = incomplete
     if (sharedCamera) {
@@ -618,6 +623,30 @@ try {
         assert.deepEqual(heartbeat, { status: 'polled', recorded: 1, duplicate: 0, ignored: 0, failed: 0 })
         homeAssistantHeartbeat = { observedAt, refreshedAt }
       } : undefined
+    }
+    if (reconnectDuringCapture) {
+      afterVisionFrames = async (oldSocket, request) => {
+        const disconnected = once(oldSocket, 'close')
+        const newBootId = runtime + '-new-capture'
+        board = await connectSimulatedBoard(pair, deviceToken, newBootId)
+        await disconnected
+        assert.equal(oldSocket.readyState, WebSocket.CLOSED)
+        boardContinuity = { oldRequestId: request.id, oldBootId: request.bootId, newBootId,
+          oldFramesSent: request.sentAt.length }
+      }
+    }
+    if (replayOldRequest) {
+      beforeVisionFrame = (socket, request) => {
+        assert.equal(request.bootId, boardContinuity.newBootId)
+        assert.notEqual(request.id, boardContinuity.oldRequestId)
+        // A delayed reply for the interrupted request cannot complete this request.
+        const header = Buffer.alloc(5)
+        header[0] = 3
+        header.writeUInt32BE(boardContinuity.oldRequestId, 1)
+        socket.send(Buffer.concat([header, jpeg]))
+        socket.send(JSON.stringify({ type: 'sense.done', id: boardContinuity.oldRequestId, status: 'ok' }))
+        boardContinuity.newRequestId = request.id
+      }
     }
     const previousCaptures = captureRequests.length
     let activity
@@ -638,13 +667,13 @@ try {
       activity = cameraActivity()
     }
     assert(activity?.episodeId, name)
-    if (incomplete || roomState !== true || inFlightChange || staleRoomState) {
-      const expectedResult = incomplete ? 'unavailable' : 'denied'
+    if (incomplete || roomState !== true || inFlightChange || staleRoomState || reconnectDuringCapture) {
+      const expectedResult = incomplete || reconnectDuringCapture ? 'unavailable' : 'denied'
       await waitFor(() => payload(
         "SELECT json_object('result',result) AS payload FROM v2_capture_schedule "
         + "WHERE scope_id=? AND json_extract(target,'$.episodeId')=? AND result=?",
         scopeId, activity.episodeId, expectedResult), 'scheduled camera outcome for ' + name)
-      const expectedRequests = Number(incomplete || inFlightChange)
+      const expectedRequests = Number(incomplete || inFlightChange || reconnectDuringCapture)
       assert.equal(captureRequests.length, previousCaptures + expectedRequests)
       if (expectedRequests) assert.equal(captureRequests.at(-1).sentAt.length, frameCount - Number(incomplete))
       assert.deepEqual(visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera), [])
@@ -746,6 +775,24 @@ try {
     }
   }
   const controls = []
+  if (boardReconnect) {
+    const name = 'camera-board-reconnect'
+    const before = countVisualEvidence()
+    const context = homeworkComposition ? [{ ...homework, truth: true }] : []
+    const { activity, captureResult, cameraRequests } = await startEpisode(name, jpeg, context, { reconnectDuringCapture: true })
+    await waitFor(() => boardContinuity, 'replacement board acknowledgment')
+    assert.equal(boardContinuity.oldFramesSent, frameCount)
+    const health = await fetch('http://127.0.0.1:' + gatewayPort + '/health').then(response => response.json())
+    assert.equal(health.bootId, boardContinuity.newBootId)
+    assert.equal((await publishPhone(phoneAuth.token, name + '-phone')).status, 'recorded')
+    assert.equal(getDecision(activity.episodeId)?.reason, 'evidence_missing')
+    assert.equal(countVisualEvidence(), before)
+    assert.deepEqual(await actions(), [])
+    assert.equal(playback.length, 0)
+    Object.assign(boardContinuity, { captureResult, cameraRequests, visualEvidence: 0, interruptedEpisode: activity.episodeId })
+    await endEpisode(name)
+    await delay(15)
+  }
   if (homeworkComposition) {
     const cases = [
       { name: 'homework-without-writing', frame: withoutWritingJpeg, context: [{ ...homework, truth: true }], expectsWriting: false },
@@ -772,7 +819,13 @@ try {
     }
   }
   const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [],
-    { refreshRoomState: homeAssistantAudience })
+    { refreshRoomState: homeAssistantAudience, replayOldRequest: boardReconnect })
+  if (boardReconnect) {
+    assert(boardContinuity.newRequestId)
+    assert.equal(visualForEpisode.all(scopeId, activity.episodeId, sourceKeys.camera).length, 1)
+    assert.equal(visualForEpisode.all(scopeId, boardContinuity.interruptedEpisode, sourceKeys.camera).length, 0)
+    Object.assign(boardContinuity, { recoveredEpisode: activity.episodeId, recoveredEvidenceId: JSON.parse(visual.payload).id })
+  }
   if (homeAssistantAudience) {
     const lease = memory.prepare('SELECT observed_at AS observedAt, alone_since AS aloneSince FROM v2_room_audience WHERE endpoint_id=?')
       .get(audience.endpointId)
@@ -911,6 +964,7 @@ try {
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
     ...(continuity && { continuity }),
+    ...(boardContinuity && { boardReconnect: boardContinuity }),
     ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),

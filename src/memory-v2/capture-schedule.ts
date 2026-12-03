@@ -7,6 +7,7 @@ import { captureFrameCount, type SourceAccess } from './source-access.ts'
 
 const key = z.string().min(1).max(200)
 const epoch = z.number().int().nonnegative()
+const activeCaptureCheckMs = 250
 export const captureScheduleSchema = z.strictObject({
   scopeId: key, endpointId: key, grantId: key, startsAt: epoch, endsAt: epoch,
   intervalMs: z.number().int().min(1_000),
@@ -18,6 +19,7 @@ type CapturePermissions = Pick<SourceAccess, 'listObservedCapturePermissions' | 
 
 export interface ScheduledCaptureRequest {
   endpointId: string
+  signal?: AbortSignal
   current(): boolean
   mediaCurrent?(capturedFrom: number, capturedTo: number): boolean
   frameCount?: number
@@ -49,6 +51,7 @@ const schema = `
 
 export class CaptureSchedules {
   private pending?: Promise<void>
+  private activeCapture?: { scopeId: string; id: string; controller: AbortController }
 
   constructor(private readonly runtime: MemoryRuntime, private readonly ingress: NativeIngress,
     private readonly capture: CaptureVision, private readonly clock: () => number = Date.now,
@@ -86,9 +89,14 @@ export class CaptureSchedules {
   }
 
   stop(scopeId: string, id: string): boolean {
-    return this.runtime.store.db.prepare('UPDATE v2_capture_schedule SET active=0 WHERE scope_id=? AND id=? AND active=1')
+    const stopped = this.runtime.store.db.prepare('UPDATE v2_capture_schedule SET active=0 WHERE scope_id=? AND id=? AND active=1')
       .run(scopeId, id).changes === 1
+    const capture = this.activeCapture
+    if (stopped && capture?.scopeId === scopeId && capture.id === id) capture.controller.abort()
+    return stopped
   }
+
+  abortActive(): void { this.activeCapture?.controller.abort() }
 
   status(scopeId: string, id: string) {
     const row = this.row(scopeId, id)
@@ -124,22 +132,30 @@ export class CaptureSchedules {
     })
     if (!due) return
     const { row, input, target } = due
+    const controller = new AbortController()
+    this.activeCapture = { scopeId: input.scopeId, id: row.id, controller }
     let audienceDenied = false
     const mediaCurrent = target.audienceEndpointId ? (capturedFrom?: number, capturedTo?: number) => {
       audienceDenied ||= !this.ingress.cameraAudienceCurrent(input.scopeId, input.endpointId, this.clock(), capturedFrom, capturedTo)
       return !audienceDenied
     } : undefined
-    const current = () => this.row(input.scopeId, row.id)?.active === 1
+    const current = () => !controller.signal.aborted && this.row(input.scopeId, row.id)?.active === 1
       && this.matches(input, target, this.clock()) && mediaCurrent?.() !== false
     const frameCount = input.frameCount ?? 1
     const captureWindow = { startsAt: Math.max(now, input.startsAt), endsAt: Math.min(input.endsAt, target.endsAt) }
+    const permissionCheck = setInterval(() => {
+      try {
+        if (!current()) controller.abort()
+      } catch { controller.abort() }
+    }, activeCaptureCheckMs)
+    permissionCheck.unref()
     let result = 'unavailable'
     try {
       if (!current()) {
         result = 'denied'
         return
       }
-      const signal = await this.capture({ endpointId: input.endpointId, current, frameCount, captureWindow,
+      const signal = await this.capture({ endpointId: input.endpointId, signal: controller.signal, current, frameCount, captureWindow,
         ...(mediaCurrent && { mediaCurrent }) })
       if (!current()) result = 'denied'
       else if (signal?.source === 'esp32-sense' && signal.kind === 'vlm' && signal.endpointId === input.endpointId) {
@@ -147,7 +163,12 @@ export class CaptureSchedules {
         result = (frameCount === 1 || withinCaptureWindow(signal, captureWindow, receivedAt))
           && this.ingress.enqueue(signal, receivedAt) ? 'queued' : 'ignored'
       }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+      result = 'denied'
     } finally {
+      clearInterval(permissionCheck)
+      this.activeCapture = undefined
       db.prepare('UPDATE v2_capture_schedule SET result=? WHERE scope_id=? AND id=?')
         .run(result, input.scopeId, row.id)
     }

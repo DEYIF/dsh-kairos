@@ -9,12 +9,13 @@ export function createScheduledVision(
   capture = captureEsp32VisionFrame,
   captureFrames = captureEsp32VisionFrames,
 ): CaptureVision {
-  return async ({ endpointId, current, mediaCurrent, frameCount = 1, captureWindow }) => {
+  return async ({ endpointId, signal, current, mediaCurrent, frameCount = 1, captureWindow }) => {
     if (!current()) return
     const remaining = captureWindow ? captureWindow.endsAt - Date.now() : SCHEDULED_VISION_TIMEOUT_MS
     if (remaining <= 0) return
+    const timeout = AbortSignal.timeout(Math.min(remaining, SCHEDULED_VISION_TIMEOUT_MS))
     const options = { bridgeUrl: bridge.url, token: bridge.token, deviceId: endpointId, current,
-      signal: AbortSignal.timeout(Math.min(remaining, SCHEDULED_VISION_TIMEOUT_MS)) }
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout }
     const source = { source: 'esp32-sense', endpointId, kind: 'vlm', mode: 'ambient' } as const
     if (frameCount > 1) {
       if (!perception.describeImages || !captureWindow) return

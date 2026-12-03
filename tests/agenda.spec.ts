@@ -56,6 +56,7 @@ describe('memory agenda', () => {
       fact({ id: 'notify', delivery: 'notify' }),
       fact({ id: 'waiting', status: 'waiting', dueAt: '2026-11-27T01:00:00.000Z' }),
       fact({ id: 'due', status: 'due', dueAt: '2026-11-26T00:00:00.000Z' }),
+      fact({ id: 'stored-with-due-time', dueAt: '2026-11-27T01:00:00.000Z' }),
       fact({ id: 'done', status: 'done' }),
       fact({ id: 'cancelled', status: 'cancelled' }),
       fact({ id: 'reviewed' }),
@@ -133,6 +134,66 @@ describe('memory agenda', () => {
     expect(prompt.mock.calls.length).toBeGreaterThan(1)
     controller.abort()
     await watching
+  })
+
+  it('recovers the same agenda request before reviewing a fact that arrived while stopped', async () => {
+    const first = fact({ subject: 'first review marker' })
+    const late = fact({ id: 'late', subject: 'late review marker' })
+    const items = [first]
+    const ctx = fakeContext(CONFIG)
+    const shutdown = new AbortController()
+    let pendingId = ''
+    const interrupt = vi.fn(async (_session: string, requestId: string) => {
+      pendingId = requestId
+      expect(ctx.values.get('kairos-agenda:pending')).toEqual({ requestId, reviewKeys: [reviewedKey(first)] })
+      shutdown.abort()
+      throw new Error('Fixture stopped before reviewed commit')
+    })
+    await watchAgenda({ ctx: ctx as never, host: { masterId: 'master-1', sessions: { prompt: interrupt } } as never,
+      facts: fakeFacts(items), signal: shutdown.signal, intervalMs: 5 })
+    expect(ctx.values.get(reviewedKey(first))).toBeUndefined()
+    items.push(late)
+    const resume = new AbortController()
+    const prompt = vi.fn(async (_session: string, _requestId: string, _text: string) => {})
+    const watching = watchAgenda({ ctx: ctx as never, host: { masterId: 'master-1', sessions: { prompt } } as never,
+      facts: fakeFacts(items), signal: resume.signal, intervalMs: 5 })
+    try {
+      await vi.waitFor(() => expect(ctx.values.get(reviewedKey(late))).toBe(true))
+      expect(prompt).toHaveBeenCalledTimes(2)
+      expect(prompt.mock.calls[0]?.[1]).toBe(pendingId)
+      expect(prompt.mock.calls[0]?.[2]).toContain(first.subject)
+      expect(prompt.mock.calls[0]?.[2]).not.toContain(late.subject)
+      expect(prompt.mock.calls[1]?.[2]).toContain(late.subject)
+      expect(ctx.values.get('kairos-agenda:pending')).toBeUndefined()
+    } finally {
+      resume.abort()
+      await watching
+    }
+  })
+
+  it('checks DSH for the old request if a fact changed and reviews only its current revision', async () => {
+    const surviving = fact({ subject: 'already reviewed surviving fact' })
+    const old = fact({ id: 'edited', subject: 'stale agenda marker' })
+    const changed = { ...old, subject: 'current agenda marker', updatedAt: '2026-11-26T02:00:00.000Z' }
+    const ctx = fakeContext(CONFIG)
+    ctx.values.set('kairos-agenda:pending', { requestId: 'old-request', reviewKeys: [reviewedKey(surviving), reviewedKey(old)] })
+    const holds = vi.fn(async () => true)
+    const prompt = vi.fn(async (_session: string, _requestId: string, _text: string) => {})
+    const controller = new AbortController()
+    const watching = watchAgenda({ ctx: ctx as never, host: { masterId: 'master-1', sessions: { prompt, holds } } as never,
+      facts: fakeFacts([surviving, changed]), signal: controller.signal, intervalMs: 5 })
+    try {
+      await vi.waitFor(() => expect(ctx.values.get(reviewedKey(changed))).toBe(true))
+      expect(holds).toHaveBeenCalledWith('master-1', 'old-request')
+      expect(prompt).toHaveBeenCalledOnce()
+      expect(prompt.mock.calls[0]?.[2]).toContain(changed.subject)
+      expect(prompt.mock.calls[0]?.[2]).not.toContain(surviving.subject)
+      expect(prompt.mock.calls[0]?.[2]).not.toContain(old.subject)
+      expect(ctx.values.get('kairos-agenda:pending')).toBeUndefined()
+    } finally {
+      controller.abort()
+      await watching
+    }
   })
 
   it('stays idle while the agenda Source is not enabled', async () => {

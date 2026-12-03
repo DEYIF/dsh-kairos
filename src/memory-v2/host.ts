@@ -323,6 +323,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
     },
     dispose() {
       running = false
+      captureSchedules?.abortActive()
       calendarReady?.resolve(false)
       unregisterControl?.()
       unregisterIngress?.()

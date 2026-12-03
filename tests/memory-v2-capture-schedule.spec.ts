@@ -1,3 +1,6 @@
+import { randomInt } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer, type Server } from 'node:http'
 import { expect, it, vi } from 'vitest'
 import { CaptureSchedules, type CaptureVision } from '../src/memory-v2/capture-schedule.ts'
 import { createScheduledVision } from '../src/memory-v2/scheduled-vision.ts'
@@ -7,6 +10,79 @@ import { RoomAudience } from '../src/memory-v2/room-audience.ts'
 import { SourceAccess } from '../src/memory-v2/source-access.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { captureEsp32VisionFrame, type Esp32VisionFrame } from '../src/esp32-kind.ts'
+
+async function listenVisionFixture(server: Server): Promise<number> {
+  for (let attempt = 1;; attempt++) {
+    const port = randomInt(49152, 65536)
+    try {
+      const listening = once(server, 'listening')
+      server.listen(port, '127.0.0.1')
+      await listening
+      return port
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt === 8 || (code !== 'EADDRINUSE' && code !== 'EACCES')) throw error
+    }
+  }
+}
+
+it.each(['stop', 'revoke'] as const)('cancels the in-flight board HTTP request on %s', async action => {
+  const closed = vi.fn()
+  const received = vi.fn()
+  const server = createServer((request, response) => {
+    request.resume()
+    response.once('close', closed)
+    received(request.method, request.url)
+    // Keep the response pending, like a board that is still acquiring a frame.
+  })
+  const port = await listenVisionFixture(server)
+  const store = new MemoryStore(':memory:')
+  let schedules: CaptureSchedules | undefined
+  try {
+    const now = Date.now()
+    const scopeId = 'family'
+    const personId = 'member'
+    const endpointId = 'board-id'
+    const grantId = 'camera-use'
+    const task = { scopeId, endpointId, grantId, startsAt: now, endsAt: now + 60_000, intervalMs: 5_000 }
+    store.putScope({ id: scopeId, timeZone: 'Asia/Hong_Kong', kind: 'household' })
+    store.putPerson({ scopeId, id: personId })
+    store.appendEvidence({ scopeId, id: 'confirm', kind: 'confirmation', sourceKey: 'setup', externalId: '1', receivedAt: now })
+    const runtime = new MemoryRuntime(store, 'active')
+    const native = new NativeIngress(runtime, vi.fn(async () => ({ intents: [], facts: [] })))
+    const source = { source: 'esp32-sense', endpointId } as const
+    native.bind({ ...source, sourceKey: 'desk', scopeId, purpose: 'study-help', timeZone: 'Asia/Hong_Kong', devicePersonId: personId })
+    native.setActivity({ ...source, episodeId: 'study', actorId: personId, startsAt: task.startsAt, endsAt: task.endsAt })
+    const grant = { scopeId, subjectPersonId: personId, grantedByPersonId: personId, purpose: 'study-help', granteeRef: 'kairos',
+      confirmationEvidenceId: 'confirm', validFrom: now, restrictions: { sourceKeys: ['desk'], kinds: ['vlm'] } }
+    store.putGrant({ ...grant, id: grantId, operation: 'capture' })
+    store.putGrant({ ...grant, id: 'camera-memory', operation: 'remember' })
+    const describeImage = vi.fn(async () => ({ summary: 'A desk.' }))
+    const capture = createScheduledVision({ describeImage }, { url: `http://127.0.0.1:${port}/say`, token: 'fixture-token' })
+    schedules = new CaptureSchedules(runtime, native, capture)
+    const id = schedules.arm(task, now)
+    schedules.tick()
+    await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('POST', '/sense/vision-frame'))
+    if (action === 'stop') {
+      expect(schedules.stop('other-scope', id)).toBe(false)
+      expect(closed).not.toHaveBeenCalled()
+      expect(schedules.stop(scopeId, id)).toBe(true)
+    } else {
+      const revokedAt = Date.now()
+      expect(store.revokeGrant(scopeId, grantId, revokedAt)).toMatchObject({ revokedAt })
+    }
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), { timeout: 2_000 })
+    await schedules.idle()
+    expect(schedules.status(scopeId, id)).toMatchObject({ attempts: 1, result: 'denied' })
+    expect(describeImage).not.toHaveBeenCalled()
+    expect(store.db.prepare('SELECT count(*) AS count FROM v2_native_job').get()?.count).toBe(0)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    await schedules?.idle()
+    store.close()
+  }
+})
 
 it('checks room audience before the camera, against its frame, and through semantic processing', async () => {
   const store = new MemoryStore(':memory:')
@@ -322,7 +398,7 @@ it.each([undefined, 3])('keeps the automatic capture window anchored across rest
     await schedules.idle()
     expect(capture).toHaveBeenCalledOnce()
     expect(capture.mock.calls[0]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
-      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 },
+      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 }, signal: expect.any(AbortSignal),
     })
 
     schedules = new CaptureSchedules(runtime, ingress, capture, at, permissions)
@@ -331,7 +407,7 @@ it.each([undefined, 3])('keeps the automatic capture window anchored across rest
     await schedules.idle()
     expect(capture).toHaveBeenCalledTimes(2)
     expect(capture.mock.calls[1]?.[0]).toEqual({ endpointId: board.endpointId, current: expect.any(Function),
-      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 },
+      frameCount: frameCount ?? 1, captureWindow: { startsAt: now, endsAt: openedAt + 5_000 }, signal: expect.any(AbortSignal),
     })
     now = openedAt + permission.capture.maxWindowMs
     schedules.tick()
