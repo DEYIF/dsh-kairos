@@ -1,6 +1,7 @@
+import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -14,6 +15,32 @@ import { captureEsp32VisionFrame } from '../src/esp32-kind.ts'
 
 const token = 'a-local-test-token-20'
 const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9])
+
+async function bindFixtureHttp<T>(bind: (port: number) => Promise<T>): Promise<T> {
+  // An OS-assigned port can fall in Fetch's blocked-port list on Windows hosts.
+  // Bind directly in the IANA dynamic range so no port is released and reclaimed.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await bind(randomInt(49152, 65536))
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt === 8 || (code !== 'EADDRINUSE' && code !== 'EACCES')) throw error
+    }
+  }
+}
+
+function createTestGateway(options: Parameters<typeof createDeviceGateway>[0]) {
+  return bindFixtureHttp(port => createDeviceGateway({ ...options, port }))
+}
+
+function listenTestHttp(server: Server) {
+  return bindFixtureHttp(async port => {
+    const listening = once(server, 'listening')
+    server.listen(port, '127.0.0.1')
+    await listening
+    return port
+  })
+}
 
 test('Qwen credentials use the selected official service endpoint', () => {
   expect(qwenTtsUrl('beijing')).toBe('wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-tts-flash-realtime')
@@ -61,7 +88,7 @@ function client(port: number) {
 
 test('scheduled vision requires an exact autonomous board and requests one frame without audio', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-'))
-  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {} })
   const captures: Array<{ frames: number; seconds: number }> = []
   let disableAfterFrame = false
   const socket = await connect(gateway.deviceAddress.port, board => (bytes, binary) => {
@@ -100,7 +127,7 @@ test('scheduled vision requires an exact autonomous board and requests one frame
 
 test('streaming vision returns one authenticated in-memory frame and discards interrupted or malformed captures', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-frame-'))
-  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {} })
   const captures: Array<{ id: number; frames: number; seconds: number }> = []
   const cancellations: number[] = []
   let scenario: 'ok' | 'missing' | 'invalid' | 'duplicate' | 'audio' | 'partial' | 'interrupted' | 'disabled' | 'aborted' = 'ok'
@@ -193,7 +220,7 @@ test('streaming vision returns one authenticated in-memory frame and discards in
 
 test('room audio and scheduled vision share a board and recheck authorization before retrying', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-camera-room-audio-'))
-  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0,
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0,
     roomAudio: true, log: () => {},
   })
   const captures: Array<{ id: number; frames: number; seconds: number }> = []
@@ -261,7 +288,7 @@ test('room audio and scheduled vision share a board and recheck authorization be
 
 test('vision bursts return exactly two or three time-ordered complete JPEGs from one autonomous session', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-vision-burst-'))
-  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  const gateway = await createTestGateway({ host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {} })
   const captures: Array<{ id: number; frames: number; seconds: number }> = []
   const board = await connect(gateway.deviceAddress.port, () => (bytes, binary) => {
     if (binary) return
@@ -394,8 +421,8 @@ async function qwenFixture(run: (fixture: {
     })
   }))
   const address = upstream.address() as { port: number }
-  const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, roomAudio, utteranceUrl, log: () => {},
+  const gateway = await createTestGateway({
+    host: '127.0.0.1', token, dataDir: dir, wsPort: 0, roomAudio, utteranceUrl, log: () => {},
     qwenTts: {
       url: `ws://127.0.0.1:${address.port}/api-ws/v1/realtime?model=qwen3-tts-flash-realtime`,
       apiKey: 'test-provider-key',
@@ -433,10 +460,10 @@ async function withPlaybackAuthorization(
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString())
     requests.push(body)
     res.writeHead(await authorize(body)).end()
-  }).listen(0, '127.0.0.1')
-  await once(server, 'listening')
+  })
+  const port = await listenTestHttp(server)
   try {
-    await run('http://127.0.0.1:' + (server.address() as { port: number }).port + '/synthetic-utterance', requests)
+    await run('http://127.0.0.1:' + port + '/synthetic-utterance', requests)
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
   }
@@ -821,15 +848,13 @@ test('OFF blocks spontaneous audio, while authorized Sense and speech commands w
     res.writeHead(200)
     res.end('{}')
   })
-  ingest.listen(0, '127.0.0.1')
-  await once(ingest, 'listening')
-  const ingressAddress = ingest.address() as { port: number }
+  const ingressPort = await listenTestHttp(ingest)
   const settings = {
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
-    utteranceUrl: `http://127.0.0.1:${ingressAddress.port}/utterance`,
+    host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {},
+    utteranceUrl: `http://127.0.0.1:${ingressPort}/utterance`,
     tts: () => Promise.resolve(Buffer.alloc(3200)),
   }
-  let gateway = await createDeviceGateway(settings)
+  let gateway = await createTestGateway(settings)
   let socket: WebSocket | undefined
   try {
     let plays = 0
@@ -896,7 +921,7 @@ test('OFF blocks spontaneous audio, while authorized Sense and speech commands w
     })).data.status).toBe('played')
     await gateway.close()
     socket = undefined
-    gateway = await createDeviceGateway(settings)
+    gateway = await createTestGateway(settings)
     socket = await connect(gateway.deviceAddress.port, handler)
     request = client(gateway.localAddress.port)
     expect((await request('/say', { text: 'Cut me off', id: 'cut' })).data.status).toBe('interrupted')
@@ -911,8 +936,8 @@ test('OFF blocks spontaneous audio, while authorized Sense and speech commands w
 
 test('reconnecting the same ESP32 closes the old socket and completes its pending Sense as offline', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-reconnect-'))
-  const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+  const gateway = await createTestGateway({
+    host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {},
   })
   try {
     let entered: () => void
@@ -944,8 +969,8 @@ test('reconnecting the same ESP32 closes the old socket and completes its pendin
 
 test('playback rejects premature acknowledgements and sample-count mismatches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-ack-'))
-  const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+  const gateway = await createTestGateway({
+    host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {},
     tts: text => Promise.resolve(Buffer.alloc(text === 'Too early' ? 6400 : 3200)),
   })
   try {
@@ -985,12 +1010,10 @@ test('negotiated Opus transport plays Windows speech and forwards only complete 
     res.writeHead(200)
     res.end()
   })
-  ingest.listen(0, '127.0.0.1')
-  await once(ingest, 'listening')
-  const ingressAddress = ingest.address() as { port: number }
-  const gateway = await createDeviceGateway({
-    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
-    utteranceUrl: `http://127.0.0.1:${ingressAddress.port}/utterance`,
+  const ingressPort = await listenTestHttp(ingest)
+  const gateway = await createTestGateway({
+    host: '127.0.0.1', token, dataDir: dir, wsPort: 0, log: () => {},
+    utteranceUrl: `http://127.0.0.1:${ingressPort}/utterance`,
     ...(process.platform !== 'win32' ? { tts: () => Promise.resolve(Buffer.alloc(640, 0x11)) } : {}),
   })
   const encoder = new OpusScript(16_000, 1, OpusScript.Application.VOIP)

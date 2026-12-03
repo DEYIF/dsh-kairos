@@ -40,6 +40,7 @@ import { tools } from '../src/tools.ts'
 import { UnitStore } from '../src/units.ts'
 
 const start = Date.parse('2026-12-02T08:00:00Z')
+const acceptAt = Date.parse('2026-12-02T08:01:00Z')
 const free = Date.parse('2026-12-02T08:20:00Z')
 const iso = (time: number) => new Date(time).toISOString()
 const originalRoom = { source: INBOX_KIND, thread: 'oc_replay_origin', address: { chatId: 'oc_replay_origin' } }
@@ -99,6 +100,12 @@ function openReplay(dataDir: string, shadow: boolean, { managedDelivery = false,
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
   const effects = new Effects(dsh, board)
   const outbox = new Outbox({ store: dsh, effects, sources, commands, paused: () => paused })
+  const submissionTimes = new Map<string, number>()
+  const send = outbox.send.bind(outbox)
+  vi.spyOn(outbox, 'send').mockImplementation(message => {
+    if (!submissionTimes.has(message.id)) submissionTimes.set(message.id, Date.now())
+    return send(message)
+  })
   const outputDir = join(dataDir, 'worker')
   mkdirSync(outputDir, { recursive: true })
   const launch = vi.fn()
@@ -129,7 +136,7 @@ function openReplay(dataDir: string, shadow: boolean, { managedDelivery = false,
     }),
   })
   effects.start()
-  return { legacy, dsh, ctx, engine, launch, outputDir, workspaceDir, prompt, deliver, outbox, v2, runtime, workIndex,
+  return { legacy, dsh, ctx, engine, launch, outputDir, workspaceDir, prompt, deliver, outbox, submissionTimes, v2, runtime, workIndex,
     async close() { abort.abort(); await watching; await effects.drain(); v2?.close(); dsh.close() },
   }
 }
@@ -200,6 +207,8 @@ async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typ
 
     const stored = initial.ctx.triggers.latest(factThreadKey(work)) as { id: string }
     expect(stored.id).toMatch(new RegExp(`^${MEMORY_KIND}:${work.id}:`))
+    // The DSH evaluation ID includes its source time. Give both fixtures the same acceptance event.
+    vi.setSystemTime(acceptAt)
     const accepted = initial.engine.decide(stored.id, { kind: 'accept', title: work.subject, scope: 'meeting notes', reason: 'approved', rules: ['report'] })
     const ticket = initial.dsh.tickets.get(accepted.ticketId!)!
     expect(initial.launch).toHaveBeenCalledTimes(1)
@@ -246,7 +255,15 @@ async function replay(dataDir: string, snapshot: string, fixture: ReturnType<typ
     }
     return [...hardIds, senseId, plannedReportId, flexibleId, resultId].map(id => {
       const receipt = reopened.dsh.receipts.get(id)!
-      return { id, status: receipt.status, source: receipt.channel.source, address: receipt.channel.address, text: receipt.text }
+      const result = { id, status: receipt.status, source: receipt.channel.source, address: receipt.channel.address, text: receipt.text }
+      if (id !== hardIds[1]) return result
+      const { expiresAt, ...address } = receipt.channel.address
+      expect(expiresAt).toBeDefined()
+      const submittedAt = initial.submissionTimes.get(id)
+      expect(submittedAt).toBeDefined()
+      const ttlMs = Date.parse(expiresAt!) - submittedAt!
+      expect(ttlMs).toBe(5 * 60_000)
+      return { ...result, address, ttlMs }
     })
   } finally { await reopened.close() }
 }
