@@ -4,9 +4,9 @@ import { parseArgs } from 'node:util'
 
 const openMeteoForecastUrl = 'https://api.open-meteo.com/v1/forecast'
 const hourMs = 3_600_000
-const sampleIntervalMs = 300_000
 const forecastFreshnessMs = 600_000
 const minimumRainMm = 0.1
+const weatherField = 'weather.rain_soon'
 const sourceTokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 
 function locationCoordinate(value, limit) {
@@ -121,21 +121,29 @@ export function createRoomRealtimeWeather({
 
   return {
     async sample() {
-      const forecast = await readOpenMeteoRainForecast({ latitude, longitude, fetchImpl, clock })
-      if (!forecast) return { status: 'unavailable' }
+      // Order observations by when acquisition began. A late failure must not
+      // supersede a forecast acquired by a newer sample.
+      const capturedAt = clock()
+      const capturedFrom = dateFromMs(capturedAt).toISOString()
+      let forecast
+      try {
+        forecast = await readOpenMeteoRainForecast({ latitude, longitude, fetchImpl, clock: () => capturedAt })
+      } catch {
+        // A failed fetch or invalid provider data means the current field is unknown.
+      }
 
-      // An unchanged response sampled in the same interval is a retry of the same event.
-      const capturedAt = Date.parse(forecast.observedAt)
+      // A new observation of the same forecast can restore a field after an outage.
       const revision = createHash('sha256').update(JSON.stringify([
-        location, Math.floor(capturedAt / sampleIntervalMs),
-        forecast.forecastFrom, forecast.forecastTo, forecast.rainMm,
+        location, capturedAt, forecast?.forecastFrom, forecast?.forecastTo, forecast?.rainMm,
       ])).digest('hex')
-      const validUntil = new Date(Math.min(Date.parse(forecast.forecastTo), capturedAt + forecastFreshnessMs))
+      const freshnessEnd = capturedAt + forecastFreshnessMs
+      const validUntil = forecast ? Math.min(Date.parse(forecast.forecastTo), freshnessEnd) : freshnessEnd
       const event = {
         externalId: 'open-meteo-rain:' + revision,
-        capturedFrom: forecast.observedAt,
-        validUntil: validUntil.toISOString(),
-        facts: [{ key: 'weather.rain_soon', value: true, truth: forecast.rainMm >= minimumRainMm }],
+        capturedFrom,
+        validUntil: new Date(validUntil).toISOString(),
+        facts: forecast ? [{ key: weatherField, value: true, truth: forecast.rainMm >= minimumRainMm }] : [],
+        ...(!forecast && { unknownKeys: [weatherField] }),
       }
 
       let response
@@ -158,7 +166,7 @@ export function createRoomRealtimeWeather({
       let receipt
       try { receipt = await boundedJson(response, 1024) } catch { throw new Error('Invalid Kairos weather receipt') }
       if (!['recorded', 'duplicate', 'ignored'].includes(receipt?.status)) throw new Error('Invalid Kairos weather receipt')
-      return { status: receipt.status }
+      return forecast ? { status: receipt.status } : { status: 'unavailable', receiptStatus: receipt.status }
     },
   }
 }
