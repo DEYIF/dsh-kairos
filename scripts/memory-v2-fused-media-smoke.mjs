@@ -22,8 +22,9 @@ const homeAssistantAudience = args.includes('--home-assistant-audience')
 const restartAfterAgreement = args.includes('--restart-after-agreement')
 const boardReconnect = args.includes('--board-reconnect')
 const androidOutageRecovery = args.includes('--android-outage-recovery')
+const withdrawCameraProof = args.includes('--withdraw-camera-proof')
 const fixtureOptions = ['--shared-camera', '--temporary-permission', '--home-assistant-audience', '--restart-after-agreement',
-  '--board-reconnect', '--android-outage-recovery']
+  '--board-reconnect', '--android-outage-recovery', '--withdraw-camera-proof']
 const [fixturePath] = args.filter(arg => !fixtureOptions.includes(arg))
 assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.includes(option)).length,
   'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> ' + fixtureOptions.map(option => '[' + option + ']').join(' '))
@@ -319,6 +320,14 @@ try {
       body, signal: AbortSignal.timeout(50_000) })
     assert.equal(response.status, 202, path + ': ' + response.status)
     return response.json()
+  }
+  async function pauseExecutor(paused) {
+    const response = await fetch(base + '/orchestrator/api/executor/pause', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
+      body: JSON.stringify({ paused }), signal: AbortSignal.timeout(8_000),
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { paused })
   }
 
   const now = Date.now()
@@ -825,6 +834,50 @@ try {
       await delay(15)
     }
   }
+  let cameraWithdrawal
+  if (withdrawCameraProof) {
+    const name = 'camera-proof-withdrawal'
+    const context = homeworkComposition ? [{ ...homework, truth: true }] : []
+    const { activity: affected, visual: observed } = await startEpisode(name, jpeg, context)
+    const evidenceId = JSON.parse(observed.payload).id
+    const outbox = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
+    const receipt = outbox.prepare("SELECT json_extract(value, '$.status') AS status FROM outbox WHERE id=?")
+    try {
+      await pauseExecutor(true)
+      const firstPhone = await publishPhone(phoneAuth.token, name + '-phone')
+      assert.equal(firstPhone.status, 'recorded')
+      const pending = await waitFor(async () => (await actions()).find(row =>
+        row.status === 'submitted' && receipt.get(row.action.id)?.status === 'pending'), 'reminder queued with camera proof')
+      const approved = getDecision(affected.episodeId)
+      assert.equal(approved?.reason, 'conditions_supported')
+      assert(approved.evidence_ids.includes(evidenceId))
+      const actionId = pending.action.id
+      assert.deepEqual(await command('evidence-withdraw', { scopeId, evidenceId }), { evidenceIds: [evidenceId], actionIds: [actionId] })
+      assert.equal(receipt.get(actionId), undefined)
+      const canceled = await command('action-explain', { scopeId, id: actionId })
+      assert.equal(canceled.action.status, 'canceled')
+      assert.deepEqual(canceled.evidence.find(item => item.id === evidenceId),
+        { id: evidenceId, relations: ['approval'], status: 'withdrawn' })
+      assert.deepEqual(visualForEpisode.all(scopeId, affected.episodeId, sourceKeys.camera), [])
+      assert.equal(memory.prepare('SELECT payload_json FROM memory_evidence WHERE scope_id=? AND id=?')
+        .get(scopeId, evidenceId)?.payload_json, null)
+      assert.deepEqual(payload('SELECT payload FROM v2_notice_intent WHERE scope_id=? AND id=?', scopeId, intent.rule.id), intent)
+      await delay(15)
+      assert.equal((await publishPhone(phoneAuth.token, name + '-phone-recheck')).status, 'recorded')
+      const reevaluated = getDecision(affected.episodeId)
+      assert.equal(reevaluated?.reason, 'evidence_missing')
+      assert(!reevaluated.evidence_ids.includes(evidenceId))
+      assert.equal((await submit(phoneAuth.token, firstPhone.event)).status, 'duplicate')
+      assert.equal(receipt.get(actionId), undefined)
+      assert.equal(playback.length, 0)
+      await endEpisode(name)
+      cameraWithdrawal = { evidenceId, actionId, affectedEpisode: affected.episodeId, decision: reevaluated.reason, receipt: 'withdrawn' }
+    } finally {
+      outbox.close()
+      await pauseExecutor(false)
+    }
+  }
+  const studyActions = async () => (await actions()).filter(row => row.action.id !== cameraWithdrawal?.actionId)
   const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [],
     { refreshRoomState: homeAssistantAudience, replayOldRequest: boardReconnect })
   if (boardReconnect) {
@@ -852,19 +905,19 @@ try {
     await writeCalendar(scheduledWindow, 'CONFIRMED', currentSequence)
   }
   assert.equal((await publishPhone(otherPhoneAuth.token, 'other-member')).status, 'ignored')
-  assert.deepEqual(await actions(), [])
+  assert.deepEqual(await studyActions(), [])
   let neutralDecision
   if (roomStream) {
     assert.equal((await publishPhone(phoneAuth.token, 'no-entertainment', 'neutral')).status, 'recorded')
     neutralDecision = getDecision(activity.episodeId)?.reason
     assert.equal(neutralDecision, 'condition_refuted')
-    assert.deepEqual(await actions(), [])
+    assert.deepEqual(await studyActions(), [])
     await delay(15)
   }
   assert.equal((await publishPhone(phoneAuth.token, 'research-permitted', 'research')).status, 'recorded')
   const researchDecision = getDecision(activity.episodeId)?.reason
   assert.equal(researchDecision, androidForeground ? 'condition_refuted' : 'exception_applies')
-  assert.deepEqual(await actions(), [])
+  assert.deepEqual(await studyActions(), [])
   await delay(15)
   const recreation = await publishPhone(phoneAuth.token, 'entertainment')
   assert.equal(recreation.status, 'recorded')
@@ -906,16 +959,23 @@ try {
   ]
   if (homeworkComposition) expectedEvidence.push(['connector', ['approval'], origins.get(sourceKeys.desk)])
   assert.deepEqual(explanation.evidence.map(item => [item.kind, item.relations, item.id]).sort(), expectedEvidence.sort())
+  if (cameraWithdrawal) {
+    assert.notEqual(origins.get(sourceKeys.camera), cameraWithdrawal.evidenceId)
+    assert(!decision.evidence_ids.includes(cameraWithdrawal.evidenceId))
+    assert.equal((await actions()).find(row => row.action.id === cameraWithdrawal.actionId)?.status, 'canceled')
+    Object.assign(cameraWithdrawal, { newEvidenceId: origins.get(sourceKeys.camera), recoveredEpisode: activity.episodeId,
+      recoveredActionId: delivery.action.id })
+  }
   assert.equal((await submit(phoneAuth.token, recreation.event)).status, 'duplicate')
   await endEpisode('study')
   assert.equal((await publishPhone(phoneAuth.token, 'outside-activity')).status, 'ignored')
-  assert.equal((await actions()).length, 1)
+  assert.equal((await studyActions()).length, 1)
   assert.equal(playback.length, 1)
   if (continuity) {
     assert.deepEqual(roomEvidence(), continuity.evidence, 'The new episode must reuse the original room agreement.')
     continuity.episodeId = activity.episodeId
   }
-  if (burst) assert.equal(countVisualEvidence(), 2, 'One raw visual Evidence per complete camera burst')
+  if (burst) assert.equal(countVisualEvidence(), 2 + Number(withdrawCameraProof), 'One raw visual Evidence per complete camera burst')
   const storedFiles = await readdir(join(dir, 'data'), { recursive: true, withFileTypes: true })
   assert.deepEqual(storedFiles.filter(entry => entry.isFile() && /\.(?:jpe?g|wav)$/i.test(entry.name)), [])
   const dsh = new DatabaseSync(join(dir, 'superagent', 'orchestrator.sqlite'), { readOnly: true })
@@ -924,17 +984,10 @@ try {
   try {
     const receipt = dsh.prepare("SELECT json_extract(value, '$.status') status FROM outbox WHERE json_extract(value, '$.channel.source')='kairos-action' AND id=?")
     assert.deepEqual(receipt.all(delivery.action.id).map(row => row.status), ['sent'])
+    if (cameraWithdrawal) assert.equal(receipt.get(cameraWithdrawal.actionId), undefined)
     if (androidForeground) {
-      async function pause(paused) {
-        const response = await fetch(base + '/orchestrator/api/executor/pause', {
-          method: 'POST', headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
-          body: JSON.stringify({ paused }), signal: AbortSignal.timeout(8_000),
-        })
-        assert.equal(response.status, 200)
-        assert.deepEqual(await response.json(), { paused })
-      }
       const { activity: unknownEpisode } = await startEpisode('android-unknown', jpeg)
-      await pause(true)
+      await pauseExecutor(true)
       try {
         const initial = await publishPhone(phoneAuth.token, 'android-before-unknown')
         assert.equal(initial.status, 'recorded')
@@ -970,12 +1023,12 @@ try {
           androidRecovery = { outage: unknown.event.capturedFrom, lateSample: delayed.event.capturedFrom,
             sameEpisodeFreshSample: fresh.event.capturedFrom, sameEpisodeDecision: 'conditions_supported', earlierReceipt: 'withdrawn' }
         }
-        await pause(false)
+        await pauseExecutor(false)
         await endEpisode('android-unknown')
         assert.equal(receipt.get(pending.action.id), undefined, 'The withdrawn Outbox row must remain absent')
         assert.equal(playback.length, 1)
         androidUnknown = { appReport: unknown.status, decision: 'evidence_missing', actionId: pending.action.id, receipt: 'withdrawn' }
-      } finally { await pause(false) }
+      } finally { await pauseExecutor(false) }
       if (androidOutageRecovery) {
         const name = 'android-reconnected-new-activity'
         const { activity: recoveryEpisode } = await startEpisode(name, jpeg)
@@ -1010,6 +1063,7 @@ try {
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
     ...(continuity && { continuity }),
     ...(boardContinuity && { boardReconnect: boardContinuity }),
+    ...(cameraWithdrawal && { cameraWithdrawal }),
     ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
     ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),

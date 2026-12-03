@@ -124,14 +124,27 @@ export async function memberPanelSmoke({ base, command, devDir, runId, waitFor, 
   }
   assert.deepEqual((await query({ command: 'overview', scopeId })).claims.map(item => item.value), [oldClaimValue])
 
-  const corrected = await query(correct)
+  const correctedMember = 'corrected-panel-member'
+  await command('person', { input: { scopeId, id: correctedMember, displayName: '更正后的测试成员' } })
+  const invalidMember = await panel({ ...correct, subjectPersonId: 'private-member' }, legitimate)
+  assert.equal(invalidMember.status, 400, 'A person from another scope cannot be assigned to the correction.')
+  await invalidMember.text()
+  assert.deepEqual((await query({ command: 'overview', scopeId })).claims.map(item => item.value), [oldClaimValue])
+
+  const corrected = await query({ ...correct, subjectPersonId: correctedMember })
   assert(corrected.replacementId && corrected.replacementId !== basis)
   assert.deepEqual(corrected.evidenceIds, [basis])
+  const updated = await query({ command: 'overview', scopeId })
+  assert.deepEqual(updated.attributionCorrections?.map(({ correctedAt: _time, ...item }) => item),
+    [{ evidenceId: basis, replacementId: corrected.replacementId, subjectPersonId: correctedMember }])
+  assert(!JSON.stringify(updated).includes(correctionText))
+  assert.equal((await query({ command: 'overview', scopeId: controlScope })).attributionCorrections, undefined)
   assert.equal((await query({ command: 'action-explain', scopeId, id: actionId })).action.status, 'sent')
   assert.equal((await query({ command: 'action-explain', scopeId, id: actionId })).evidence.find(item => item.id === basis)?.status,
     'withdrawn')
   const withdrawn = await query({ command: 'evidence-withdraw', scopeId, evidenceId: corrected.replacementId })
   assert.deepEqual(withdrawn.evidenceIds, [corrected.replacementId])
+  assert.equal((await query({ command: 'overview', scopeId })).attributionCorrections, undefined)
   assert.deepEqual((await query({ command: 'overview', scopeId: controlScope })).claims.map(item => item.value),
     personal.claims.map(item => item.value))
   verifyOutbox(actionId)

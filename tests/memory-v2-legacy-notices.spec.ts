@@ -13,7 +13,7 @@ import { FactStore } from '../src/facts.ts'
 import { createInboxKind, inboxKind, INBOX_KIND, INBOX_SEND_URL } from '../src/inbox-kind.ts'
 import { allowsStoredLegacyNoticeDelivery } from '../src/memory-v2/host.ts'
 import { reconcileLegacyMemoryDeletions } from '../src/memory-v2/legacy.ts'
-import { LegacyNoticeHandoff } from '../src/memory-v2/legacy-notices.ts'
+import { allowsCurrentLegacyReminder, LegacyNoticeHandoff } from '../src/memory-v2/legacy-notices.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { notifyFact, reminderOutboundId, reminderText, watchMemory } from '../src/source.ts'
@@ -97,6 +97,21 @@ function setup(paused = () => false) {
     },
   }
 }
+
+it('preserves legacy reply and current fanout IDs while checking queued reminder revisions', async () => {
+  const h = setup()
+  try {
+    const original = h.makeFact('定时提醒')
+    const revised = { ...original, deliveryVersion: 1 }
+    const getRevised = (id: string) => id === revised.id ? revised : undefined
+    expect(allowsCurrentLegacyReminder('kairos-esp32-reply:session', () => undefined)).toBe(true)
+    expect(allowsCurrentLegacyReminder(reminderOutboundId(original, 1), () => original)).toBe(true)
+    expect(allowsCurrentLegacyReminder(reminderOutboundId(original, 1), getRevised)).toBe(false)
+    expect(allowsCurrentLegacyReminder(reminderOutboundId(revised, 1), getRevised)).toBe(true)
+    expect(allowsCurrentLegacyReminder(reminderOutboundId(revised), () => undefined)).toBe(false)
+    expect(allowsCurrentLegacyReminder(reminderOutboundId(revised), () => ({ ...revised, status: 'cancelled' }))).toBe(false)
+  } finally { await h.close() }
+})
 
 it('uses the native legacy watcher and Outbox ID while persisting a scoped clock decision and one owner', async () => {
   const h = setup()

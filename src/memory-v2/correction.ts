@@ -24,8 +24,7 @@ export function withdrawMemoryEvidence(runtime: MemoryRuntime, scopeId: string, 
 
     const ids = JSON.stringify(evidenceIds)
     const db = store.db
-    db.prepare('DELETE FROM v2_semantic_observation WHERE scope_id=? AND evidence_id IN (SELECT value FROM json_each(?))')
-      .run(scopeId, ids)
+    runtime.withdrawObservations(scopeId, evidenceIds)
     if (hasTable(runtime, 'v2_evidence_projection')) {
       db.prepare("UPDATE v2_evidence_projection SET intents_json='[]' WHERE scope_id=? AND evidence_id IN (SELECT value FROM json_each(?))")
         .run(scopeId, ids)

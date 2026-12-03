@@ -100,9 +100,9 @@ function connectorStateInvalidationCheck(store: MemoryStore, context: MemoryQuer
       AND json_extract(later.payload,'$.connector.bindingRevision')=json_extract(cited.payload,'$.connector.bindingRevision')
       AND json_extract(later.payload,'$.event_at') BETWEEN json_extract(cited.payload,'$.event_at') AND $at
       AND observation.kind='connector' AND observation.received_at<=$now
-      AND NOT EXISTS (
+      AND (json_extract(later.payload,'$.withdrawnState')=1 OR NOT EXISTS (
         SELECT 1 FROM memory_evidence_withdrawal WHERE scope_id=later.scope_id AND evidence_id=later.evidence_id
-      )
+      ))
       AND EXISTS (SELECT 1 FROM json_each(later.payload,'$.unknown_keys') WHERE value=$predicate)
       AND EXISTS (
         SELECT 1 FROM json_each(cited.payload,'$.facts') AS fact

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { correctMemoryEvidence } from '../src/memory-v2/correction.ts'
+import { correctMemoryEvidence, withdrawMemoryEvidence } from '../src/memory-v2/correction.ts'
 import { queryMemory } from '../src/memory-v2/query.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
@@ -189,8 +189,12 @@ describe('queryMemory', () => {
     expect(idsAt(81)).toEqual(['fresh'])
     recordPhoneState(runtime, 'same-time-unknown', 81, { receivedAt: 83, unknownKeys: [foreground] })
     expect(idsAt(81)).toEqual([])
-    store.withdrawEvidence(scopeId, 'same-time-unknown', 83)
-    expect(idsAt(81)).toEqual(['fresh'])
+    expect(withdrawMemoryEvidence(runtime, scopeId, 'same-time-unknown', 83).evidenceIds).toEqual(['same-time-unknown'])
+    expect(idsAt(81)).toEqual([])
+    recordPhoneState(runtime, 'reacquired', 84)
+    store.putClaim({ ...before, id: 'reacquired', recordedAt: 85, validFrom: 84,
+      evidence: [{ evidenceId: 'reacquired', stance: 'supports' }] }, { purpose })
+    expect(idsAt(84)).toEqual(['reacquired'])
   })
 
   it('requires the marker and directly cited fact to have the same field and exact bound observation identity', () => {

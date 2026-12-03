@@ -73,6 +73,7 @@ type StoredSemanticEvidence = SemanticEvidence & {
   access?: EvidenceAccess
   purpose?: string
   credentialId?: string
+  withdrawnState?: true
 }
 
 export interface NoticeAction {
@@ -621,15 +622,35 @@ export class MemoryRuntime {
     return rows.map(row => payload<StoredSemanticEvidence>(row))
   }
 
+  /** Redact observations while retaining the ordering of confirmed structured fields. */
+  withdrawObservations(scopeId: string, evidenceIds: readonly string[]): void {
+    const { db } = this.store
+    const rows = db.prepare(`SELECT episode_id,payload FROM v2_semantic_observation
+      WHERE scope_id=? AND evidence_id IN (SELECT value FROM json_each(?))`)
+      .all(scopeId, JSON.stringify(evidenceIds)) as (PayloadRow & { episode_id: string })[]
+    const remove = db.prepare('DELETE FROM v2_semantic_observation WHERE scope_id=? AND episode_id=? AND evidence_id=?')
+    const redact = db.prepare('UPDATE v2_semantic_observation SET payload=? WHERE scope_id=? AND episode_id=? AND evidence_id=?')
+    for (const row of rows) {
+      const item = payload<StoredSemanticEvidence>(row)
+      const { id, scope_id, episode_id, person_id, event_at, state_source, connector, purpose } = item
+      if (!state_source || !connector || !purpose || !person_id || episode_id !== row.episode_id || scope_id !== scopeId) {
+        remove.run(scopeId, row.episode_id, id)
+        continue
+      }
+      const marker: StoredSemanticEvidence = { id, scope_id, episode_id, person_id, event_at, state_source, connector, purpose,
+        facts: [], roots: [], unknown_keys: observationFields(item), withdrawnState: true }
+      redact.run(JSON.stringify(marker), scopeId, row.episode_id, id)
+    }
+  }
+
   private usableObservations(intent: NoticeIntent, observed: StoredSemanticEvidence[], now: number): StoredSemanticEvidence[] {
     return observed.filter(item => this.canUseObservation(intent, item, now)
       && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity))).map(item => {
-      if (!item.connector || !item.state_source || (this.structuredCredentialCurrent === undefined && !item.credentialId)
+      if (item.withdrawnState || !item.connector || !item.state_source || (this.structuredCredentialCurrent === undefined && !item.credentialId)
         || (!item.credentialId && item.facts.length > 0 && item.facts.every(fact => fact.scheduledContext === true))
         || this.structuredCredentialCurrent?.({ scopeId: item.scope_id, sourceKey: item.state_source, ...item.connector }, item.credentialId)) return item
       // An inaccessible update loses its facts but still supersedes older readings of these fields on the same binding.
-      const unknown = new Set([...(item.unknown_keys ?? []), ...item.facts.map(fact => fact.key)])
-      return { ...item, facts: [], unknown_keys: [...unknown] }
+      return { ...item, facts: [], unknown_keys: observationFields(item) }
     })
   }
 
@@ -737,6 +758,7 @@ export class MemoryRuntime {
     if (item.connector && (!item.state_source || this.structuredSourceCurrent?.({
       scopeId: item.scope_id, sourceKey: item.state_source, ...item.connector,
     }) !== true)) return false
+    if (item.withdrawnState) return item.connector !== undefined && item.purpose === intent.purpose
     if (item.observationBinding) {
       const sourceKey = this.store.getEvidence(item.scope_id, item.id)?.sourceKey
       if (!item.purpose || !sourceKey
@@ -914,6 +936,10 @@ export class MemoryRuntime {
 
 function usesEpisode(intent: NoticeIntent): boolean {
   return Boolean(intent.rule.when?.length || intent.rule.exceptions?.length)
+}
+
+function observationFields(item: SemanticEvidence): string[] {
+  return [...new Set([...(item.unknown_keys ?? []), ...item.facts.map(fact => fact.key)])]
 }
 
 function temporaryPermissionDecision(evidenceId: string): SemanticDecision {

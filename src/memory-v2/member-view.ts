@@ -97,7 +97,10 @@ export interface MemberMemoryView {
   intents: MemberIntentSummary[]
   proposals: MemberProposalSummary[]
   work: MemberWorkSummary[]
+  attributionCorrections?: AttributionCorrection[]
 }
+
+interface AttributionCorrection { evidenceId: string; replacementId: string; subjectPersonId: string; correctedAt: number }
 
 interface ClaimRow {
   id: string
@@ -144,10 +147,27 @@ export function buildMemberMemoryView(runtime: MemoryRuntime, selectedScopeId?: 
   const scopeId = selected.id
   const members = store.listPeople(scopeId)
   const people = new Set(members.map(person => person.id))
+  const corrections = attributionCorrections(runtime, scopeId)
   return { scopes, selectedScopeId: scopeId, members, claims: claimSummaries(runtime, scopeId), actions: actionSummaries(runtime, scopeId),
     intents: intentSummaries(runtime, scopeId, people), proposals: proposalSummaries(runtime, scopeId, people),
     work: workSummaries(runtime, scopeId),
+    ...(corrections.length && { attributionCorrections: corrections }),
   }
+}
+
+function attributionCorrections(runtime: MemoryRuntime, scopeId: string): AttributionCorrection[] {
+  const { db } = runtime.store
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='v2_evidence_correction' AND type='table'").get()) return []
+  return db.prepare(`SELECT correction.evidence_id AS evidenceId, correction.replacement_id AS replacementId,
+      participant.person_id AS subjectPersonId, correction.corrected_at AS correctedAt
+    FROM v2_evidence_correction AS correction
+    JOIN memory_evidence AS evidence ON evidence.scope_id=correction.scope_id AND evidence.id=correction.replacement_id
+    JOIN memory_evidence_participant AS participant ON participant.scope_id=evidence.scope_id AND participant.evidence_id=evidence.id
+    WHERE correction.scope_id=? AND evidence.source_key='panel-correction' AND evidence.kind='confirmation'
+      AND participant.relation='data_subject' AND participant.person_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM memory_evidence_withdrawal AS revoked
+        WHERE revoked.scope_id=evidence.scope_id AND revoked.evidence_id=evidence.id)
+    ORDER BY correction.corrected_at DESC, correction.replacement_id LIMIT 20`).all(scopeId) as unknown as AttributionCorrection[]
 }
 
 function displayTitle(value: string): string {

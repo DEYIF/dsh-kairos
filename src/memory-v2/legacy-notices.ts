@@ -239,6 +239,17 @@ export function legacyReminderFactId(outboundId: string): string | undefined {
   return /^([^:]+)(?::v\d+)?(?::[1-9]\d*)?$/u.exec(outboundId.slice(reminderPrefix.length))?.[1]
 }
 
+/** An already queued reminder can outlive the edit or cancellation of its source Fact. */
+export function allowsCurrentLegacyReminder(outboundId: string, getFact: (id: string) => Fact | undefined): boolean {
+  if (!outboundId.startsWith(reminderPrefix)) return true
+  const factId = legacyReminderFactId(outboundId)
+  const fact = factId && getFact(factId)
+  if (!fact || fact.status === 'cancelled' || factDelivery(fact) !== 'notify') return false
+  const currentId = reminderOutboundId(fact)
+  return outboundId === currentId || (outboundId.startsWith(`${currentId}:`)
+    && /^[1-9]\d*$/u.test(outboundId.slice(currentId.length + 1)))
+}
+
 function receiptState(status: LegacyOutboxStatus): State {
   return status === 'pending' ? 'submitted' : status
 }

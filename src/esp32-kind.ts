@@ -482,3 +482,11 @@ export const esp32Kind: SourceKindLike<Esp32Config> = {
   health: [ESP32_HEALTH],
   channel,
 }
+
+export function createEsp32Kind(allowDelivery: (message: OutboundMessage) => boolean): SourceKindLike<Esp32Config> {
+  return { ...esp32Kind, channel: { ...channel,
+    async send(host, message) {
+      return allowDelivery(message) ? channel.send(host, message) : 'gone'
+    },
+  } }
+}

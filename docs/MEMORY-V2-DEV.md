@@ -662,6 +662,8 @@ node scripts/memory-v2-esp32-recall-smoke.mjs --whisper
 
 记忆 V2 面板使用 DSH 所有者会话，提供该实例内多个作用域的管理视图。浏览器提交更正时，服务端为更正内容创建新的证据标识并关联旧标识。面板显示结构化摘要和证据元数据。专用控制凭据继续供开发和自动化调用。
 
+更正时可选择「更正后的归属成员」。成员选项来自当前分区。Kairos 将选定成员写入一条人工确认记录，撤回原证据，并在「成员归属更正」显示成员、原证据编号和更正时间。人工归属记录本身不满足摄像头、说话人或设备触发条件，后续提醒仍须引用来源合格的当前证据。
+
 `action-explain` 接受 `scopeId` 与动作 `id`，返回投递状态、批准时的决策以及最相关的证据引用。新动作记录批准决策的序号。解释只提供证据元数据，撤回条目只显示 ID 和因果关系。
 
 `evidence-withdraw` 接受 `scopeId` 和 `evidenceId`，清理 V2 记忆中的该证据、派生记录和缓存，取消依赖它的待发动作并尝试撤下已经排进 DSH 的通知。已经进入终端发送的动作保留真实结果或不确定状态。已送达记录可继续作为投递审计。
@@ -669,6 +671,12 @@ node scripts/memory-v2-esp32-recall-smoke.mjs --whisper
 成员归属有误时用 `evidence-correct`，同时提交带新证据 ID 的 `replacement`。旧来源保留撤回标识，重放同一原始事件不会恢复内容。更正记录可以用 `claim` 或有授权的 `project` 继续形成新版记忆。SQLite 之外的媒体、备份和终端收件记录由各自存储处理。
 
 `node scripts/memory-v2-native-smoke.mjs --correction` 验证实际 DSH 待发队列的撤回、来源重放、更正版本、作用域隔离及无正文的解释。
+
+撤回结构化设备观测后，Kairos 删除内容和观测值，保留所属活动、字段及时间顺序。新样本到达前，较早或同时到达的值无法重新取得触发或记忆查询资格。
+
+`node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience --withdraw-camera-proof` 在共享设备回放里撤回实际取帧证据。台前视觉依据被撤回后，当前待发提醒取消。下一次已授权活动用新画面和数字状态完成一次投递。
+
+`node scripts/memory-v2-rollback-smoke.mjs --legacy-device-correction` 核对旧版设备提醒跨模式切换的版本。回退前已改期或取消的过期回执在网关出站前丢弃，当前版本仍可播放。
 
 在「未来提醒与约定」中展开「触发条件与来源」，可在第一次投递前检查行为涉及的成员、触发条件、例外和证据元数据。触发条件需全部满足，每组例外中的条件同时满足时该组生效。「待确认约定」列出当前作用域内仍留在证据投影的候选。新投影会记录最先阻止激活的原因，例如对话来源、成员归属、有效时段、投递授权或条件绑定。历史投影缺少原因时显示「尚未激活」。此处供检查，约定仍经现有证据投影和授权流程启用。
 

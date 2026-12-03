@@ -21,7 +21,7 @@ const command = z.discriminatedUnion('command', [
     state: z.enum(['active', 'paused', 'canceled']) }),
   z.strictObject({ command: z.literal('evidence-withdraw'), scopeId: id, evidenceId: id }),
   z.strictObject({ command: z.literal('evidence-correct'), scopeId: id, evidenceId: id,
-    replacementText: z.string().trim().min(1).max(4000) }),
+    replacementText: z.string().trim().min(1).max(4000), subjectPersonId: id.optional() }),
 ])
 
 export function registerMemberPanel(
@@ -60,13 +60,18 @@ export function registerMemberPanel(
           case 'evidence-withdraw':
           case 'evidence-correct': {
             const now = Date.now()
+            const subject = input.command === 'evidence-correct' ? input.subjectPersonId : undefined
+            if (subject && !runtime.store.getPerson(input.scopeId, subject)) {
+              return send(response, { error: 'Unknown member in the selected scope' }, 400)
+            }
             const result = input.command === 'evidence-withdraw'
               ? withdrawMemoryEvidence(runtime, input.scopeId, input.evidenceId, now)
               : correctMemoryEvidence(runtime, input.scopeId, input.evidenceId, {
                 scopeId: input.scopeId,
                 id: 'panel:' + randomUUID(), sourceKey: 'panel-correction', externalId: randomUUID(),
-                kind: 'message', receivedAt: now,
+                kind: subject ? 'confirmation' : 'message', receivedAt: now,
                 payload: { text: input.replacementText },
+                ...(subject && { participants: [{ ref: subject, personId: subject, relation: 'data_subject' }] }),
               }, now)
             for (const actionId of result.actionIds) retire(actionId, withdrawOutbox)
             return send(response, { ok: true, result })

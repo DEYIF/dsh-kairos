@@ -68,6 +68,63 @@ function observeArrival(runtime: MemoryRuntime, scopeId: string, id: string) {
 }
 
 describe('memory v2 persistent runtime', () => {
+  it.each(['negative', 'unknown'] as const)('does not revive an older positive when the newer %s report is corrected', kind => {
+    const directory = mkdtempSync(join(tmpdir(), 'kairos-corrected-device-state-'))
+    const path = join(directory, 'memory.sqlite')
+    try {
+      let runtime = setup('active', path)
+      installAmbientRule(runtime)
+      const context = episode('corrected')
+      const different = episode('independent')
+      const state = { sourceKey: 'phone', endpointId: 'enrolled-phone', bindingRevision: 3 }
+      const purpose = 'household-assistance'
+      const foreground = { key: 'phone.activity', value: 'entertainment' }
+      const checkBinding = () => runtime.setStructuredSourceCurrent(binding => binding.scopeId === 'home'
+        && binding.sourceKey === state.sourceKey && binding.endpointId === state.endpointId && binding.bindingRevision === state.bindingRevision)
+      checkBinding()
+      runtime.store.putGrant({ scopeId: 'home', id: 'phone-remember', grantedByPersonId: 'child', subjectPersonId: 'child',
+        purpose, granteeRef: 'kairos', operation: 'remember', confirmationEvidenceId: 'talk', validFrom: now - 100,
+        restrictions: { sourceKeys: [state.sourceKey], kinds: ['connector'] },
+      })
+      const report = (id: string, at: number, truth: boolean | undefined, occurrence = context) => runtime.recordObservation({
+        scopeId: 'home', id, externalId: id, sourceKey: state.sourceKey, kind: 'connector', receivedAt: at,
+        occurredFrom: at, occurredTo: at + 1, payload: { detail: 'private-foreground-content' },
+      }, { ...occurrence, event_at: at }, truth === undefined ? [] : [{ ...foreground, truth }], at, {
+        purpose, access: { kind: 'connector', subjectIds: ['child'] }, structuredState: {
+          endpointId: state.endpointId, bindingRevision: state.bindingRevision,
+          ...(truth === undefined ? { unknownKeys: [foreground.key] } : {}),
+        },
+      })
+      for (const occurrence of [context, different]) {
+        observe(runtime, occurrence, 'camera', [{ key: 'activity', value: 'homework' }])
+        expect(report(occurrence.id + '-initial', now + 1, true, occurrence)[0]?.kind).toBe('deliver')
+      }
+      expect(report('state-to-correct', now + 2, kind === 'negative' ? false : undefined)[0]?.kind).not.toBe('deliver')
+      const corrected = correctMemoryEvidence(runtime, 'home', 'state-to-correct', {
+        id: 'new-note', scopeId: 'home', sourceKey: 'manual', externalId: 'note', kind: 'message', receivedAt: now + 3,
+        payload: { text: 'This observation was inaccurate.' },
+      }, now + 3)
+      expect(corrected.evidenceIds).toEqual(['state-to-correct'])
+      expect(runtime.store.getEvidence('home', 'state-to-correct')?.payload).toBeUndefined()
+      const marker = runtime.store.db.prepare('SELECT payload FROM v2_semantic_observation WHERE evidence_id=?').get('state-to-correct')
+      expect(JSON.parse(String(marker?.payload))).toMatchObject({ facts: [], unknown_keys: [foreground.key], withdrawnState: true })
+      expect(String(marker?.payload)).not.toMatch(/private-foreground-content|entertainment/)
+
+      runtime.store.close()
+      db = new MemoryStore(path)
+      runtime = new MemoryRuntime(db, 'active')
+      checkBinding()
+      expect(runtime.evaluateEpisode(context, now + 4)[0]).toMatchObject({ kind: 'observe', reason: 'evidence_missing' })
+      expect(runtime.evaluateEpisode(different, now + 4)[0]?.kind).toBe('deliver')
+      expect(report('late-reading', now + 2, true)[0]).toMatchObject({ kind: 'observe', reason: 'evidence_missing' })
+      expect(report('new-reading', now + 5, true)[0]?.kind).toBe('deliver')
+    } finally {
+      db?.close()
+      db = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('withholds current and future notices only for the muted recipient and purpose', () => {
     const runtime = setup()
     installAmbientRule(runtime)

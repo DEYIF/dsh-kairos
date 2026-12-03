@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import WebSocket from 'ws'
 
 const nativeShadow = process.argv.length === 3 && process.argv[2] === '--native-shadow'
 const legacyWorkAfterRollback = process.argv.length === 3 && process.argv[2] === '--legacy-work-after-rollback'
@@ -16,10 +17,13 @@ const legacyReminderReschedule = process.argv.length === 3 && process.argv[2] ==
 const legacyAvailability = process.argv.length === 3 && process.argv[2] === '--legacy-availability'
 const legacyReminderLostAck = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-lost-ack'
 const legacyEventDelete = process.argv.length === 3 && process.argv[2] === '--legacy-event-delete'
-const legacyTest = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck || legacyEventDelete
+const expectStaleDevicePlayback = process.argv.length === 3 && process.argv[2] === '--expect-stale-device-playback'
+const legacyDeviceCorrection = (process.argv.length === 3 && process.argv[2] === '--legacy-device-correction') || expectStaleDevicePlayback
+const legacyTest = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck || legacyEventDelete || legacyDeviceCorrection
 assert(process.argv.length === 2 || nativeShadow || legacyTest,
   'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback'
-  + ' | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack | --legacy-event-delete]')
+  + ' | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack | --legacy-event-delete'
+  + ' | --legacy-device-correction | --expect-stale-device-playback]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
@@ -27,6 +31,8 @@ const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
 const port = legacyTest ? 3185 : 3184
+const gatewayPort = 19275
+const gatewayWssPort = 19276
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -133,11 +139,11 @@ async function fixture(operation, input) {
         }
       } else if (operation === 'apply-reminder') {
         const gateway = new MemoryGateway(new EventStore(state), new UnitStore(state), store)
-        const text = '合成评审提醒。'
+        const text = input.text ?? '合成评审提醒。'
         const result = state.transaction(() => gateway.apply({ event: { eventKey: input.eventKey ?? 'rollback-reschedule-test', title: '合成评审', time: input.dueAt },
           fallbackChannel: input.channel,
           services: [{ serviceKey: 'reminder', subject: '合成评审', text, kind: 'schedule', timing: 'hard', delivery: 'notify',
-            audience: 'owner_private', dueIntent: { kind: 'before_event', minutes: 0 } }],
+            audience: input.audience ?? 'owner_private', dueIntent: { kind: 'before_event', minutes: 0 } }],
         }))
         assert.equal(result.facts.length, 1)
         const [fact] = result.facts
@@ -158,6 +164,8 @@ async function fixture(operation, input) {
       } else if (operation === 'cancel-availability') {
         const busy = new AvailabilityStore(state).cancel(input.busyId)
         assert.equal(busy?.status, 'cancelled')
+      } else if (operation === 'cancel-reminder') {
+        assert.equal(store.cancel(input.factId)?.status, 'cancelled')
       } else throw new Error('Unknown fixture operation')
     }
     `, '--', operation, JSON.stringify(input)], { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
@@ -176,6 +184,8 @@ async function launch(action, mode) {
   if (action === 'Start' && mode === 'active' && legacyWork) {
     args.push('-MemoryFixturePort', String(transport.address().port), '-DeviceFixture', '-TerminalFixture')
   }
+  if (action === 'Start' && legacyDeviceCorrection) args.push('-DeviceGateway',
+    '-GatewayHttpPort', String(gatewayPort), '-GatewayWssPort', String(gatewayWssPort))
   const child = spawn('pwsh.exe', args, { cwd: repo, windowsHide: true, stdio: 'inherit' })
   assert.equal((await once(child, 'exit'))[0], 0, 'Isolated Kairos ' + action + ' ' + (mode ?? phase))
   phase = action === 'Start' ? mode : undefined
@@ -651,6 +661,76 @@ async function verifyLegacyEventDelete(stateFile) {
     retainedReceipt: neighbor.outboundId, privateBridgeCalls: prepared.length }, null, 2))
 }
 
+async function verifyLegacyDeviceCorrection(stateFile) {
+  await writeFile(stateFile, '{}\n', { flag: 'wx' })
+  const device = 'fixture-correction-board'
+  const deviceChannel = { source: 'kairos-esp32', thread: 'esp32:' + device, address: { device } }
+  const apply = (eventKey, text, dueAt) => fixture('apply-reminder', { stateFile, channel: deviceChannel,
+    audience: 'origin_thread', eventKey, text, dueAt: new Date(dueAt).toISOString() })
+  const due = Date.now() + 25_000
+  const original = await apply('device-reschedule', '旧版本。', due)
+  const canceled = await apply('device-cancel', '已取消。', due)
+  await launch('Start', 'active')
+  await pause(true)
+  await waitFor(() => [original, canceled].every(item => nativeReceipt(item.outboundId) === 'pending'), 'original device reminders pending')
+  await launch('Stop')
+
+  // Keep pre-existing Outbox rows to model a correction whose companion withdrawals did not survive.
+  const revised = await apply('device-reschedule', '新版本。', Date.now() + 2_000)
+  assert.equal(revised.factId, original.factId)
+  assert.equal(revised.outboundId, original.outboundId + ':v1')
+  await fixture('cancel-reminder', { stateFile, factId: canceled.factId })
+  assert.equal(nativeReceipt(original.outboundId), 'pending')
+  assert.equal(nativeReceipt(canceled.outboundId), 'pending')
+
+  await launch('Start', 'legacy')
+  const pairing = join(dataDir, 'device-gateway', '127.0.0.1')
+  const [tokenFile, ca] = await Promise.all([readFile(join(pairing, 'device.token'), 'utf8'), readFile(join(pairing, 'server.cert.pem'))])
+  const board = new WebSocket('wss://127.0.0.1:' + gatewayWssPort + '/device', {
+    ca, headers: { authorization: 'Bearer ' + tokenFile.trim() },
+  })
+  try {
+    const frames = new Map()
+    const completed = []
+    let boardError
+    board.on('error', error => { boardError = error })
+    board.on('message', (bytes, binary) => {
+      try {
+        if (binary) {
+          assert.equal(bytes[0], 1)
+          const id = bytes.readUInt32BE(1)
+          frames.set(id, (frames.get(id) ?? 0) + (bytes.length - 5) / 2)
+          return
+        }
+        const event = JSON.parse(bytes.toString())
+        if (event.type !== 'play.end') return
+        assert(event.samples > 0)
+        assert.equal(frames.get(event.id), event.samples)
+        completed.push(event.id)
+        board.send(JSON.stringify({ type: 'play.done', id: event.id, status: 'played', samples: event.samples }))
+      } catch (error) { boardError = error }
+    })
+    await once(board, 'open')
+    const hello = once(board, 'message')
+    board.send(JSON.stringify({ type: 'hello', version: 2, deviceId: device, bootId: runtimeName, autonomous: true, audio: true, opus: false }))
+    assert.equal(JSON.parse((await hello)[0].toString()).type, 'hello.ack')
+    await pause(false)
+    const staleStatus = expectStaleDevicePlayback ? 'sent' : 'dropped'
+    await waitFor(() => {
+      if (boardError) throw boardError
+      return [original, canceled].every(item => nativeReceipt(item.outboundId) === staleStatus)
+        && nativeReceipt(revised.outboundId) === 'sent'
+    }, 'corrected device receipts and real TLS playback results')
+    assert.equal(completed.length, expectStaleDevicePlayback ? 3 : 1)
+    const ledgerFiles = (await readdir(join(dataDir, 'esp32-delivery'))).sort()
+    const expected = expectStaleDevicePlayback ? [original, canceled, revised] : [revised]
+    assert.deepEqual(ledgerFiles, expected.map(item => createHash('sha256').update(item.outboundId).digest('hex') + '.json').sort())
+    assert.deepEqual(prepared, [])
+    console.log(JSON.stringify({ scopeId, oldVersion: staleStatus, canceled: staleStatus,
+      revised: nativeReceipt(revised.outboundId), devicePlaybacks: completed.length, mode: 'legacy' }, null, 2))
+  } finally { board.terminate() }
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -666,6 +746,7 @@ try {
   else if (legacyAvailability) await verifyLegacyAvailability(stateFile)
   else if (legacyReminderLostAck) await verifyLegacyReminderLostAck(stateFile)
   else if (legacyEventDelete) await verifyLegacyEventDelete(stateFile)
+  else if (legacyDeviceCorrection) await verifyLegacyDeviceCorrection(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')

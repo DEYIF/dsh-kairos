@@ -11,7 +11,7 @@ import { registerEventDeleteApi, type EventDeleteApiHost } from './event-delete-
 import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { createInboxKind, inboxKind, INBOX_KIND } from './inbox-kind.ts'
-import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
+import { ESP32_HEALTH, ESP32_KIND, createEsp32Kind, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
 import { watchInbox, type InboxMessage } from './inbox.ts'
 import { hasStoredFeishuPrivateRoute } from './memory-v2/feishu-private-route.ts'
@@ -33,7 +33,7 @@ import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
 import { allowsStoredLegacyDelivery, hasStoredLegacyReminderOwnership, legacyWorkContinuity, startMemoryHost } from './memory-v2/host.ts'
-import { legacyReminderFactId } from './memory-v2/legacy-notices.ts'
+import { allowsCurrentLegacyReminder, legacyReminderFactId } from './memory-v2/legacy-notices.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
@@ -111,7 +111,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   })
   ctx.effect(() => host.sources.register(configuredInboxKind), 'dsh-kairos: message inbox Source')
   ctx.effect(() => host.sources.register(agendaKind), 'dsh-kairos: memory agenda Source')
-  if (options.deviceEnabled) ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
+  if (options.deviceEnabled) ctx.effect(() => host.sources.register(createEsp32Kind(message =>
+    !hasLegacyClaim(message.id) && allowsCurrentLegacyReminder(message.id, getLegacyFact))), 'dsh-kairos: ESP32 output Channel')
 
   // DSH's deployment stateDir belongs to the host and cannot be changed by a plugin setting. Kairos therefore keeps
   // its own state and runtime files under dataDir, while the old source state is copied once for compatibility.

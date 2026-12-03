@@ -661,6 +661,8 @@ window.__ModuleLoader__.load({
       withdrawPrompt: ['撤回这条证据及其派生内容。', 'Withdraw this evidence and its derived content.'],
       correctPrompt: ['输入更正后的内容。保存后会撤回原证据。', 'Enter the corrected content. Saving withdraws the original evidence.'],
       replacement: ['更正内容', 'Corrected content'], saved: ['更正已保存。', 'Correction saved.'],
+      correctedMember: ['更正后的归属成员', 'Corrected member'], attributionCorrections: ['成员归属更正', 'Member attribution corrections'],
+      noMemberCorrection: ['仅更正内容', 'Correct content only'],
       withdrawnDone: ['证据已撤回。', 'Evidence withdrawn.'], working: ['正在处理…', 'Working…'],
       supports: ['支持', 'Supports'], contradicts: ['反驳', 'Contradicts'],
       intent_basis: ['意图来源', 'Intent source'], approval: ['获准依据', 'Approval evidence'],
@@ -901,7 +903,7 @@ window.__ModuleLoader__.load({
       function onEdit(id, kind) {
         if (writeRef.current) return
         setResult('')
-        setEdit({ id, kind, text: '', error: '', pending: false })
+        setEdit({ id, kind, text: '', subjectPersonId: '', error: '', pending: false })
       }
 
       function onIntentChange(item, state) {
@@ -926,7 +928,9 @@ window.__ModuleLoader__.load({
           } else {
             const correction = edit.kind === 'correct'
             await memoryRequest(correction ? 'evidence-correct' : 'evidence-withdraw', {
-              scopeId, evidenceId: edit.id, ...(correction ? { replacementText: edit.text.trim() } : {}),
+              scopeId, evidenceId: edit.id, ...(correction && {
+                replacementText: edit.text.trim(), ...(edit.subjectPersonId && { subjectPersonId: edit.subjectPersonId }),
+              }),
             }, request.signal)
           }
           if (request.signal.aborted) return
@@ -957,6 +961,12 @@ window.__ModuleLoader__.load({
         edit ? h('form', { onSubmit: saveEdit, ref: formRef, tabIndex: -1, style: v2Card },
           h('p', { style: { margin: '0 0 6px' } }, t(intentEdit?.prompt || (edit.kind === 'correct' ? 'correctPrompt' : 'withdrawPrompt'))),
           edit.title ? h('strong', null, edit.title) : h('code', { style: v2Meta }, edit.id),
+          edit.kind === 'correct' && members.length ? h('label', { style: { ...v2Row, marginTop: '7px' } },
+            t('correctedMember'), h('select', { style: v2Button, value: edit.subjectPersonId, disabled: edit.pending,
+              onChange: event => setEdit({ ...edit, subjectPersonId: event.target.value }),
+            }, h('option', { value: '' }, t('noMemberCorrection')),
+            members.map(person => h('option', { key: person.id, value: person.id }, memberName(person.id)))),
+          ) : null,
           edit.kind === 'correct' ? h('textarea', { 'aria-label': t('replacement'), value: edit.text, disabled: edit.pending, maxLength: 4000, rows: 3,
             onChange: event => setEdit({ ...edit, text: event.target.value }),
             style: { ...v2Button, cursor: 'text', boxSizing: 'border-box', width: '100%', marginTop: '7px', fontFamily: 'inherit' },
@@ -972,6 +982,13 @@ window.__ModuleLoader__.load({
         h(MemoryList, { t, title: t('members'), items: members, render: person => h('div', { key: person.id, style: { ...v2Card, ...v2Row } },
           h('strong', null, person.displayName || person.id), person.displayName ? h('code', { style: v2Meta }, person.id) : null,
         ) }),
+        data.attributionCorrections?.length ? h(MemoryList, { t, title: t('attributionCorrections'), items: data.attributionCorrections,
+          render: item => h('article', { key: item.replacementId, style: v2Card },
+            h('div', { style: v2Row }, h('strong', null, memberName(item.subjectPersonId)),
+              h('span', { style: v2Meta }, memoryTime(item.correctedAt, timeZone, t))),
+            h('code', { style: { ...v2Meta, overflowWrap: 'anywhere' } }, item.evidenceId),
+          ),
+        }) : null,
         h('div', { style: v2Columns },
           h('div', { style: { display: 'grid', gap: '16px', minWidth: 0 } },
             h(MemoryList, { t, title: t('intents'), items: data.intents || [], render: item => h(IntentCard, {
