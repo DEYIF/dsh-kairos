@@ -24,9 +24,14 @@ node scripts/memory-v2-rollback-smoke.mjs --native-shadow
 ~~~powershell
 $env:KAIROS_DSH_SOURCE_DIR = 'E:/dsh-superagent-prototype/src'
 node scripts/memory-v2-rollback-smoke.mjs --legacy-work
+node scripts/memory-v2-rollback-smoke.mjs --legacy-work-after-rollback
 ~~~
 
-工单回放通过独立 DSH 实例创建旧 Trigger，再经 DSH Engine 模拟 Worker 回调。重启时，DSH 为原会话不可恢复的执行分配新 Assignment，沿用原 Ticket 和 Trigger。在 `active` 中批准私聊交付并暂存已完成的报告。回到 `legacy` 后，原群回执被拒绝，授权私聊的正文及附件只提交一次。私聊出口为本机模拟端点。
+工单回放通过独立 DSH 实例创建旧 Trigger，再经 DSH Engine 模拟 Worker 回调。重启时，DSH 为原会话不可恢复的执行分配新 Assignment，沿用原 Ticket 和 Trigger。两条回放都在 `active` 中批准私聊交付，分别验证切回 `legacy` 前暂存已完成报告，以及切回后才首次暂存。旧模式复用已批准工单及私聊路由，在发送时复核授权和文件摘要。原群回执被拒绝，私聊正文及附件只提交一次。私聊出口为本机模拟端点。
+
+`node scripts/memory-v2-wechat-smoke.mjs` 经本机微信桥和独立 `active` DSH 验证原消息时间、未知时间和重复入站。即使微信与飞书消息使用相同的合成标识，旧收件箱也分别记录两个来源，飞书 V2 入口只接收飞书文件中的消息。
+
+`node scripts/memory-v2-legacy-sense-smoke.mjs` 在独立 `active` DSH 中调用旧版 ESP32 手动 Sense 入口。模拟板通过实际 TLS 网关返回五帧 JPEG 与五秒合成 PCM。本机 SmolVLM 和 Whisper 生成两条 Observation，均关联原始 PerceptionSession。旧入口完成后把结果提交给 Router 队列。
 
 ### 旧状态离线迁移演练
 

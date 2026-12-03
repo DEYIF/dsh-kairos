@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import type { SQLOutputValue } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isTimeZone } from '../time.ts'
@@ -198,16 +199,22 @@ export class MemoryStore {
   private transactionDepth = 0
   private readonly readOnly: boolean
 
-  constructor(dbPath: string, { readOnly = false }: { readOnly?: boolean } = {}) {
+  constructor(dbPath: string, { readOnly = false, initialize = !readOnly }: { readOnly?: boolean; initialize?: boolean } = {}) {
     this.readOnly = readOnly
-    this.db = new DatabaseSync(dbPath, { readOnly })
+    // Compatibility writers open only an existing database and leave its schema alone.
+    const location = readOnly || initialize ? dbPath : pathToFileURL(dbPath)
+    if (location instanceof URL) location.searchParams.set('mode', 'rw')
+    this.db = new DatabaseSync(location, { readOnly })
     try {
       if (readOnly) {
         this.db.exec('PRAGMA busy_timeout = 5000;')
         return
       }
-      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;')
-      this.transaction(() => this.db.exec(schema))
+      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;')
+      if (initialize) {
+        this.db.exec('PRAGMA journal_mode = WAL;')
+        this.transaction(() => this.db.exec(schema))
+      }
     } catch (error) {
       this.db.close()
       throw error

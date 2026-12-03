@@ -36,11 +36,14 @@ function normalize(body) {
   const id = body.id ?? body.message_id ?? body.msgid
   const text = body.text ?? body.content ?? body.body
   if (typeof id !== 'string' || id.trim() === '' || typeof text !== 'string' || text.trim() === '') return undefined
+  const capturedAt = Object.hasOwn(body, 'capturedAt') ? body.capturedAt : body.at ?? body.create_time ?? body.timestamp
+  const chatType = body.chat_type === 'p2p' || body.chat_type === 'group' ? body.chat_type : undefined
   return {
     id,
     conversation: String(body.conversation ?? body.chat_id ?? body.room ?? ''),
     sender: String(body.sender ?? body.from ?? body.sender_id ?? ''),
-    capturedAt: isoTime(body.at ?? body.create_time ?? body.timestamp) ?? null,
+    capturedAt: isoTime(capturedAt) ?? null,
+    ...(chatType && { chat_type: chatType }),
     text: text.trim(),
     message_type: body.message_type ?? 'text',
   }
@@ -90,6 +93,6 @@ const server = createServer(async (request, response) => {
 })
 
 server.listen(port, host, () => {
-  console.log(`[wechat-bridge] 监听 http://${host}:${port}/message，收件箱 ${inbox}`)
+  console.log(`[wechat-bridge] 监听 http://${host}:${server.address().port}/message，收件箱 ${inbox}`)
   if (!token) console.log('[wechat-bridge] 未设置 WECHAT_BRIDGE_TOKEN；仅绑定回环地址时风险较低，跨机部署请设置 token。')
 })

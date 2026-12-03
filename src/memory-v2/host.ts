@@ -12,7 +12,7 @@ import { MemoryStore } from './store.ts'
 import { createWorkReplyKind, ScopedWorkTracker } from './work.ts'
 import { ScopedReportDelivery } from './report-delivery.ts'
 import { LegacyNoticeHandoff } from './legacy-notices.ts'
-import { allowsStoredLegacyWorkDelivery, LegacyWorkIndex } from './legacy-work.ts'
+import { allowsStoredLegacyWorkDelivery, LegacyWorkIndex, storedLegacyWorkChannel } from './legacy-work.ts'
 import { reconcileLegacyMemoryDeletions } from './legacy.ts'
 import type { FactStore } from '../facts.ts'
 import { legacyTicketResultId, type LegacyReminderAttempt } from '../source.ts'
@@ -77,6 +77,28 @@ export function allowsStoredLegacyDelivery(dataDir: string, message: OutboundMes
   try {
     return allowsStoredLegacyWorkDelivery(store, message, dataDir)
   } finally { store.close() }
+}
+
+/** The original watcher can prepare an already approved result after a mode rollback. */
+export function legacyWorkContinuity(dataDir: string, source: SourceContextLike, reports?: Pick<ReportStore, 'get'>) {
+  const path = join(dataDir, 'memory-v2', 'kairos.sqlite')
+  const deliveryChannel = (ticketId: string) => {
+    if (!existsSync(path)) return
+    const store = new MemoryStore(path, { readOnly: true })
+    try { return storedLegacyWorkChannel(store, ticketId) }
+    finally { store.close() }
+  }
+  return {
+    deliveryChannel,
+    prepareDelivery(message: OutboundMessage): boolean {
+      if (!message.ticketId || message.id !== legacyTicketResultId(message.ticketId) || !deliveryChannel(message.ticketId)) return true
+      const store = new MemoryStore(path, { initialize: false })
+      try {
+        const index = new LegacyWorkIndex(store, source, () => undefined, reports, undefined, dataDir, { initialize: false })
+        return index.prepareDelivery(message, Date.now(), true)
+      } finally { store.close() }
+    },
+  }
 }
 
 export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: MemoryHostOptions): {

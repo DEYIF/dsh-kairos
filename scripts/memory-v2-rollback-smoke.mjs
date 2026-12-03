@@ -10,9 +10,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const nativeShadow = process.argv.length === 3 && process.argv[2] === '--native-shadow'
-const legacyWork = process.argv.length === 3 && process.argv[2] === '--legacy-work'
+const legacyWorkAfterRollback = process.argv.length === 3 && process.argv[2] === '--legacy-work-after-rollback'
+const legacyWork = (process.argv.length === 3 && process.argv[2] === '--legacy-work') || legacyWorkAfterRollback
 assert(process.argv.length === 2 || nativeShadow || legacyWork,
-  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work]')
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
@@ -308,8 +309,10 @@ async function verifyLegacyWork(stateFile) {
     return row && JSON.parse(row.value)
   }
   assert.equal(readReceipt(nativeReplyId)?.status, 'pending')
-  await launch('Start', 'active')
-  const canonical = await waitFor(() => readReceipt(resultId), 'actual Desktop staging canonical report and receipt')
+  assert.equal(readReceipt(resultId), undefined, 'The Worker callback does not stage the canonical receipt')
+  assert.deepEqual(prepared, [])
+  await launch('Start', legacyWorkAfterRollback ? 'legacy' : 'active')
+  const canonical = await waitFor(() => readReceipt(resultId), `actual Desktop staging canonical report and receipt in ${phase}`)
   assert.equal(canonical.status, 'pending')
   assert.deepEqual(canonical.channel, channel)
   assert.equal(canonical.attachments.length, 1)
@@ -317,8 +320,11 @@ async function verifyLegacyWork(stateFile) {
   assert.equal(name, attachmentName)
   assert.equal(await readFile(path, 'utf8'), attachmentText)
   assert.deepEqual(prepared, [])
-  await launch('Stop')
-  await launch('Start', 'legacy')
+  const preparedIn = phase
+  if (phase === 'active') {
+    await launch('Stop')
+    await launch('Start', 'legacy')
+  }
   await pause(false)
   await waitFor(() => readReceipt(resultId)?.status === 'sent' && readReceipt(nativeReplyId)?.status === 'dropped',
     'active to legacy draining the original and canonical receipts')
@@ -331,7 +337,7 @@ async function verifyLegacyWork(stateFile) {
   assert.equal(readDatabase(dshFile, 'SELECT count(*) AS count FROM ticket')[0].count, 1)
   assert.equal(readDatabase(dshFile, 'SELECT count(*) AS count FROM trigger')[0].count, 1)
   console.log(JSON.stringify({ scopeId, triggerId: trigger.id, ticketId, originalAssignmentId, completedAssignmentId: activeAssignment.id, nativeReplyId,
-    nativeStatus: 'dropped', resultId, resultStatus: 'sent', privateBridgeCalls: prepared.length }, null, 2))
+    nativeStatus: 'dropped', resultId, canonicalPreparedIn: preparedIn, resultStatus: 'sent', privateBridgeCalls: prepared.length }, null, 2))
 }
 
 try {

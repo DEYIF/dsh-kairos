@@ -31,7 +31,7 @@ import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
-import { allowsStoredLegacyDelivery, startMemoryHost } from './memory-v2/host.ts'
+import { allowsStoredLegacyDelivery, legacyWorkContinuity, startMemoryHost } from './memory-v2/host.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
@@ -133,6 +133,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   migrateMemoryInvariants(events, units, facts)
   const availability = new AvailabilityStore(state)
   const reports = new ReportStore(state)
+  const storedLegacyWork = legacyWorkContinuity(dataDir, source, reports)
   const workspaceDir = options.workspaceDir.trim() || process.env.KAIROS_WORKSPACE_DIR?.trim() || ''
   const observations = new ObservationStore(state)
   const perception = createPerception({
@@ -256,8 +257,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal,
       handoffReminder: attempt => memoryHost?.handoffReminder(attempt) ?? false,
       handoffWorkResult: message => memoryHost?.prepareLegacyWorkResult(message)
-        ?? allowsStoredLegacyDelivery(dataDir, message, getLegacyFact),
-      handoffWorkChannel: ticketId => memoryHost?.legacyWorkChannel(ticketId),
+        ?? storedLegacyWork.prepareDelivery(message),
+      handoffWorkChannel: ticketId => memoryHost?.legacyWorkChannel(ticketId) ?? storedLegacyWork.deliveryChannel(ticketId),
     })
     return () => controller.abort()
   }, 'dsh-kairos: memory watch')

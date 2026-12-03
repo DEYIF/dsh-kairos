@@ -90,7 +90,8 @@ export class LegacyWorkIndex {
     private readonly reports?: Pick<ReportStore, 'get'>,
     private readonly hasAcceptDecision?: (thread: string, triggerId: string, ticketId: string) => boolean,
     private readonly dataDir?: string,
-  ) { store.db.exec(schema) }
+    { initialize = true }: { initialize?: boolean } = {},
+  ) { if (initialize) store.db.exec(schema) }
 
   adopt(fact: Fact, approval: LegacyWorkApproval, now = Date.now()): LegacyWorkRecord {
     const { scopeId, requesterId, grantId, purpose, ticketId } = approval
@@ -180,11 +181,11 @@ export class LegacyWorkIndex {
     })
   }
 
-  prepareDelivery(message: OutboundMessage, now = Date.now()): boolean {
-    if (!workResultCandidate(message)) return true
+  prepareDelivery(message: OutboundMessage, now = Date.now(), previouslyEnrolled = false): boolean {
+    if (!workResultCandidate(message)) return !previouslyEnrolled
     return this.store.transaction(() => {
       const enrollment = deliveryForMessage(this.store, message)
-      if (!enrollment) return true
+      if (!enrollment) return !previouslyEnrolled
       const work = this.row(enrollment.ticket_id)
       if (!work || !canonicalEnvelope(message, enrollment) || !approvedNow(this.store, work, enrollment, now)) return false
       const ticket = this.source.tickets.get(work.ticket_id) as Ticket | undefined
@@ -204,13 +205,18 @@ export class LegacyWorkIndex {
   }
 
   deliveryChannel(ticketId: string): FactChannel | undefined {
-    const enrollment = deliveryRow(this.store, ticketId)
-    if (enrollment) return privateChannel(enrollment.user_id)
+    return storedLegacyWorkChannel(this.store, ticketId)
   }
 
   private row(ticketId: string): Row | undefined {
     return workRow(this.store, ticketId)
   }
+}
+
+export function storedLegacyWorkChannel(store: MemoryStore, ticketId: string): FactChannel | undefined {
+  if (!tableExists(store, 'v2_legacy_work_delivery')) return
+  const enrollment = deliveryRow(store, ticketId)
+  if (enrollment) return privateChannel(enrollment.user_id)
 }
 
 /** Shared channel gate reads the persisted approval even with the legacy scheduler active. */
