@@ -252,7 +252,7 @@ export function startMemoryHost(host: RuntimeLike, web: DeviceApiHost, options: 
   const unregisterAudience = roomAudience && registerRoomAudience(web, roomAudience)
   const unregisterRoomAudio = sourceAccess && native && options.roomAudio?.transcribeAudio
     ? registerMemoryRoomAudio(web, native, sourceAccess, options.roomAudio, roomRecall && roomRecallSource
-      ? input => roomRecall.enqueue(input, roomRecallSource) : undefined) : undefined
+      ? input => roomRecall.enqueue(input, roomRecallSource) : undefined, withdrawOutbox) : undefined
   const unregisterActivity = sourceAccess && native && registerMemoryActivity(web, native, sourceAccess,
     id => host.outbox?.withdraw(id))
   const unregisterPanel = options.connection && registerMemberPanel(web, options.connection, runtime,

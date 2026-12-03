@@ -11,14 +11,16 @@ import { zstdDecompressSync } from 'node:zlib'
 import { writeInboxMessage } from './inbox-file.mjs'
 
 const args = process.argv.slice(2)
-assert(args.length === 0 || (args.length === 1 && args[0] === '--manage-reminders'),
-  'Usage: node scripts/memory-v2-feishu-recall-smoke.mjs [--manage-reminders]')
+const expectRollbackLeak = args[0] === '--expect-rollback-leak'
+const rollbackPrivacy = args[0] === '--rollback-privacy' || expectRollbackLeak
+assert(args.length === 0 || (args.length === 1 && (args[0] === '--manage-reminders' || rollbackPrivacy)),
+  'Usage: node scripts/memory-v2-feishu-recall-smoke.mjs [--manage-reminders | --rollback-privacy | --expect-rollback-leak]')
 const manageReminders = args.includes('--manage-reminders')
 
 const runId = randomUUID().slice(0, 8)
 const runtime = 'feishu-recall-' + runId
 const dir = join('.tmp-dsh', runtime)
-const port = 3184
+const port = rollbackPrivacy ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const controlPath = '/kairos/api/memory-v2'
 const inbox = join(dir, 'data', 'kairos-inbox')
@@ -57,9 +59,9 @@ const bridge = createServer(async (request, response) => {
   }
 })
 
-async function launch(action) {
+async function launch(action, mode = 'active') {
   const args = ['-NoProfile', '-File', 'scripts/kairos-dev.ps1', '-Action', action, '-Port', String(port), '-RuntimeName', runtime]
-  if (action === 'Start') args.push('-MemoryFixturePort', String(bridge.address().port), '-DeviceFixture', '-TerminalFixture')
+  if (action === 'Start') args.push('-MemoryV2Mode', mode, '-MemoryFixturePort', String(bridge.address().port), '-DeviceFixture', '-TerminalFixture')
   const child = spawn('pwsh.exe', args, { windowsHide: true, stdio: 'inherit' })
   assert.equal((await once(child, 'exit'))[0], 0, 'Kairos dev ' + action)
 }
@@ -108,7 +110,7 @@ bridge.listen(0, '127.0.0.1')
 await once(bridge, 'listening')
 let started = false
 let outbox
-try {
+async function run() {
   await launch('Start')
   started = true
   const credential = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
@@ -133,7 +135,8 @@ try {
     granteeRef: 'person:' + principalId, purpose, operation: 'read', confirmationEvidenceId: 'recall-consent', validFrom: now,
     restrictions: { sourceKeys: [sourceKey] } } })
   await command('terminal-bind', { input: { scopeId, recipientId: principalId, channel: 'feishu-private', destination: sender } })
-  await command('member-query-feishu-bind', { input: { conversation, sender, scopeId, principalId, purpose } })
+  await command('member-query-feishu-bind', { input: { conversation, sender, scopeId, principalId, purpose,
+    ...(rollbackPrivacy && { manageReminders: true }) } })
 
   function incoming(label, overrides = {}) {
     return { id: 'om_recall_' + label + '_' + runId, conversation, sender, chat_type: 'p2p', message_type: 'text',
@@ -165,6 +168,71 @@ try {
   const direct = incoming('valid')
   const directFile = await spool(direct)
   const first = await checkReceipt(0, expectedText)
+  if (rollbackPrivacy) {
+    await pause(true)
+    const queuedBeforeRollback = incoming('queued-before-rollback')
+    await spool(queuedBeforeRollback)
+    const queued = await waitFor(() => receipts()[1]?.status === 'pending' && receipts()[1], 'existing recall queued for rollback')
+    assert.deepEqual(queued.channel.address, { routeId: queued.id })
+    assert.equal(queued.text, stub)
+    await launch('Stop')
+    started = false
+    await launch('Start', 'legacy')
+    started = true
+    await pause(false)
+
+    const query = '私聊保留词-' + runId
+    const rollbackRequests = [incoming('during-rollback', { text: '查记忆：' + query }),
+      incoming('notice-list-during-rollback', { text: '我的提醒' }),
+      incoming('notice-pause-during-rollback', { text: '暂停提醒 abcdef1234' })]
+    const ordinary = incoming('ordinary-during-rollback', { text: normalText })
+    for (const message of [...rollbackRequests, ordinary]) await spool(message)
+    const archive = await waitFor(async () => {
+      const state = JSON.parse(await readFile(join(dir, 'data', 'state.json'), 'utf8'))
+      const key = expectRollbackLeak ? 'seen' : 'private-recall'
+      if (!rollbackRequests.every(message => state['kairos-inbox:' + key + ':feishu:' + message.id] === true)
+        || state['kairos-inbox:seen:feishu:' + ordinary.id] !== true) return
+      if (!expectRollbackLeak) {
+        assert(rollbackRequests.every(message => state['kairos-inbox:seen:feishu:' + message.id] === undefined))
+      }
+      const text = await readSession()
+      return text.includes(normalText) ? text : undefined
+    }, 'legacy Router ordinary relay and persisted private route classification')
+    for (const fragment of [query, '我的提醒', '暂停提醒 abcdef1234']) assert.equal(archive.includes(fragment), expectRollbackLeak)
+    assert.equal(receipts().length, 2)
+    assert.equal(requests.length, 1)
+    await launch('Stop')
+    started = false
+
+    if (!expectRollbackLeak) {
+      await launch('Start', 'shadow')
+      started = true
+      await waitFor(async () => {
+        const state = JSON.parse(await readFile(join(dir, 'data', 'state.json'), 'utf8'))
+        return state['kairos-inbox:admitted:feishu:' + ordinary.id] === true
+      }, 'shadow admitted ordinary input without processing the suspended private commands')
+      const shadowState = JSON.parse(await readFile(join(dir, 'data', 'state.json'), 'utf8'))
+      assert(rollbackRequests.every(message => shadowState['kairos-inbox:admitted:feishu:' + message.id] === undefined))
+      assert.equal(requests.length, 1)
+      await launch('Stop')
+      started = false
+
+      await launch('Start')
+      started = true
+      await waitFor(() => receipts().length === 5 && receipts().every(row => row.status === 'sent'), 'private requests resume in active')
+      assert.equal(requests.length, 5)
+      assert.equal(new Set(requests.map(item => item.id)).size, 5)
+      assert(requests.every(item => item.userId === sender))
+      assert.equal(requests.find(item => item.id === queued.id)?.text, expectedText)
+      assert.equal(requests.filter(item => item.text === neutralText).length, 1)
+      const finalArchive = await readSession()
+      for (const fragment of [query, '我的提醒', '暂停提醒 abcdef1234']) assert(!finalArchive.includes(fragment))
+      assert(receipts().every(row => row.text === stub && Object.keys(row.channel.address).length === 1))
+    }
+    console.log(JSON.stringify({ runtime, port, legacyArchiveContainedPrivateCommands: expectRollbackLeak,
+      legacyOrdinaryRelayed: true, privateEffectsDuringRollback: 0, privateReceiptsAfterRestore: expectRollbackLeak ? null : receipts().length }))
+    return
+  }
   const replay = await writeInboxMessage(inbox, 'feishu', direct)
   assert.deepEqual(replay, { file: directFile, created: false })
   // Replenish the identical spool entry to force the new poll to use durable message identity.
@@ -363,6 +431,10 @@ try {
     groupOtherUnboundStaleQuiet: true, rechecksReadAtSend: true, routerPayloadsExcluded: true, outboxRepliesOmitted: true,
     ...(reminders && { memberReminders: { withdrawn: reminders.withdrawn, memberReplayIgnored: reminders.memberReplayIgnored,
       lateOlderPauseIgnored: reminders.lateOlderPauseIgnored, ownerStillPaused: reminders.ownerStillPaused } }) }))
+}
+
+try {
+  await run()
 } finally {
   outbox?.close()
   try {

@@ -21,10 +21,13 @@ const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtime = 'esp32-recall-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtime)
 const options = process.argv.slice(2)
-assert(options.every(option => ['--whisper', '--shared-audience'].includes(option)) && new Set(options).size === options.length,
-  'Usage: node scripts/memory-v2-esp32-recall-smoke.mjs [--whisper] [--shared-audience]')
+assert(options.every(option => ['--whisper', '--shared-audience', '--current-recall', '--manage-reminders'].includes(option))
+  && new Set(options).size === options.length,
+  'Usage: node scripts/memory-v2-esp32-recall-smoke.mjs [--whisper] [--shared-audience] [--current-recall] [--manage-reminders]')
 const sharedAudience = options.includes('--shared-audience')
-const port = sharedAudience ? 3186 : 3184
+const currentRecall = options.includes('--current-recall')
+const manageReminders = options.includes('--manage-reminders')
+const port = sharedAudience && !currentRecall && !manageReminders ? 3186 : 3184
 const baseUrl = 'http://127.0.0.1:' + port
 const deviceId = 'esp32-recall-fixture'
 const scopeId = runtime
@@ -39,7 +42,9 @@ const query = '凯罗斯，查记忆：台灯'
 const rawNote = 'SYNTHETIC_NOTE_ONLY_' + runtime
 const stub = 'Kairos room memory reply'
 const realAsr = options.includes('--whisper')
+assert((!currentRecall && !manageReminders) || realAsr, 'Use --whisper to verify the spoken result.')
 const listedValue = realAsr ? '紫色台燈' : '紫色台灯'
+const currentValue = '綠色台燈'
 const excludedValue = realAsr ? '紅色台燈' : '红色台灯'
 const seconds = realAsr ? 6 : 4
 
@@ -63,7 +68,13 @@ function captureWave(wav) {
     start = end + (size % 2)
   }
   assert(pcm && pcm.length <= pcmBytes && pcm.length > 32_000)
-  const canonical = Buffer.alloc(44 + pcmBytes)
+  const padded = Buffer.alloc(pcmBytes)
+  pcm.copy(padded)
+  return pcmWave(padded)
+}
+
+function pcmWave(pcm) {
+  const canonical = Buffer.alloc(44 + pcm.length)
   canonical.write('RIFF', 0)
   canonical.writeUInt32LE(canonical.length - 8, 4)
   canonical.write('WAVEfmt ', 8)
@@ -75,7 +86,7 @@ function captureWave(wav) {
   canonical.writeUInt16LE(2, 32)
   canonical.writeUInt16LE(16, 34)
   canonical.write('data', 36)
-  canonical.writeUInt32LE(pcmBytes, 40)
+  canonical.writeUInt32LE(pcm.length, 40)
   pcm.copy(canonical, 44)
   return canonical
 }
@@ -102,7 +113,9 @@ async function speakerAssets() {
     modelPath: join(cached, 'campplus-pinned.onnx'),
     enrollments: [{ speakerId: speakerKey, clips: enrollment }, { speakerId: 'comparison-speaker', clips: comparison }],
   })
-  return { known: captureWave(known), unknown: captureWave(unknown), matchSpeaker }
+  const commands = manageReminders ? await Promise.all(['pause', 'resume'].map(async command =>
+    captureWave(await readFile(join(assets, 'notice-huihui-' + command + '-6s.wav'))))) : undefined
+  return { known: captureWave(known), unknown: captureWave(unknown), matchSpeaker, commands }
 }
 
 async function gatewayPorts() {
@@ -134,7 +147,9 @@ async function readArchive() {
   }))).join('\n')
 }
 
-const [asset, [gatewayPort, gatewayWssPort]] = await Promise.all([speakerAssets(), gatewayPorts()])
+const [asset, [gatewayPort, gatewayWssPort]] = await Promise.all([
+  speakerAssets(), currentRecall || manageReminders ? [18990, 18991] : gatewayPorts(),
+])
 const gatewayUrl = 'http://127.0.0.1:' + gatewayPort
 const asrUrl = realAsr ? 'http://127.0.0.1:19097/v1' : undefined
 if (asrUrl) {
@@ -219,6 +234,7 @@ try {
         assert(current)
         assert(!current.canceled, 'Audio must stop after the device receives a cancel command')
         current.bytes += bytes.length - 5
+        if (currentRecall) current.pcm.push(bytes.subarray(5))
         current.nonSilent ||= bytes.subarray(5).some(byte => byte !== 0)
         return
       }
@@ -239,7 +255,7 @@ try {
         board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
       } else if (message.type === 'play') {
         assert(!playback.has(message.id))
-        playback.set(message.id, { bytes: 0, nonSilent: false, ended: false, canceled: false })
+        playback.set(message.id, { bytes: 0, nonSilent: false, ended: false, canceled: false, ...(currentRecall && { pcm: [] }) })
       } else if (message.type === 'play.end') {
         const current = playback.get(message.id)
         assert(current?.nonSilent)
@@ -284,7 +300,8 @@ try {
       evidence: [{ evidenceId, stance: 'supports' }] } })
   }
   await command('native-bind', { input: { scopeId, timeZone: 'Asia/Hong_Kong', purpose, source: 'room-dialogue', endpointId: deviceId,
-    sourceKey: roomSource, peopleBySender: { [speakerKey]: speakerId, [listenerKey]: listenerId } } })
+    sourceKey: roomSource, peopleBySender: { [speakerKey]: speakerId, [listenerKey]: listenerId },
+    ...(manageReminders && { addressedReminders: { [speakerId]: 'esp32' } }) } })
   const audienceEndpointId = 'fixture-room-presence'
   let audienceCredential
   if (sharedAudience) {
@@ -352,14 +369,40 @@ try {
 
   const restrictions = { channels: ['esp32'], routeIds: [terminal.id], sourceKeys: [roomSource], roomRecall: true }
   await grant(speakerId, 'deliver', restrictions)
+  if (currentRecall) await pause(true)
   if (sharedAudience) await reportAudience(true)
   await sample(asset.known, 'queued')
+  if (currentRecall) {
+    await waitFor(() => receipts()[0]?.status === 'pending', 'spoken recall queued before memory changes')
+    const changedAt = Date.now()
+    await command('evidence', { input: { scopeId, id: 'corrected-lamp-note', externalId: 'corrected-lamp-note',
+      sourceKey: noteSource, kind: 'message', receivedAt: changedAt, occurredFrom: changedAt - 1, occurredTo: changedAt,
+      payload: { text: rawNote }, participants: [{ ref: speakerId, personId: speakerId, relation: 'data_subject' }] } })
+    await command('claim', { purpose, input: { scopeId, id: speakerId + '-lamp', revision: 2, subjectPersonId: speakerId,
+      predicate: 'desk.lamp', value: currentValue, origin: 'reported', state: 'asserted', recordedAt: changedAt,
+      evidence: [{ evidenceId: 'corrected-lamp-note', stance: 'supports' }] } })
+    assert.equal(playback.size, 0)
+    if (sharedAudience) await reportAudience(true)
+    await pause(false)
+  }
   const first = await waitFor(() => receipts()[0]?.status === 'sent' ? receipts()[0] : undefined, 'real ESP32 playback receipt')
   assert.equal(first.text, stub)
   assert.deepEqual(first.channel.address, { routeId: first.id })
   assert.equal(playback.size, 1)
   const played = [...playback.values()][0]
   assert(played.ended && played.nonSilent && played.bytes > 0)
+  let spokenReply
+  if (currentRecall) {
+    const transcript = new FormData()
+    transcript.set('file', new Blob([pcmWave(Buffer.concat(played.pcm))], { type: 'audio/wav' }), 'synthetic-reply.wav')
+    transcript.set('model', 'whisper-base')
+    const response = await fetch(asrUrl + '/audio/transcriptions', { method: 'POST', body: transcript,
+      redirect: 'error', signal: AbortSignal.timeout(15_000) })
+    assert.equal(response.status, 200)
+    spokenReply = (await response.json()).text
+    assert.match(spokenReply, /[綠绿]色.{0,4}[台臺][灯燈]/u)
+    assert.doesNotMatch(spokenReply, /(?:紫|[紅红])色|SYNTHETIC_NOTE_ONLY/u)
+  }
   assert.deepEqual(await source.submit(lastClip), { status: 'quiet', speakerId: speakerKey })
 
   await pause(true)
@@ -447,22 +490,86 @@ try {
       playedCompletely: 2, playbackCount: playback.size }
   }
 
-  const archive = await readArchive()
   const memory = new DatabaseSync(join(dir, 'data', 'memory-v2', 'kairos.sqlite'), { readOnly: true })
+  let voiceControls
   try {
+    if (manageReminders) {
+      holdPlaybackReceipt = false
+      const playedBefore = playback.size
+      if (!sharedAudience) await grant(speakerId, 'deliver', { channels: ['esp32'], routeIds: [terminal.id], sourceKeys: [noteSource] },
+        'kairos', 'notice-deliver')
+      const issueCredential = options => command('source-credential-issue', { input: { source: 'room-dialogue', endpointId: deviceId,
+        speakerKey, audio: { addressees: [], addressedRequests: true, ...options } } })
+      const ordinary = await issueCredential({})
+      const control = await issueCredential({ manageReminders: true })
+      const [pauseWav, resumeWav] = asset.commands
+      const preferences = () => memory.prepare('SELECT recipient_id, purpose, muted, muted_at FROM v2_notice_recipient_purpose_mute WHERE scope_id=?')
+        .all(scopeId)
+      const createNotice = id => command('intent', { input: {
+        rule: { id, scope_id: scopeId, source: 'explicit_request', due_at: Date.now() }, basisEvidenceId: 'approval',
+        recipientId: speakerId, purpose, text: 'Synthetic member reminder', channel: 'esp32', revision: 1, state: 'active',
+      } })
+      const action = async id => (await command('actions', { scopeId })).find(row => row.action.intentId === id)
+      const status = id => outbox.prepare("SELECT json_extract(value, '$.status') AS status FROM outbox WHERE id=?").get(id)?.status
+
+      roomToken = ordinary.token
+      await sample(pauseWav, 'quiet')
+      assert.deepEqual(preferences(), [])
+      await pause(true)
+      try {
+        await createNotice('voice-withdraws-pending')
+        const pending = await waitFor(async () => {
+          const row = await action('voice-withdraws-pending')
+          return row && status(row.action.id) === 'pending' ? row : undefined
+        }, 'reminder queued before voice pause')
+        roomToken = control.token
+        await sample(pauseWav, 'queued')
+        const paused = preferences()
+        assert.equal(paused.length, 1)
+        assert.equal(paused[0].recipient_id, speakerId)
+        assert.equal(paused[0].purpose, purpose)
+        assert.equal(paused[0].muted, 1)
+        assert.equal((await action('voice-withdraws-pending')).status, 'canceled')
+        await waitFor(() => status(pending.action.id) === undefined, 'pending reminder removed from DSH')
+        const pauseClip = lastClip
+
+        await sample(resumeWav, 'queued')
+        const resumed = preferences()
+        assert.equal(resumed.length, 1)
+        assert.equal(resumed[0].muted, 0)
+        assert(resumed[0].muted_at > paused[0].muted_at)
+        assert.deepEqual(await source.submit(pauseClip), { status: 'quiet', speakerId: speakerKey })
+        assert.deepEqual(preferences(), resumed)
+        assert.equal(playback.size, playedBefore)
+        await pause(false)
+        if (sharedAudience) await reportAudience(true)
+        await createNotice('voice-resumes-delivery')
+        const sent = await waitFor(async () => {
+          const row = await action('voice-resumes-delivery')
+          return row && status(row.action.id) === 'sent' ? row : undefined
+        }, 'new reminder after voice resume')
+        assert.equal(playback.size, playedBefore + 1)
+        voiceControls = { paused: paused[0].muted === 1, resumed: resumed[0].muted === 0, oldReceipt: 'withdrawn',
+          currentReceipt: sent.action.id, replayQuiet: true }
+      } finally { await pause(false) }
+    }
     const roomEvidence = memory.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id=? AND source_key=?').get(scopeId, roomSource)
     assert.equal(roomEvidence.count, 0)
   } finally { memory.close() }
+  const archive = await readArchive()
   const store = JSON.stringify(receipts())
-  for (const fragment of [query, '查記憶', '台灯', '台燈', rawNote, listedValue, excludedValue]) {
+  for (const fragment of [query, '查記憶', '台灯', '台燈', rawNote, listedValue, excludedValue, currentValue]) {
     assert(!archive.includes(fragment))
     assert(!store.includes(fragment))
   }
+  if (voiceControls) assert.doesNotMatch(archive, /(?:暂停|暫停|恢复|恢復)我的主[动動]提醒/u)
   assert.deepEqual(await readdir(join(dir, 'data', 'voice', 'esp32')), [])
   console.log(JSON.stringify({ runtime, asr: realAsr ? 'local Whisper base' : 'loopback transcript fixture',
     speakerMatcher: 'CAM++', captures, uploads, playedSamples: played.bytes / 2, receipt: first.id, blockedReceipt: final.id,
     replayQuiet: true, unknownStayedLocal: true, noRoomEvidence: true, sharedArchiveExcluded: true,
-    ...(sharedAudience ? { audienceControls } : { onePlayback: true }) }))
+    ...(spokenReply && { spokenReply, queryDelivery: 'read the latest scoped revision' }),
+    ...(voiceControls && { voiceControls }),
+    ...(sharedAudience ? { audienceControls } : voiceControls ? { recallPlaybacks: 1, totalPlaybacks: playback.size } : { onePlayback: true }) }))
 } finally {
   outbox?.close()
   board?.terminate()

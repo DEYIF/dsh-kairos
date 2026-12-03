@@ -51,8 +51,8 @@ export interface InboxWatchOptions {
   intervalMs?: number
   /** Identifies private member requests before building any shared Router context. */
   isPrivateMemberRequest?: (message: InboxMessage) => boolean
-  /** Accepts a connector record for durable processing without waiting for the legacy Router. */
-  onAdmittedMessage?: (message: AdmittedInboxMessage) => void | Promise<void>
+  /** Accepts a connector record without waiting for the legacy Router. False leaves it pending. */
+  onAdmittedMessage?: (message: AdmittedInboxMessage) => false | void | Promise<false | void>
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
@@ -364,7 +364,7 @@ async function watchAdmittedInbox(
           if (signal.aborted) break
           cursor = key
           try {
-            await accept(message)
+            if (await accept(message) === false) continue
             ctx.state.set(ADMITTED_PREFIX + key, true)
           } catch {
             ctx.report(INBOX_HEALTH, { state: 'error', detail: '消息证据入队失败，稍后重试' })

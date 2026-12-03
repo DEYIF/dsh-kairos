@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
+import { withdrawMemoryEvidence } from '../src/memory-v2/correction.ts'
 import { applyMemberNoticeCommand, parseMemberNoticeCommand, renderMemberNotices } from '../src/memory-v2/member-notices.ts'
 import type { MemoryQueryContext } from '../src/memory-v2/query.ts'
 import { MemoryRuntime, type NoticeIntent } from '../src/memory-v2/runtime.ts'
@@ -58,13 +59,76 @@ function setup() {
 }
 
 describe('member notice controls', () => {
-  it('recognizes only the complete list, pause and resume commands', () => {
+  it('recognizes only complete reminder control and explanation commands', () => {
     expect(parseMemberNoticeCommand('我的提醒')).toEqual({ kind: 'list' })
     expect(parseMemberNoticeCommand('暫停提醒 12345ABcde')).toEqual({ kind: 'pause', code: '12345abcde' })
     expect(parseMemberNoticeCommand('恢復提醒 12345abcde')).toEqual({ kind: 'resume', code: '12345abcde' })
-    for (const text of ['请暂停提醒 12345abcde', '暂停提醒 12345abcde0', '恢复提醒\n12345abcde', '暂停提醒 12345abcde。']) {
+    expect(parseMemberNoticeCommand('提醒原因 12345ABcde')).toEqual({ kind: 'explain', code: '12345abcde' })
+    for (const text of ['请暂停提醒 12345abcde', '暂停提醒 12345abcde0', '恢复提醒\n12345abcde', '暂停提醒 12345abcde。',
+      '提醒原因', '提醒原因 12345abcde ?', '为什么提醒原因 12345abcde']) {
       expect(parseMemberNoticeCommand(text)).toBeUndefined()
     }
+  })
+
+  it('explains only sent reminders with current, self-only approval evidence', async () => {
+    const { store, notice, runtime, allowDelivery, apply } = setup()
+    const { scopeId, principalId, purpose } = context
+    allowDelivery('own-delivery')
+    allowDelivery('sibling-delivery', 'sibling')
+    notice('self-clock', { text: '自己的提醒 @all https://private.test/link' })
+    notice('joint-basis', { basisEvidenceId: 'derived-from-joint', text: '家庭私人事项' })
+    notice('other', { recipientId: 'sibling' })
+    runtime.evaluateDue(now)
+    const explain = (id: string, at = now, viewer = context) => apply({ kind: 'explain', code: code(id) }, viewer, at).text
+    expect(explain('self-clock')).toBe('未找到这条提醒的已送达记录。')
+    while (await runtime.dispatchNext(() => 'sent', now)) { /* Settle the isolated fixture queue. */ }
+
+    const limited = '这条提醒已送达。当前权限无法查看触发依据。'
+    expect(explain('self-clock')).toBe(limited)
+    store.putGrant({ id: 'own-read', scopeId, subjectPersonId: principalId, grantedByPersonId: principalId,
+      purpose, granteeRef: 'person:' + principalId, operation: 'read', confirmationEvidenceId: 'self',
+      validFrom: now - 100, restrictions: { sourceKeys: [sourceKey] },
+    })
+    const afterExpiry = explain('self-clock', now + 501)
+    expect(afterExpiry).toContain('到了设定的提醒时间。')
+    expect(afterExpiry).toContain('自己的提醒')
+    expect(afterExpiry).not.toMatch(/@all|https:\/\/|Raw evidence/)
+    expect(explain('joint-basis')).toBe(limited)
+    expect(explain('other')).toBe('未找到这条提醒的已送达记录。')
+    expect(explain('self-clock', now, { ...context, scopeId: 'neighbor' })).toBe('未找到这条提醒的已送达记录。')
+    expect(explain('self-clock', now, { ...context, purpose: 'work' })).toBe('未找到这条提醒的已送达记录。')
+    withdrawMemoryEvidence(runtime, scopeId, 'self', now + 1)
+    expect(explain('self-clock', now + 2)).toBe(limited)
+  })
+
+  it('checks every approval source for a conditional reminder, including one with a shared participant', async () => {
+    const { store, notice, runtime, allowDelivery, apply } = setup()
+    const { scopeId, principalId, purpose } = context
+    const condition = { key: 'departing', value: true }
+    allowDelivery('own-delivery')
+    notice('conditional', { text: '把出门用品带上' }, { due_at: undefined, when: [condition], actor: { person_id: principalId } })
+    store.putGrant({ id: 'own-read', scopeId, subjectPersonId: principalId, grantedByPersonId: principalId,
+      purpose, granteeRef: 'person:' + principalId, operation: 'read', confirmationEvidenceId: 'self', validFrom: now - 100,
+      restrictions: { sourceKeys: [sourceKey, 'door-sensor', 'departure-state'] },
+    })
+    const record = (occurrence: string, timestamp: number, shared: boolean) => {
+      const episode = { id: occurrence, scope_id: scopeId, event_at: timestamp, actor: { person_id: principalId, certainty: 'confirmed' as const } }
+      for (const sourceKey of ['door-sensor', 'departure-state']) {
+        const id = occurrence + '-' + sourceKey
+        const people = shared && sourceKey === 'departure-state' ? [principalId, 'sibling'] : [principalId]
+        runtime.recordObservation({ scopeId, id, externalId: id, sourceKey, kind: 'connector', receivedAt: timestamp,
+          occurredFrom: timestamp, occurredTo: timestamp + 1,
+          participants: people.map(personId => ({ ref: personId, personId, relation: 'data_subject' })),
+        }, episode, [condition], timestamp)
+      }
+    }
+    const request = { kind: 'explain', code: code('conditional') } as const
+    record('first', now, false)
+    expect(await runtime.dispatchNext(() => 'sent', now)).toBe(true)
+    expect(apply(request).text).toContain('当时的观测满足了提醒条件。')
+    record('second', now + 1, true)
+    expect(await runtime.dispatchNext(() => 'sent', now + 1)).toBe(true)
+    expect(apply(request, context, now + 1).text).toBe('这条提醒已送达。当前权限无法查看触发依据。')
   })
 
   it('lists only the recipient scope and purpose, and reveals titles only with current self-only read consent', () => {

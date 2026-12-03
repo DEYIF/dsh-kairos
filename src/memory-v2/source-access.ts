@@ -32,8 +32,10 @@ const roomAudio = z.strictObject({
   })).max(12),
   addressedRequests: z.literal(true).optional(),
   recall: z.literal(true).optional(),
+  manageReminders: z.literal(true).optional(),
 }).refine(audio => audio.addressees.length > 0 || audio.addressedRequests === true,
   'Room audio requires ambient addressees or explicit addressed requests')
+  .refine(audio => !audio.manageReminders || audio.addressedRequests === true, 'Managing reminders requires addressed requests')
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,

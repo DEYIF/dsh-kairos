@@ -584,6 +584,21 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 
 暂停接收在私聊消息获准后立即生效，Kairos 同时撤回尚可撤回的待发提醒。成员偏好独立于管理员的规则状态，恢复接收仍须满足规则与投递授权。重复消息按标识去重，乱序到达的较早指令保持原判定。回执经现有私聊通道投递。独立回放命令为 `node scripts/memory-v2-feishu-recall-smoke.mjs --manage-reminders`。
 
+发送「提醒原因 `<短码>`」查看同一规则版本中最近一条确认送达的提醒。Kairos 在回复时重新检查成员对依据及其上游证据的读取授权。依据只涉及本人且均可读时，会给出时间或条件触发的说明。其他情况下只确认该成员自己的提醒已送达。
+
+切换到 `legacy` 或 `shadow` 后，曾登记的飞书私聊仍保留这类命令的私有路由。旧 Router 继续接收同一会话里的普通消息。恢复私有入口后，仍在原始时限内且授权有效的待处理命令从原会话接续。使用 `node scripts/memory-v2-feishu-recall-smoke.mjs --rollback-privacy` 复验。
+
+### 从 ESP32 暂停自己的主动提醒
+
+已登记的成员可说「凯罗斯，暂停我的主动提醒」和「凯罗斯，恢复我的主动提醒」。为这位成员的房间音频来源凭据同时登记 `audio.addressedRequests: true` 和 `audio.manageReminders: true`。这两个命令修改该说话人、房间分区和用途下的接收偏好，暂停时撤回可以撤回的提醒，也约束将来产生的提醒。单条提醒的暂停保持独立，因此恢复用途级接收后仍尊重逐条设置。后台工单报告沿用报告交付授权。系统只保存命令处理标记和接收偏好，成员可在获准的飞书私聊发送「我的提醒」核对当前状态。
+
+~~~powershell
+powershell.exe -NoProfile -File tests/fixtures/fused-media/generate-spoken-recall-voices.ps1
+node scripts/memory-v2-esp32-recall-smoke.mjs --whisper --current-recall --manage-reminders
+~~~
+
+回放使用已配置的本机 Whisper 与 CAM++。它核对已登记声线的暂停和恢复、实际 DSH 待发回执的撤回、重复话轮以及新提醒的播放回执。
+
 ### 从 ESP32 房间语音查询自己的记忆
 
 使用同一隔离 profile 的 ESP32 网关、房间采音和本地说话人识别连接器。为获准查询的说话人签发房间音频凭据时，在现有 `audio.addressees` 旁加入 `audio.recall: true`。连接器只在匹配到已登记说话人后使用其凭据上传。设备配对提供采音和播放通路，说话人身份来自本地匹配和当前房间来源绑定。输入需先称呼 Kairos 再说查询句式，例如「凯罗斯，帮我查一下关于台灯的记忆」。
@@ -623,6 +638,8 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 也可在共享摄像头回放加入 `--board-reconnect`。旧连接先上传帧，随后在采集确认完成前断开。新连接补发旧请求的数据时，Kairos 只采用新请求的完整证据。回放使用实际 DSH、网关和本地模型，板端为模拟设备。
 
 `node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 使用合成在场状态、实际 DSH 和模拟板验证放行、静默和播放中断。模拟板延迟确认播放完成，在最后一帧发送后经在场连接器上报来访者，验证收到停止命令和 DSH 非送达回执。添加 `--whisper` 使用本机 Whisper 转写合成语音。
+
+`node scripts/memory-v2-esp32-recall-smoke.mjs --whisper --current-recall --shared-audience` 在问题入队后更正记忆，再用本地 Whisper 复听实际语音合成输出。它核对播报采用新值，且根据成员权限排除他人信息。
 
 ~~~powershell
 node scripts/memory-v2-esp32-recall-smoke.mjs

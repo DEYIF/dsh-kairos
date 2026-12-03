@@ -128,6 +128,37 @@ function postConversationTurn(h: ReturnType<typeof setup>, anchorAt: number) {
 }
 
 describe('room audio intake', () => {
+  it('applies direct reminder preferences only for the opted-in member without saving the transcript', async () => {
+    const asr = vi.fn<Transcribe>().mockResolvedValueOnce({ transcript: '凯罗斯，暂停我的主动提醒。' })
+      .mockResolvedValueOnce({ transcript: '凯罗斯，暂停我的主动提醒。' })
+      .mockResolvedValueOnce({ transcript: '凱羅斯，恢復我的主动提醒。' })
+      .mockResolvedValueOnce({ transcript: '凯罗斯，暂停我的主动提醒。' })
+    const h = setup(asr, [first, second], true)
+    h.grantAll()
+    const config = { source: 'room-dialogue', endpointId, speakerKey } as const
+    const ordinary = h.access.issue({ ...config, audio: { addressees: [], addressedRequests: true } })
+    const managed = h.access.issue({ ...config, audio: { addressees: [], addressedRequests: true, manageReminders: true } })
+    const preferences = () => h.db.db.prepare('SELECT recipient_id, purpose, muted FROM v2_notice_recipient_purpose_mute').all()
+    const earlier = h.now - 5000
+    const later = h.now - 1000
+    expect(await h.post({ id: 'no-opt-in', token: ordinary.token })).toMatchObject({ body: { queued: false } })
+    expect(preferences()).toEqual([])
+    expect(await h.post({ id: 'pause', token: managed.token, startsAt: earlier, endsAt: earlier + 100 }))
+      .toMatchObject({ body: { queued: true } })
+    expect(preferences()).toEqual([{ recipient_id: speaker, purpose, muted: 1 }])
+    expect(await h.post({ id: 'pause', token: managed.token, startsAt: earlier, endsAt: earlier + 100 }))
+      .toMatchObject({ body: { queued: false } })
+    expect(await h.post({ id: 'resume', token: managed.token, startsAt: later, endsAt: later + 100 }))
+      .toMatchObject({ body: { queued: true } })
+    expect(await h.post({ id: 'late-older-pause', token: managed.token, startsAt: earlier, endsAt: earlier + 100 }))
+      .toMatchObject({ body: { queued: true } })
+    expect(preferences()).toEqual([{ recipient_id: speaker, purpose, muted: 0 }])
+    await h.drain()
+    expect(h.extractor).not.toHaveBeenCalled()
+    expect(asr).toHaveBeenCalledTimes(4)
+    expect(h.db.db.prepare("SELECT COUNT(*) AS count FROM memory_evidence WHERE kind='asr'").get()?.count).toBe(0)
+  })
+
   it('stores an explicitly addressed voice request as the enrolled speaker only after opt-in', async () => {
     const request = '凯罗斯，以后我出门时如果会下雨，就提醒我拿雨伞。'
     const asr = vi.fn<Transcribe>()

@@ -235,6 +235,41 @@ describe('chat inbox', () => {
     }
   })
 
+  it('keeps a private message pending until the private handler is available', async () => {
+    const root = temp()
+    const envelope = { conversation: 'oc_fixture', sender: 'ou_member', capturedAt: '2026-12-02T08:00:00Z', chat_type: 'p2p' }
+    await writeInboxMessage(root, 'feishu', { ...envelope, id: 'om_private', text: '/recall PRIVATE_FIXTURE' })
+    await writeInboxMessage(root, 'feishu', { ...envelope, id: 'om_ordinary', text: 'Ordinary reminder' })
+    const ctx = fakeContext({ dir: root, batchSize: 1, intervalSeconds: 5 }, root)
+    const prompt = vi.fn(async (_agent: string, _request: string, _text: string) => {})
+    const host = { masterId: 'master', sessions: { prompt } } as never
+    const delivered = vi.fn()
+    const controller = new AbortController()
+    let privateHandlerReady = false
+    const watching = watchInbox({ ctx: ctx as never, host, signal: controller.signal, intervalMs: 5,
+      isPrivateMemberRequest: message => message.id === 'om_private',
+      onAdmittedMessage: message => {
+        if (message.id === 'om_private' && !privateHandlerReady) return false
+        delivered(message.id)
+      },
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(ctx.values.get('kairos-inbox:private-recall:feishu:om_private')).toBe(true)
+        expect(ctx.values.get('kairos-inbox:admitted:feishu:om_ordinary')).toBe(true)
+        expect(prompt).toHaveBeenCalledTimes(1)
+      })
+      expect(ctx.values.get('kairos-inbox:admitted:feishu:om_private')).toBeUndefined()
+      expect(prompt.mock.calls[0]?.[2]).not.toContain('PRIVATE_FIXTURE')
+      privateHandlerReady = true
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:admitted:feishu:om_private')).toBe(true))
+      expect(delivered.mock.calls.map(([id]) => id)).toEqual(['om_ordinary', 'om_private'])
+    } finally {
+      controller.abort()
+      await watching
+    }
+  })
+
   it('admits private recall independently and keeps it out of both fresh and recent Router context', async () => {
     const root = temp()
     const envelope = { conversation: 'oc_fixture', sender: 'ou_member', capturedAt: '2026-12-02T08:00:00Z' }

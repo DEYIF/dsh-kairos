@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { SourceContextLike, SourceKindLike } from '../contracts.ts'
 import type { AdmittedInboxMessage } from '../inbox.ts'
-import { applyMemberNoticeCommand, parseMemberNoticeCommand, renderMemberNotices, type MemberNoticeCommand } from './member-notices.ts'
+import { applyMemberNoticeCommand, parseMemberNoticeCommand, renderMemberNoticeReason, renderMemberNotices, type MemberNoticeCommand } from './member-notices.ts'
 import { queryMemory } from './query.ts'
 import { parseMemoryRecall, renderMemoryRecall } from './recall-text.ts'
 import type { MemoryRuntime } from './runtime.ts'
@@ -119,7 +119,10 @@ export class FeishuMemoryRecall {
       let content: string | null = null
       let withdrawnActionIds: readonly string[] = []
       if (request.kind === 'recall') content = request.query
-      else if (request.command.kind === 'list') operation = 'notice-list'
+      else if (request.command.kind === 'list' || request.command.kind === 'explain') {
+        operation = 'notice-list'
+        if (request.command.kind === 'explain') content = request.command.code
+      }
       else {
         operation = 'notice-result'
         const result = applyMemberNoticeCommand(this.runtime, binding, request.command, now, capturedAt)
@@ -176,7 +179,8 @@ export class FeishuMemoryRecall {
         this.finish(id, 'gone')
         return 'gone'
       }
-      const text = row.operation === 'notice-list' ? renderMemberNotices(this.runtime, binding, now)
+      const text = row.operation === 'notice-list' ? (row.query === null ? renderMemberNotices(this.runtime, binding, now)
+        : renderMemberNoticeReason(this.runtime, binding, row.query, now))
         : row.operation === 'notice-result' ? row.query!
           : renderMemoryRecall(queryMemory(this.store, binding, { query: row.query!, limit: 5 }, now))
       return {

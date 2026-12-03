@@ -107,6 +107,10 @@ const SCHEMA = `
     PRIMARY KEY (scope_id, purpose, recipient_id, intent_id),
     FOREIGN KEY (scope_id,intent_id) REFERENCES v2_notice_intent(scope_id,id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_notice_recipient_purpose_mute (
+    scope_id TEXT NOT NULL, purpose TEXT NOT NULL, recipient_id TEXT NOT NULL, muted_at INTEGER NOT NULL,
+    muted INTEGER NOT NULL CHECK(muted IN (0,1)), PRIMARY KEY(scope_id,purpose,recipient_id)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_temporary_standing_permission (
     scope_id TEXT NOT NULL, intent_id TEXT NOT NULL, evidence_id TEXT NOT NULL,
     valid_from INTEGER NOT NULL, valid_until INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -265,6 +269,30 @@ export class MemoryRuntime {
         .all(scopeId, id, recipientId, current.revision).map(row => String(row.id)) : []
       return { muted, stale: false, withdrawnActionIds }
     })
+  }
+
+  setRecipientPurposeMuted(scopeId: string, recipientId: string, purpose: string, muted: boolean, requestedAt: number): string[] {
+    return this.store.transaction(() => {
+      const db = this.store.db
+      const update = db.prepare(`INSERT INTO v2_notice_recipient_purpose_mute VALUES (?,?,?,?,?)
+        ON CONFLICT(scope_id,purpose,recipient_id) DO UPDATE SET muted_at=excluded.muted_at,muted=excluded.muted
+        WHERE excluded.muted_at>muted_at OR (excluded.muted_at=muted_at AND excluded.muted>muted)`)
+        .run(scopeId, purpose, recipientId, requestedAt, Number(muted))
+      if (!muted || !update.changes) return []
+      return db.prepare(`UPDATE v2_notice_action AS action SET status='canceled'
+        WHERE action.scope_id=? AND action.terminal_uncertain=0
+          AND action.status IN ('queued','dispatching','submitted','unknown')
+          AND json_extract(action.payload,'$.recipientId')=? AND EXISTS (
+            SELECT 1 FROM v2_notice_intent AS intent WHERE intent.scope_id=action.scope_id AND intent.id=action.intent_id
+            AND intent.revision=json_extract(action.payload,'$.revision') AND json_extract(intent.payload,'$.purpose')=?
+            AND json_type(intent.payload,'$.report') IS NULL
+          ) RETURNING id`).all(scopeId, recipientId, purpose).map(row => String(row.id))
+    })
+  }
+
+  recipientPurposeMuted(scopeId: string, recipientId: string, purpose: string): boolean {
+    return Boolean(this.store.db.prepare(`SELECT 1 FROM v2_notice_recipient_purpose_mute
+      WHERE scope_id=? AND purpose=? AND recipient_id=? AND muted=1`).get(scopeId, purpose, recipientId))
   }
 
   setIntentState(scopeId: string, id: string, expectedRevision: number, state: NoticeIntent['state']) {
@@ -696,6 +724,7 @@ export class MemoryRuntime {
     if (intent.handoverRoute && this.handoverRouteCurrent?.(intent.handoverRoute) !== true) return false
     if (!ignoreMute && this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
       .get(intent.rule.scope_id, intent.purpose, intent.recipientId, intent.rule.id)) return false
+    if (!ignoreMute && !intent.report && this.recipientPurposeMuted(intent.rule.scope_id, intent.recipientId, intent.purpose)) return false
     if (intent.channel !== 'local-file'
       && !this.routes?.resolve(intent.rule.scope_id, intent.recipientId, intent.channel, intent.terminal)) return false
     if (intent.report) return this.reportAllowed?.(intent, now) === true

@@ -32,6 +32,11 @@ export function parseSpokenMemoryRecall(text: string): { query: string } | undef
   if (request) return parseMemoryRecall(request)
 }
 
+export function parseRoomNoticeMute(request: string): boolean | undefined {
+  const match = /^(?:请|請)?\s*(暂停|暫停|恢复|恢復)\s*(?:我的)?\s*主动提醒[。!.！]?$/u.exec(request)
+  if (match) return match[1] === '暂停' || match[1] === '暫停'
+}
+
 export function renderMemoryRecall(hits: MemoryQueryHit[]): string {
   const lines: string[] = []
   for (const hit of hits) {

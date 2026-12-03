@@ -28,7 +28,7 @@ import { classifyRoomAttribution, InvalidRoomWavError, MAX_ROOM_WAV_BYTES, trans
 import { RoomConversation, type RoomConversationTurn } from './room-conversation.ts'
 import type { MemberQueryAccess } from './member-query-api.ts'
 import { feishuRecallBindingSchema, recallConversation, type FeishuMemoryRecall } from './feishu-recall.ts'
-import { parseSpokenMemoryRecall, spokenKairosRequest } from './recall-text.ts'
+import { parseRoomNoticeMute, parseSpokenMemoryRecall, spokenKairosRequest } from './recall-text.ts'
 import type { RoomRecallInput } from './room-recall.ts'
 
 const path = '/kairos/api/memory-v2'
@@ -447,7 +447,8 @@ const roomAudioHeaders = nativeRoomUtteranceSchema.pick({ externalId: true, capt
   && input.externalId !== input.previousExternalId))
 
 export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngress, access: SourceAccess,
-  perception: Pick<PerceptionProvider, 'transcribeAudio'>, roomRecall?: (input: RoomRecallInput) => boolean): () => void {
+  perception: Pick<PerceptionProvider, 'transcribeAudio'>, roomRecall?: (input: RoomRecallInput) => boolean,
+  withdrawOutbox?: (id: string) => void): () => void {
   const pending = new Set<string>()
   const pendingConversations = new Set<string>()
   const conversations = new RoomConversation()
@@ -539,6 +540,12 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
             return { queued, turn, evidenceId: undefined }
           }
           if (addressed) {
+            const muted = parseRoomNoticeMute(addressed)
+            if (muted !== undefined) {
+              const withdrawalIds = current.audio.manageReminders && now - startsAt < 90_000
+                ? native.applyRoomNoticeMute(current.endpointId, current.speakerKey, externalId, muted, endsAt) : undefined
+              return { queued: withdrawalIds !== undefined, turn, evidenceId: undefined, withdrawalIds }
+            }
             const queued = Boolean(current.audio.addressedRequests && transcript && native.enqueueRoomAddressedUtterance({
               endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript, speakerKey: current.speakerKey,
             }, now))
@@ -556,6 +563,9 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
         if (result === undefined || result === 'unauthorized') return send(response, { error: 'Unauthorized' }, 401)
         if (result === 'denied') return send(response, { error: 'Room audio permission required' }, 403)
         if (result.turn) conversations.commit(result.turn, result.evidenceId)
+        for (const id of result.withdrawalIds ?? []) {
+          try { withdrawOutbox?.(id) } catch { console.error('Kairos could not withdraw a paused member reminder') }
+        }
         return send(response, { queued: result.queued }, 202)
       } catch (error) {
         if (error instanceof InvalidRoomWavError) return send(response, { error: 'Invalid WAV clip' }, 400)

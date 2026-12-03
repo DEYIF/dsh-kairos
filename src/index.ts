@@ -13,7 +13,8 @@ import { watchAgenda } from './agenda.ts'
 import { createInboxKind, inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
-import { watchInbox } from './inbox.ts'
+import { watchInbox, type InboxMessage } from './inbox.ts'
+import { hasStoredFeishuPrivateRoute } from './memory-v2/feishu-private-route.ts'
 import { parseFeishuMemberRequest } from './memory-v2/feishu-recall.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
@@ -292,17 +293,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => {
     const controller = new AbortController()
+    const privateMemberRequest = (message: Pick<InboxMessage, 'source' | 'text' | 'conversation'>) => {
+      if (message.source !== 'feishu') return
+      const request = parseFeishuMemberRequest(message.text)
+      if (request && (memoryHost?.feishuMemberEnabled || hasStoredFeishuPrivateRoute(dataDir, message.conversation))) return request
+    }
     void watchInbox({
       ctx: inbox, host, events, observations, facts, availability, principal,
       timeZone: options.timeZone, signal: controller.signal,
+      isPrivateMemberRequest: message => privateMemberRequest(message) !== undefined,
       ...(memoryV2Mode !== 'legacy' ? {
-        isPrivateMemberRequest: message => message.source === 'feishu' && memoryHost?.feishuMemberEnabled === true
-          && parseFeishuMemberRequest(message.text) !== undefined,
         onAdmittedMessage: message => {
-          const request = message.source === 'feishu' && memoryHost?.feishuMemberEnabled
-            ? parseFeishuMemberRequest(message.text) : undefined
+          const request = privateMemberRequest(message)
           if (request) {
-            memoryHost?.handleFeishuMember(message, request)
+            if (!memoryHost?.feishuMemberEnabled) return false
+            memoryHost.handleFeishuMember(message, request)
             return
           }
           memoryHost?.ingest({

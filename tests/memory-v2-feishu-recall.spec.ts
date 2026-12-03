@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OutboundMessage } from '../src/contracts.ts'
 import type { AdmittedInboxMessage } from '../src/inbox.ts'
-import { FeishuMemoryRecall, type FeishuRecallDelivery } from '../src/memory-v2/feishu-recall.ts'
+import { FeishuMemoryRecall, parseFeishuMemberRequest, type FeishuRecallDelivery } from '../src/memory-v2/feishu-recall.ts'
+import { renderMemberNotices } from '../src/memory-v2/member-notices.ts'
 import { MemoryRuntime } from '../src/memory-v2/runtime.ts'
 import { MemoryStore } from '../src/memory-v2/store.ts'
 import { FEISHU_NOTICE_CHANNEL, type FeishuResult } from '../src/memory-v2/terminal-feishu.ts'
@@ -66,6 +67,48 @@ function message(id = 'om_query', overrides: Partial<AdmittedInboxMessage> = {})
 }
 
 describe('private Feishu memory recall', () => {
+  it('answers a private reminder reason from current access at the actual Feishu send', async () => {
+    const { store, routes, terminal, runtime, recall, deliver, source, pending, send } = fixture()
+    const { scopeId, principalId, purpose } = binding
+    routes.bind(terminal)
+    recall.bind(binding, now - 1000)
+    store.putGrant({ id: 'reminder-delivery', scopeId, subjectPersonId: principalId, grantedByPersonId: principalId,
+      purpose, granteeRef: 'kairos', operation: 'deliver', confirmationEvidenceId: 'consent', validFrom: now - 6000,
+      restrictions: { channels: ['local-file'] },
+    })
+    runtime.putIntent({ rule: { id: 'study-reminder', scope_id: scopeId, source: 'explicit_request', due_at: now },
+      recipientId: principalId, purpose, channel: 'local-file', basisEvidenceId: 'plan', state: 'active', revision: 1,
+      text: '打开物理复习笔记',
+    })
+    runtime.evaluateDue(now)
+    await runtime.dispatchNext(() => 'sent', now)
+    const code = renderMemberNotices(runtime, binding, now).split('｜')[0]!
+    const body = '提醒原因 ' + code
+    const request = parseFeishuMemberRequest(body)!
+    expect(request).toEqual({ kind: 'notice', command: { kind: 'explain', code } })
+    recall.enqueue(message('om_without_opt_in', { text: body }), request, source)
+    expect(source.notify).not.toHaveBeenCalled()
+
+    recall.bind({ ...binding, manageReminders: true }, now - 1000)
+    recall.enqueue(message('om_group_reason', { text: body, addressed: undefined }), request, source)
+    recall.enqueue(message('om_other_reason', { text: body, sender: 'ou_other' }), request, source)
+    expect(source.notify).not.toHaveBeenCalled()
+    recall.enqueue(message('om_reason', { text: body }), request, source)
+    const beforeRevocation = pending()
+    expect(beforeRevocation.text).toBe('Kairos member memory reply')
+    expect(JSON.stringify(beforeRevocation)).not.toContain(code)
+    await expect(send(beforeRevocation)).resolves.toBe('sent')
+    expect(deliver.mock.lastCall?.[0].text).toContain('打开物理复习笔记')
+
+    recall.enqueue(message('om_reason_after_revoke', { text: body }), request, source)
+    const afterRevocation = pending()
+    store.revokeGrant(scopeId, 'read-own-memory', now)
+    await expect(send(afterRevocation)).resolves.toBe('sent')
+    expect(deliver.mock.lastCall?.[0]).toMatchObject({ userId: binding.sender, text: '这条提醒已送达。当前权限无法查看触发依据。' })
+    expect(store.db.prepare('SELECT query,status FROM v2_feishu_recall_request WHERE id=?').get(afterRevocation.id))
+      .toEqual({ query: null, status: 'sent' })
+  })
+
   it('queues one opaque reply for the exact enrolled conversation and sender', async () => {
     const { store, routes, terminal, recall, deliver, runtime, source, receipts, pending, send } = fixture()
     expect(() => recall.bind(binding, now - 1000)).toThrow('private Feishu terminal')

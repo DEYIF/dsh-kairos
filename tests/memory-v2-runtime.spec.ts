@@ -68,6 +68,32 @@ function observeArrival(runtime: MemoryRuntime, scopeId: string, id: string) {
 }
 
 describe('memory v2 persistent runtime', () => {
+  it('withholds current and future notices only for the muted recipient and purpose', () => {
+    const runtime = setup()
+    installAmbientRule(runtime)
+    const intent = runtime.getIntent('home', 'study')!
+    const otherPurpose = 'personal-desk'
+    runtime.store.putGrant({ scopeId: 'home', id: 'other-purpose-deliver', grantedByPersonId: 'child', subjectPersonId: 'child',
+      granteeRef: 'kairos', purpose: otherPurpose, operation: 'deliver', confirmationEvidenceId: 'talk', validFrom: now - 200,
+      restrictions: { channels: ['local-file'] } })
+    runtime.putIntent({ ...intent, rule: { ...intent.rule, id: 'other-purpose' }, purpose: otherPurpose })
+    const qualify = (id: string) => {
+      const context = episode(id)
+      observe(runtime, context, 'camera', [{ key: 'activity', value: 'homework' }])
+      observe(runtime, context, 'phone', [{ key: 'phone.activity', value: 'entertainment' }])
+    }
+    qualify('before')
+    const own = runtime.listActions('home').find(row => row.action.intentId === 'study')!
+    expect(runtime.setRecipientPurposeMuted('home', 'child', intent.purpose, true, now + 5)).toEqual([own.action.id])
+    qualify('during')
+    expect(runtime.listActions('home').filter(row => row.action.intentId === 'study').map(row => row.status)).toEqual(['canceled'])
+    expect(runtime.listActions('home').filter(row => row.action.intentId === 'other-purpose')).toHaveLength(2)
+    runtime.setRecipientNoticeMuted('home', 'study', 'child', intent.purpose, true, now + 7)
+    runtime.setRecipientPurposeMuted('home', 'child', intent.purpose, false, now + 10)
+    qualify('after-resume')
+    expect(runtime.listActions('home').filter(row => row.action.intentId === 'study').map(row => row.status)).toEqual(['canceled'])
+  })
+
   it('re-evaluates a current episode after an ordered reversal and honors reversal withdrawal across restart', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kairos-day-permission-order-'))
     try {

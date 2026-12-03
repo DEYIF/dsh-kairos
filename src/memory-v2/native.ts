@@ -672,6 +672,16 @@ export class NativeIngress {
     if (principalId) return { scopeId, purpose, sourceKey, principalId, bindingRevision: row.revision }
   }
 
+  applyRoomNoticeMute(endpointId: string, speakerKey: string, externalId: string, muted: boolean, requestedAt: number): string[] | undefined {
+    const speaker = this.roomRecallSpeaker(endpointId, speakerKey)
+    const evidenceId = this.roomAudioEvidenceId(endpointId, externalId)
+    if (!speaker || !evidenceId) return
+    return this.runtime.store.transaction(() => {
+      const receipt = this.runtime.store.db.prepare('INSERT INTO v2_native_event_receipt VALUES (?) ON CONFLICT DO NOTHING').run(evidenceId)
+      if (receipt.changes) return this.runtime.setRecipientPurposeMuted(speaker.scopeId, speaker.principalId, speaker.purpose, muted, requestedAt)
+    })
+  }
+
   roomAudioAdmission(input: RoomAudioParties & { externalId: string; capturedFrom: number },
     now = Date.now()): 'allowed' | 'duplicate' | 'denied' {
     const binding = this.authorizedRoomAudio(input, input.capturedFrom, now)
