@@ -30,6 +30,33 @@ const observationCompositionsSchema = z.array(z.strictObject({
   observation: observationPredicateSchema,
   context: observationPredicateSchema.extend({ endpointId: key }),
 })).min(1).max(24)
+const ambientHandoversSchema = z.array(z.strictObject({
+  speakerId: key,
+  addresseeId: key,
+  recipientId: key,
+  aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
+  channel,
+  validForMs: z.number().int().positive().max(24 * 60 * 60 * 1_000),
+})).max(24).refine(routes => {
+  const aliasesByPair = new Map<string, string[]>()
+  const triples = new Set<string>()
+  for (const route of routes) {
+    const { speakerId, addresseeId, recipientId, aliases } = route
+    if (new Set([speakerId, addresseeId, recipientId]).size !== 3) return false
+    const triple = JSON.stringify([speakerId, addresseeId, recipientId])
+    if (triples.has(triple)) return false
+    triples.add(triple)
+    const pair = JSON.stringify([speakerId, addresseeId])
+    const used = aliasesByPair.get(pair) ?? []
+    for (const alias of aliases) {
+      if (matchesPredicateAlias({ key: 'condition', value: alias }, used)) return false
+      used.push(alias)
+    }
+    aliasesByPair.set(pair, used)
+  }
+  return true
+}, 'Ambient handovers require distinct people, unique tuples and unambiguous recipient aliases')
+
 export const nativeBindingSchema = z.strictObject({
   source,
   endpointId: key,
@@ -47,6 +74,7 @@ export const nativeBindingSchema = z.strictObject({
   providerActivityWindow: z.literal(true).optional(),
   addressedReminders: z.record(key, channel).optional(),
   ambientReminders: z.record(key, z.record(key, channel)).optional(),
+  ambientHandovers: ambientHandoversSchema.optional(),
   futureEpisodeWindowMs: z.number().int().positive().optional(),
   rolesByPerson: z.record(key, z.array(key).max(20)).optional(),
 })
@@ -291,6 +319,14 @@ export class NativeIngress {
       const binding = JSON.parse(row.payload) as NativeBinding
       return binding.scopeId === scopeId && binding.sourceKey === sourceKey && binding.purpose === purpose
     })
+    runtime.setHandoverRouteCurrent(({ scopeId, purpose, sourceKey, endpointId, sourceRevision, speakerId, addresseeId, recipientId }) => {
+      const row = this.binding('room-dialogue', endpointId)
+      if (row?.revision !== sourceRevision) return false
+      const binding = JSON.parse(row.payload) as NativeBinding
+      return binding.scopeId === scopeId && binding.purpose === purpose && binding.sourceKey === sourceKey
+        && binding.ambientHandovers?.some(route =>
+          route.speakerId === speakerId && route.addresseeId === addresseeId && route.recipientId === recipientId) === true
+    })
   }
 
   credentialBinding(source: 'connector' | 'room-dialogue', endpointId: string): {
@@ -345,6 +381,16 @@ export class NativeIngress {
   bind(input: NativeBinding): void {
     const { source, endpointId, scopeId } = input
     const people = new Set(Object.values(input.peopleBySender ?? {}))
+    if (input.ambientHandovers !== undefined) {
+      if (source !== 'room-dialogue') throw new Error('Ambient handovers require a room dialogue source')
+      const handovers = ambientHandoversSchema.parse(input.ambientHandovers)
+      for (const { speakerId, addresseeId, recipientId } of handovers) {
+        if (!people.has(speakerId) || !people.has(addresseeId)) {
+          throw new Error('Ambient handover speaker and addressee require enrolled room principals')
+        }
+        if (!this.runtime.store.getPerson(scopeId, recipientId)) throw new Error('Ambient handover recipient is unknown')
+      }
+    }
     if (input.audienceDeviceId !== undefined && (source !== 'connector' || !input.devicePersonId
       || !audienceDeviceId.safeParse(input.audienceDeviceId).success)) {
       throw new Error('Room audience requires a connector, an enrolled member and the exact board ID')
@@ -973,6 +1019,9 @@ export class NativeIngress {
         : undefined,
       addressedReminders: binding.addressedReminders && { channelsByRecipient: binding.addressedReminders },
       ambientReminders: binding.ambientReminders && { channelsBySpeakerAndRecipient: binding.ambientReminders },
+      ambientHandovers: binding.ambientHandovers,
+      handoverSourceBinding: binding.ambientHandovers?.length && revision !== undefined
+        ? { endpointId: binding.endpointId, revision } : undefined,
       futureEpisodeWindowMs: binding.futureEpisodeWindowMs,
       bindStandingConditions: (candidate, personId, now) => this.bindStandingConditions(binding, candidate, personId, now),
     }

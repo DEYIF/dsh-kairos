@@ -2,8 +2,9 @@ import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
 import { affirmationNeedsCitation, groundingWindows, onlyReportsVisualSetup, refutationNeedsCitation } from './grounding-citations.ts'
 import {
-  compileStandingException, compileStandingIntent, exactStandingException, exactTemporaryStandingPermission, standingExceptionInput, standingExceptionJsonSchema,
-  standingExceptionPrompt, standingIntentInput, standingIntentJsonSchema, standingIntentPrompt,
+  compileStandingException, compileStandingIntent, exactHandover, exactStandingException, exactTemporaryStandingPermission,
+  standingExceptionInput, standingExceptionJsonSchema, standingExceptionPrompt, standingIntentInput, standingIntentJsonSchema,
+  standingIntentPrompt, type HandoverCandidate,
 } from './standing-extractor.ts'
 
 const reference = z.string().min(1).max(400)
@@ -38,6 +39,10 @@ const extractionInput = z.strictObject({
     action: z.string().min(1).max(600),
     conditions: z.array(z.string().min(1).max(600)).max(12),
   }).optional(),
+  handoverRecipients: z.array(z.strictObject({
+    personId: reference,
+    aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
+  })).max(40).optional(),
 })
 
 const extractionResult = z.strictObject({
@@ -144,6 +149,7 @@ export type SemanticExtractionResult = Omit<z.output<typeof extractionResult>, '
   compiledStanding?: true
   standingException?: { exceptions: Array<Array<{ key: string; value: string }>> }
   temporaryStandingPermission?: 'today'
+  handover?: HandoverCandidate
 }
 export type SemanticExtractor = (input: SemanticExtractionInput) => Promise<SemanticExtractionResult>
 
@@ -219,6 +225,9 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
       .some(id => id && !knownPeople.has(id)))) {
       throw new Error('Semantic extraction input contains an unknown person reference')
     }
+
+    const handover = exactHandover(parsedInput)
+    if (handover) return { intents: [], facts: [], handover }
 
     const exception = options.compactStanding ? standingExceptionInput(parsedInput) : undefined
     if (exception) {

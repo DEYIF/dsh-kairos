@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { matchesPredicateAlias } from './connector-predicates.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult } from './extractor.ts'
 
 const quote = z.string().min(1).max(450)
@@ -171,6 +172,103 @@ export function standingExceptionInput(input: SemanticExtractionInput): Standing
 
 function trimSentence(text: string): string {
   return text.trim().replace(/[。！？.!?；;]+$/u, '').trimEnd()
+}
+
+export interface HandoverCandidate {
+  evidenceId: string
+  senderPersonId: string
+  intermediaryPersonId: string
+  recipientPersonId: string
+  when: Array<{ key: 'condition'; value: string }>
+  message: string
+}
+
+const chineseCompletion = /完|[结結]束|[终終]止|收工/u
+const englishCompletion = /\b(?:finish(?:es)?|complete[sd]?|end[sd]?|wraps?\s+up|is\s+done)\b/iu
+const ambiguousCompletion = /[不沒没未]|也[许許]|可能|大概|好像|似乎|如果|假如|要是|[或并並且]|以及|跟|[与與]|[让讓叫说說]|提到|告[诉訴]/u
+const ambiguousCompletionEnglish = /\b(?:not|never|might|may|or|and|unless|could|if|perhaps|maybe|said|says|told|heard|reported)\b/iu
+const chineseTell = /^(?:(?:你|您)\s*)?(?:(?:就|再|一定|[请請]|要|[记記]得|[别別]忘了)\s*)*(告[诉訴]|[转轉]告|通知|[让讓])\s*/u
+const englishTell = /^(?:(?:then|please|remember to|make sure to)\s+)*(?:tell|inform|let)\s+/iu
+const multipleHandoverActions = /[,，]|[顺順]便|(?:再|也|[还還]要)(?:告[诉訴]|[转轉]告|通知|[让讓])|\band\s+(?:tell|inform|let|remind)\b/iu
+
+function leadingHandoverNames(text: string, recipients: NonNullable<SemanticExtractionInput['handoverRecipients']>) {
+  const names = recipients.flatMap(({ personId, aliases }) => aliases.map(alias => ({ personId, alias })))
+  const matches: Array<{ personId: string; span: string }> = []
+  // Normalize for identity equality, retaining the source span for the condition and body slices.
+  for (let length = 1; length <= Math.min(text.length, 160); length++) {
+    const span = text.slice(0, length)
+    if (/\s$/u.test(span)) continue
+    const remainder = text.slice(length)
+    if (remainder.startsWith('的') || (/[\p{Script=Latin}\p{N}]$/u.test(span)
+      && /^[\p{Script=Latin}\p{N}]/u.test(remainder))) continue
+    for (const { personId, alias } of names) {
+      if (matchesPredicateAlias({ key: 'condition', value: span }, [alias])) matches.push({ personId, span })
+    }
+  }
+  return matches.sort((left, right) => right.span.length - left.span.length)
+}
+
+/** Resolves a single spoken transfer using the source wording and enrolled aliases. */
+export function exactHandover(input: SemanticExtractionInput): HandoverCandidate | undefined {
+  const [source] = input.evidence
+  if (input.interactionMode !== 'ambient' || input.evidence.length !== 1 || source?.kind !== 'asr'
+    || !source.speakerPersonId || !source.addresseePersonId || source.speakerPersonId === source.addresseePersonId
+    || !input.handoverRecipients?.length) return
+  if (!input.people.some(person => person.id === source.speakerPersonId)) return
+  const intermediary = input.people.find(person => person.id === source.addresseePersonId)
+  if (!intermediary) return
+  const text = source.text.trim()
+  if (unquotedText(text) !== text || /[?？“”‘’「」『』"\p{Cc}\p{Cf}]/u.test(text)) return
+  const listener = intermediary.name
+  const statement = listener && isOpeningVocative(text, listener) ? text.slice(listener.length).replace(/^[\s,，:：!！]+/u, '') : text
+  if (speechClauses(statement).filter(clause => clause.trim()).length !== 1) return
+  const parts = /^([^,，]+)[,，]\s*(.+)$/us.exec(statement)
+  if (!parts?.[1] || !parts[2]) return
+  const englishAfter = /^after\s+/iu
+  const english = englishAfter.test(parts[1])
+  const chineseWait = /^(?:等到?|待)\s*/u
+  const chineseAfter = /\s*(?:之[后後]|以[后後]|[后後])$/u
+  const temporal = parts[1].trim()
+  if (!english && !chineseWait.test(temporal) && !chineseAfter.test(temporal)) return
+  const subjectClause = english ? temporal.replace(englishAfter, '')
+    : temporal.replace(chineseWait, '').replace(chineseAfter, '').trim()
+  const recipients = input.handoverRecipients
+  const matches = leadingHandoverNames(subjectClause, recipients)
+  if (new Set(matches.map(({ personId }) => personId)).size !== 1) return
+  const [named] = matches
+  if (!named || named.personId === source.speakerPersonId || named.personId === source.addresseePersonId) return
+  const condition = subjectClause.slice(named.span.length).trim()
+  if (!condition || condition.length > 450 || (english
+    ? !englishCompletion.test(condition) || ambiguousCompletionEnglish.test(condition)
+    : !chineseCompletion.test(condition) || ambiguousCompletion.test(condition))) return
+  if (recipients.some(({ aliases }) => aliases.some(alias => citesText(condition, alias)))) return
+
+  const relay = english ? englishTell.exec(parts[2]) : chineseTell.exec(parts[2])
+  if (!relay) return
+  const afterVerb = parts[2].slice(relay[0].length)
+  const pronoun = (english ? /^(?:him|her)(?=\s|:)/iu : /^[他她](?![们們]|俩|倆|和|跟|与|與|的)/u).exec(afterVerb)?.[0]
+  const listenerMatches = leadingHandoverNames(afterVerb, recipients)
+  if (listenerMatches.some(({ personId }) => personId !== named.personId)) return
+  const namedTarget = listenerMatches[0]?.span
+  const requiresKnow = relay[1] ? /[让讓]/u.test(relay[1]) : /\blet\s*$/iu.test(relay[0])
+  // In an unspaced language a delimiter or the following relay verb disambiguates a repeated name.
+  if (namedTarget && !english && !requiresKnow && !/^[\s:：,，]/u.test(afterVerb.slice(namedTarget.length))) return
+  const target = namedTarget ?? pronoun
+  if (!target) return
+  let body = afterVerb.slice(target.length).trim()
+  if (!english && requiresKnow) {
+    if (!body.startsWith('知道')) return
+    body = body.slice('知道'.length)
+  } else if (english && requiresKnow) {
+    if (!/^know\b/iu.test(body)) return
+    body = body.replace(/^know\b/iu, '')
+  }
+  const message = body.replace(/^(?:\s*[:：,，]\s*|that\s+)/iu, '').trim()
+  if (!message || message.length > 600 || !/[\p{L}\p{N}]/u.test(message)
+    || multipleHandoverActions.test(message) || /^(?:和|跟|与|與|以及|\band\b)/iu.test(message)
+    || recurrence.test(temporal.replace(chineseAfter, ''))) return
+  return { evidenceId: source.id, senderPersonId: source.speakerPersonId, intermediaryPersonId: source.addresseePersonId,
+    recipientPersonId: named.personId, when: [{ key: 'condition', value: condition }], message }
 }
 
 /** A linked speaker can give the listener today's permission for the same prohibited behavior. */

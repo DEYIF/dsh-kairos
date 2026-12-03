@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createSemanticExtractor } from '../src/memory-v2/extractor.ts'
 import type { SemanticExtractionInput, SemanticExtractionResult } from '../src/memory-v2/extractor.ts'
+import { exactHandover } from '../src/memory-v2/standing-extractor.ts'
 import { resolveTime } from '../src/time.ts'
 
 const input: SemanticExtractionInput = {
@@ -55,6 +56,67 @@ const quotedStandingRule = {
   targetQuote: '你', standingQuote: '以后', conditions: ['写作业', '刷手机短视频'],
   exceptionGroups: [['老师发的课程短视频']], actionQuote: '先把作业写完',
 }
+
+function handoverDialogue(text: string): SemanticExtractionInput {
+  return {
+    ...standingDialogue,
+    evidence: [{ ...standingDialogue.evidence[0]!, text }],
+    handoverRecipients: [
+      { personId: 'mother', aliases: ['妈妈', '媽媽', 'Ava'] },
+      { personId: 'father', aliases: ['爸爸'] },
+    ],
+  }
+}
+
+describe('grounded conversational handover', () => {
+  it.each([
+    ['林林，等妈妈开完会，记得告诉她图书馆的借阅证在玄关的抽屉里。', 'mother', '开完会', '图书馆的借阅证在玄关的抽屉里。'],
+    ['林林！爸爸忙完後，要讓他知道備用電池在工具箱裡。', 'father', '忙完', '備用電池在工具箱裡。'],
+    ['等媽媽做完复健，讓媽媽知道门卡已经送到了。', 'mother', '做完复健', '门卡已经送到了。'],
+    ['After ＡＶＡ finishes rehearsal, please tell her that the spare key is in the hall.',
+      'mother', 'finishes rehearsal', 'the spare key is in the hall.'],
+  ])('extracts a literal message and keeps the three participants separate (%s)', async (line, recipient, condition, message) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fixture', compactStanding: true, fetchImpl })
+    await expect(extract(handoverDialogue(line))).resolves.toEqual({ intents: [], facts: [], handover: {
+      evidenceId: 'household-agreement', senderPersonId: 'parent', intermediaryPersonId: 'child', recipientPersonId: recipient,
+      when: [{ key: 'condition', value: condition }], message,
+    } })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    '林林，等妈妈开完会，记得告诉爸爸卡在抽屉里。',
+    '林林，等阿姨开完会，记得告诉她卡在抽屉里。',
+    '林林，等妈妈可能开完会，记得告诉她卡在抽屉里。',
+    '林林，等妈妈说她开完会，记得告诉她卡在抽屉里。',
+    '林林，等妈妈开完会，别告诉她卡在抽屉里。',
+    '林林，等妈妈开完会，是不是要告诉她卡在抽屉里？',
+    '林林，爸爸说等妈妈开完会，记得告诉她卡在抽屉里。',
+    '林林，“等妈妈开完会，记得告诉她卡在抽屉里。”',
+    '林林，等妈妈开完会，记得告诉她卡在抽屉里。算了。',
+    '林林，等妈妈开完会，记得告诉她卡在抽屉里，再去拿一本书。',
+    '林林，等妈妈开完会，记得告诉她卡在抽屉里，再告诉爸爸一遍。',
+    '林林，等妈妈每次开完会，记得告诉她卡在抽屉里。',
+    '林林，等妈妈开完会，记得告诉她们卡在抽屉里。',
+    '林林，等妈妈开完会，记得告诉妈妈朋友卡在抽屉里。',
+    'After Ava finishes rehearsal, please tell them that the spare key is in the hall.',
+  ])('rejects unsupported, ambiguous or reported wording (%s)', (line) => {
+    expect(exactHandover(handoverDialogue(line))).toBeUndefined()
+  })
+
+  it('requires verified original parties and a unique approved third person', () => {
+    const source = handoverDialogue('等妈妈开完会，告诉她卡在抽屉里。')
+    const evidence = source.evidence[0]!
+    expect(exactHandover({ ...source, handoverRecipients: undefined })).toBeUndefined()
+    expect(exactHandover({ ...source, handoverRecipients: [{ personId: 'child', aliases: ['妈妈'] }] })).toBeUndefined()
+    expect(exactHandover({ ...source, handoverRecipients: [{ personId: 'parent', aliases: ['妈妈'] }] })).toBeUndefined()
+    expect(exactHandover({ ...source, evidence: [{ ...evidence, addresseePersonId: undefined }] })).toBeUndefined()
+    expect(exactHandover({ ...source, evidence: [{ ...evidence, kind: 'message' }] })).toBeUndefined()
+    expect(exactHandover({ ...source, handoverRecipients: [...source.handoverRecipients!, { personId: 'other', aliases: ['妈妈'] }] }))
+      .toBeUndefined()
+  })
+})
 
 describe('semantic extraction', () => {
   it('sends text and authorized context and validates generic facts, intent conditions, and source-relative timing', async () => {

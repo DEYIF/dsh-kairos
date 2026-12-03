@@ -7,7 +7,7 @@ import { canRememberEvidence, type EvidenceAccess, type MemoryRuntime, type Noti
 import type { SemanticDecision, SemanticEpisode, SemanticEvidence, SemanticPredicate, SemanticValue } from './semantics.ts'
 import type { Claim, Evidence, Grant, Person } from './types.ts'
 import { roomContinuationWindowMs, roomMaxTurns } from './room-conversation.ts'
-import { exactTemporaryStandingPermission } from './standing-extractor.ts'
+import { exactHandover, exactTemporaryStandingPermission, type HandoverCandidate } from './standing-extractor.ts'
 
 type ExtractionEvidence = SemanticExtractionInput['evidence'][number]
 type CandidateIntent = SemanticExtractionResult['intents'][number]
@@ -38,6 +38,8 @@ export interface ScopedEvidenceProjectionPolicy {
   observationBinding?: ObservationBinding
   addressedReminders?: { channelsByRecipient: Readonly<Record<string, string>> }
   ambientReminders?: { channelsBySpeakerAndRecipient: Readonly<Record<string, Readonly<Record<string, string>>>> }
+  ambientHandovers?: readonly AmbientHandover[]
+  handoverSourceBinding?: { endpointId: string; revision: number }
   /** Maximum lifetime of explicit standing ambient agreements, measured from the source timestamp. */
   futureEpisodeWindowMs?: number
   /** Set only by the native room audio adapter, which supplies verified predecessor references. */
@@ -48,6 +50,15 @@ export interface ScopedEvidenceProjectionPolicy {
   /** Clock used to recheck expiry after waiting for the extractor. */
   clock?: () => number
   active?: () => boolean
+}
+
+export interface AmbientHandover {
+  speakerId: string
+  addresseeId: string
+  recipientId: string
+  aliases: string[]
+  channel: string
+  validForMs: number
 }
 
 export const proposalActivationReasons = [
@@ -162,8 +173,9 @@ export async function projectScopedEvidence(
   const noScopedPredicates = observationPredicates !== undefined
     && (!observationPredicates.length || (episode !== undefined && !predicateHints.length))
   const standingContext = standingExceptionContext(runtime, input, policy, basis, input.now)
-  const result: SemanticExtractionResult = noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' }
-    : await extractor({
+  const handoverRoutes = policy.handoverSourceBinding && input.mode === 'ambient' && input.kind === 'asr'
+    ? policy.ambientHandovers?.filter(route => route.speakerId === basis.speaker && route.addresseeId === basis.addressee) : undefined
+  const extractionInput: SemanticExtractionInput = {
     scopeId: policy.scopeId,
     timeZone: policy.timeZone,
     interactionMode: input.mode,
@@ -185,13 +197,17 @@ export async function projectScopedEvidence(
     predicateKeys: priorPredicateKeys(runtime, policy, knownPeople, input.now)
       .filter(key => observationPredicates === undefined || observationPredicates.some(predicate => predicate.key === key)),
     ...(predicateHints.length && { predicateHints }),
+    ...(handoverRoutes?.length && { handoverRecipients: handoverRoutes.map(route => ({ personId: route.recipientId, aliases: route.aliases })) }),
     ...(standingContext && { standingException: {
       originalText: standingContext.originalText,
       action: standingContext.candidate.message,
       conditions: standingContext.candidate.when
         .map(predicate => predicate.value).filter((value): value is string => typeof value === 'string'),
     } }),
-  })
+  }
+  const handover = exactHandover(extractionInput)
+  const result: SemanticExtractionResult = handover ? { intents: [], facts: [] }
+    : noScopedPredicates ? { intents: [], facts: [], observationGrounding: 'no_conditions' } : await extractor(extractionInput)
 
   return store.transaction(() => {
     const now = Math.max(input.now, policy.clock?.() ?? input.now)
@@ -242,6 +258,11 @@ export async function projectScopedEvidence(
       withdrawnActionIds.push(...applyTemporaryStandingPermission(runtime, input, policy, basis, basisAccess, standingContext.intent, now))
     }
     const intents = new Map<string, ProjectedIntent>()
+    const handoverRoute = handover && handoverRoutes?.find(route => route.recipientId === handover.recipientPersonId)
+    if (handover && handoverRoute) {
+      const projected = projectHandover(runtime, policy, basis, handover, handoverRoute, now)
+      if (projected) intents.set(projected.id, projected)
+    }
     for (const candidate of result.intents) {
       if (!citesBasis(candidate, basis) || !validCandidatePeople(candidate, knownPeople, policy)) continue
       const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
@@ -521,6 +542,40 @@ function validCandidatePeople(candidate: CandidateIntent, known: Set<string>, po
   const role = actor?.role
   if (role && ![...known].some(id => ownValue(policy.rolesByPerson, id)?.includes(role))) return false
   return true
+}
+
+function projectHandover(runtime: MemoryRuntime, policy: ScopedEvidenceProjectionPolicy, basis: Basis,
+  handover: HandoverCandidate, route: AmbientHandover, now: number): ProjectedIntent | undefined {
+  const source = policy.handoverSourceBinding
+  const from = basis.evidence.occurredTo ?? basis.evidence.occurredFrom
+  const { recipientId, speakerId, addresseeId, channel, validForMs } = route
+  if (!source || from === undefined || from > now || !Number.isSafeInteger(validForMs) || validForMs <= 0) return
+  const until = from + validForMs
+  if (!Number.isSafeInteger(until) || now >= until) return
+  const grants = runtime.store.listGrants(policy.scopeId, now)
+  if (!grants.some(grant => grant.validFrom <= from
+    && canRememberEvidence(grant, recipientId, policy.purpose, basis.evidence.sourceKey, 'asr'))) return
+
+  const candidate = { evidenceIds: [basis.evidence.id], actor: { personId: recipientId }, recipientPersonId: recipientId,
+    when: handover.when, exceptions: [], time: null, message: handover.message }
+  const id = projectedIntentId(basis.evidence.id, policy.purpose, candidate)
+  const terminal = runtime.terminalFor(policy.scopeId, recipientId, channel)
+  if (!grants.some(grant => matchesDelivery(grant, recipientId, channel, policy.purpose, basis.evidence.sourceKey, true, terminal?.id))) {
+    return { id, state: 'proposed', candidate, reason: 'delivery_not_authorized' }
+  }
+  const conditions = policy.bindStandingConditions?.(candidate, recipientId, now)
+  if (!conditions?.when.length || conditions.when.some(predicate => !predicate.connector)) {
+    return { id, state: 'proposed', candidate, reason: 'condition_binding_unavailable' }
+  }
+  runtime.putIntent({
+    rule: { id, scope_id: policy.scopeId, source: 'ambient_claim', actor: { person_id: recipientId }, when: conditions.when,
+      valid_from: from, valid_until: until, max_evidence_age_ms: 30_000 },
+    handoverRoute: { scopeId: policy.scopeId, purpose: policy.purpose, sourceKey: basis.evidence.sourceKey,
+      endpointId: source.endpointId, sourceRevision: source.revision, speakerId, addresseeId, recipientId },
+    basisEvidenceId: basis.evidence.id, basisAccess: { kind: 'asr', subjectIds: [speakerId, addresseeId, recipientId] },
+    recipientId, purpose: policy.purpose, channel, terminal, text: candidate.message, revision: 1, state: 'active',
+  })
+  return { id, state: 'active', candidate }
 }
 
 function activeNotice(

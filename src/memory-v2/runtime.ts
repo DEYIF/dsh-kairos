@@ -22,6 +22,18 @@ export interface NoticeIntent {
   prerequisiteReview?: 'repaired' | 'required'
   report?: ReportActionRef
   terminal?: TerminalRef
+  handoverRoute?: HandoverRoute
+}
+
+export interface HandoverRoute {
+  scopeId: string
+  purpose: string
+  sourceKey: string
+  endpointId: string
+  sourceRevision: number
+  speakerId: string
+  addresseeId: string
+  recipientId: string
 }
 
 export class IntentStateConflictError extends Error {}
@@ -131,6 +143,7 @@ function payload<T>(row: PayloadRow): T { return JSON.parse(row.payload) as T }
 export class MemoryRuntime {
   private structuredSourceCurrent?: (source: StructuredSourceIdentity) => boolean
   private observationBindingCurrent?: (binding: ObservationBindingIdentity) => boolean
+  private handoverRouteCurrent?: (route: HandoverRoute) => boolean
 
   constructor(
     readonly store: MemoryStore,
@@ -158,6 +171,10 @@ export class MemoryRuntime {
 
   setObservationBindingCurrent(check: (binding: ObservationBindingIdentity) => boolean): void {
     this.observationBindingCurrent = check
+  }
+
+  setHandoverRouteCurrent(check: (route: HandoverRoute) => boolean): void {
+    this.handoverRouteCurrent = check
   }
 
   terminalFor(scopeId: string, recipientId: string, channel: string): TerminalRef | undefined {
@@ -366,7 +383,7 @@ export class MemoryRuntime {
   }
 
   private temporaryStandingPermission(intent: NoticeIntent, now: number): string | undefined {
-    if (intent.rule.source !== 'ambient_claim' || intent.episodeId !== undefined) return
+    if (intent.handoverRoute || intent.rule.source !== 'ambient_claim' || intent.episodeId !== undefined) return
     const rows = this.store.db.prepare(`
       SELECT evidence_id AS evidenceId,payload FROM v2_temporary_standing_permission
       WHERE scope_id=? AND intent_id=? AND valid_from<=? AND valid_until>?
@@ -521,6 +538,7 @@ export class MemoryRuntime {
     return rows.map(row => payload<NoticeIntent>(row))
       .filter(usesEpisode)
       .filter(intent => intent.episodeId === undefined || intent.episodeId === episode.id)
+      .filter(intent => !intent.handoverRoute || intent.recipientId === episode.actor?.person_id)
   }
 
   evaluateDue(now: number): SemanticDecision[] {
@@ -558,17 +576,22 @@ export class MemoryRuntime {
         this.recordDecision(intent, occurrence, now, closed)
         return closed
       }
-      const evidence = observed.filter(item => this.canUseObservation(intent, item, now))
+      const evidence = observed.filter(item => this.canUseObservation(intent, item, now)
+        && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity)))
       const authorized = this.allowed(intent, now)
       const permissionId = authorized && episode?.scope_id === scopeId && compareActor(intent.rule.actor, episode.actor) === 'match'
         ? this.temporaryStandingPermission(intent, now) : undefined
-      const result = permissionId ? temporaryPermissionDecision(permissionId) : evaluateOpportunity({
+      let result: SemanticDecision = permissionId ? temporaryPermissionDecision(permissionId) : evaluateOpportunity({
         intent: intent.rule,
         episode,
         evidence,
         now,
         authorization: authorized ? 'allowed' : 'denied',
+        ...(intent.handoverRoute && { min_independent_sources: 1 }),
       })
+      if (result.kind === 'deliver' && intent.handoverRoute && this.hasHandoverAction(scopeId, id, occurrence)) {
+        result = { kind: 'silent', reason: 'handover_already_scheduled', evidence_ids: [] }
+      }
       const sequence = this.recordDecision(intent, occurrence, now, result)
       if (result.kind === 'deliver' && this.mode === 'active') {
         const matches = new Set(result.evidence_ids)
@@ -590,6 +613,12 @@ export class MemoryRuntime {
       }
       return result
     })
+  }
+
+  private hasHandoverAction(scopeId: string, intentId: string, occurrence: string): boolean {
+    return this.store.db.prepare(`SELECT 1 FROM v2_notice_action WHERE scope_id=? AND intent_id=?
+      AND (status='sent' OR terminal_uncertain=1 OR (occurrence_id<>? AND status<>'canceled')) LIMIT 1`)
+      .get(scopeId, intentId, occurrence) !== undefined
   }
 
   private recordDecision(intent: NoticeIntent, occurrence: string, now: number, result: SemanticDecision): number {
@@ -625,6 +654,7 @@ export class MemoryRuntime {
   private allowed(intent: NoticeIntent, now: number, ignoreMute = false): boolean {
     if (intent.prerequisiteReview === 'required'
       || this.store.isEvidenceWithdrawn(intent.rule.scope_id, intent.basisEvidenceId)) return false
+    if (intent.handoverRoute && this.handoverRouteCurrent?.(intent.handoverRoute) !== true) return false
     if (!ignoreMute && this.store.db.prepare('SELECT 1 FROM v2_notice_recipient_mute WHERE scope_id=? AND purpose=? AND recipient_id=? AND intent_id=? AND muted=1')
       .get(intent.rule.scope_id, intent.purpose, intent.recipientId, intent.rule.id)) return false
     if (intent.channel !== 'local-file'
