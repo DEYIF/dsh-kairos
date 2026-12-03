@@ -25,6 +25,7 @@ const extractionInput = z.strictObject({
     timeOrigin: timeOriginSchema.optional(),
     speakerPersonId: reference.optional(),
     addresseePersonId: reference.optional(),
+    addresseeVocative: z.string().min(1).max(4000).optional(),
     observedPersonId: reference.optional(),
   })).min(1).max(20),
   people: z.array(z.strictObject({

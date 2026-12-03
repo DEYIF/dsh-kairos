@@ -4,7 +4,7 @@ const retentionMs = roomContinuationWindowMs * 2
 const maxRooms = 128
 
 export type RoomAttribution =
-  | { kind: 'explicit'; addresseeKey: string }
+  | { kind: 'explicit'; addresseeKey: string; vocative: string }
   | { kind: 'follow_up' }
   | { kind: 'acknowledgement' }
   | { kind: 'ambiguous' }

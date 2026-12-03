@@ -175,6 +175,9 @@ export async function projectScopedEvidence(
   const standingContext = standingExceptionContext(runtime, input, policy, basis, input.now)
   const handoverRoutes = policy.handoverSourceBinding && input.mode === 'ambient' && input.kind === 'asr'
     ? policy.ambientHandovers?.filter(route => route.speakerId === basis.speaker && route.addresseeId === basis.addressee) : undefined
+  const payload = basis.evidence.payload
+  const vocative = policy.verifyRoomContinuations && input.mode === 'ambient' && input.kind === 'asr'
+    && basis.addressee && payload && typeof payload === 'object' && !Array.isArray(payload) && payload.addresseeVocative
   const extractionInput: SemanticExtractionInput = {
     scopeId: policy.scopeId,
     timeZone: policy.timeZone,
@@ -187,6 +190,7 @@ export async function projectScopedEvidence(
       timeOrigin: origin,
       speakerPersonId: basis.speaker,
       addresseePersonId: basis.addressee,
+      ...(typeof vocative === 'string' && { addresseeVocative: vocative }),
       observedPersonId,
     }],
     people: basis.people.map(person => ({

@@ -105,6 +105,7 @@ export interface NativeSignal {
   capturedTo?: string
   actorKey?: string
   addresseeKey?: string
+  addresseeVocative?: string
   attributionEvidenceId?: string
 }
 const activityWindow = {
@@ -634,12 +635,14 @@ export class NativeIngress {
   }
 
   /** Called by the authenticated room-provider ingress. Binding resolves both provider principals. */
-  enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now(), attributionEvidenceId?: string): boolean {
+  enqueueRoomUtterance(input: NativeRoomUtterance, now = Date.now(),
+    attribution?: { evidenceId?: string; vocative?: string }): boolean {
     const verified = nativeRoomUtteranceSchema.safeParse(input)
     if (!verified.success) return false
     const { speakerKey, addresseeKey, ...utterance } = verified.data
     return this.enqueue({
-      ...utterance, actorKey: speakerKey, addresseeKey, attributionEvidenceId, source: 'room-dialogue', kind: 'asr', mode: 'ambient',
+      ...utterance, actorKey: speakerKey, addresseeKey, addresseeVocative: attribution?.vocative,
+      attributionEvidenceId: attribution?.evidenceId, source: 'room-dialogue', kind: 'asr', mode: 'ambient',
     }, now)
   }
 
@@ -1160,7 +1163,9 @@ export class NativeIngress {
         scopeId: binding.scopeId, id, kind: signal.kind, sourceKey: binding.sourceKey,
         externalId: id, receivedAt: millis(signal.recordedAt) ?? now, ...from,
         parentIds: signal.source === 'room-dialogue' && signal.attributionEvidenceId ? [signal.attributionEvidenceId] : undefined,
-        payload: { [payloadKey]: signal.text.trim().slice(0, 4000) }, participants,
+        payload: { [payloadKey]: signal.text.trim().slice(0, 4000),
+          ...(signal.source === 'room-dialogue' && !addressedRoom && signal.addresseeVocative
+            && { addresseeVocative: signal.addresseeVocative }) }, participants,
       },
     }
   }

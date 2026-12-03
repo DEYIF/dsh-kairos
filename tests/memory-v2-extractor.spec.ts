@@ -69,6 +69,14 @@ function handoverDialogue(text: string): SemanticExtractionInput {
 }
 
 describe('grounded conversational handover', () => {
+  it('uses the admitted room alias as the address even when the member has a different display name', () => {
+    const source = handoverDialogue('小林。等妈妈有空的时候，告诉她门卡放桌上。')
+    expect(exactHandover(source)).toBeUndefined()
+    source.evidence[0]!.addresseeVocative = '小林'
+    expect(exactHandover(source)).toMatchObject({ intermediaryPersonId: 'child', recipientPersonId: 'mother',
+      when: [{ key: 'condition', value: '有空的时候' }], message: '门卡放桌上。' })
+  })
+
   it.each([
     ['林林，等妈妈开完会，记得告诉她图书馆的借阅证在玄关的抽屉里。', 'mother', '开完会', '图书馆的借阅证在玄关的抽屉里。'],
     ['林林！爸爸忙完後，要讓他知道備用電池在工具箱裡。', 'father', '忙完', '備用電池在工具箱裡。'],
@@ -741,6 +749,20 @@ describe('semantic extraction', () => {
       time: null, message: rule.actionQuote,
     }] })
     expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('binds a sentence-separated habitual direction to the enrolled room nickname', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const { messages } = JSON.parse(String(init?.body))
+      expect(JSON.parse(messages[1].content).listenerName).toBe('小林')
+      return completion({ rule: { targetQuote: '小林', standingQuote: '写作业的时候', conditions: ['写作业', '玩手机'],
+        exceptionGroups: [], actionQuote: '不要玩手机' } })
+    })
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!,
+      text: '小林。写作业的时候不要玩手机。', addresseeVocative: '小林' }] })).resolves.toMatchObject({
+      compiledStanding: true, intents: [expect.objectContaining({ actor: { personId: 'child' }, recipientPersonId: 'child' })],
+    })
   })
 
   it.each([

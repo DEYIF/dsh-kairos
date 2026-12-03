@@ -542,7 +542,7 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           const queued = Boolean(transcript && addresseeKey && native.enqueueRoomUtterance({
             endpointId: current.endpointId, externalId, capturedFrom, capturedTo, text: transcript,
             speakerKey: current.speakerKey, addresseeKey,
-          }, now, resolution?.evidenceId))
+          }, now, { evidenceId: resolution?.evidenceId, vocative: attribution.kind === 'explicit' ? attribution.vocative : undefined }))
           const evidenceId = queued && turn ? native.roomAudioEvidenceId(current.endpointId, externalId) : undefined
           return { queued, turn, evidenceId }
         })

@@ -13,15 +13,16 @@ const nativeShadow = process.argv.length === 3 && process.argv[2] === '--native-
 const legacyWorkAfterRollback = process.argv.length === 3 && process.argv[2] === '--legacy-work-after-rollback'
 const legacyWork = (process.argv.length === 3 && process.argv[2] === '--legacy-work') || legacyWorkAfterRollback
 const legacyReminderReschedule = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-reschedule'
-assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule,
-  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule]')
+const legacyAvailability = process.argv.length === 3 && process.argv[2] === '--legacy-availability'
+assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule || legacyAvailability,
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule | --legacy-availability]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
 const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
-const port = legacyWork || legacyReminderReschedule ? 3185 : 3184
+const port = legacyWork || legacyReminderReschedule || legacyAvailability ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -83,6 +84,7 @@ async function fixture(operation, input) {
     import { UnitStore } from './src/units.ts'
     import { MemoryGateway } from './src/memory.ts'
     import { reminderOutboundId, reminderText } from './src/source.ts'
+    import { AvailabilityStore } from './src/availability.ts'
     import { MemoryStore } from './src/memory-v2/store.ts'
     const [operation, payload] = process.argv.slice(1)
     const input = JSON.parse(payload)
@@ -124,6 +126,21 @@ async function fixture(operation, input) {
         const [fact] = result.facts
         console.log(JSON.stringify({ factId: fact.id, eventId: result.event.id, eventRevision: result.event.revision,
           deliveryVersion: fact.deliveryVersion, dueAt: fact.dueAt, outboundId: reminderOutboundId(fact), text: reminderText(fact) }))
+      } else if (operation === 'seed-availability') {
+        const seeded = state.transaction(() => {
+          const availability = new AvailabilityStore(state)
+          const busy = availability.record({ title: '合成忙碌区间', startAt: input.busyFrom, endAt: input.busyTo, source: 'manual' })
+          const facts = Object.fromEntries([['hard', '准点提醒'], ['flexible', '可延后的提醒']].map(([timing, subject]) => {
+            const fact = store.record({ subject, text: '合成评审资料', dueAt: input.dueAt, kind: 'schedule', timing,
+              delivery: 'notify', audience: 'owner_private', interruptionPolicy: 'direct', channel: input.channel })
+            return [timing, { id: fact.id, outboundId: reminderOutboundId(fact), text: reminderText(fact) }]
+          }))
+          return { busyId: busy.id, ...facts }
+        })
+        console.log(JSON.stringify(seeded))
+      } else if (operation === 'cancel-availability') {
+        const busy = new AvailabilityStore(state).cancel(input.busyId)
+        assert.equal(busy?.status, 'cancelled')
       } else throw new Error('Unknown fixture operation')
     }
     `, '--', operation, JSON.stringify(input)], { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
@@ -436,6 +453,58 @@ async function verifyLegacyReminderReschedule(stateFile) {
     revisedReceipt: revised.outboundId, revisedStatus: 'sent', revisedDeliveredIn: 'legacy', privateBridgeCalls: prepared.length }, null, 2))
 }
 
+async function verifyLegacyAvailability(stateFile) {
+  const ms = Date.now()
+  const iso = value => new Date(value).toISOString()
+  const busyFrom = iso(ms - 60_000)
+  const busyTo = iso(ms + 30 * 60_000)
+  const dueAt = iso(ms + 15_000)
+  const expectedAvailableAt = iso(Date.parse(busyTo) + 10 * 60_000)
+  await writeFile(stateFile, '{}\n', { flag: 'wx' })
+  const { hard, flexible, busyId } = await fixture('seed-availability', { stateFile, channel, busyFrom, busyTo, dueAt })
+  const deferred = async () => {
+    const view = await overview()
+    const fact = view.facts.find(row => row.id === flexible.id)
+    if (fact?.availableAt !== expectedAvailableAt || nativeReceipt(hard.outboundId) !== 'sent') return
+    assert.equal(fact.status, 'waiting')
+    assert(Date.parse(view.generatedAt) >= Date.parse(dueAt))
+    assert.equal(fact.dueAt, dueAt)
+    assert.deepEqual(view.availability.items.map(item => item.id), [busyId])
+    assert.equal(view.availability.busy, true)
+    assert.equal(view.availability.nextAvailableAt, expectedAvailableAt)
+    assert.equal(nativeReceipt(flexible.outboundId), undefined)
+    return fact
+  }
+  const delivered = fact => ({ id: fact.outboundId, userId, text: fact.text })
+
+  await launch('Start', 'active')
+  await waitFor(deferred, 'DSH hard send with a flexible reminder deferred during busy time')
+  assert.deepEqual(prepared, [delivered(hard)])
+  await launch('Stop')
+
+  await launch('Start', 'legacy')
+  await waitFor(deferred, 'busy interval and deferred fact survive active to legacy rollback')
+  assert.deepEqual(prepared, [delivered(hard)])
+  await launch('Stop')
+
+  await fixture('cancel-availability', { stateFile, busyId })
+  await launch('Start', 'legacy')
+  const released = await waitFor(async () => {
+    const view = await overview()
+    assert.deepEqual(view.availability.items, [])
+    assert.equal(view.availability.busy, false)
+    const fact = view.facts.find(row => row.id === flexible.id)
+    return fact?.status === 'done' && nativeReceipt(flexible.outboundId) === 'sent' ? fact : undefined
+  }, 'flexible reminder released by cancellation of persisted busy interval')
+  assert.equal(released.dueAt, dueAt)
+  assert.equal(released.availableAt, undefined)
+  assert.deepEqual(prepared, [delivered(hard), delivered(flexible)])
+  assert.deepEqual(receipts().map(row => [row.id, row.status]), [[hard.outboundId, 'sent'], [flexible.outboundId, 'sent']])
+  console.log(JSON.stringify({ scopeId, dueAt, busyTo, expectedAvailableAt, hard: { id: hard.id, sentIn: 'active' },
+    flexible: { id: flexible.id, heldIn: ['active', 'legacy'], sentIn: 'legacy', dueAtAfterCancellation: released.dueAt },
+    privateBridgeCalls: prepared.length }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -448,6 +517,7 @@ try {
   assert.notEqual(transport.address().port, 8788)
   if (legacyWork) await verifyLegacyWork(stateFile)
   else if (legacyReminderReschedule) await verifyLegacyReminderReschedule(stateFile)
+  else if (legacyAvailability) await verifyLegacyAvailability(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')

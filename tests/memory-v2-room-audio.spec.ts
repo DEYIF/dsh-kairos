@@ -181,8 +181,9 @@ describe('room audio intake', () => {
   })
 
   it('projects the enrolled speaker and resolved addressee exactly once through the native queue', async () => {
-    const spokenToSecond = '森森：回家以後記得把圖書放好。'
+    const spokenToSecond = '森森。回家以後記得把圖書放好。'
     const h = setup(vi.fn<Transcribe>(async () => ({ transcript: spokenToSecond })))
+    h.db.putPerson({ scopeId, id: second, displayName: '林森' })
     h.grantAll()
     expect(await h.post()).toEqual({ status: 202, body: { queued: true } })
     expect(await h.post()).toEqual({ status: 202, body: { queued: false } })
@@ -191,7 +192,7 @@ describe('room audio intake', () => {
     await h.drain()
     expect(h.extractor).toHaveBeenCalledTimes(1)
     expect(h.extractor.mock.calls[0]?.[0].evidence[0]).toMatchObject({ kind: 'asr', text: spokenToSecond,
-      speakerPersonId: speaker, addresseePersonId: second, occurredAt: h.capturedFrom,
+      speakerPersonId: speaker, addresseePersonId: second, addresseeVocative: '森森', occurredAt: h.capturedFrom,
     })
     expect(await h.post()).toEqual({ status: 202, body: { queued: false } })
     expect(h.transcribe).toHaveBeenCalledTimes(1)

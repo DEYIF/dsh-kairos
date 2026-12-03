@@ -33,7 +33,8 @@ const asr = createRoomAudioFixture(roomText, { anchorText: outsideRouteText })
 const speaker = 'father'
 const listener = 'child'
 const recipient = 'mother'
-const displayNames = { [speaker]: '爸爸', [listener]: withAvailability ? '小雨' : '小宇', [recipient]: withAvailability ? '媽媽' : '妈妈' }
+const listenerAlias = withAvailability ? '小雨' : '小宇'
+const displayNames = { [speaker]: '爸爸', [listener]: '林雨', [recipient]: withAvailability ? '媽媽' : '妈妈' }
 const availability = { key: 'availability.state', value: 'free' }
 const scopeId = runtime
 const timeZone = 'Asia/Hong_Kong'
@@ -147,7 +148,7 @@ try {
       channel: 'local-file', validForMs: 600_000 }],
   } })
   const issueRoom = speakerKey => command('source-credential-issue', { input: { ...room, speakerKey, addresseeKey: listener,
-    audio: { addressees: [{ key: listener, aliases: [displayNames[listener]] }] },
+    audio: { addressees: [{ key: listener, aliases: [listenerAlias] }] },
   } })
   const roomCredential = await issueRoom(speaker)
   const unauthorizedRoomCredential = await issueRoom(recipient)

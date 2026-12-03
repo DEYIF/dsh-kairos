@@ -567,6 +567,19 @@ export class MemoryRuntime {
     return rows.map(row => payload<StoredSemanticEvidence>(row))
   }
 
+  private usableObservations(intent: NoticeIntent, observed: StoredSemanticEvidence[], now: number): StoredSemanticEvidence[] {
+    return observed.filter(item => this.canUseObservation(intent, item, now)
+      && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity)))
+  }
+
+  private assessOpportunity(intent: NoticeIntent, now: number, authorization: 'allowed' | 'denied',
+    evidence: StoredSemanticEvidence[], episode?: SemanticEpisode): SemanticDecision {
+    return evaluateOpportunity({
+      intent: intent.rule, episode, evidence, now, authorization,
+      ...(intent.handoverRoute && { min_independent_sources: 1 }),
+    })
+  }
+
   private evaluate(intent: NoticeIntent, occurrence: string, now: number, observed: StoredSemanticEvidence[],
     episode?: SemanticEpisode, canceledActions?: string[]): SemanticDecision {
     const { scope_id: scopeId, id } = intent.rule
@@ -576,19 +589,12 @@ export class MemoryRuntime {
         this.recordDecision(intent, occurrence, now, closed)
         return closed
       }
-      const evidence = observed.filter(item => this.canUseObservation(intent, item, now)
-        && (!intent.handoverRoute || item.event_at >= (intent.rule.valid_from ?? Infinity)))
+      const evidence = this.usableObservations(intent, observed, now)
       const authorized = this.allowed(intent, now)
       const permissionId = authorized && episode?.scope_id === scopeId && compareActor(intent.rule.actor, episode.actor) === 'match'
         ? this.temporaryStandingPermission(intent, now) : undefined
-      let result: SemanticDecision = permissionId ? temporaryPermissionDecision(permissionId) : evaluateOpportunity({
-        intent: intent.rule,
-        episode,
-        evidence,
-        now,
-        authorization: authorized ? 'allowed' : 'denied',
-        ...(intent.handoverRoute && { min_independent_sources: 1 }),
-      })
+      let result = permissionId ? temporaryPermissionDecision(permissionId)
+        : this.assessOpportunity(intent, now, authorized ? 'allowed' : 'denied', evidence, episode)
       if (result.kind === 'deliver' && intent.handoverRoute && this.hasHandoverAction(scopeId, id, occurrence)) {
         result = { kind: 'silent', reason: 'handover_already_scheduled', evidence_ids: [] }
       }
@@ -807,11 +813,17 @@ export class MemoryRuntime {
     if (!row) return false
     const decision = payload<{ revision: number; result: SemanticDecision }>(row)
     if (decision.revision !== action.revision || decision.result.kind !== 'deliver') return false
-    if (!decision.result.evidence_ids.length) return true
     const intent = this.getIntent(action.scopeId, action.intentId)
     if (!intent) return false
-    const evidence = this.episodeEvidence(action.scopeId, occurrenceId)
-    return decision.result.evidence_ids.every(id => evidence.some(item => item.id === id && this.canUseObservation(intent, item, now)))
+    if (!usesEpisode(intent)) return true
+    const episode = this.store.db.prepare('SELECT payload FROM v2_episode_context WHERE scope_id=? AND episode_id=?')
+      .get(action.scopeId, occurrenceId) as PayloadRow | undefined
+    if (!episode) return false
+    const evidence = this.usableObservations(intent, this.episodeEvidence(action.scopeId, occurrenceId), now)
+    const available = new Set(evidence.map(item => item.id))
+    // A later source report can supersede the proof that first set the action's expiry.
+    return decision.result.evidence_ids.every(id => available.has(id))
+      && this.assessOpportunity(intent, now, 'allowed', evidence, payload<SemanticEpisode>(episode)).kind === 'deliver'
   }
 
   async dispatchNext(send: DispatchNotice, now: number): Promise<boolean> {

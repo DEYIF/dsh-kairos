@@ -245,6 +245,52 @@ describe('memory v2 persistent runtime', () => {
     expect(runtime.listActions('home')[0]?.status).toBe('canceled')
   })
 
+  it.each(['submitted', 'sending'] as const)(
+    'rechecks the newer proof in a %s notice when its source validity expires', async status => {
+      const runtime = setup()
+      const purpose = 'household-assistance'
+      const phone = { sourceKey: 'phone-activity', endpointId: 'assigned-phone', bindingRevision: 3 }
+      runtime.setStructuredSourceCurrent(identity => identity.scopeId === 'home'
+        && identity.sourceKey === phone.sourceKey && identity.endpointId === phone.endpointId
+        && identity.bindingRevision === phone.bindingRevision)
+      runtime.store.putGrant({ scopeId: 'home', id: 'phone-memory', grantedByPersonId: 'child', subjectPersonId: 'child',
+        granteeRef: 'kairos', purpose, operation: 'remember', confirmationEvidenceId: 'talk', validFrom: now - 200,
+        restrictions: { sourceKeys: [phone.sourceKey], kinds: ['connector'] },
+      })
+      runtime.putIntent({ rule: { id: 'study-current', scope_id: 'home', source: 'ambient_claim', actor: { person_id: 'child' },
+        when: [{ key: 'activity', value: 'homework' }, { key: 'condition', value: 'using phone for entertainment',
+          connector: { ...phone, key: 'foreground', value: 'entertainment' } }],
+        exceptions: [[{ key: 'condition', value: 'looking up references', exclusive: true,
+          connector: { ...phone, key: 'foreground', value: 'reference' } }]],
+      }, basisEvidenceId: 'talk', recipientId: 'child', purpose, text: '先把作业做完。', channel: 'local-file', revision: 1, state: 'active' })
+
+      const context = episode('study-current')
+      const recordPhone = (id: string, at: number, expiresAt: number) => runtime.recordObservation({
+        scopeId: 'home', id, sourceKey: phone.sourceKey, externalId: id, kind: 'connector', receivedAt: at,
+        occurredFrom: at, occurredTo: at + 1,
+      }, { ...context, event_at: at }, [{ key: 'foreground', value: 'entertainment' }], at, {
+        access: { kind: 'connector', subjectIds: ['child'] }, purpose,
+        structuredState: { endpointId: phone.endpointId, bindingRevision: phone.bindingRevision, validUntil: expiresAt },
+      })
+      observe(runtime, context, 'room-camera', [{ key: 'activity', value: 'homework' }])
+      expect(recordPhone('original-phone', now, now + 900)[0]?.kind).toBe('deliver')
+      const { action } = runtime.listActions('home')[0]!
+      expect(action.expiresAt).toBe(now + 900)
+      await runtime.dispatchNext(() => 'submitted', now)
+      if (status === 'sending') expect(runtime.beginDelivery(action.id)).toBe(true)
+      expect(recordPhone('new-phone', now + 10, now + 40)[0]?.evidence_ids).toEqual(['new-phone', 'study-current/room-camera/'])
+      if (status === 'sending') {
+        expect(runtime.allowsSendingPlayback(action, now + 39)).toBe(true)
+        expect(runtime.allowsSendingPlayback(action, now + 40)).toBe(false)
+        expect(runtime.listActions('home')[0]?.status).toBe('sending')
+      } else {
+        expect(runtime.validateDelivery(action.id, action.id, action.text, now + 39)).toEqual(action)
+        expect(runtime.validateDelivery(action.id, action.id, action.text, now + 40)).toBeUndefined()
+        expect(runtime.listActions('home')[0]?.status).toBe('canceled')
+      }
+    },
+  )
+
   it('records shadow decisions and honors grant withdrawal between submit and channel send', async () => {
     for (const mode of ['shadow', 'active'] as const) {
       const runtime = setup(mode)

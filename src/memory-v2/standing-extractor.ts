@@ -123,7 +123,8 @@ export function standingIntentInput(input: SemanticExtractionInput): StandingInt
   if (!personId || (ambient && personId === source.speakerPersonId)) return
   const person = input.people.find(participant => participant.id === personId)
   if (!person) return
-  const listenerName = ambient && person.name && citesText(source.text, person.name) ? person.name : undefined
+  const listenerName = ambient ? verifiedVocative(source.text, source.addresseeVocative)
+    ?? (person.name && citesText(source.text, person.name) ? person.name : undefined) : undefined
   return {
     wire: { interaction: addressed ? 'addressed_self' : 'ambient_addressee', text: source.text,
       ...(listenerName && { listenerName }) },
@@ -147,7 +148,11 @@ function citesText(text: string, citation: string): boolean {
 
 function isOpeningVocative(text: string, name: string): boolean {
   const speech = text.trimStart()
-  return speech.startsWith(name) && /^\s*[,，:：!！]/u.test(speech.slice(name.length))
+  return speech.startsWith(name) && /^\s*[,，:：!！.。]/u.test(speech.slice(name.length))
+}
+
+function verifiedVocative(text: string, vocative?: string): string | undefined {
+  if (vocative && isOpeningVocative(text, vocative)) return vocative
 }
 
 function directiveText(action: string): string {
@@ -217,7 +222,7 @@ export function exactHandover(input: SemanticExtractionInput): HandoverCandidate
   if (!intermediary) return
   const text = source.text.trim()
   if (unquotedText(text) !== text || /[?？“”‘’「」『』"\p{Cc}\p{Cf}]/u.test(text)) return
-  const listener = intermediary.name
+  const listener = verifiedVocative(text, source.addresseeVocative) ?? intermediary.name
   const afterListener = listener && text.startsWith(listener) ? text.slice(listener.length) : undefined
   const statement = afterListener && /^\s*[,，:：!！.。]/u.test(afterListener)
     ? afterListener.replace(/^[\s,，:：!！.。]+/u, '') : text

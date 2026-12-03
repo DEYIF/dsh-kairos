@@ -74,12 +74,11 @@ function normalizeAlias(value: string): string {
   return value.normalize('NFKC').trim().replace(/^@/u, '').trim().toLowerCase()
 }
 
-/** Resolves literal opening vocatives against enrolled aliases. Speaker identity belongs to the caller. */
-export function resolveRoomAddressee(
+function findRoomVocative(
   transcript: string,
   aliases: readonly RoomAlias[],
   verifiedSpeakerId?: string,
-): string | undefined {
+): Extract<RoomAttribution, { kind: 'explicit' }> | undefined {
   const names = new Map<string, Set<string>>()
   for (const { personId, aliases: labels } of aliases) {
     for (const label of labels) {
@@ -90,28 +89,34 @@ export function resolveRoomAddressee(
       names.set(key, people)
     }
   }
-  const clauses = transcript.normalize('NFKC').trim().split(/[,:!?.;。！？\n]/u)
-  const candidates = new Set<string>()
+  const clauses = transcript.trim().split(/[,，:：!！?？.。;；\n]/u)
+  const candidates = new Map<string, string>()
   for (const clause of clauses) {
-    const tokens = clause.split('、').map(normalizeAlias)
-    const matches = tokens.map(token => names.get(token))
-    if (matches.some(people => !people)) {
+    const matches = clause.split('、').map(token => ({ vocative: token.trim(), people: names.get(normalizeAlias(token)) }))
+    if (matches.some(({ people }) => !people)) {
       // An incomplete list of names makes the intended audience uncertain.
-      if (tokens.length > 1 && matches.some(Boolean)) return
+      if (matches.length > 1 && matches.some(({ people }) => people)) return
       break
     }
-    for (const people of matches) {
-      for (const person of people ?? []) candidates.add(person)
+    for (const { vocative, people } of matches) {
+      for (const person of people ?? []) {
+        if (!candidates.has(person)) candidates.set(person, vocative)
+      }
     }
   }
   if (candidates.size !== 1) return
-  const [recipient] = candidates
-  return recipient === verifiedSpeakerId ? undefined : recipient
+  const [addresseeKey, vocative] = candidates.entries().next().value!
+  if (addresseeKey !== verifiedSpeakerId) return { kind: 'explicit', addresseeKey, vocative }
+}
+
+/** Resolves literal opening vocatives against enrolled aliases. Speaker identity belongs to the caller. */
+export function resolveRoomAddressee(transcript: string, aliases: readonly RoomAlias[], verifiedSpeakerId?: string): string | undefined {
+  return findRoomVocative(transcript, aliases, verifiedSpeakerId)?.addresseeKey
 }
 
 export function classifyRoomAttribution(transcript: string, aliases: readonly RoomAlias[], speakerKey: string): RoomAttribution {
-  const addresseeKey = resolveRoomAddressee(transcript, aliases, speakerKey)
-  if (addresseeKey) return { kind: 'explicit', addresseeKey }
+  const explicit = findRoomVocative(transcript, aliases, speakerKey)
+  if (explicit) return explicit
   const normalized = transcript.normalize('NFKC').trim()
   const standalone = normalized.replace(/[.!。]+$/u, '').trim()
   if (/^(?:(?:好的?,?\s*)?我(?:知道|明白)了|i understand|i got it|got it)$/iu.test(standalone)) {
