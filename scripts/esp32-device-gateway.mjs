@@ -31,6 +31,8 @@ const ROOM_STREAM_BLOCK_BYTES = 4 * PCM_BYTES_PER_SECOND
 const ROOM_STREAM_CLOCK_LAG_MS = 150
 const PLAYBACK_CHECK_PATH = '/kairos/api/memory-v2/esp32-playback-check'
 const PLAYBACK_CHECK_TIMEOUT_MS = 4_000
+const PLAYBACK_RECHECK_INTERVAL_MS = 500
+const PLAYBACK_RECHECK_TIMEOUT_MS = 800
 const playbackProof = /^[a-f0-9]{64}$/u
 const SPEECH_WINDOW_MS = 2500
 const LOG_PREFIX = '[esp32-device-gateway]'
@@ -798,7 +800,7 @@ export async function createDeviceGateway({
     }
   }
 
-  async function verifyPlayback(deliveryId, deviceId, proof, signal) {
+  async function verifyPlayback(deliveryId, deviceId, proof, signal, timeoutMs = PLAYBACK_CHECK_TIMEOUT_MS) {
     if (!playbackCheckUrl) {
       throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
     }
@@ -808,7 +810,7 @@ export async function createDeviceGateway({
         method: 'POST', redirect: 'error',
         headers: { 'content-type': 'application/json', 'x-kairos-token': token },
         body: JSON.stringify({ id: deliveryId, deviceId, proof }),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(PLAYBACK_CHECK_TIMEOUT_MS)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       })
     } catch {
       throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
@@ -818,6 +820,30 @@ export async function createDeviceGateway({
       if (response.status >= 500) throw new PlaybackAuthorizationError('Playback authorization is unavailable', 503, 'offline')
       throw new PlaybackAuthorizationError('Playback authorization is no longer valid', 409, 'stale', false)
     }
+  }
+
+  async function watchPlaybackAuthorization(session, body, entry, signal) {
+    const expiresAt = Date.parse(body.expiresAt)
+    const remaining = () => Number.isFinite(expiresAt) ? expiresAt - Date.now() : Infinity
+    const stillPlaying = () => !signal.aborted && session.pending.get(entry.id) === entry
+    let nextCheck = performance.now() + PLAYBACK_RECHECK_INTERVAL_MS
+    try {
+      while (stillPlaying()) {
+        const wait = Math.min(Math.ceil(nextCheck - performance.now()), remaining())
+        if (wait > 0) await delay(wait, undefined, { signal })
+        if (!stillPlaying()) return
+        if (remaining() <= 0 || (body.localRoomRecall === true && !session.autonomous)) break
+        nextCheck = performance.now() + PLAYBACK_RECHECK_INTERVAL_MS
+        const timeout = Math.min(PLAYBACK_RECHECK_TIMEOUT_MS, remaining())
+        if (timeout <= 0) break
+        await verifyPlayback(entry.deliveryId, session.deviceId, body.roomPlaybackCheck, signal, timeout)
+      }
+    } catch {
+      // A rejection or an unavailable verifier ends the current guarded playback.
+    }
+    if (!stillPlaying()) return
+    entry.finish({ status: 'interrupted', error: 'Playback authorization expired or changed' })
+    void send(session.socket, { type: 'cancel', id: entry.id }).catch(() => {})
   }
 
   async function play(session, body, deliveryId, ledger) {
@@ -911,9 +937,11 @@ export async function createDeviceGateway({
             void send(session.socket, { type: 'cancel', id }).catch(() => {})
           }
         })()
+        const authorization = body.roomPlaybackCheck !== undefined
+          ? watchPlaybackAuthorization(session, body, entry, abort.signal) : undefined
         const result = await entry.promise
         abort.abort()
-        await transmitting
+        await Promise.all([transmitting, authorization])
         await writeFile(ledger, JSON.stringify(result))
         trace('play.done', {
           id: deliveryId, deviceId: session.deviceId, backend, encoding: codec ? 'opus' : 'pcm',

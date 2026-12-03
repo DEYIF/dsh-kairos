@@ -28,8 +28,13 @@ export class Esp32PlaybackChecks {
   check({ proof, id, deviceId }: PlaybackRequest, now: number): boolean {
     const playback = this.pending.get(proof)
     if (!playback || playback.id !== id || playback.deviceId !== deviceId) return false
-    this.pending.delete(proof)
-    return now < playback.expiresAt && playback.allowed(now)
+    let allowed = false
+    try {
+      allowed = now < playback.expiresAt && playback.allowed(now)
+      return allowed
+    } finally {
+      if (!allowed) this.pending.delete(proof)
+    }
   }
 }
 

@@ -508,6 +508,7 @@ test('checks guarded room recall after local synthesis and reuses the durable pl
         expect(commands).toEqual(['hello.ack', 'play', 'pcm', 'play.end'])
         expect(fallbacks()).toBe(1)
         expect(connections()).toBe(0)
+        await delay(550)
         expect(checks).toHaveLength(1)
       } finally {
         response.resolve(403)
@@ -516,6 +517,83 @@ test('checks guarded room recall after local synthesis and reuses the durable pl
     }, true, utteranceUrl)
   })
 })
+
+test('revokes guarded Qwen playback while the board is still receiving audio', () => {
+  let requests = 0
+  const recheck = Promise.withResolvers<number>()
+  return withPlaybackAuthorization(() => ++requests === 1 ? 204 : recheck.promise, async (utteranceUrl, checks) => {
+    await qwenFixture(async ({ request, devicePort, submit, fallbacks }) => {
+      const commands: Array<{ type: string; id?: number }> = []
+      const device = await connect(devicePort, () => (bytes, isBinary) => {
+        commands.push(isBinary ? { type: 'pcm' } : JSON.parse(bytes.toString()))
+      })
+      try {
+        const body = { id: 'guarded-qwen-revoked', device: 'lckfb-szpi', text: '撤回后停止播报',
+          roomPlaybackCheck: playbackProof }
+        const playing = request('/say', body)
+        const upstream = await submit
+        qwenDelta(upstream, Buffer.alloc(3840))
+        await expect.poll(() => commands.some(command => command.type === 'pcm')).toBe(true)
+        await expect.poll(() => checks.length).toBe(2)
+        await delay(525)
+        expect(checks).toHaveLength(2)
+        expect(commands.map(command => command.type)).not.toContain('play.end')
+        recheck.resolve(403)
+        expect(await playing).toMatchObject({ status: 200, data: { status: 'interrupted' } })
+        await expect.poll(() => commands.find(command => command.type === 'cancel')?.id)
+          .toBe(commands.find(command => command.type === 'play')?.id)
+        expect(fallbacks()).toBe(0)
+        expect(await request('/say', body)).toMatchObject({ status: 200, data: { status: 'interrupted' } })
+        expect(checks).toHaveLength(2)
+        expect(commands.filter(command => command.type === 'play')).toHaveLength(1)
+      } finally {
+        recheck.resolve(403)
+        device.close()
+      }
+    }, false, utteranceUrl)
+  })
+})
+
+test.each(['denied', 'unavailable', 'expired'] as const)(
+  'stops guarded room playback after play.end when authorization is %s', async reason => {
+    let requests = 0
+    await withPlaybackAuthorization(() => {
+      if (++requests === 1 || reason === 'expired') return 204
+      return reason === 'denied' ? 403 : new Promise<number>(() => {})
+    }, async (utteranceUrl, checks) => {
+      await qwenFixture(async ({ request, devicePort, connections, fallbacks }) => {
+        const commands: Array<{ type: string; id?: number }> = []
+        const boardEnded = Promise.withResolvers<void>()
+        const device = await connect(devicePort, () => (bytes, isBinary) => {
+          const command = isBinary ? { type: 'pcm' } : JSON.parse(bytes.toString())
+          commands.push(command)
+          // Receiving play.end does not prove that the board has drained its audio buffers.
+          if (command.type === 'play.end') boardEnded.resolve()
+        })
+        try {
+          device.send(JSON.stringify({ type: 'state', autonomous: true }))
+          await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+          const body = { id: 'kairos-room-recall:' + 'e'.repeat(64), device: 'lckfb-szpi', text: '播报时检查权限',
+            expiresAt: new Date(Date.now() + (reason === 'expired' ? 750 : 30_000)).toISOString(),
+            roomPlaybackCheck: playbackProof }
+          const auth = { 'x-kairos-token': token }
+          const playing = request('/say/room-memory', body, auth)
+          await boardEnded.promise
+          expect(commands.map(command => command.type)).toEqual(['hello.ack', 'play', 'pcm', 'play.end'])
+          expect(await playing).toMatchObject({ status: 502, data: { status: 'interrupted' } })
+          await expect.poll(() => commands.find(command => command.type === 'cancel')?.id)
+            .toBe(commands.find(command => command.type === 'play')?.id)
+          expect(await request('/say/room-memory', body, auth)).toMatchObject({ status: 502, data: { status: 'interrupted' } })
+          expect(checks).toHaveLength(2)
+          expect(connections()).toBe(0)
+          expect(fallbacks()).toBe(1)
+        } finally {
+          device.close()
+        }
+      }, true, utteranceUrl)
+    })
+  },
+)
 
 test('refuses a guarded room playback when the configured utterance origin is not loopback', () =>
   qwenFixture(async ({ request, devicePort }) => {

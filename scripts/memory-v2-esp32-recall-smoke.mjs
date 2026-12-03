@@ -15,6 +15,7 @@ import { createRoomSpeakerFixture, roomAudioModel } from './memory-v2-room-audio
 import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
 import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
 import { createRoomSpeakerSource } from './room-speaker-source.mjs'
+import { createRoomPresenceSource } from './room-presence-source.mjs'
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtime = 'esp32-recall-' + randomUUID().slice(0, 8)
@@ -205,6 +206,7 @@ try {
   const gatewayToken = gateway.trim()
   let nextWave
   let captures = 0
+  let holdPlaybackReceipt = false
   const playback = new Map()
   board = new WebSocket('wss://127.0.0.1:' + gatewayWssPort + '/device', {
     ca, headers: { authorization: 'Bearer ' + gatewayToken },
@@ -215,6 +217,7 @@ try {
         assert.equal(bytes[0], 1)
         const current = playback.get(bytes.readUInt32BE(1))
         assert(current)
+        assert(!current.canceled, 'Audio must stop after the device receives a cancel command')
         current.bytes += bytes.length - 5
         current.nonSilent ||= bytes.subarray(5).some(byte => byte !== 0)
         return
@@ -236,13 +239,18 @@ try {
         board.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
       } else if (message.type === 'play') {
         assert(!playback.has(message.id))
-        playback.set(message.id, { bytes: 0, nonSilent: false, ended: false })
+        playback.set(message.id, { bytes: 0, nonSilent: false, ended: false, canceled: false })
       } else if (message.type === 'play.end') {
         const current = playback.get(message.id)
         assert(current?.nonSilent)
         assert.equal(current.bytes, message.samples * 2)
         current.ended = true
-        board.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+        if (!holdPlaybackReceipt) {
+          board.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+        }
+      } else if (message.type === 'cancel' && playback.has(message.id)) {
+        playback.get(message.id).canceled = true
+        board.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'interrupted' }))
       }
     } catch (error) { fixtureError = error }
   })
@@ -412,8 +420,31 @@ try {
     await createNotice('recognized-alone')
     await waitNotice('recognized-alone', 'sent')
     assert.equal(playback.size, 2)
+
+    holdPlaybackReceipt = true
+    await reportAudience(true)
+    await createNotice('visitor-during-output')
+    const reading = await waitFor(() => {
+      const captures = [...playback.values()]
+      return captures.length === 3 && captures[2].ended ? captures[2] : undefined
+    }, 'simulation retaining the board playback receipt')
+    assert(reading.bytes > 0)
+    assert(!reading.canceled)
+    const playingAction = await action('visitor-during-output')
+    assert.equal(noticeReceipt(playingAction.action.id), 'pending')
+    const publishPresence = createRoomPresenceSource({ baseUrl, tokenEnv: 'KAIROS_FIXTURE_AUDIENCE_TOKEN',
+      roomId: deviceId, recipientId: speakerId }, { token: audienceCredential.token })
+    const visitorAt = Date.now()
+    assert.deepEqual(await publishPresence({ roomId: deviceId, observedAt: new Date(visitorAt).toISOString(),
+      complete: true, occupants: [speakerId, listenerId] }), { status: 'recorded' })
+    await waitFor(() => reading.canceled, 'ESP32 cancellation after a visitor arrives during playback')
+    const interrupted = await waitNotice('visitor-during-output', 'dropped')
+    assert.equal(interrupted.status, 'unknown')
+    assert.equal(playback.size, 3)
+    assert(Date.now() - visitorAt < 4_000, 'The simulator must be canceled well before its playback timeout')
     audienceControls = { visitorBeforeRecall: 'dropped', uncertainBeforeNotice: 'dropped',
-      revokedBeforeNotice: 'dropped', knownAloneNotice: 'sent', playbackCount: playback.size }
+      revokedBeforeNotice: 'dropped', knownAloneNotice: 'sent', visitorAfterFinalFrame: 'interrupted',
+      playedCompletely: 2, playbackCount: playback.size }
   }
 
   const archive = await readArchive()

@@ -549,9 +549,11 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 
 共享 ESP32 可要求确认收件人独处后再播报 V2 主动提醒和房间记忆查询。先登记一个 `connector` 来源，使用 `devicePersonId` 绑定收件人，用 `audienceDeviceId` 绑定实际板 ID。为同一成员和用途授予该来源的 `remember`，`kinds` 填 `room-audience`。用 `source-credential-issue` 为该来源登记 `evidence: [{"key":"room.recipient_alone","values":[true,false]}]`。在 `terminal-bind` 中将 `audienceEndpointId` 设为该连接器的端点。更新该设置会增加终端绑定版本，之前引用旧版本的待发动作会失效。
 
-状态来源向 `POST /kairos/api/memory-v2/room-audience` 提交 `observedAt` 和 `recipientAlone`，使用该连接器的 `x-kairos-source-token`。状态使用 `true`、`false` 或 `null`，采集时间为带偏移的 ISO 时间。每个来源只保留最新状态，同一时刻报告冲突时保持未知。发送前复核房间、收件人、用途、来源凭据和记忆授权。首批音频生成后，网关通过固定回环端点再次核对独处状态和提醒资格或查询结果，再向板端发送播放指令。确认独处的最长有效期为 15 秒。当前检查覆盖首次发出播放命令前的变化，播放期间的访客变化仍需单独接入。
+状态来源向 `POST /kairos/api/memory-v2/room-audience` 提交 `observedAt` 和 `recipientAlone`，使用该连接器的 `x-kairos-source-token`。状态使用 `true`、`false` 或 `null`，采集时间为带偏移的 ISO 时间。每个来源只保留最新状态，同一时刻报告冲突时保持未知。发送前复核房间、收件人、用途、来源凭据和记忆授权。首批音频生成后，网关通过固定回环端点核对独处状态和提醒资格或查询结果，再向板端发送播放指令。播放开始后约每 500 毫秒复核一次，直到收到板端 `play.done`。授权撤回、独处状态过期或复核超时时，网关向板端发送 `cancel` 并持久记录播放中断。确认独处的最长有效期为 15 秒。
 
-真实试用需要能独立确认在场状态的已登记来源。`node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 用合成状态、实际 DSH 和模拟板验证放行与静默。添加 `--whisper` 使用本机 Whisper 转写合成语音。
+在场来源可以把受信任房间快照通过 stdin 传给 `node scripts/room-presence-source.mjs --config <path>`。配置文件包含 `baseUrl`、`tokenEnv`、`roomId` 和 `recipientId`。每行输入包含房间 ID、原始 `observedAt`、名单是否完整的 `complete` 和 `occupants`。名单使用已登记的成员 ID，`null` 表示身份未知。连接器在本机判定独处，只上报来源时间和三值状态。原始名单留在本机。现场仍需独立来源提供时间和完整名单。
+
+`node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 使用合成在场状态、实际 DSH 和模拟板验证放行、静默和播放中断。模拟板延迟确认播放完成，在最后一帧发送后经在场连接器上报来访者，验证收到停止命令和 DSH 非送达回执。添加 `--whisper` 使用本机 Whisper 转写合成语音。
 
 ~~~powershell
 node scripts/memory-v2-esp32-recall-smoke.mjs
