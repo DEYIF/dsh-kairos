@@ -84,6 +84,7 @@ const ellipticalPermission = /^(?:你|您)\s*([^，,]+?)\s*(?:(?:就|也|才)\s*
 const englishPermissionCondition = /^(?:if|when|while|provided that)\s+([^,]+),\s*you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+)$/iu
 const englishPermissionSuffix = /^you\s+(?:may|can|are (?:allowed|permitted) to)\s+(.+?)\s+(?:if|when|while|provided that)\s+(.+)$/iu
 const alternativeCondition = /或者|或是|除非|\b(?:or|unless|except)\b/iu
+const ambiguousStandingAlternative = /或|除非|\b(?:or|unless|except)\b/iu
 const chineseSelfContext = /^((?:我|本人)[^,，]{1,160})[,，]\s*(?:如果|假如|若(?:是)?|要是)\s*(.+)$/u
 const chineseConditionStart = /^(?:如果|假如|若(?:是)?|要是)\s*/u
 const chineseConditionJoin = /\s*[,，]?\s*(?:而且|并且|並且)\s*/u
@@ -406,6 +407,22 @@ function hasImplicitScope(speech: string, rule: z.infer<typeof ruleSchema>): boo
   })
 }
 
+function withoutConditionDelimiters(source: string): string {
+  return source.replace(/^[\s,，]+/u, '')
+    .replace(/(?:[,，]\s*)?(?:\bthen\b|(?:那)?就|则|則)\s*$/iu, '').replace(/[\s,，]+$/u, '')
+}
+
+function splitStandingConjunction(source: string): string[] {
+  return source.split(chineseConditionJoin).flatMap(part => part.split(englishConditionJoin)).map(part => part.trim())
+}
+
+function validConditionSpans(clause: string, spans: string[], citations: string[]): boolean {
+  return spans.length <= 8 && spans.every(condition => condition && condition.length <= 450 && !/[,，]/u.test(condition)
+    && !chineseConditionStart.test(condition) && !/\bif\b/iu.test(condition)
+    && !calendar.test(condition) && !wallClock.test(condition) && citesText(clause, condition))
+    && citations.every(quote => spans.some(span => citesText(span, quote)))
+}
+
 function explicitAmbientConditions(speech: string, rule: z.infer<typeof ruleSchema>): string[] | undefined {
   const { standingQuote, actionQuote, conditions, exceptionGroups } = rule
   const clauses = speechClauses(speech)
@@ -428,14 +445,25 @@ function explicitAmbientConditions(speech: string, rule: z.infer<typeof ruleSche
   const prefix = main.slice(0, main.indexOf(actionQuote))
   const recurrenceMatch = recurrence.exec(prefix)
   if (!recurrenceMatch) return positive.length ? positive : undefined
-  const sequence = prefix.slice(recurrenceMatch.index + recurrenceMatch[0].length)
+  const sequence = withoutConditionDelimiters(prefix.slice(recurrenceMatch.index + recurrenceMatch[0].length))
   const antecedent = chineseAntecedent.exec(sequence) ?? englishAntecedent.exec(sequence)
-  if (!antecedent?.[1]) return positive.length ? positive : undefined
-  const trigger = sequence.slice(antecedent[0].length)
+  const conditional = antecedent ?? chineseConditionStart.exec(sequence) ?? /^(?:if|provided that)\b/iu.exec(sequence)
+  if (!conditional) return positive.length ? positive : undefined
+  if (ambiguousStandingAlternative.test(sequence)) return
+  const trigger = sequence.slice(conditional[0].length)
   if (!positive.some(condition => citesText(trigger, condition))) return
-  const activity = directiveText(antecedent[1].trim())
-  if (!activity || !citesText(main, activity) || calendar.test(activity) || wallClock.test(activity)) return
-  return positive.some(condition => citesText(condition, activity)) ? positive : [activity, ...positive]
+  const activityPhrase = antecedent?.[1]?.trim()
+  const activity = activityPhrase && directiveText(activityPhrase)
+  if (antecedent && (!activity || !citesText(main, activity) || calendar.test(activity) || wallClock.test(activity))) return
+  const terms = splitStandingConjunction(trigger)
+  if (terms.length === 1) {
+    return activity && !positive.some(condition => citesText(condition, activity)) ? [activity, ...positive] : positive
+  }
+  // A partial citation cannot narrow the conjunction in the speaker's own sentence.
+  const spans = activityPhrase ? [activityPhrase, ...terms] : terms
+  if (!validConditionSpans(main, spans, positive)) return
+  const compiledActivity = activityPhrase && positive.includes(activityPhrase) ? activityPhrase : activity
+  return [...new Set(compiledActivity ? [compiledActivity, ...terms] : terms)]
 }
 
 function explicitSelfConditions(speech: string,
@@ -448,26 +476,21 @@ function explicitSelfConditions(speech: string,
   const prefix = clause.slice(0, clause.indexOf(rule.actionQuote))
   const recurring = recurrence.exec(prefix)
   if (!recurring) return rule.conditions
-  const source = prefix.slice(recurring.index + recurring[0].length).replace(/^[\s,，]+/u, '')
-    .replace(/(?:[,，]\s*)?(?:\bthen\b|(?:那)?就|则|則)\s*$/iu, '').replace(/[\s,，]+$/u, '')
+  const source = withoutConditionDelimiters(prefix.slice(recurring.index + recurring[0].length))
   const temporal = chineseAntecedent.exec(source) ?? englishAntecedent.exec(source)
   const informal = temporal ? undefined : chineseSelfContext.exec(source)
   const conditionStart = chineseConditionStart.exec(source) ?? /^if\s+/iu.exec(source)
   const tail = temporal ? source.slice(temporal[0].length) : informal?.[2]
     ?? (conditionStart ? source.slice(conditionStart[0].length) : undefined)
   if (!tail) return rule.conditions
-  if (alternativeCondition.test(source)) return
+  if (ambiguousStandingAlternative.test(source)) return
   const context = temporal?.[1] ?? informal?.[1]
-  const spans = (context ? [context, ...tail.split(chineseConditionJoin)] : tail
-    .split(chineseConditionJoin).flatMap(part => part.split(englishConditionJoin)))
-    .map(condition => condition.trim())
+  const terms = splitStandingConjunction(tail)
+  const spans = context ? [context.trim(), ...terms] : terms
   if (spans.length === 1) return rule.conditions
   // This is the conjunction in the speaker's own sentence. A model quote may
   // identify part of it, but the complete source spans determine the trigger.
-  if (spans.length > 8 || spans.some(condition => !condition || condition.length > 450 || /[,，]/u.test(condition)
-    || chineseConditionStart.test(condition) || /\bif\b/iu.test(condition)
-    || calendar.test(condition) || wallClock.test(condition) || !citesText(clause, condition))
-    || !rule.conditions.every(quote => spans.some(span => citesText(span, quote)))) return
+  if (!validConditionSpans(clause, spans, rule.conditions)) return
   return [...new Set(spans.map(span => {
     const withoutSpeaker = span.replace(/^(?:我|本人)\s*|^i\s+/iu, '')
     return rule.conditions.includes(withoutSpeaker) ? withoutSpeaker : span

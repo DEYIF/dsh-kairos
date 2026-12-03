@@ -13,7 +13,17 @@ pwsh -File scripts/kairos-dev.ps1 -Action Stop
 
 `KAIROS_DSH_SOURCE_DIR` 用于在任意 worktree 找到现有的上游源码测试依赖。相邻检出的上游仓库可继续使用默认路径。`kairos-dev.ps1` 的 `DshInstallDir`、`SuperagentDir` 和 `Port` 参数可覆盖本机默认路径。
 
+### 回到原有 Kairos
+
+本机原版从 `E:/dsh-kairos` 的 `main` 加载插件，使用 DSH 的 `kairos` profile，服务端口为 `3083`。重构版从 `codex/kairos-memory-refactor` 的独立 worktree 加载插件，使用其 `.tmp-dsh` 下的 `kairos-dev` profile 和独立数据库。若要结束试用，在重构 worktree 执行 `pwsh -File scripts/kairos-dev.ps1 -Action Stop`。若试用时传了 `-RuntimeName` 或 `-Port`，停止时沿用原值。随后从原项目打开 `3083` 上的 Kairos。原实例仍在运行时可以直接使用。
+
+Git 分支切换只处理代码与被 Git 跟踪的文件。试用默认使用独立投递和测试凭据。若手动让同一块 ESP32 改连开发网关，回到原版时要恢复它原来的网关配对。若将真实账号或共享数据目录接到开发实例，外部消息和数据改动需分别处理。
+
+### 在开发实例内演练迁移与回退
+
 停止命名开发实例后，可用同一个 `-RuntimeName` 和 `-Port` 启动并指定 `-MemoryV2Mode legacy`、`shadow` 或 `active`。三种模式复用该实例的旧数据、V2 SQLite 和 DSH Outbox。启用 `-LegacyInboxFixturePort` 可把该实例的旧私聊投递指向独立回环测试端点。
+
+同一份旧数据切到 `active` 时，历史飞书私聊仍需完成提醒归属核对。合成回放使用实际旧收件箱和 V2 记忆代码，复现了旧版已生成一次提醒、V2 再从同一收件箱文件生成一条待投递提醒。旧收件箱的已读标记只证明 Router 接收过原消息。正式切换前需要核对原消息关联的提醒、收件人、到期时间与投递回执。
 
 同一 `RuntimeName` 的启动和停止会按顺序执行。两个并发启动命令若分别指定 `active` 和 `shadow`，后一个会等前一个完成并报告当前模式冲突。`-MemoryFixturePort` 也会拒绝生产保留端口和当前实例监听端口。
 
@@ -501,6 +511,8 @@ Qwen3-4B-Instruct-2507 Q4_K_M 的完整评估为 0/9。两条原话均生成合�
 ### 从原话提取长期约定
 
 开发 profile 可通过 `KAIROS_DEV_COMPACT_STANDING=1` 启用长期约定的紧凑提取。模型从参与者已核验的原话中引用适用范围、触发条件、例外和提醒内容。家庭对话中的约定也可以用「写作业的时候不要玩手机」一类由活动限定的指令表达。Kairos 核对原话中的活动范围和指令，禁止的行为是另一个待核对的触发条件。面向 Kairos 的本人请求绑定说话人，家庭环境对话绑定已经确认的受话人。含「今天」「这次」等限定的家庭指令可在已确认的当前活动内处理，通用抽取得到的跨活动候选保留为提案。激活仍经由成员、来源、有效期和投递授权判断。
+
+对明确长期适用且由「而且」「并且」等连接的条件，编译器直接核对原话并补齐模型漏摘的并列项。家庭约定中的已确认活动范围仍参与判断。遇到显式的「或」或混合逻辑，只保存为提案。带此类措辞的既有家庭约定需要用原话复核并按当前编译方式登记。
 
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-implicit` 在隔离 DSH 中运行两类家庭对话。带「这次」的指令即使被模型当作长期约定，也只留下提案，后来活动没有投递。由活动限定的长期约定在后来读到「查资料」时保持静默。随后获准手机报告娱乐状态和独立相机观察齐备，Outbox 只送达一次。模型响应、设备和对话是合成夹具。
 

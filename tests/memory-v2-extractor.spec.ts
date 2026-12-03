@@ -580,6 +580,58 @@ describe('semantic extraction', () => {
   })
 
   it.each([
+    {
+      text: '林林，以後配藥的時候，如果你聽到計時器響，而且桌上的標籤已經貼好，就把瓶子收起來。',
+      target: '林林', standing: '以後配藥的時候', action: '把瓶子收起來',
+      cited: ['你聽到計時器響'], expected: ['配藥', '你聽到計時器響', '桌上的標籤已經貼好'],
+    },
+    {
+      text: '林林，以后你摆摊时，如果收款结束，而且冰箱已经关上，就记得锁门。',
+      target: '林林', standing: '以后你摆摊时', action: '记得锁门',
+      cited: ['你摆摊', '收款结束'], expected: ['你摆摊', '收款结束', '冰箱已经关上'],
+    },
+    {
+      text: '林林，以后，如果烤箱已经预热，并且面团发起来，就请把面包放进烤箱。',
+      target: '林林', standing: '以后', action: '请把面包放进烤箱',
+      cited: ['面团发起来'], expected: ['烤箱已经预热', '面团发起来'],
+    },
+    {
+      text: 'From now on, while sewing, if the iron is hot, and the cord is plugged in, then please turn it off.',
+      target: null, standing: 'From now on, while sewing', action: 'please turn it off',
+      cited: ['the iron is hot'], expected: ['sewing', 'the iron is hot', 'the cord is plugged in'],
+    },
+  ])('preserves every required condition from a verified ambient directive ($text)', async ({
+    text, target, standing, action, cited, expected,
+  }) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(completion({ rule: {
+      targetQuote: target, standingQuote: standing, actionQuote: action, conditions: cited, exceptionGroups: [],
+    } }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    const result = await extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] })
+    expect(result).toMatchObject({ compiledStanding: true, intents: [{
+      evidenceIds: ['household-agreement'], actor: { personId: 'child' }, recipientPersonId: 'child',
+      when: expected.map(value => ({ key: 'condition', value })), message: action,
+    }] })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    '林林，以后进工作室时，如果烤箱还开着，或者熨斗还插着，就先断电。',
+    '林林，以后进工作室时，如果烤箱还开着，而且熨斗还插着或抽风机开着，就先断电。',
+  ])('keeps ambiguous ambient condition composition advisory in %s', async text => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ rule: { targetQuote: '林林', standingQuote: '以后进工作室时',
+        actionQuote: '先断电', conditions: ['烤箱还开着'], exceptionGroups: [] } }))
+      .mockResolvedValueOnce(completion({ intents: [], facts: [] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', compactStanding: true, fetchImpl })
+    await expect(extract({ ...standingDialogue, evidence: [{ ...standingDialogue.evidence[0]!, text }] }))
+      .resolves.toMatchObject({ standingReviewRequired: 'conditional', intents: [] })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
     { conditions: ['你可以继续录其他音轨'], exceptionGroups: [['你可以继续录其他音轨']] },
     { conditions: ['你开始讲话', '你可以继续录其他音轨'], exceptionGroups: [] },
   ])('keeps an unclear secondary trigger or unlabeled separate permission advisory with %j', async slots => {
@@ -658,6 +710,10 @@ describe('semantic extraction', () => {
   })
 
   it.each([
+    {
+      text: '以后如果我在门口，而且钥匙在桌上或手机没电，就提醒我。',
+      targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我', cited: '我在门口',
+    },
     {
       text: '以后，如果我在门口，或者钥匙还在桌上，就提醒我。',
       targetQuote: '我', standingQuote: '以后', actionQuote: '提醒我', cited: '钥匙还在桌上',
