@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { sampleAndPublish } from '../scripts/android-foreground-source.mjs'
+import { checkAndroidConnector, sampleAndPublish } from '../scripts/android-foreground-source.mjs'
 import { androidPackageName, parseAndroidForegroundPackage, projectAndroidForegroundFacts } from '../scripts/android-foreground-state.mjs'
 
 const legacy = '  mResumedActivity: ActivityRecord{7d9900 u0 dev.fixture.video/.MainActivity t41}'
@@ -74,6 +74,25 @@ const enrollment = {
 }
 const token = 'kairos-src-' + 'a'.repeat(43)
 const now = () => 1_800_000_000_000
+
+it('preflights the enrolled Android user and category without posting app or identity data', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'ready', fields: [
+    { key: enrollment.fieldKey, values: ['entertainment', 'research'] },
+  ] }))
+  const probeUser = vi.fn(async () => 0)
+  expect(await checkAndroidConnector(enrollment, { token, fetchImpl, probeUser }))
+    .toEqual({ ready: true, android: 'ready', endpoint: 'ready' })
+  expect(probeUser).toHaveBeenCalledWith(expect.objectContaining({ serial: enrollment.serial, androidUserId: 0 }))
+  const [url, request] = fetchImpl.mock.calls[0]!
+  expect(String(url)).toBe(enrollment.baseUrl + '/kairos/api/memory-v2/connector-evidence')
+  expect(request).toMatchObject({ method: 'GET', headers: { 'x-kairos-source-token': token } })
+  expect(request?.body).toBeUndefined()
+  const wrongUser = await checkAndroidConnector(enrollment, { token, fetchImpl, probeUser: async () => 10 })
+  expect(wrongUser).toEqual({ ready: false, android: 'wrong_user', endpoint: 'ready' })
+  const wrongCategories = await checkAndroidConnector({ ...enrollment, packageCategories: { 'dev.fixture.unknown': 'unknown' } },
+    { token, fetchImpl, probeUser })
+  expect(wrongCategories).toEqual({ ready: false, android: 'ready', endpoint: 'category_not_enrolled' })
+})
 
 it('publishes a category sample without forwarding Android app or user identifiers', async () => {
   const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: 'recorded' }, { status: 202 }))

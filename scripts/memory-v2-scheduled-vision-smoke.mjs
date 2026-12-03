@@ -425,6 +425,14 @@ try {
       evidenceTtlMs: 5_000, fieldKey: phoneState.key, packageCategories,
     }
     let androidReports = 0
+    const checkAndroid = token => adapter.checkAndroidConnector(androidConfig, { token, probeUser: async () => 0 })
+    if (adapter) {
+      assert.deepEqual(await checkAndroid(enrolledPhone.token), { ready: false, android: 'ready', endpoint: 'waiting_for_activity' })
+      assert.deepEqual(await checkAndroid('kairos-src-' + 'a'.repeat(43)),
+        { ready: false, android: 'ready', endpoint: 'unauthorized' })
+      assert.equal(memory.prepare('SELECT count(*) AS count FROM memory_evidence WHERE scope_id=? AND source_key=?')
+        .get(scopeId, phoneSource).count, 0)
+    }
 
     function sampleAndroid(packageName) {
       return adapter.sampleAndPublish(androidConfig, {
@@ -563,6 +571,7 @@ try {
     assert.equal((await publishPhone('phone-without-activity', true)).status, 'ignored')
 
     const first = await begin(desk, 'quiet-study-start', previousCaptures + 1)
+    if (adapter) assert.deepEqual(await checkAndroid(enrolledPhone.token), { ready: true, android: 'ready', endpoint: 'ready' })
     assert.equal(decision(first.id)?.reason, 'evidence_missing')
     assert.equal((await publishPhone('phone-idle', false)).status, 'recorded')
     assert.equal(decision(first.id)?.reason, 'condition_refuted')
@@ -628,7 +637,7 @@ try {
     const mode = implicit ? 'family-implicit' : android ? 'family-android' : 'family'
     console.log(JSON.stringify({ scopeId, mode, standingIntent: standing.rule.id, episodes: [first, second],
       phoneFalse: 'quiet', closedWindow: 'quiet', evidence: reasoning.evidence_ids, captures: captureCalls,
-      ...(android && { androidReports, androidUnmapped: 'quiet' }),
+      ...(android && { androidReports, androidUnmapped: 'quiet', androidPreflight: ['waiting_for_activity', 'unauthorized', 'ready'] }),
       ...(implicit && { episodeLimited: 'quiet', narrowPermission: 'quiet', earlierEpisode }),
       framesPerCapture: 1, audioSeconds: 0, persistedMediaFiles: 0, standingCalls, actionId: action.id, outbox: 'sent' }))
   }

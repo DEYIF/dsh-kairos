@@ -398,6 +398,8 @@ V2 定时取帧通过带凭据的 `/sense/vision-frame` 在内存中向视觉模
 
 按测试手机实际安装的应用替换示例包名。将签发的令牌设到配置指定的进程环境变量，再运行 `node scripts/android-foreground-source.mjs --config .tmp-dsh/android-foreground.json --once`。省略 `--once` 可持续采样。开发入口只接受本机环回地址。
 
+接入前可运行 `node scripts/android-foreground-source.mjs --config .tmp-dsh/android-foreground.json --check`。命令通过 ADB 查询指定设备当前的 Android 用户，并向独立 Kairos 实例执行带凭据的 GET。输出的 `android` 和 `endpoint` 分别报告设备和来源状态，包括等待活动、授权失效及类别未登记。预检只返回状态码，不读取前台应用，也不写入证据。 [AOSP 当前用户查询](https://android.googlesource.com/platform/frameworks/base/+/08e20afd61c8/services/core/java/com/android/server/am/ActivityManagerShellCommand.java)
+
 `node scripts/memory-v2-scheduled-vision-smoke.mjs --family-android` 使用 ADB 输出夹具和真实隔离 DSH，验证已登记的不同类别可以支持或反驳同一条件，未登记应用保持静默。相机证据和登记类别齐备后只投递一次。本机尚未发现可用于 USB ADB 联测的 Android 测试设备。
 
 `node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-calendar-android.json` 通过同一适配器摄入合成 ADB 输出，联通本地日程、实际语音和视觉模型、DSH 发件队列和模拟 ESP32。验收还要求未知报告到达时旧类别尚未过期，Kairos 撤回基于旧类别的待发提醒。
@@ -580,6 +582,26 @@ Kairos 用飞书消息 ID 去重。私聊事件须发生在登记之后，请求
 
 在场来源可以把受信任房间快照通过 stdin 传给 `node scripts/room-presence-source.mjs --config <path>`。配置文件包含 `baseUrl`、`tokenEnv`、`roomId` 和 `recipientId`。每行输入包含房间 ID、原始 `observedAt`、名单是否完整的 `complete` 和 `occupants`。名单使用已登记的成员 ID，`null` 表示身份未知。连接器在本机判定独处，只上报来源时间和三值状态。原始名单留在本机。现场仍需独立来源提供时间和完整名单。
 
+使用 Home Assistant 时，可以让具备完整名单的在场来源把上述四个字段写入一项实体的 `attributes.kairos_roster`，例如使用 MQTT Sensor 的 JSON 属性。Kairos 的适配器以只读方式读取指定实体。`observedAt` 由名单来源写入，同一份名单被反复读取时不续期。新鲜但不完整的名单会生成未知状态。实体不可用、字段无效或名单过期时，系统等待已有状态自然过期。适配器为获准接收的各成员分别提交原始报告时间与独处状态。 [Home Assistant REST](https://contributors.home-assistant.io/core/internals/rest-api/#get-apistatesentity_id) · [MQTT Sensor JSON 属性](https://www.home-assistant.io/integrations/sensor.mqtt/#json-attributes-topic-configuration)
+
+在独立开发实例中登记相应的在场连接器和来源令牌，然后为适配器写入配置。例如下面的 Home Assistant 实例通过本机端口提供测试实体。
+
+~~~json
+{
+  "homeAssistantUrl": "http://127.0.0.1:8123",
+  "homeAssistantTokenEnv": "KAIROS_HOME_ASSISTANT_TOKEN",
+  "entityId": "sensor.study_room_presence",
+  "baseUrl": "http://127.0.0.1:3183",
+  "roomId": "study-room",
+  "recipients": [{ "recipientId": "child", "tokenEnv": "KAIROS_ROOM_CHILD_AUDIENCE_TOKEN" }],
+  "pollIntervalMs": 2000
+}
+~~~
+
+使用 `node scripts/home-assistant-room-presence-source.mjs --config .tmp-dsh/home-assistant-room.json --once` 查看单次结果，去掉 `--once` 后持续读取。共享摄像头取帧前后会核对在场状态。及时到达的同源独处报告延续覆盖区间。人员变化、状态未知、超出有效期或来源重新绑定会结束原区间。
+
+`node scripts/memory-v2-fused-media-smoke.mjs tests/fixtures/fused-media/fixture-room-stream.json --shared-camera --home-assistant-audience` 用 Home Assistant 本地接口替身、实际 DSH 和本地模型验证此链路。状态未知、其他人在场或名单过期时不取帧。在场状态取帧途中改变时不保留视觉证据。独处状态连续刷新时，已经采到的帧仍然有效。
+
 `node scripts/memory-v2-esp32-recall-smoke.mjs --shared-audience` 使用合成在场状态、实际 DSH 和模拟板验证放行、静默和播放中断。模拟板延迟确认播放完成，在最后一帧发送后经在场连接器上报来访者，验证收到停止命令和 DSH 非送达回执。添加 `--whisper` 使用本机 Whisper 转写合成语音。
 
 ~~~powershell
@@ -655,4 +677,5 @@ node --experimental-transform-types scripts/memory-v2-media-bundle.mjs --bundle 
 - 旧版基线与 V2 影子模式用同一份合成旧状态回放，得到相同的六条真实 DSH Outbox 回执，覆盖硬时点双渠道、忙碌后补发、感知后选渠道、私聊报告和到期后复用既有工作区附件。复用路径无须新建 Worker，重启后仍只送达一次。取消项保持取消，重复导入无新增版本。
 - `node scripts/memory-v2-rollback-smoke.mjs --legacy-availability` 在独立 DSH 中检查忙碌期间的硬截止和弹性提醒。硬截止按时送达，弹性提醒保留原 `dueAt` 与延期时点，回退后仍处于等待。取消忙碌后，原提醒 ID 向本机私聊替身补发一次。
 - `node scripts/memory-v2-rollback-smoke.mjs --legacy-reminder-lost-ack` 验证私聊替身已接收但 DSH 尚未记入回执时的中断。切回旧模式后，DSH 用同一个消息 ID 重试，替身按 ID 只接受一次并返回回执。再次进入 active 后，同一条提醒被核对为已送达。
+- `node scripts/memory-v2-rollback-smoke.mjs --legacy-event-delete` 经旧工作台的实际删除入口验证事件删除。旧提醒回执撤回，重新进入 active 后两个分区的导入证据都同步撤回，相邻事件保留并正常发送。
 - 在途旧工单的只读接入已覆盖 DSH 重启与保留同一份库回退到旧模式。生产发件权切换、真机与真实模型的联合归因以及实体终端送达仍待现场验收。

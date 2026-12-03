@@ -721,6 +721,23 @@ export class NativeIngress {
     })
   }
 
+  structuredConnectorReadiness(endpointId: string, observedActivity?: ObservedConnectorActivity, now = Date.now()):
+    'ready' | 'waiting_for_activity' | 'permission_required' | 'local_provider_only' {
+    const row = this.binding('connector', endpointId)
+    if (!row) return 'permission_required'
+    const binding = JSON.parse(row.payload) as NativeBinding
+    if (binding.providerActivityWindow) return 'local_provider_only'
+    const activity = this.activity('connector', endpointId)
+    const currentActivity = activity && activity.startsAt <= now && now < activity.endsAt ? activity : undefined
+    const plan = observedActivity?.plan
+    const willOpen = plan?.endpointId === endpointId && this.currentConnectorPlan(plan)
+    const actorId = willOpen ? plan.actorId : currentActivity?.actorId ?? binding.devicePersonId
+    if (actorId && binding.devicePersonId && actorId !== binding.devicePersonId) return 'permission_required'
+    if (actorId && !this.canRememberConnectorState(binding, actorId, now, now)) return 'permission_required'
+    if (!actorId || !(willOpen || currentActivity)) return 'waiting_for_activity'
+    return 'ready'
+  }
+
   recordStructuredConnector(input: { endpointId: string; externalId: string; capturedFrom: string; capturedTo?: string;
     validUntil?: string; activityStartedAt?: string; activityEndsAt?: string; facts: readonly (SemanticFact & { truth: boolean })[],
     unknownKeys?: readonly string[],

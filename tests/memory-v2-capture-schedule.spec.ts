@@ -78,18 +78,20 @@ it('checks room audience before the camera, against its frame, and through seman
         report(updatedOccupancy)
         return sampled
       })
-      await run('denied')
+      await run(updatedOccupancy ? 'queued' : 'denied')
     }
     expect(sense).toHaveBeenCalledTimes(2)
-    expect(describeImage).not.toHaveBeenCalled()
+    expect(describeImage).toHaveBeenCalledOnce()
 
     now += task.intervalMs
     report(true)
     await run('queued')
     now++
     report(null)
-    native.tick(now)
-    await native.idle()
+    for (let pending = 0; pending < 2; pending++) {
+      native.tick(now)
+      await native.idle()
+    }
     expect(extract).not.toHaveBeenCalled()
 
     now += task.intervalMs
@@ -104,12 +106,72 @@ it('checks room audience before the camera, against its frame, and through seman
       semanticGate.resolve()
       await native.idle()
     }
-    expect(describeImage).toHaveBeenCalledTimes(2)
+    expect(describeImage).toHaveBeenCalledTimes(3)
     expect(store.listClaims(scopeId)).toEqual([])
   } finally {
     clock.mockRestore()
     store.close()
   }
+})
+
+it('clips room coverage after a late occupancy change, a credential rotation or an offline gap', () => {
+  const store = new MemoryStore(':memory:')
+  const base = 1_800_000_000_000
+  const scopeId = 'family'
+  const recipientId = 'member'
+  const purpose = 'study-help'
+  const sourceKey = 'audience'
+  const endpointId = 'room-audience'
+  const target = { endpointId, scopeId, recipientId, purpose, deviceId: 'shared-camera' }
+  try {
+    store.putScope({ id: scopeId, timeZone: 'Asia/Hong_Kong', kind: 'household' })
+    store.putPerson({ scopeId, id: recipientId })
+    store.appendEvidence({ scopeId, id: 'confirm', kind: 'confirmation', sourceKey: 'setup', externalId: '1', receivedAt: base })
+    store.putGrant({ scopeId, purpose, id: 'audience-memory', operation: 'remember', subjectPersonId: recipientId,
+      grantedByPersonId: recipientId, granteeRef: 'kairos', confirmationEvidenceId: 'confirm', validFrom: base,
+      restrictions: { sourceKeys: [sourceKey], kinds: ['room-audience'] },
+    })
+    const runtime = new MemoryRuntime(store, 'active')
+    const native = new NativeIngress(runtime, async () => ({ intents: [], facts: [] }))
+    native.bind({ scopeId, purpose, timeZone: 'Asia/Hong_Kong', devicePersonId: recipientId, source: 'connector',
+      endpointId, sourceKey, audienceDeviceId: target.deviceId })
+    const access = new SourceAccess(store, (source, id) => native.credentialBinding(source, id))
+    const credentialSettings = { source: 'connector', endpointId,
+      evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } as const
+    const original = access.issue(credentialSettings, base)
+    let token = original.token
+    const audience = new RoomAudience(store, native, access)
+    const record = (at: number, alone: boolean | null, receivedAt = at) =>
+      audience.record(token, { observedAt: new Date(base + at).toISOString(), recipientAlone: alone }, base + receivedAt)
+    const covers = (at: number, from: number, to = from) => audience.covers(target, base + at, base + from, base + to)
+
+    expect(record(0, true)).toBe('recorded')
+    expect(record(3_000, true)).toBe('recorded')
+    expect(record(5_000, true)).toBe('recorded')
+    expect(covers(5_000, 1_000, 2_000)).toBe(true)
+    expect(record(2_000, false, 6_000)).toBe('recorded')
+    expect(record(4_000, true, 6_000)).toBe('ignored')
+    expect(covers(6_000, 1_000, 2_000)).toBe(false)
+    expect(covers(6_000, 5_000)).toBe(true)
+    expect(record(5_000, null, 6_000)).toBe('recorded')
+    expect(covers(6_000, 5_000)).toBe(false)
+
+    expect(record(7_000, true)).toBe('recorded')
+    expect(record(8_000, true)).toBe('recorded')
+    access.revoke(original.id, base + 9_000)
+    expect(covers(9_000, 8_000)).toBe(false)
+    token = access.issue(credentialSettings, base + 9_000).token
+    expect(record(9_000, true)).toBe('recorded')
+    expect(covers(9_000, 8_000)).toBe(false)
+    expect(covers(9_000, 9_000)).toBe(true)
+
+    expect(record(22_000, true, 24_001)).toBe('recorded')
+    expect(covers(24_001, 20_000)).toBe(false)
+    expect(covers(24_001, 22_000)).toBe(true)
+    expect(record(36_000, true)).toBe('recorded')
+    expect(covers(37_000, 22_000)).toBe(false)
+    expect(covers(37_000, 24_000)).toBe(true)
+  } finally { store.close() }
 })
 
 it('accepts one bounded JPEG with exact bridge attribution', async () => {

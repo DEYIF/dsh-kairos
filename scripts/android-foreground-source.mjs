@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { androidPackageName, parseAndroidForegroundPackage, projectAndroidForegroundFacts } from './android-foreground-state.mjs'
 
 const runAdb = promisify(execFile)
+const sourceToken = /^kairos-src-[A-Za-z0-9_-]{43}$/u
 const configSchema = z.strictObject({
   baseUrl: z.string().url(),
   tokenEnv: z.string().regex(/^[A-Z][A-Z_0-9]*$/u),
@@ -38,11 +39,54 @@ function localEvidenceUrl(baseUrl) {
   return new URL('/kairos/api/memory-v2/connector-evidence', target)
 }
 
-async function queryActivityManager(config) {
-  const { stdout } = await runAdb(config.adbPath, ['-s', config.serial, 'shell', 'dumpsys', 'activity', 'activities'], {
-    encoding: 'utf8', windowsHide: true, timeout: 5_000, maxBuffer: 4 * 1024 * 1024,
+async function readAdb(config, args, maxBuffer) {
+  const { stdout } = await runAdb(config.adbPath, ['-s', config.serial, ...args], {
+    encoding: 'utf8', windowsHide: true, timeout: 5_000, maxBuffer,
   })
   return stdout
+}
+
+function queryActivityManager(config) {
+  return readAdb(config, ['shell', 'dumpsys', 'activity', 'activities'], 4 * 1024 * 1024)
+}
+
+async function probeAndroidUser(config) {
+  const output = await readAdb(config, ['shell', 'am', 'get-current-user'], 1_024)
+  const user = output.trim()
+  if (!/^\d{1,10}$/u.test(user)) throw new Error('ADB returned no current Android user')
+  return Number(user)
+}
+
+const connectorReadiness = z.object({
+  status: z.enum(['ready', 'waiting_for_activity', 'permission_required', 'local_provider_only']),
+  fields: z.array(z.object({ key: z.string(), values: z.array(z.unknown()) })),
+})
+
+/** Probe transport, user and endpoint registration without observing any app or publishing evidence. */
+export async function checkAndroidConnector(input, { token, probeUser = probeAndroidUser, fetchImpl = fetch } = {}) {
+  const config = configSchema.parse(input)
+  const target = localEvidenceUrl(config.baseUrl)
+  if (!sourceToken.test(token ?? '')) throw new Error('An enrolled connector token is required')
+  let endpoint = 'unreachable'
+  try {
+    const response = await fetchImpl(target, { method: 'GET', redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.timeout(5_000), headers: { 'x-kairos-source-token': token } })
+    if (response.ok) {
+      const parsed = connectorReadiness.safeParse(await response.json())
+      if (parsed.success) {
+        const field = parsed.data.fields.find(field => field.key === config.fieldKey)
+        endpoint = Object.values(config.packageCategories).every(category => field?.values.includes(category))
+          ? parsed.data.status : 'category_not_enrolled'
+      } else endpoint = 'invalid_response'
+    } else {
+      await response.body?.cancel().catch(() => {})
+      endpoint = response.status === 401 || response.status === 403 ? 'unauthorized' : 'unavailable'
+    }
+  } catch { /* The endpoint was unreachable. */ }
+  let android = 'unavailable'
+  try { android = await probeUser(config) === config.androidUserId ? 'ready' : 'wrong_user' }
+  catch { /* ADB or the explicitly selected device was unavailable. */ }
+  return { ready: android === 'ready' && endpoint === 'ready', android, endpoint }
 }
 
 /** Only category facts and a fresh observation time leave the host. */
@@ -51,7 +95,7 @@ export async function sampleAndPublish(input, {
 } = {}) {
   const config = configSchema.parse(input)
   const target = localEvidenceUrl(config.baseUrl)
-  if (!/^kairos-src-[A-Za-z0-9_-]{43}$/u.test(token ?? '')) {
+  if (!sourceToken.test(token ?? '')) {
     throw new Error('An enrolled connector token is required')
   }
   let dump
@@ -79,16 +123,23 @@ export async function sampleAndPublish(input, {
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' }, help: { type: 'boolean' } } })
+  const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' }, check: { type: 'boolean' }, help: { type: 'boolean' } } })
   if (values.help) {
-    console.log('node scripts/android-foreground-source.mjs --config <path> [--once]')
+    console.log('node scripts/android-foreground-source.mjs --config <path> [--once | --check]')
     return
   }
   if (!values.config) throw new Error('Supply --config with an Android foreground connector configuration')
   const config = configSchema.parse(JSON.parse((await readFile(resolve(values.config), 'utf8')).replace(/^\uFEFF/u, '')))
   localEvidenceUrl(config.baseUrl)
   const token = process.env[config.tokenEnv]?.trim()
-  if (!/^kairos-src-[A-Za-z0-9_-]{43}$/u.test(token ?? '')) throw new Error('Set the configured environment variable to the enrolled connector token')
+  if (!sourceToken.test(token ?? '')) throw new Error('Set the configured environment variable to the enrolled connector token')
+  if (values.check && values.once) throw new Error('Choose either --check or --once')
+  if (values.check) {
+    const result = await checkAndroidConnector(config, { token })
+    console.log(JSON.stringify(result))
+    if (!result.ready) process.exitCode = 1
+    return
+  }
   const stop = new AbortController()
   const abort = () => stop.abort()
   process.once('SIGINT', abort)

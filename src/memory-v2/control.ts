@@ -398,8 +398,13 @@ export function registerStructuredConnector(web: DeviceApiHost, native: NativeIn
     kind: 'exact', path: '/kairos/api/memory-v2/connector-evidence',
     async handler(request, response) {
       const token = request.headers['x-kairos-source-token']
-      if (typeof token !== 'string' || !access.authorize(token, 'connector')?.evidence) {
+      const route = typeof token === 'string' && access.authorize(token, 'connector')
+      if (!route || !route.evidence || typeof token !== 'string') {
         return send(response, { error: 'Unauthorized' }, 401)
+      }
+      if (request.method === 'GET') {
+        const status = native.structuredConnectorReadiness(route.endpointId, access.authorizeObservedActivity(token))
+        return send(response, { status, fields: route.evidence })
       }
       if (request.method !== 'POST') return send(response, { error: 'Unsupported method' }, 405)
       let event: z.output<typeof structuredConnectorEvent>

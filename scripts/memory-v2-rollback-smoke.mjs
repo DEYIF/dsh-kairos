@@ -15,15 +15,18 @@ const legacyWork = (process.argv.length === 3 && process.argv[2] === '--legacy-w
 const legacyReminderReschedule = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-reschedule'
 const legacyAvailability = process.argv.length === 3 && process.argv[2] === '--legacy-availability'
 const legacyReminderLostAck = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-lost-ack'
-assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck,
-  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack]')
+const legacyEventDelete = process.argv.length === 3 && process.argv[2] === '--legacy-event-delete'
+const legacyTest = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck || legacyEventDelete
+assert(process.argv.length === 2 || nativeShadow || legacyTest,
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback'
+  + ' | --legacy-reminder-reschedule | --legacy-availability | --legacy-reminder-lost-ack | --legacy-event-delete]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
 const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
-const port = legacyWork || legacyReminderReschedule || legacyAvailability || legacyReminderLostAck ? 3185 : 3184
+const port = legacyTest ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -131,11 +134,11 @@ async function fixture(operation, input) {
       } else if (operation === 'apply-reminder') {
         const gateway = new MemoryGateway(new EventStore(state), new UnitStore(state), store)
         const text = '合成评审提醒。'
-        const result = gateway.apply({ event: { eventKey: 'rollback-reschedule-test', title: '合成评审', time: input.dueAt },
+        const result = state.transaction(() => gateway.apply({ event: { eventKey: input.eventKey ?? 'rollback-reschedule-test', title: '合成评审', time: input.dueAt },
           fallbackChannel: input.channel,
           services: [{ serviceKey: 'reminder', subject: '合成评审', text, kind: 'schedule', timing: 'hard', delivery: 'notify',
             audience: 'owner_private', dueIntent: { kind: 'before_event', minutes: 0 } }],
-        })
+        }))
         assert.equal(result.facts.length, 1)
         const [fact] = result.facts
         console.log(JSON.stringify({ factId: fact.id, eventId: result.event.id, eventRevision: result.event.revision,
@@ -568,6 +571,86 @@ async function verifyLegacyReminderLostAck(stateFile) {
     restoredV2: reconciled.state }, null, 2))
 }
 
+async function verifyLegacyEventDelete(stateFile) {
+  await writeFile(stateFile, '{}\n', { flag: 'wx' })
+  const dueAt = new Date(Date.now() + 30_000).toISOString()
+  const target = await fixture('apply-reminder', { stateFile, channel, dueAt, eventKey: 'deleted-fixture-event' })
+  const neighbor = await fixture('apply-reminder', { stateFile, channel, dueAt, eventKey: 'retained-fixture-event' })
+  assert.notEqual(target.eventId, neighbor.eventId)
+  assert.notEqual(target.factId, neighbor.factId)
+
+  await launch('Start', 'active')
+  assert.equal((await enrollFixtureReminder(target.factId)).outboundId, target.outboundId)
+  const scopes = [scope, { ...scope, id: scopeId + '-second-import' }]
+  for (const item of scopes) {
+    assert.deepEqual(await command('import-legacy', { input: item }), { observationsInserted: 0, eventRevisions: 2, factRevisions: 2 })
+  }
+  const claims = (item, reminder) => readDatabase(memoryFile, `SELECT id,state FROM memory_claim
+    WHERE scope_id=? AND id IN (?,?) ORDER BY id`, item.id, 'legacy:event:' + reminder.eventId, 'legacy:fact:' + reminder.factId)
+  for (const item of scopes) {
+    for (const reminder of [target, neighbor]) assert.deepEqual(claims(item, reminder).map(row => row.state), ['asserted', 'asserted'])
+  }
+  await waitFor(() => [target, neighbor].every(item => nativeReceipt(item.outboundId) === 'pending'), 'both real pending reminder receipts')
+  assert.deepEqual(prepared, [])
+  await launch('Stop')
+
+  await launch('Start', 'legacy')
+  const loginUrl = await waitFor(async () => {
+    const log = await readFile(join(dir, 'run', 'server.out.log'), 'utf8')
+    return log.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=\S+/gu)?.findLast(value => new URL(value).origin === base)
+  }, 'temporary owner session login')
+  const login = await fetch(loginUrl, { redirect: 'manual', signal: AbortSignal.timeout(8_000) })
+  assert.equal(login.status, 303)
+  const session = login.headers.getSetCookie().find(value => /;\s*HttpOnly(?:;|$)/iu.test(value))
+  assert(session && /;\s*SameSite=Strict(?:;|$)/iu.test(session))
+  const cookie = session.split(';', 1)[0]
+  const checkWorkbench = async expected => {
+    const response = await fetch(base + '/kairos/api/overview', { headers: { cookie }, signal: AbortSignal.timeout(8_000) })
+    assert.equal(response.status, 200)
+    const view = await response.json()
+    assert.equal(view.canDeleteEvents, true)
+    assert.deepEqual(view.events.map(event => event.id).sort(), expected.map(item => item.eventId).sort())
+    assert.deepEqual(view.facts.map(fact => fact.id).sort(), expected.map(item => item.factId).sort())
+  }
+  const removeEvent = origin => post('/kairos/api/events/delete', { eventId: target.eventId }, { cookie, origin, 'x-kairos-request': '1' })
+  await checkWorkbench([target, neighbor])
+  const wrongOrigin = await removeEvent('http://127.0.0.1:3199')
+  assert.equal(wrongOrigin.status, 403)
+  await wrongOrigin.text()
+  assert.equal(nativeReceipt(target.outboundId), 'pending')
+  for (const deleted of [true, false]) {
+    const response = await removeEvent(base)
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: true, deleted })
+  }
+  await checkWorkbench([neighbor])
+  assert.equal(nativeReceipt(target.outboundId), undefined)
+  assert.equal(nativeReceipt(neighbor.outboundId), 'pending')
+  assert.deepEqual(prepared, [])
+  await launch('Stop')
+
+  await launch('Start', 'active')
+  token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  await waitFor(() => scopes.every(item => claims(item, target).every(row => row.state === 'retracted')),
+    'legacy deletion reconciled by the reactivated host')
+  for (const item of scopes) {
+    assert.deepEqual(claims(item, target).map(row => row.state), ['retracted', 'retracted'])
+    assert.deepEqual(claims(item, neighbor).map(row => row.state), ['asserted', 'asserted'])
+    const withdrawn = readDatabase(memoryFile, `SELECT source_key,payload_json FROM memory_evidence AS evidence
+      JOIN memory_evidence_withdrawal AS withdrawal ON withdrawal.scope_id=evidence.scope_id AND withdrawal.evidence_id=evidence.id
+      WHERE evidence.scope_id=? AND external_id IN (?,?) ORDER BY source_key`, item.id, target.eventId, target.factId)
+    assert.deepEqual(withdrawn.map(row => [row.source_key, row.payload_json]), [['legacy:event', null], ['legacy:fact', null]])
+  }
+  assert.equal(nativeReceipt(neighbor.outboundId), 'pending')
+  await pause(false)
+  await waitFor(() => nativeReceipt(neighbor.outboundId) === 'sent', 'only the retained event reminder is delivered')
+  assert.deepEqual(prepared, [{ id: neighbor.outboundId, userId, text: neighbor.text }])
+  assert.deepEqual(receipts().map(row => [row.id, row.status]), [[neighbor.outboundId, 'sent']])
+  console.log(JSON.stringify({ scopeId, deletedEvent: target.eventId, retainedEvent: neighbor.eventId, browserOriginRejected: true,
+    removedPendingReceipt: target.outboundId, withdrawnImportedScopes: scopes.length,
+    retainedReceipt: neighbor.outboundId, privateBridgeCalls: prepared.length }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -582,6 +665,7 @@ try {
   else if (legacyReminderReschedule) await verifyLegacyReminderReschedule(stateFile)
   else if (legacyAvailability) await verifyLegacyAvailability(stateFile)
   else if (legacyReminderLostAck) await verifyLegacyReminderLostAck(stateFile)
+  else if (legacyEventDelete) await verifyLegacyEventDelete(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Temporal } from '@js-temporal/polyfill'
 import WebSocket from 'ws'
+import { createHomeAssistantRoomPresenceSource } from './home-assistant-room-presence-source.mjs'
 import { createRoomTurnSegmenter } from './room-audio-turns.mjs'
 import { createRoomSpeakerCapture } from './room-speaker-capture.mjs'
 import { createRoomSpeakerMatcher } from './room-speaker-embedding.mjs'
@@ -16,9 +18,11 @@ import { createRoomSpeakerSource } from './room-speaker-source.mjs'
 const args = process.argv.slice(2)
 const sharedCamera = args.includes('--shared-camera')
 const temporaryPermission = args.includes('--temporary-permission')
-const [fixturePath] = args.filter(arg => arg !== '--shared-camera' && arg !== '--temporary-permission')
-assert(fixturePath && args.length === 1 + Number(sharedCamera) + Number(temporaryPermission),
-  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera] [--temporary-permission]')
+const homeAssistantAudience = args.includes('--home-assistant-audience')
+const [fixturePath] = args.filter(arg => !['--shared-camera', '--temporary-permission', '--home-assistant-audience'].includes(arg))
+assert(fixturePath && args.length === 1 + Number(sharedCamera) + Number(temporaryPermission) + Number(homeAssistantAudience),
+  'Usage: node scripts/memory-v2-fused-media-smoke.mjs <synthetic-fixture.json> [--shared-camera] [--temporary-permission] [--home-assistant-audience]')
+assert(!homeAssistantAudience || sharedCamera, 'Home Assistant audience replay requires --shared-camera.')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
   frameCount = 1, androidForeground = false, roomStream } = fixture
@@ -156,6 +160,8 @@ const captureRequests = []
 let currentJpeg = jpeg
 let omitLastFrame = false
 let beforeVisionFrame
+let afterVisionFrames
+let homeAssistantPeer
 let roomCapture
 const playback = []
 const received = new Map()
@@ -265,6 +271,11 @@ try {
           board.send(Buffer.concat([header, burst ? replayFrame(image, index) : image]))
           if (index + 1 < count) await delay(100)
         }
+        if (afterVisionFrames) {
+          const afterFrames = afterVisionFrames
+          afterVisionFrames = undefined
+          await afterFrames()
+        }
         board.send(JSON.stringify({ type: 'sense.done', id: event.id, status: 'ok' }))
       }
       if (event.type === 'play.end') {
@@ -334,9 +345,42 @@ try {
     audienceAuth = await command('source-credential-issue', { input: { ...audience,
       evidence: [{ key: 'room.recipient_alone', values: [true, false] }] } })
   }
-  async function reportRoomAudience(recipientAlone) {
+  let pollHomeAssistant
+  let roster
+  if (homeAssistantAudience) {
+    const entityId = 'sensor.fused_room_roster'
+    const token = randomUUID()
+    const endpoint = '/api/states/' + entityId
+    homeAssistantPeer = createServer((request, response) => {
+      if (request.method !== 'GET' || request.url !== endpoint
+        || request.headers.authorization !== 'Bearer ' + token) return response.writeHead(403).end()
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        entity_id: entityId, state: 'tracking', last_reported: at(Date.now()), attributes: { kairos_roster: roster },
+      }))
+    })
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const listening = once(homeAssistantPeer, 'listening')
+        homeAssistantPeer.listen(randomInt(49_152, 65_536), '127.0.0.1')
+        await listening
+        break
+      } catch (error) {
+        if (attempt === 8 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error
+      }
+    }
+    pollHomeAssistant = createHomeAssistantRoomPresenceSource({
+      homeAssistantUrl: 'http://127.0.0.1:' + homeAssistantPeer.address().port, homeAssistantTokenEnv: 'HA_FIXTURE_TOKEN',
+      entityId, baseUrl: base, roomId: scopeId, recipients: [{ recipientId: actor, tokenEnv: 'KAIROS_FIXTURE_AUDIENCE_TOKEN' }],
+    }, { env: { HA_FIXTURE_TOKEN: token, KAIROS_FIXTURE_AUDIENCE_TOKEN: audienceAuth.token } })
+  }
+  async function reportRoomAudience(recipientAlone, observedAt = Date.now()) {
+    if (pollHomeAssistant) {
+      roster = { roomId: scopeId, observedAt: at(observedAt), complete: recipientAlone !== null,
+        occupants: [recipientAlone === true ? actor : recipientAlone === false ? sibling : null] }
+      return pollHomeAssistant()
+    }
     const { status } = await sourcePost('room-audience', audienceAuth.token,
-      JSON.stringify({ observedAt: at(Date.now()), recipientAlone }))
+      JSON.stringify({ observedAt: at(observedAt), recipientAlone }))
     assert.equal(status, 'recorded')
   }
   const bindCamera = options => bindMember(camera, sourceKeys.camera, {
@@ -519,12 +563,26 @@ try {
     assert.equal(cameraActivity(), undefined)
     assert.equal(captures, 0)
   }
-  async function startEpisode(name, frame, contextFacts = [], { incomplete = false, roomState = true, inFlightChange = false } = {}) {
+  let homeAssistantHeartbeat
+  async function startEpisode(name, frame, contextFacts = [],
+    { incomplete = false, roomState = true, inFlightChange = false, staleRoomState = false, refreshRoomState = false } = {}) {
     currentJpeg = frame
     omitLastFrame = incomplete
     if (sharedCamera) {
-      await reportRoomAudience(roomState)
+      const observedAt = Date.now() - (staleRoomState ? 16_000 : 0)
+      const result = await reportRoomAudience(roomState, observedAt)
+      if (homeAssistantAudience) {
+        assert.deepEqual(result, staleRoomState ? { status: 'ignored' }
+          : { status: 'polled', recorded: 1, duplicate: 0, ignored: 0, failed: 0 })
+      }
       beforeVisionFrame = inFlightChange ? () => reportRoomAudience(false) : undefined
+      afterVisionFrames = refreshRoomState ? async () => {
+        await delay(50)
+        const refreshedAt = Date.now()
+        const heartbeat = await reportRoomAudience(true, refreshedAt)
+        assert.deepEqual(heartbeat, { status: 'polled', recorded: 1, duplicate: 0, ignored: 0, failed: 0 })
+        homeAssistantHeartbeat = { observedAt, refreshedAt }
+      } : undefined
     }
     const previousCaptures = captureRequests.length
     let activity
@@ -545,7 +603,7 @@ try {
       activity = cameraActivity()
     }
     assert(activity?.episodeId, name)
-    if (incomplete || roomState !== true || inFlightChange) {
+    if (incomplete || roomState !== true || inFlightChange || staleRoomState) {
       const expectedResult = incomplete ? 'unavailable' : 'denied'
       await waitFor(() => payload(
         "SELECT json_object('result',result) AS payload FROM v2_capture_schedule "
@@ -635,6 +693,7 @@ try {
       { name: 'camera-audience-unknown', roomState: null },
       { name: 'camera-audience-other', roomState: false },
       { name: 'camera-audience-changed-in-flight', roomState: true, inFlightChange: true },
+      ...(homeAssistantAudience ? [{ name: 'camera-audience-stale', roomState: true, staleRoomState: true }] : []),
     ]
     for (const { name, ...options } of cases) {
       const before = countVisualEvidence()
@@ -677,7 +736,17 @@ try {
       await delay(15)
     }
   }
-  const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [])
+  const { activity, visual } = await startEpisode('study', jpeg, homeworkComposition ? [{ ...homework, truth: true }] : [],
+    { refreshRoomState: homeAssistantAudience })
+  if (homeAssistantAudience) {
+    const lease = memory.prepare('SELECT observed_at AS observedAt, alone_since AS aloneSince FROM v2_room_audience WHERE endpoint_id=?')
+      .get(audience.endpointId)
+    assert.equal(lease.observedAt, homeAssistantHeartbeat.refreshedAt)
+    assert(lease.aloneSince <= homeAssistantHeartbeat.observedAt)
+    assert(homeAssistantHeartbeat.observedAt <= visual.capturedFrom)
+    assert(visual.capturedFrom < lease.observedAt, 'Heartbeat must arrive after the first frame without discarding it.')
+    Object.assign(homeAssistantHeartbeat, { aloneSince: lease.aloneSince, capturedFrom: visual.capturedFrom })
+  }
   console.log(JSON.stringify({ scopeId, transcript, rule: intent.rule, visual: JSON.parse(visual.payload_json), facts: JSON.parse(visual.payload).facts }))
   assert(JSON.parse(visual.payload).facts.some(fact => fact.truth === true), 'VLM observation did not support the activity')
   if (calendarActivity) {
@@ -804,6 +873,7 @@ try {
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),
     ...(sharedCamera && { sharedCamera: { controls: audienceControls, recipientAlone: { completed: true,
       evidenceId: origins.get(sourceKeys.camera), recipientId: delivery.action.recipientId } } }),
+    ...(homeAssistantHeartbeat && { homeAssistantAudience: homeAssistantHeartbeat }),
     ...(androidForeground && { androidForeground: { observation: 'synthetic dumpsys via the Android adapter',
       fieldKey: androidField, researchDecision, unknown: androidUnknown } }),
     ...(burst && { visionBurst: { frameCount, framesPerRequest: captureRequests.map(request => request.sentAt.length),
@@ -812,6 +882,9 @@ try {
 } finally {
   board?.terminate()
   memory?.close()
+  if (homeAssistantPeer) {
+    await new Promise(resolve => { homeAssistantPeer.close(resolve); homeAssistantPeer.closeAllConnections() })
+  }
   try {
     if (started) await launch('Stop')
   } finally {
