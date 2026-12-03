@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { MemoryStore } from './store.ts'
 import { connectorActivitySetupSchema, type ConnectorActivityPlan, type ObservedConnectorActivity } from './native.ts'
+import { isSpokenAddressAlias, normalizeSpokenAddressAlias } from './recall-text.ts'
 
 const key = z.string().min(1).max(200)
 const tokenPattern = /^kairos-src-[A-Za-z0-9_-]{43}$/u
@@ -31,11 +32,21 @@ const roomAudio = z.strictObject({
     key, aliases: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
   })).max(12),
   addressedRequests: z.literal(true).optional(),
+  addressAliases: z.array(z.string().max(80).refine(isSpokenAddressAlias)).min(1).max(8).optional(),
   recall: z.literal(true).optional(),
   manageReminders: z.literal(true).optional(),
 }).refine(audio => audio.addressees.length > 0 || audio.addressedRequests === true,
   'Room audio requires ambient addressees or explicit addressed requests')
   .refine(audio => !audio.manageReminders || audio.addressedRequests === true, 'Managing reminders requires addressed requests')
+  .refine(audio => !audio.addressAliases || audio.addressedRequests === true || audio.recall === true,
+    'An assistant address requires addressed requests or recall permission')
+  .refine(audio => {
+    const aliases = audio.addressAliases?.map(normalizeSpokenAddressAlias) ?? []
+    const memberAliases = audio.addressees.flatMap(target => target.aliases.map(alias =>
+      normalizeSpokenAddressAlias(alias).replace(/^@ */u, '')))
+    return new Set(aliases).size === aliases.length && aliases.every(alias => !memberAliases.some(member =>
+      member === alias || member.startsWith(alias + ' ') || alias.startsWith(member + ' ')))
+  }, 'Assistant addresses must be unique and separate from enrolled member names')
 
 export const sourceCredentialIssueSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('connector'), endpointId: key,

@@ -521,8 +521,8 @@ export function registerMemoryRoomAudio(web: DeviceApiHost, native: NativeIngres
           const admission = admit(current)
           if (admission === 'denied') return 'denied'
           if (admission === 'duplicate') return { queued: false }
-          const recall = transcript && parseSpokenMemoryRecall(transcript)
-          const addressed = transcript && spokenKairosRequest(transcript)
+          const recall = transcript && parseSpokenMemoryRecall(transcript, current.audio.addressAliases)
+          const addressed = transcript && spokenKairosRequest(transcript, current.audio.addressAliases)
           const aliases = current.audio.addressees.map(target => ({ personId: target.key, aliases: target.aliases }))
           const attribution = addressed ? { kind: 'ambiguous' as const }
             : classifyRoomAttribution(transcript ?? '', aliases, current.speakerKey)

@@ -15,9 +15,11 @@ assert(modelUrl.protocol === 'http:' && modelUrl.hostname === '127.0.0.1' && mod
 const args = process.argv.slice(2)
 const upgrade = args.length === 1 && args[0] === '--upgrade'
 const colloquial = upgrade || (args.length === 1 && args[0] === '--colloquial')
-const withAudio = args.length === 2 && args[0] === '--audio'
+const withAudio = args[0] === '--audio' && (args.length === 2
+  || (args.length === 4 && args[2] === '--address-alias' && args[3].trim()))
+const addressAlias = withAudio && args[3]
 assert(args.length === 0 || colloquial || withAudio,
-  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--colloquial | --upgrade | --audio <synthetic-wav>]')
+  'Usage: node scripts/memory-v2-personal-proactive-smoke.mjs [--colloquial | --upgrade | --audio <synthetic-wav> [--address-alias <name>]]')
 const wav = withAudio ? await readFile(args[1]) : undefined
 const asrUrl = wav && new URL(process.env.KAIROS_DEV_ASR_URL ?? 'http://127.0.0.1:19097/v1')
 const asrName = process.env.KAIROS_DEV_ASR_NAME ?? 'whisper-base'
@@ -220,14 +222,18 @@ try {
       grantedByPersonId: person, granteeRef: 'kairos', confirmationEvidenceId: 'fixture-confirmation', purpose,
       operation: 'capture', validFrom: requestAt - 1000, restrictions: { sourceKeys: [requestSourceKey], kinds: ['asr'] } } })
     await command('native-bind', { input: { ...policy, ...room, peopleBySender: { [person]: person } } })
-    const { token } = await command('source-credential-issue', { input: {
-      ...room, speakerKey: person, audio: { addressees: [], addressedRequests: true },
-    } })
-    const response = await fetch(base + api + '/room-audio', { method: 'POST', body: wav, signal: AbortSignal.timeout(35_000),
-      headers: { 'content-type': 'audio/wav', 'x-kairos-source-token': token, 'x-kairos-source-event-id': 'personal-wav-' + runId,
-        'x-kairos-captured-from': iso(requestAt), 'x-kairos-captured-to': iso(requestAt + requestDuration) } })
-    assert.equal(response.status, 202, 'Authorized room audio')
-    assert.deepEqual(await response.json(), { queued: true })
+    async function submitAudio(suffix, aliases) {
+      const { token } = await command('source-credential-issue', { input: {
+        ...room, speakerKey: person, audio: { addressees: [], addressedRequests: true, ...(aliases && { addressAliases: aliases }) },
+      } })
+      const response = await fetch(base + api + '/room-audio', { method: 'POST', body: wav, signal: AbortSignal.timeout(35_000),
+        headers: { 'content-type': 'audio/wav', 'x-kairos-source-token': token, 'x-kairos-source-event-id': 'personal-wav-' + runId + suffix,
+          'x-kairos-captured-from': iso(requestAt), 'x-kairos-captured-to': iso(requestAt + requestDuration) } })
+      assert.equal(response.status, 202, 'Authorized room audio')
+      return response.json()
+    }
+    if (addressAlias) assert.deepEqual(await submitAudio('-without-alias'), { queued: false })
+    assert.deepEqual(await submitAudio('', addressAlias ? [addressAlias] : undefined), { queued: true })
   } else {
     const conversation = 'oc_personal' + runId
     const sender = 'ou_traveler' + runId
@@ -380,6 +386,7 @@ try {
   await silence(other)
   console.log(JSON.stringify({ scopeId: primary.scopeId, otherScopeId: other.scopeId, model: modelName,
     request: transcript ?? requestText, input: wav ? 'room-audio' : 'private-inbox', ...(wav && { asr: asrName }),
+    ...(addressAlias && { addressAlias, withoutAlias: 'quiet' }),
     intentId: intent.rule.id, actionId: action.action.id, inputs, outbox: 'sent',
     ...(restored && { upgrade: { revision: intent.revision, prerequisiteReview: intent.prerequisiteReview,
       previousPending: restored.actionId, previousReceipt: 'withdrawn' } }),

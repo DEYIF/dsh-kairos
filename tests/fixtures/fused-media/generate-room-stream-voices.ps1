@@ -131,6 +131,7 @@ $clips = @(
   @{ File = 'guardian-permission-today'; Voice = $guardian; Text = '你今天可以玩手机。' }
   @{ File = 'guardian-permission-independent'; Voice = $guardian; Text = '小雨，今天可以玩手机。' }
   @{ File = 'guardian-permission-report'; Voice = $guardian; Text = '小雨，今天老师说可以玩手机。' }
+  @{ File = 'personal-assistant-address'; Voice = $guardian; Text = '小管家。以后如果我正准备出门去公司而且公司附近接下来一小时会下雨就提醒我拿雨伞' }
   @{ File = 'child-1'; Voice = $child; Text = '窗边的纸和铅笔已经准备好了。' }
   @{ File = 'child-2'; Voice = $child; Text = '我下午回来以后会整理书桌。' }
   @{ File = 'child-3'; Voice = $child; Text = '星期天我们一起去图书馆。' }

@@ -188,7 +188,8 @@ describe('external source access', () => {
     const { resolve, set } = bindings()
     const { addresseeKey: _addressee, ...speakerOnly } = room
     set(room, { revision: 1, peopleBySender: { 'speaker-a': 'adult' } })
-    const route = { ...speakerOnly, audio: { addressees: [], addressedRequests: true, recall: true } } as const
+    const route = { ...speakerOnly, audio: { addressees: [], addressedRequests: true, recall: true,
+      addressAliases: ['星河助手'] } } as const
     const input = sourceCredentialIssueSchema.parse(route)
     const access = new SourceAccess(db, resolve)
     const issued = access.issue(input, 100)
@@ -215,6 +216,15 @@ describe('external source access', () => {
     const child = { key: room.addresseeKey, aliases: ['小雨'] }
     const mixed = { ...room, audio: { addressedRequests: true as const, addressees: [child] } }
     const legacyAudio = { ...room, audio: { addressees: [child] } }
+    expect(sourceCredentialIssueSchema.safeParse({ ...mixed,
+      audio: { ...mixed.audio, addressAliases: ['小雨'] } }).success).toBe(false)
+    expect(sourceCredentialIssueSchema.safeParse({ ...mixed,
+      audio: { ...mixed.audio, addressees: [{ ...child, aliases: ['＠Star Helper'] }], addressAliases: ['Star'] },
+    }).success).toBe(false)
+    expect(sourceCredentialIssueSchema.safeParse({ ...mixed,
+      audio: { ...mixed.audio, addressAliases: ['Helper', 'ＨＥＬＰＥＲ'] } }).success).toBe(false)
+    expect(sourceCredentialIssueSchema.safeParse({ ...legacyAudio,
+      audio: { ...legacyAudio.audio, addressAliases: ['星河助手'] } }).success).toBe(false)
     for (const route of [mixed, legacyAudio]) {
       expect(access.authorize(access.issue(route).token, 'room-dialogue')).toEqual(route)
     }

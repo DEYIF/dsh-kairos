@@ -47,6 +47,16 @@ describe('parseSpokenMemoryRecall', () => {
   it.each(['查记忆：台灯。', '妈妈，查记忆：台灯。', '他刚说凯罗斯，查记忆。'])('ignores utterances not directed to the agent (%s)', transcript => {
     expect(parseSpokenMemoryRecall(transcript)).toBeUndefined()
   })
+
+  it('matches only complete enrolled opening addresses and preserves the stock name', () => {
+    expect(parseSpokenMemoryRecall('星河助手，查记忆：台灯。', ['星河助手'])).toEqual({ query: '台灯' })
+    expect(parseSpokenMemoryRecall('STAR　HELPER，查记忆。', ['Star', 'Star Helper'])).toEqual({ query: '' })
+    expect(parseSpokenMemoryRecall('凯罗斯，查记忆。', ['星河助手'])).toEqual({ query: '' })
+    expect(parseSpokenMemoryRecall('星河助手，查记忆。')).toBeUndefined()
+    expect(parseSpokenMemoryRecall('星河助手长，查记忆。', ['星河助手'])).toBeUndefined()
+    expect(parseSpokenMemoryRecall('星河助手查记忆。', ['星河助手'])).toBeUndefined()
+    expect(parseSpokenMemoryRecall('刚才叫了星河助手，查记忆。', ['星河助手'])).toBeUndefined()
+  })
 })
 
 function hit(overrides: Partial<MemoryQueryHit> = {}): MemoryQueryHit {

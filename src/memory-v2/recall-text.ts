@@ -6,10 +6,24 @@ const requestControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 const emptyReply = '当前没有可显示的相关记忆。'
 const maximumItems = 5
 const kairosAddress = /^(?:kairos(?=[ ,:。!?])|[凯凱][罗羅洛]斯)[ ,:、。!?]*/iu
+const addressBoundary = /^[ ,:、。!?]+/u
+const aliasForm = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} -]{0,38}[\p{L}\p{M}\p{N}]$/u
 
-export function spokenKairosRequest(text: string): string | undefined {
+export function normalizeSpokenAddressAlias(alias: string): string {
+  return alias.normalize('NFKC').trim().replace(/\p{Zs}+/gu, ' ').toLowerCase()
+}
+
+export function isSpokenAddressAlias(alias: string): boolean {
+  return !requestControls.test(alias) && aliasForm.test(normalizeSpokenAddressAlias(alias))
+}
+
+export function spokenKairosRequest(text: string, aliases: readonly string[] = []): string | undefined {
   if (requestControls.test(text)) return
-  const line = text.normalize('NFKC').trim()
+  const line = text.normalize('NFKC').trim().replace(/\p{Zs}+/gu, ' ')
+  const configured = aliases.filter(isSpokenAddressAlias).map(normalizeSpokenAddressAlias)
+    .sort((left, right) => right.length - left.length)
+    .find(alias => line.slice(0, alias.length).toLowerCase() === alias && addressBoundary.test(line.slice(alias.length)))
+  if (configured) return line.slice(configured.length).replace(addressBoundary, '').trim() || undefined
   const address = kairosAddress.exec(line)
   if (address) return line.slice(address[0].length).trim() || undefined
 }
@@ -26,9 +40,9 @@ export function parseMemoryRecall(text: string): { query: string } | undefined {
 }
 
 /** Room audio must contain an explicit address to Kairos before the full recall request. */
-export function parseSpokenMemoryRecall(text: string): { query: string } | undefined {
+export function parseSpokenMemoryRecall(text: string, aliases?: readonly string[]): { query: string } | undefined {
   if (text.length > 256) return
-  const request = spokenKairosRequest(text)
+  const request = spokenKairosRequest(text, aliases)
   if (request) return parseMemoryRecall(request)
 }
 
