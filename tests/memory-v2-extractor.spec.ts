@@ -75,6 +75,9 @@ describe('grounded conversational handover', () => {
     ['等媽媽做完复健，讓媽媽知道门卡已经送到了。', 'mother', '做完复健', '门卡已经送到了。'],
     ['After ＡＶＡ finishes rehearsal, please tell her that the spare key is in the hall.',
       'mother', 'finishes rehearsal', 'the spare key is in the hall.'],
+    ['林林，等妈妈有空了，告诉她门卡放桌上。', 'mother', '有空了', '门卡放桌上。'],
+    ['After Ava is free, tell her the key is on the table.', 'mother', 'is free', 'the key is on the table.'],
+    ['林林。等媽媽有空的時候,通知她明天會下雨。', 'mother', '有空的時候', '明天會下雨。'],
   ])('extracts a literal message and keeps the three participants separate (%s)', async (line, recipient, condition, message) => {
     const fetchImpl = vi.fn<typeof fetch>()
     const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fixture', compactStanding: true, fetchImpl })
@@ -101,6 +104,10 @@ describe('grounded conversational handover', () => {
     '林林，等妈妈开完会，记得告诉她们卡在抽屉里。',
     '林林，等妈妈开完会，记得告诉妈妈朋友卡在抽屉里。',
     'After Ava finishes rehearsal, please tell them that the spare key is in the hall.',
+    '林林，等妈妈有空或者爸爸到家，告诉她门卡放桌上。',
+    '林林，等妈妈好像有空，告诉她门卡放桌上。',
+    'After Ava says she is free, tell her the key is on the table.',
+    'After Ava is probably free, tell her the key is on the table.',
   ])('rejects unsupported, ambiguous or reported wording (%s)', (line) => {
     expect(exactHandover(handoverDialogue(line))).toBeUndefined()
   })

@@ -96,6 +96,8 @@ Windows 可用 `scripts\kairos.cmd status-ui-dev` 打开独立开发状态页，
 
 `node scripts/memory-v2-family-handover-smoke.mjs` 通过已归因的合成房间语音和结构化状态验证三方关系、忙碌状态、迟到证据、来源重放、实际 DSH 回执与跨活动去重。
 
+转告的时机也可以是「等妈妈有空的时候」。Kairos 从原话引用时机部分，再与唯一获准的收件人连接器绑定。`node scripts/memory-v2-family-handover-smoke.mjs --availability` 回放这类说法。添加 `--whisper-wav <path>` 可用本机 Whisper 转写已获准的 WAV，再核对该原话与状态来源。状态未知时继续等待。
+
 ### 本机说话人识别连接器
 
 `scripts/room-speaker-source.mjs` 接收房间采集端已分段的 16 kHz 单声道 PCM16 WAV，并在本地调用 Sherpa-ONNX。每位已登记成员至少提供两段可用样本，系统以样本嵌入的中心作比较。录音太短、近似静音、最高相似度不足或前两名分差不足时，连接器只输出 `unattributed`。成功匹配后，连接器从对应成员的环境变量读取房间凭据，再把原始 WAV 和采集区间送入房间音频入口。原始录音的分段由采集端负责，嵌入在连接器进程启动时计算并保留于内存。
@@ -497,6 +499,8 @@ node scripts/memory-v2-native-smoke.mjs --real-model --voice
 `legacy-enroll-reminder` 可将已有的单收件人、本人私聊直发提醒交给 V2，沿用原消息 ID。已有或状态不明的回执进入对账，`legacy-reminder-status` 查看归属、决定和投递状态。接管依赖 DSH 实际提供 Outbox 状态读取。
 
 DSH 从旧版飞书收件箱通道实际发送已接管的提醒前，会只读核对当前 Fact、原投递版本、正文、收件人、投递授权和确认依据。使用同一数据目录切回 `legacy` 模式时，排队中的已接管提醒仍按这一授权发送。已标记为接管但缺少授权记录的回执保持静默，普通旧提醒继续走原通道。回归在同一份 DSH 与 Kairos SQLite 上重启，在后台对账前恢复队列投递。回放中的飞书为本地替身。
+
+V2 接管后保留对同一 Fact 的归属。改期导致投递版本递增时，旧版本按原回执核对和撤回。新版本等待 `legacy-enroll-reminder` 明确登记当前正文、时刻与收件人，再经当前授权发送。回退至 `legacy` 同样执行该约束。`node scripts/memory-v2-rollback-smoke.mjs --legacy-reminder-reschedule` 在独立 DSH 中验证旧回执失效、仅重授授权仍保持静默、登记新版本后只发一次。
 
 ### 继续跟踪在途旧工单
 

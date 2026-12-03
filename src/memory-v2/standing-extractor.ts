@@ -183,10 +183,8 @@ export interface HandoverCandidate {
   message: string
 }
 
-const chineseCompletion = /完|[结結]束|[终終]止|收工/u
-const englishCompletion = /\b(?:finish(?:es)?|complete[sd]?|end[sd]?|wraps?\s+up|is\s+done)\b/iu
-const ambiguousCompletion = /[不沒没未]|也[许許]|可能|大概|好像|似乎|如果|假如|要是|[或并並且]|以及|跟|[与與]|[让讓叫说說]|提到|告[诉訴]/u
-const ambiguousCompletionEnglish = /\b(?:not|never|might|may|or|and|unless|could|if|perhaps|maybe|said|says|told|heard|reported)\b/iu
+const ambiguousHandoverCondition = /[不沒没未]|也[许許]|可能|大概|好像|似乎|如果|假如|要是|[或并並且]|以及|跟|[与與]|[让讓叫说說]|提到|告[诉訴]/u
+const ambiguousHandoverConditionEnglish = /\b(?:not|never|might|may|or|and|unless|could|if|perhaps|maybe|probably|seems|appears|supposedly|said|says|told|heard|reported|according to)\b/iu
 const chineseTell = /^(?:(?:你|您)\s*)?(?:(?:就|再|一定|[请請]|要|[记記]得|[别別]忘了)\s*)*(告[诉訴]|[转轉]告|通知|[让讓])\s*/u
 const englishTell = /^(?:(?:then|please|remember to|make sure to)\s+)*(?:tell|inform|let)\s+/iu
 const multipleHandoverActions = /[,，]|[顺順]便|(?:再|也|[还還]要)(?:告[诉訴]|[转轉]告|通知|[让讓])|\band\s+(?:tell|inform|let|remind)\b/iu
@@ -220,7 +218,9 @@ export function exactHandover(input: SemanticExtractionInput): HandoverCandidate
   const text = source.text.trim()
   if (unquotedText(text) !== text || /[?？“”‘’「」『』"\p{Cc}\p{Cf}]/u.test(text)) return
   const listener = intermediary.name
-  const statement = listener && isOpeningVocative(text, listener) ? text.slice(listener.length).replace(/^[\s,，:：!！]+/u, '') : text
+  const afterListener = listener && text.startsWith(listener) ? text.slice(listener.length) : undefined
+  const statement = afterListener && /^\s*[,，:：!！.。]/u.test(afterListener)
+    ? afterListener.replace(/^[\s,，:：!！.。]+/u, '') : text
   if (speechClauses(statement).filter(clause => clause.trim()).length !== 1) return
   const parts = /^([^,，]+)[,，]\s*(.+)$/us.exec(statement)
   if (!parts?.[1] || !parts[2]) return
@@ -238,9 +238,9 @@ export function exactHandover(input: SemanticExtractionInput): HandoverCandidate
   const [named] = matches
   if (!named || named.personId === source.speakerPersonId || named.personId === source.addresseePersonId) return
   const condition = subjectClause.slice(named.span.length).trim()
+  // The phrase supplies wording only. Projection requires an exact enrolled connector condition.
   if (!condition || condition.length > 450 || (english
-    ? !englishCompletion.test(condition) || ambiguousCompletionEnglish.test(condition)
-    : !chineseCompletion.test(condition) || ambiguousCompletion.test(condition))) return
+    ? ambiguousHandoverConditionEnglish.test(condition) : ambiguousHandoverCondition.test(condition))) return
   if (recipients.some(({ aliases }) => aliases.some(alias => citesText(condition, alias)))) return
 
   const relay = english ? englishTell.exec(parts[2]) : chineseTell.exec(parts[2])

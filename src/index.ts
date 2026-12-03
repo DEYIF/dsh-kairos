@@ -23,7 +23,7 @@ import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
 import { PerceptionSessionStore } from './perception-sessions.ts'
 import { runSense, type NativeObservationObserver } from './sense-service.ts'
-import { hasV2ReminderClaim, watchMemory, withdrawFactReminders } from './source.ts'
+import { hasV2ReminderClaim, hasV2ReminderFactClaim, watchMemory, withdrawFactReminders } from './source.ts'
 import { findSourceTime } from './source-time.ts'
 import { DEFAULT_TIME_ZONE, isTimeZone } from './time.ts'
 import { registerFactTools } from './tools.ts'
@@ -31,7 +31,8 @@ import type { SenseRunner } from './tools.ts'
 import { UnitStore } from './units.ts'
 import { watchUnits } from './unit-watch.ts'
 import { listLegacyEventDeletions, migrateMemoryInvariants } from './memory.ts'
-import { allowsStoredLegacyDelivery, legacyWorkContinuity, startMemoryHost } from './memory-v2/host.ts'
+import { allowsStoredLegacyDelivery, hasStoredLegacyReminderOwnership, legacyWorkContinuity, startMemoryHost } from './memory-v2/host.ts'
+import { legacyReminderFactId } from './memory-v2/legacy-notices.ts'
 import { createScheduledVision } from './memory-v2/scheduled-vision.ts'
 import type { MemberPanelConnection } from './memory-v2/member-panel.ts'
 import { createSemanticExtractor } from './memory-v2/extractor.ts'
@@ -120,7 +121,11 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const state = new JsonState(join(dataDir, 'state.json'))
   migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir, configDir)
   migrateLegacyState([memoryBase.state, inboxBase.state, agendaBase.state, ...(esp32Base ? [esp32Base.state] : [])], state)
-  hasLegacyClaim = outboundId => hasV2ReminderClaim(state, outboundId)
+  hasLegacyClaim = outboundId => {
+    const factId = legacyReminderFactId(outboundId)
+    return hasV2ReminderClaim(state, outboundId) || Boolean(factId && hasV2ReminderFactClaim(state, factId))
+  }
+  const hasManagedReminder = (factId: string) => hasV2ReminderFactClaim(state, factId) || hasStoredLegacyReminderOwnership(dataDir, factId)
   const source = scopedContext(memoryBase, dataDir, state, configDir)
   const inbox = scopedContext(inboxBase, dataDir, state, configDir)
   const agenda = scopedContext(agendaBase, dataDir, state, configDir)
@@ -255,7 +260,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     void watchMemory({
       ctx: source, facts, units, host, availability, reports, workspaceDir, dataDir,
       voiceMaxChars: options.voiceMaxChars, principal, signal: controller.signal,
-      handoffReminder: attempt => memoryHost?.handoffReminder(attempt) ?? false,
+      handoffReminder: attempt => Boolean(memoryHost?.handoffReminder(attempt)) || hasManagedReminder(attempt.fact.id),
+      hasManagedReminder,
       handoffWorkResult: message => memoryHost?.prepareLegacyWorkResult(message)
         ?? storedLegacyWork.prepareDelivery(message),
       handoffWorkChannel: ticketId => memoryHost?.legacyWorkChannel(ticketId) ?? storedLegacyWork.deliveryChannel(ticketId),

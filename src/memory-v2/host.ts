@@ -65,6 +65,16 @@ export function allowsStoredLegacyNoticeDelivery(dataDir: string, message: Outbo
   }
 }
 
+export function hasStoredLegacyReminderOwnership(dataDir: string, factId: string): boolean {
+  const path = join(dataDir, 'memory-v2', 'kairos.sqlite')
+  if (!existsSync(path)) return false
+  const store = new MemoryStore(path, { readOnly: true })
+  try {
+    if (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_legacy_notice'").get()) return false
+    return new LegacyNoticeHandoff(store, () => undefined, undefined, undefined, { initialize: false }).hasFactOwnership(factId)
+  } finally { store.close() }
+}
+
 export function allowsStoredLegacyDelivery(dataDir: string, message: OutboundMessage, getFact: FactStore['get'],
   previouslyClaimed = false): boolean {
   if (message.id.startsWith('kairos-reminder:')) {

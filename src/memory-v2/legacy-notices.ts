@@ -47,6 +47,7 @@ const schema = `
     evaluated_at INTEGER,
     FOREIGN KEY (scope_id,grant_id) REFERENCES memory_grant(scope_id,id)
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS v2_legacy_notice_fact_owner ON v2_legacy_notice(fact_id) WHERE owner='v2';
 `
 
 export class LegacyNoticeHandoff {
@@ -97,13 +98,22 @@ export class LegacyNoticeHandoff {
       decision: row.decision_json === null ? undefined : JSON.parse(row.decision_json) as SemanticDecision }
   }
 
+  /** Taking ownership of any version fences subsequent versions of the same Fact. */
+  hasFactOwnership(factId: string): boolean {
+    return this.store.db.prepare("SELECT 1 FROM v2_legacy_notice WHERE fact_id=? AND owner='v2' LIMIT 1")
+      .get(factId) !== undefined
+  }
+
   /** A managed reminder keeps its legacy receipt and channel, with current approval checked by the channel. */
   allowsDelivery(message: OutboundMessage, now = Date.now(), previouslyClaimed = false): boolean {
-    if (!message.id.startsWith('kairos-reminder:')) return true
+    if (!message.id.startsWith(reminderPrefix)) return true
     return this.store.transaction(() => {
       const row = this.row(message.id)
-      if (!row) return !previouslyClaimed
-      if (row.owner !== 'v2') return true
+      if (!row) {
+        const factId = legacyReminderFactId(message.id)
+        return !previouslyClaimed && !(factId && this.hasFactOwnership(factId))
+      }
+      if (row.owner === 'legacy' || (row.owner === null && !previouslyClaimed && !this.hasFactOwnership(row.fact_id))) return true
       if (!['attempting', 'submitted', 'unknown'].includes(row.state) || isLegacyDeleted(this.store, 'fact', row.fact_id)
         || message.kind !== 'notice' || message.ticketId !== undefined || message.attachments?.length) return false
       const approval = JSON.parse(row.approval_json) as LegacyNoticeApproval
@@ -128,7 +138,7 @@ export class LegacyNoticeHandoff {
       let status = this.status(row.outbound_id)
       const hadPendingReceipt = status === 'pending'
       if (hadPendingReceipt && this.withdraw && (row.deleted || (row.owner === 'v2'
-        && !this.authorized(JSON.parse(row.approval_json) as LegacyNoticeApproval, now)))) {
+        && (!this.authorized(JSON.parse(row.approval_json) as LegacyNoticeApproval, now) || !this.currentReceiptVersion(row))))) {
         this.withdraw(row.outbound_id)
         status = this.status(row.outbound_id)
       }
@@ -141,22 +151,31 @@ export class LegacyNoticeHandoff {
 
   handle(attempt: LegacyReminderAttempt): boolean {
     const { outboundId } = attempt
+    let ownership: NonNullable<Row['owner']> | undefined
     const reserved = this.store.transaction(() => {
       const { id, eventId } = attempt.fact
       if (isLegacyDeleted(this.store, 'fact', id) || (eventId && isLegacyDeleted(this.store, 'event', eventId))) return 'hold'
       const row = this.row(outboundId)
-      if (!row) return 'legacy'
-      attempt.claimV2()
+      const previouslyOwned = attempt.previouslyOwnedFact || this.hasFactOwnership(id)
+      if (!row) {
+        if (!previouslyOwned) return 'legacy'
+        ownership = 'v2'
+        return 'hold'
+      }
       const approval = JSON.parse(row.approval_json) as LegacyNoticeApproval
       const matchingVersion = eligible(attempt.fact) && fingerprint(attempt.fact) === row.content_key
         && sameChannel(attempt.channel, approval.channel)
       const current = this.status(outboundId)
+      const priorOwner = row.owner ?? (previouslyOwned ? 'v2' : 'legacy')
+      ownership = priorOwner
       if (current) {
-        this.setState(outboundId, receiptState(current), row.owner ?? 'legacy')
-        return current !== 'dropped' && matchingVersion ? 'confirm' : 'hold'
+        this.setState(outboundId, receiptState(current), priorOwner)
+        return current !== 'dropped' && matchingVersion
+          && (current === 'sent' || priorOwner === 'legacy'
+            || (row.outbound_digest != null && this.authorized(approval, attempt.now))) ? 'confirm' : 'hold'
       }
       if (attempt.alreadyNotified || hasAmbiguousHistory(attempt.fact) || !['enrolled', 'owned'].includes(row.state)) {
-        if (row.state !== 'sent' && row.state !== 'dropped') this.setState(outboundId, 'unknown', row.owner ?? 'legacy')
+        if (row.state !== 'sent' && row.state !== 'dropped') this.setState(outboundId, 'unknown', priorOwner)
         return 'hold'
       }
 
@@ -170,9 +189,11 @@ export class LegacyNoticeHandoff {
       this.store.db.prepare(`UPDATE v2_legacy_notice SET state=?,owner=?,decision_json=?,evaluated_at=?,outbound_digest=?
         WHERE outbound_id=?`)
         .run(decision.kind === 'deliver' ? 'attempting' : 'owned', 'v2', JSON.stringify(decision), attempt.now, digest, outboundId)
+      ownership = 'v2'
       return decision.kind === 'deliver' ? 'send' : 'hold'
     })
     if (reserved === 'legacy') return false
+    if (ownership) attempt.claimV2(ownership === 'v2')
     if (reserved === 'confirm') attempt.confirm()
     if (reserved === 'send') {
       try { attempt.notify() } finally {
@@ -191,6 +212,12 @@ export class LegacyNoticeHandoff {
     this.store.db.prepare('UPDATE v2_legacy_notice SET state=?,owner=? WHERE outbound_id=?').run(state, owner, outboundId)
   }
 
+  private currentReceiptVersion(row: Row): boolean {
+    if (!this.getFact) return true
+    const fact = this.getFact(row.fact_id)
+    return fact !== undefined && matchesReceiptVersion(fact, row)
+  }
+
   private authorized(approval: LegacyNoticeApproval, now: number): boolean {
     if (!Number.isSafeInteger(now) || !privateRoute(approval.channel)) return false
     const grant = this.store.getGrant(approval.scopeId, approval.grantId)
@@ -203,6 +230,13 @@ export class LegacyNoticeHandoff {
       && Array.isArray(restrictions.channels) && restrictions.channels.includes(INBOX_KIND)
       && restrictions.feishuUserId === approval.channel.address.userId)
   }
+}
+
+const reminderPrefix = 'kairos-reminder:'
+
+export function legacyReminderFactId(outboundId: string): string | undefined {
+  if (!outboundId.startsWith(reminderPrefix)) return
+  return /^([^:]+)(?::v\d+)?(?::[1-9]\d*)?$/u.exec(outboundId.slice(reminderPrefix.length))?.[1]
 }
 
 function receiptState(status: LegacyOutboxStatus): State {

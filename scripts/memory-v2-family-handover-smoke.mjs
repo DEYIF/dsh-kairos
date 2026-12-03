@@ -7,9 +7,14 @@ import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
+import { parseArgs } from 'node:util'
 import { createRoomAudioFixture, roomAudioModel } from './memory-v2-room-audio-smoke.mjs'
 
-assert(process.argv.length === 2, 'Usage: node scripts/memory-v2-family-handover-smoke.mjs')
+const { values } = parseArgs({ options: { availability: { type: 'boolean' }, 'whisper-wav': { type: 'string' } } })
+const withWhisper = Boolean(values['whisper-wav'])
+const withAvailability = values.availability || withWhisper
+const realAudio = withWhisper ? await readFile(resolve(values['whisper-wav'])) : undefined
+const whisper = 'http://127.0.0.1:19097/v1/audio/transcriptions'
 
 const runtime = 'family-handover-' + randomUUID().slice(0, 8)
 const dir = resolve('.tmp-dsh', runtime)
@@ -18,15 +23,17 @@ const base = 'http://127.0.0.1:' + port
 const api = base + '/kairos/api/memory-v2'
 const roomSource = 'family-room'
 const room = { source: 'room-dialogue', endpointId: roomSource }
-const roomText = '小宇，等妈妈开完会，记得告诉她图书馆的借阅证在玄关的抽屉里。'
-const outsideRouteText = '小宇，等妈妈开完会，告诉她停车票在门边的小碟子里。'
-const message = '图书馆的借阅证在玄关的抽屉里。'
-const meetingFinished = '开完会'
+const roomText = withAvailability ? '小雨。等媽媽有空的時候,通知她明天會下雨。'
+  : '小宇，等妈妈开完会，记得告诉她图书馆的借阅证在玄关的抽屉里。'
+const outsideRouteText = withWhisper ? roomText : withAvailability ? '小雨，等媽媽有空的時候，告訴她停車票在門邊的小碟子裡。'
+  : '小宇，等妈妈开完会，告诉她停车票在门边的小碟子里。'
+const message = withAvailability ? '明天會下雨。' : '图书馆的借阅证在玄关的抽屉里。'
+const condition = withAvailability ? '有空的時候' : '开完会'
 const asr = createRoomAudioFixture(roomText, { anchorText: outsideRouteText })
 const speaker = 'father'
 const listener = 'child'
 const recipient = 'mother'
-const displayNames = { [speaker]: '爸爸', [listener]: '小宇', [recipient]: '妈妈' }
+const displayNames = { [speaker]: '爸爸', [listener]: withAvailability ? '小雨' : '小宇', [recipient]: withAvailability ? '媽媽' : '妈妈' }
 const availability = { key: 'availability.state', value: 'free' }
 const scopeId = runtime
 const timeZone = 'Asia/Hong_Kong'
@@ -36,8 +43,22 @@ const stamp = timestamp => new Date(timestamp).toISOString()
 
 let providerError
 let modelCalls = 0
+let whisperCalls = 0
 const provider = createServer(async (request, response) => {
   try {
+    if (withWhisper && request.url === '/v1/audio/transcriptions') {
+      assert.equal(request.method, 'POST')
+      const data = await new Response(request, { headers: { 'content-type': request.headers['content-type'] } }).formData()
+      assert.deepEqual(Buffer.from(await data.get('file').arrayBuffer()), realAudio)
+      data.set('model', 'whisper-base')
+      const result = await fetch(whisper, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000), body: data })
+      assert.equal(result.status, 200)
+      const transcript = (await result.json()).text.trim()
+      assert.equal(transcript, roomText)
+      whisperCalls++
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ text: transcript }))
+      return
+    }
     if (await asr.handle(request, response)) return
     assert.equal(request.url, '/v1/chat/completions')
     assert.equal(request.method, 'POST')
@@ -130,15 +151,15 @@ try {
   } })
   const roomCredential = await issueRoom(speaker)
   const unauthorizedRoomCredential = await issueRoom(recipient)
-  const sendRoomAudio = (token, externalId, capturedAt, wav = asr.wav) => post('/room-audio', 'x-kairos-source-token', token, wav, {
+  const sendRoomAudio = (token, externalId, capturedAt, wav = asr.wav) => post('/room-audio', 'x-kairos-source-token', token, realAudio ?? wav, {
     contentType: 'audio/wav', headers: { 'x-kairos-source-event-id': externalId,
-      'x-kairos-captured-from': stamp(capturedAt - 5_000), 'x-kairos-captured-to': stamp(capturedAt) },
+      'x-kairos-captured-from': stamp(capturedAt - (withWhisper ? 7_335 : 5_000)), 'x-kairos-captured-to': stamp(capturedAt) },
   })
   async function enrollAvailability(person) {
     const endpoint = { source: 'connector', endpointId: person + '-availability' }
     await grant(person + '-availability', person, 'remember', { sourceKeys: [endpoint.endpointId], kinds: ['connector'] })
     await command('native-bind', { input: { ...shared, ...endpoint, sourceKey: endpoint.endpointId, devicePersonId: person,
-      ...(person === recipient && { predicateCatalog: [{ ...availability, aliases: [meetingFinished] }] }),
+      ...(person === recipient && { predicateCatalog: [{ ...availability, aliases: [condition] }] }),
     } })
     const { token } = await command('source-credential-issue', { input: { ...endpoint,
       evidence: [{ key: availability.key, values: ['free', 'busy'] }],
@@ -183,6 +204,7 @@ try {
   assert.equal(intent.rule.actor.person_id, recipient)
   assert.equal(intent.channel, 'local-file')
   assert.equal(intent.rule.when.length, 1)
+  assert.equal(intent.rule.when[0].value, condition)
   assert(intent.rule.when.some(item => item.connector?.endpointId === recipient + '-availability'
     && item.connector.key === availability.key && item.connector.value === availability.value), JSON.stringify(intent.rule))
   const speech = memory.prepare('SELECT kind,source_key,payload_json FROM memory_evidence WHERE scope_id=? AND id=?')
@@ -192,7 +214,7 @@ try {
   assert.equal(JSON.parse(speech.payload_json).transcript, roomText)
   assert.deepEqual(await sendRoomAudio(roomCredential.token, 'conversation-handover', roomAt),
     { code: 202, body: { queued: false } })
-  assert.equal(asr.requests, 2, 'Replaying the existing source event must skip ASR')
+  assert.equal(withWhisper ? whisperCalls : asr.requests, 2, 'Replaying the existing source event must skip ASR')
   assert.deepEqual(await notices(), [])
 
   const recipientActivity = await begin(recipientStateToken, 'recipient-meeting', Date.now() - 2_000)
@@ -208,6 +230,14 @@ try {
     const result = decisions.get(scopeId, intent.rule.id, episode)
     return result && JSON.parse(result.payload).result
   }
+  const unknownAt = Date.now()
+  assert.deepEqual(await sourcePost('/connector-evidence', recipientStateToken, {
+    externalId: 'recipient-availability-unavailable', capturedFrom: stamp(unknownAt), validUntil: stamp(unknownAt + 60_000),
+    facts: [], unknownKeys: [availability.key],
+  }), { status: 'recorded' })
+  assert.equal(decision(recipientActivity.episodeId)?.reason, 'evidence_missing')
+  assert.deepEqual(await notices(), [])
+  await delay(5)
   const busyAt = Date.now()
   assert.deepEqual(await report(recipientStateToken, 'recipient-still-in-meeting', false, busyAt), { status: 'recorded' })
   assert.equal(decision(recipientActivity.episodeId)?.reason, 'condition_refuted')
@@ -245,7 +275,8 @@ try {
   assert.deepEqual(outboxRows.map(row => [row.id, row.status, row.text]), [[delivery.action.id, 'sent', message]])
   assert.equal(modelCalls - callsBeforeHandover, 0)
   assert.equal(providerError, undefined)
-  console.log(JSON.stringify({ runtime, handoverModelCalls: modelCalls - callsBeforeHandover, asr: 'synthetic fixture',
+  console.log(JSON.stringify({ runtime, handoverModelCalls: modelCalls - callsBeforeHandover,
+    asr: withWhisper ? 'whisper-base on synthesized Mandarin' : 'synthetic transcript', condition,
     recipient, basis: intent.basisEvidenceId, otherMember: 'quiet', busy: 'condition_refuted', staleFree: 'quiet',
     outbox: 'sent', replay: 'quiet', laterActivity: 'handover_already_scheduled', actionId: delivery.action.id }))
 } finally {

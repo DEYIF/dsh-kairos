@@ -134,11 +134,82 @@ it('adopts a pending native receipt without submitting it again', async () => {
     const fact = h.makeFact('队列里的提醒')
     const handoff = h.handoff()
     const outboundId = handoff.enroll(fact, approval, now)
-    h.outbox.send({ id: outboundId, kind: 'notice', channel, text: 'already queued' })
+    const message = { id: outboundId, kind: 'notice', channel, text: 'already queued' } as const
+    expect(handoff.allowsDelivery(message, now, true)).toBe(false)
+    h.outbox.send(message)
     notifyFact(h.ctx, h.facts, fact, undefined, principal, attempt => handoff.handle(attempt), now)
     expect(h.ctx.notify).not.toHaveBeenCalled()
     expect(h.facts.get(fact.id)?.status).toBe('done')
     expect(handoff.get(approval.scopeId, outboundId)).toMatchObject({ owner: 'legacy', state: 'submitted' })
+    expect(handoff.hasFactOwnership(fact.id)).toBe(false)
+    expect(handoff.allowsDelivery(message, now, true)).toBe(true)
+  } finally { await h.close() }
+})
+
+it('holds a rescheduled managed reminder until its new exact version is enrolled', async () => {
+  const h = setup(() => true)
+  try {
+    const initial = h.makeFact('受保护的会议提醒')
+    const originalGrant = h.store.getGrant(approval.scopeId, approval.grantId)!
+    const handoff = h.handoff()
+    const initialId = handoff.enroll(initial, approval, now)
+    notifyFact(h.ctx, h.facts, initial, undefined, principal, attempt => handoff.handle(attempt), now)
+    expect(handoff.hasFactOwnership(initial.id)).toBe(true)
+    expect(h.outbox.status(initialId)).toBe('pending')
+
+    const at = Date.now() + 1_000
+    const current = h.facts.update(initial.id, { text: '已改期', dueAt: new Date(at).toISOString(), deliveryVersion: 1 }, new Date(at))!
+    const revisedId = reminderOutboundId(current)
+    const revisedMessage = { id: revisedId, channel, kind: 'notice', text: reminderText(current) } as const
+    const getFact = (id: string) => h.facts.get(id)
+    expect(allowsStoredLegacyNoticeDelivery(h.ctx.deployment.stateDir, {
+      ...revisedMessage, id: initialId, text: reminderText(initial),
+    }, getFact)).toBe(false)
+    h.store.revokeGrant(approval.scopeId, approval.grantId, now)
+
+    const reopened = h.restart()
+    notifyFact(h.ctx, h.facts, current, undefined, principal, attempt => reopened.handle(attempt), at)
+    expect(h.ctx.notify).toHaveBeenCalledOnce()
+    expect(h.outbox.status(revisedId)).toBeUndefined()
+    expect(h.facts.get(initial.id)?.status).toBe('due')
+    expect(allowsStoredLegacyNoticeDelivery(h.ctx.deployment.stateDir, revisedMessage, getFact)).toBe(false)
+    expect(allowsStoredLegacyNoticeDelivery(h.ctx.deployment.stateDir, {
+      ...revisedMessage, id: reminderOutboundId(current, 1),
+    }, getFact)).toBe(false)
+
+    const reconcile = new LegacyNoticeHandoff(h.store, id => h.outbox.status(id), id => h.outbox.withdraw(id), getFact)
+    reconcile.reconcile(at)
+    expect(h.outbox.status(initialId)).toBeUndefined()
+    const nextGrant = h.store.putGrant({ ...originalGrant, id: 'new-grant' })
+    expect(reopened.enroll(current, { ...approval, grantId: nextGrant.id }, at)).toBe(revisedId)
+    expect(allowsStoredLegacyNoticeDelivery(h.ctx.deployment.stateDir, revisedMessage, getFact)).toBe(false)
+    notifyFact(h.ctx, h.facts, current, undefined, principal, attempt => reopened.handle(attempt), at)
+    expect(h.ctx.notify).toHaveBeenCalledTimes(2)
+    expect(h.outbox.status(revisedId)).toBe('pending')
+    expect(allowsStoredLegacyNoticeDelivery(h.ctx.deployment.stateDir, revisedMessage, getFact)).toBe(true)
+  } finally { await h.close() }
+})
+
+it('validates a pending revision under managed authorization even when the receipt predates its exact enrollment', async () => {
+  const h = setup(() => true)
+  try {
+    const fact = h.makeFact('保护已接管的私聊提醒')
+    const handoff = h.handoff()
+    handoff.enroll(fact, approval, now)
+    notifyFact(h.ctx, h.facts, fact, undefined, principal, attempt => handoff.handle(attempt), now)
+
+    const at = Date.now() + 1_000
+    const current = h.facts.update(fact.id, { text: '新文案', dueAt: new Date(at).toISOString(), deliveryVersion: 1 }, new Date(at))!
+    const id = reminderOutboundId(current)
+    const stale = { id, channel, kind: 'notice', text: '先前队列里未经核准的正文' } as const
+    h.outbox.send(stale)
+    expect(handoff.enroll(current, approval, at)).toBe(id)
+    expect(handoff.allowsDelivery(stale, at)).toBe(false)
+    notifyFact(h.ctx, h.facts, current, undefined, principal, attempt => handoff.handle(attempt), at)
+    expect(handoff.get(approval.scopeId, id)?.owner).toBe('v2')
+    expect(handoff.allowsDelivery(stale, at)).toBe(false)
+    expect(h.ctx.notify).toHaveBeenCalledOnce()
+    expect(h.facts.get(fact.id)?.status).toBe('due')
   } finally { await h.close() }
 })
 

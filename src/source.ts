@@ -38,6 +38,7 @@ export interface WatchOptions {
   /** Owner binding used to resolve private delivery at send time. */
   principal?: Principal
   handoffReminder?: (attempt: LegacyReminderAttempt) => boolean
+  hasManagedReminder?: (factId: string) => boolean
   handoffWorkResult?: (message: OutboundMessage) => boolean
   handoffWorkChannel?: (ticketId: string) => FactChannel | undefined
 }
@@ -123,6 +124,7 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
 
 const NOTIFIED_PREFIX = 'kairos-memory:notified:'
 const REMINDER_OWNER_PREFIX = 'kairos-memory:reminder-owner:'
+const REMINDER_FACT_OWNER_PREFIX = 'kairos-memory:reminder-fact-owner:'
 
 function withoutRelativeLead(text: string): string {
   return text.trim().replace(/^(?:再)?(?:[0-9一二两三四五六七八九十半百]+\s*(?:个)?(?:秒(?:钟)?|分(?:钟)?|小?时|天|周|个月)(?:以|之)?后|稍后|待会儿?|今天|明天|后天|下周)\s*[，,、：:]?\s*/, '')
@@ -196,13 +198,18 @@ export function hasV2ReminderClaim(state: SourceContextLike['state'], outboundId
   return state.get<boolean>(REMINDER_OWNER_PREFIX + outboundId) === true
 }
 
+export function hasV2ReminderFactClaim(state: SourceContextLike['state'], factId: string): boolean {
+  return state.get<boolean>(REMINDER_FACT_OWNER_PREFIX + factId) === true
+}
+
 export interface LegacyReminderAttempt {
   fact: Fact
   channel?: FactChannel
   outboundId: string
   alreadyNotified: boolean
+  previouslyOwnedFact?: boolean
   now: number
-  claimV2(): void
+  claimV2(ownsFact?: boolean): void
   confirm(): void
   notify(): NotifyResult
 }
@@ -239,7 +246,11 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
   if (handoff?.({
     fact: current, channel: targets.length === 1 ? targets[0] : undefined, outboundId, now,
     alreadyNotified: ctx.state.get<boolean>(NOTIFIED_PREFIX + reminderKey(current, 0)) === true,
-    claimV2() { if (!ctx.state.get<boolean>(marker)) ctx.state.set(marker, true) },
+    previouslyOwnedFact: hasV2ReminderFactClaim(ctx.state, current.id),
+    claimV2(ownsFact) {
+      if (!ctx.state.get<boolean>(marker)) ctx.state.set(marker, true)
+      if (ownsFact && !hasV2ReminderFactClaim(ctx.state, current.id)) ctx.state.set(REMINDER_FACT_OWNER_PREFIX + current.id, true)
+    },
     confirm() {
       ctx.state.set(NOTIFIED_PREFIX + reminderKey(current, 0), true)
       facts.markEmitted(current.id)
@@ -247,7 +258,7 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
     },
     notify,
   })) return 'skipped'
-  if (ctx.state.get<boolean>(marker)) return 'skipped'
+  if (ctx.state.get<boolean>(marker) || hasV2ReminderFactClaim(ctx.state, current.id)) return 'skipped'
   return notify()
 }
 
@@ -625,7 +636,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_000, voiceMaxChars = DEFAULT_VOICE_MAX_CHARS,
-  host, availability, reports, workspaceDir, dataDir, principal, handoffReminder, handoffWorkResult, handoffWorkChannel }: WatchOptions): Promise<void> {
+  host, availability, reports, workspaceDir, dataDir, principal, handoffReminder, hasManagedReminder, handoffWorkResult, handoffWorkChannel }: WatchOptions): Promise<void> {
   await ctx.ready
   while (!signal.aborted) {
     try {
@@ -646,6 +657,8 @@ export async function watchMemory({ ctx, facts, units, signal, intervalMs = 2_00
             || fact.deliveryVersion !== candidate.deliveryVersion || fact.status !== candidate.status) continue
           const unit = fact.unitId === undefined ? undefined : units?.get(fact.unitId)
           if (unit !== undefined && !unitAllowsDelivery(unit)) continue
+          const isDirectReminder = factDelivery(fact) === 'notify' && (fact.interruptionPolicy ?? 'direct') === 'direct'
+          if (!isDirectReminder && (hasV2ReminderFactClaim(ctx.state, fact.id) || hasManagedReminder?.(fact.id))) continue
           if (fact.timing !== 'hard' && availability !== undefined && fact.dueAt !== undefined) {
             const fromDue = availability.nextAvailableAt(fact.dueAt)
             const previous = fact.deferredFrom === undefined ? fromDue : availability.nextAvailableAt(fact.deferredFrom)

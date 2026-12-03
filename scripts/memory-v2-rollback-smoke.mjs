@@ -12,15 +12,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const nativeShadow = process.argv.length === 3 && process.argv[2] === '--native-shadow'
 const legacyWorkAfterRollback = process.argv.length === 3 && process.argv[2] === '--legacy-work-after-rollback'
 const legacyWork = (process.argv.length === 3 && process.argv[2] === '--legacy-work') || legacyWorkAfterRollback
-assert(process.argv.length === 2 || nativeShadow || legacyWork,
-  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback]')
+const legacyReminderReschedule = process.argv.length === 3 && process.argv[2] === '--legacy-reminder-reschedule'
+assert(process.argv.length === 2 || nativeShadow || legacyWork || legacyReminderReschedule,
+  'Usage: node scripts/memory-v2-rollback-smoke.mjs [--native-shadow | --legacy-work | --legacy-work-after-rollback | --legacy-reminder-reschedule]')
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const runtimeName = 'rollback-smoke-' + randomUUID().slice(0, 8)
 const dir = join(repo, '.tmp-dsh', runtimeName)
 const dataDir = join(dir, 'data')
 const dshFile = join(dir, 'superagent', 'orchestrator.sqlite')
 const memoryFile = join(dataDir, 'memory-v2', 'kairos.sqlite')
-const port = legacyWork ? 3185 : 3184
+const port = legacyWork || legacyReminderReschedule ? 3185 : 3184
 const base = 'http://127.0.0.1:' + port
 const scopeId = runtimeName
 const scope = { id: scopeId, kind: 'personal', timeZone: 'Asia/Hong_Kong' }
@@ -78,6 +79,10 @@ async function fixture(operation, input) {
     import assert from 'node:assert/strict'
     import { JsonState } from './src/data.ts'
     import { FactStore } from './src/facts.ts'
+    import { EventStore } from './src/events.ts'
+    import { UnitStore } from './src/units.ts'
+    import { MemoryGateway } from './src/memory.ts'
+    import { reminderOutboundId, reminderText } from './src/source.ts'
     import { MemoryStore } from './src/memory-v2/store.ts'
     const [operation, payload] = process.argv.slice(1)
     const input = JSON.parse(payload)
@@ -88,7 +93,8 @@ async function fixture(operation, input) {
         assert.equal(memory.revokeGrant(input.scopeId, input.grantId, now)?.revokedAt, now)
       } finally { memory.close() }
     } else {
-      const store = new FactStore(new JsonState(input.stateFile))
+      const state = new JsonState(input.stateFile)
+      const store = new FactStore(state)
       if (operation === 'seed') {
         const dueAt = new Date(Date.now() + 600_000).toISOString()
         const facts = ['已接管测试提醒', '普通旧测试提醒'].map(subject => store.record({
@@ -106,6 +112,18 @@ async function fixture(operation, input) {
           const fact = store.update(id, { dueAt })
           assert.equal(fact.dueAt, dueAt)
         }
+      } else if (operation === 'apply-reminder') {
+        const gateway = new MemoryGateway(new EventStore(state), new UnitStore(state), store)
+        const text = '合成评审提醒。'
+        const result = gateway.apply({ event: { eventKey: 'rollback-reschedule-test', title: '合成评审', time: input.dueAt },
+          fallbackChannel: input.channel,
+          services: [{ serviceKey: 'reminder', subject: '合成评审', text, kind: 'schedule', timing: 'hard', delivery: 'notify',
+            audience: 'owner_private', dueIntent: { kind: 'before_event', minutes: 0 } }],
+        })
+        assert.equal(result.facts.length, 1)
+        const [fact] = result.facts
+        console.log(JSON.stringify({ factId: fact.id, eventId: result.event.id, eventRevision: result.event.revision,
+          deliveryVersion: fact.deliveryVersion, dueAt: fact.dueAt, outboundId: reminderOutboundId(fact), text: reminderText(fact) }))
       } else throw new Error('Unknown fixture operation')
     }
     `, '--', operation, JSON.stringify(input)], { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
@@ -340,6 +358,84 @@ async function verifyLegacyWork(stateFile) {
     nativeStatus: 'dropped', resultId, canonicalPreparedIn: preparedIn, resultStatus: 'sent', privateBridgeCalls: prepared.length }, null, 2))
 }
 
+async function verifyLegacyReminderReschedule(stateFile) {
+  const apply = dueAt => fixture('apply-reminder', { stateFile, channel, dueAt: new Date(dueAt).toISOString() })
+  const original = await apply(Date.now() + 55_000)
+  assert.equal(original.deliveryVersion, undefined)
+  await launch('Start', 'active')
+  token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  await pause(true)
+  await command('scope', { input: scope })
+  await command('person', { input: { scopeId, id: person } })
+  const consentAt = Date.now() - 1_000
+  await command('evidence', { input: { scopeId, id: consentId, externalId: consentId, kind: 'confirmation',
+    sourceKey: 'fixture', receivedAt: consentAt } })
+  const grant = id => command('grant', { input: { scopeId, id, purpose, operation: 'deliver', subjectPersonId: person,
+    grantedByPersonId: person, granteeRef: 'kairos', confirmationEvidenceId: consentId, validFrom: consentAt,
+    restrictions: { channels: ['kairos-inbox'], feishuUserId: userId },
+  } })
+  const enrollInput = id => ({ factId: original.factId, input: { scopeId, recipientId: person, grantId: id, purpose, channel } })
+  await grant(grantId)
+  assert.equal((await command('legacy-enroll-reminder', enrollInput(grantId))).outboundId, original.outboundId)
+  await waitFor(() => nativeReceipt(original.outboundId) === 'pending', 'original actual DSH pending receipt')
+  const approved = await command('legacy-reminder-status', { scopeId, outboundId: original.outboundId })
+  assert.equal(approved.owner, 'v2')
+  assert.equal(approved.state, 'submitted')
+  assert.deepEqual(prepared, [])
+  await launch('Stop')
+
+  // Persist the edit in a stopped profile to model an interruption before the old Outbox withdrawal.
+  const revised = await apply(Date.now() + 4_000)
+  assert.equal(revised.eventId, original.eventId)
+  assert.equal(revised.eventRevision, original.eventRevision + 1)
+  assert.equal(revised.factId, original.factId)
+  assert.equal(revised.deliveryVersion, 1)
+  assert.equal(revised.outboundId, original.outboundId + ':v1')
+  assert.notEqual(revised.text, original.text)
+  assert.equal(nativeReceipt(original.outboundId), 'pending')
+  await fixture('revoke', { memoryFile, scopeId, grantId })
+
+  const absentRevision = async label => {
+    await waitFor(() => Date.now() >= Date.parse(revised.dueAt) + 2_500, 'new due time ' + label)
+    await delay(2_250)
+    const current = (await overview()).facts.find(fact => fact.id === original.factId)
+    assert(current?.status === 'waiting' || current?.status === 'due', label + ' current Fact stays available to approve')
+    assert.equal(current.dueAt, revised.dueAt)
+    assert.equal(nativeReceipt(revised.outboundId), undefined, label + ' current revision remains unqueued')
+    assert.deepEqual(prepared, [], label + ' private delivery remains quiet')
+  }
+
+  await launch('Start', 'legacy')
+  await pause(false)
+  await waitFor(() => nativeReceipt(original.outboundId) === 'dropped', 'old version denied on rollback')
+  assert.equal(receipts().find(row => row.id === original.outboundId)?.reason, 'channelGone')
+  await absentRevision('legacy')
+  await launch('Stop')
+  await launch('Start', 'active')
+  token = (await readFile(join(dir, 'run', 'memory-v2-control.token'), 'utf8')).trim()
+  await absentRevision('active')
+
+  const staleApproval = await post('/kairos/api/memory-v2', { command: 'legacy-enroll-reminder', ...enrollInput(grantId) },
+    { 'x-kairos-control-token': token })
+  assert.equal(staleApproval.status, 400, 'A revoked grant cannot approve the new delivery version')
+  const freshGrant = 'reschedule-delivery'
+  await grant(freshGrant)
+  await absentRevision('active with fresh grant before enrollment')
+  await pause(true)
+  assert.equal((await command('legacy-enroll-reminder', enrollInput(freshGrant))).outboundId, revised.outboundId)
+  await waitFor(() => nativeReceipt(revised.outboundId) === 'pending', 'fresh exact enrollment submitted to DSH')
+  assert.deepEqual(prepared, [])
+  await launch('Stop')
+  await launch('Start', 'legacy')
+  await pause(false)
+  await waitFor(() => nativeReceipt(revised.outboundId) === 'sent', 'approved revised receipt sent after rollback')
+  assert.deepEqual(prepared, [{ id: revised.outboundId, userId, text: revised.text }])
+  assert.deepEqual(receipts().map(row => [row.id, row.status]), [[original.outboundId, 'dropped'], [revised.outboundId, 'sent']])
+  console.log(JSON.stringify({ scopeId, factId: revised.factId, oldReceipt: original.outboundId, oldStatus: 'dropped',
+    heldWithoutExactEnrollment: ['active', 'legacy'], heldWithRevokedGrant: true,
+    revisedReceipt: revised.outboundId, revisedStatus: 'sent', revisedDeliveredIn: 'legacy', privateBridgeCalls: prepared.length }, null, 2))
+}
+
 try {
   // The named directory and ephemeral bridge are created anew for each run.
   await mkdir(join(repo, '.tmp-dsh'), { recursive: true })
@@ -351,6 +447,7 @@ try {
   await listening
   assert.notEqual(transport.address().port, 8788)
   if (legacyWork) await verifyLegacyWork(stateFile)
+  else if (legacyReminderReschedule) await verifyLegacyReminderReschedule(stateFile)
   else await verifyReminders(stateFile)
 } finally {
   if (phase) await launch('Stop')
