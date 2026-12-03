@@ -1,0 +1,48 @@
+{
+  "jpegPath": "tests/fixtures/fused-media/held-notebook.jpg",
+  "listenerAlias": "小雨",
+  "phoneAliases": ["要放進櫃子", "放進櫃子", "要放进柜子", "放进柜子"],
+  "exceptionAliases": [],
+  "homeworkComposition": {
+    "aliases": ["你拿著借來的筆記本時", "你拿著借來的筆記本", "拿著借來的筆記本時", "拿著借來的筆記本", "你拿着借来的笔记本时", "拿着借来的笔记本"],
+    "withoutWritingJpegPath": "tests/fixtures/fused-media/no-held-notebook.jpg"
+  },
+  "opportunity": {
+    "name": "borrowed-notebook-return",
+    "contextEndpoint": "loan-desk-state",
+    "stateEndpoint": "loan-storage-destination",
+    "otherStateEndpoint": "sibling-storage-destination",
+    "presence": {"key":"loan.session_active","value":true},
+    "visible": {"key":"visible.action","value":"holding a notebook"},
+    "context": {"key":"loan.item_status","value":"borrowed"},
+    "otherContext": {"key":"loan.item_status","value":"owned"},
+    "trigger": {"key":"loan.destination.cabinet","value":true},
+    "exception": null,
+    "withoutVisualCase": "borrowed-item-without-visible-notebook",
+    "otherContextCase": "holding-an-owned-notebook"
+  },
+  "roomStream": {
+    "seconds": 14,
+    "guardianAlias": "媽媽",
+    "runtimePath": ".tmp-dsh/speaker-probe/npm/node_modules/sherpa-onnx-node",
+    "modelPath": ".tmp-dsh/speaker-probe/campplus-pinned.onnx",
+    "guardian": {
+      "clipPath": ".tmp-dsh/two-voice-real-stream/guardian-library-return.wav",
+      "offsetMs": 350,
+      "enrollmentPaths": [
+        ".tmp-dsh/two-voice-real-stream/guardian-1.wav",
+        ".tmp-dsh/two-voice-real-stream/guardian-2.wav",
+        ".tmp-dsh/two-voice-real-stream/guardian-3.wav"
+      ]
+    },
+    "child": {
+      "clipPath": ".tmp-dsh/two-voice-real-stream/child-test.wav",
+      "offsetMs": 9000,
+      "enrollmentPaths": [
+        ".tmp-dsh/two-voice-real-stream/child-1.wav",
+        ".tmp-dsh/two-voice-real-stream/child-2.wav",
+        ".tmp-dsh/two-voice-real-stream/child-3.wav"
+      ]
+    }
+  }
+}

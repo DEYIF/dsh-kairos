@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { absoluteTime, isTimeZone, timeIntentSchema, timeOriginSchema } from '../time.ts'
-import { affirmationNeedsCitation, groundingWindows, onlyReportsVisualSetup, refutationNeedsCitation } from './grounding-citations.ts'
+import {
+  affirmationNeedsCitation, groundingWindows, literalVisualAffirmation, onlyReportsVisualSetup, refutationNeedsCitation,
+} from './grounding-citations.ts'
 import {
   compileStandingException, compileStandingIntent, exactHandover, exactStandingException, exactTemporaryStandingPermission,
   standingExceptionInput, standingExceptionJsonSchema, standingExceptionPrompt, standingIntentInput, standingIntentJsonSchema,
@@ -260,7 +262,12 @@ export function createSemanticExtractor(options: SemanticExtractorOptions): Sema
       }, 'kairos_observation_judgments', groundingSchema)
       const parsed = observationJudgments.safeParse(parseModelJson(focused))
       if (!parsed.success) throw new Error('Semantic extraction result violates the observation judgment schema')
-      const { judgments } = parsed.data
+      const judgments = observation.kind === 'vlm' ? parsed.data.judgments.map(judgment => {
+        const value = predicateHints[judgment.index]?.value
+        if (judgment.verdict !== 'unknown' || typeof value !== 'string') return judgment
+        const quote = literalVisualAffirmation(observation.text, value)
+        return quote === undefined ? judgment : { ...judgment, verdict: 'supports' as const, quote }
+      }) : parsed.data.judgments
       const grounded = groundedFacts(judgments, observation.id, subjectId, observation.text, predicateHints,
         observation.kind === 'vlm' ? subjectLabel : undefined)
       if (observation.kind === 'vlm') {

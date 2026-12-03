@@ -243,6 +243,38 @@ describe('semantic extraction', () => {
     expect(result.facts).toEqual([{ ...hints[2], truth: true, origin: 'observed', evidenceIds: ['camera'], personId: 'child' }])
   })
 
+  it.each([
+    ['A woman with a cheerful face is holding a notebook with a pencil in it.', 'holding a notebook', true],
+    ['The person with a blue scarf is carrying a paper bag.', 'carrying a paper bag', true],
+    ['A woman is holding a notebook-shaped case.', 'holding a notebook', false],
+    ['A woman is holding a notebook.', 'holding a borrowed notebook', false],
+    ['A woman is not holding a notebook.', 'holding a notebook', false],
+    ['A woman is holding a notebook. Another person stands beside her.', 'holding a notebook', false],
+    ['A woman with a girl is holding a notebook.', 'holding a notebook', false],
+    ['A woman is holding a phone in her hands.', 'holding a notebook', false],
+    ['A woman is possibly holding a notebook.', 'holding a notebook', false],
+  ] as const)('recovers an exact single-person camera quote after model abstention (%s)', async (text, value, direct) => {
+    const hint = { key: 'visible.action', value }
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(completion({ judgments: [{ index: 0, verdict: 'unknown', quote: null }] }))
+      .mockResolvedValueOnce(completion({ confirmed: [0] }))
+    const extract = createSemanticExtractor({ endpoint: 'https://example.test/v1', model: 'fake-model',
+      responseFormat: 'json_schema', groundObservations: true, fetchImpl })
+    const result = await extract({ ...input, evidence: [{ id: 'camera', kind: 'vlm', text, observedPersonId: 'child' }],
+      predicateHints: [hint] })
+    expect(result.facts).toEqual(direct
+      ? [{ ...hint, truth: true, origin: 'observed', evidenceIds: ['camera'], personId: 'child' }]
+      : [])
+    expect(fetchImpl).toHaveBeenCalledTimes(direct ? 2 : 1)
+    if (direct) {
+      const secondRequest = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))
+      expect(secondRequest.response_format.json_schema.name).toBe('kairos_visual_evidence_review')
+      expect(JSON.parse(secondRequest.messages[1].content).quotes).toEqual([{
+        index: 0, verdict: 'supports', quote: text, condition: hint,
+      }])
+    }
+  })
+
   it('retains an explicit negative quote for a boolean condition expressed in another language', async () => {
     const text = '手机正在播放娱乐短视频。当前视频不是老师发的课程短视频。'
     const hints = [{ key: 'phone_activity', value: 'short_video' }, { key: 'teacher_course_video', value: true }]

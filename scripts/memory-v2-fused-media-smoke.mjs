@@ -33,14 +33,14 @@ assert(fixturePath && args.length === 1 + fixtureOptions.filter(option => args.i
 assert(!homeAssistantAudience || sharedCamera, 'Home Assistant audience replay requires --shared-camera.')
 const fixture = JSON.parse(await readFile(fixturePath, 'utf8'))
 const { wavPath, jpegPath, listenerAlias, phoneAliases, exceptionAliases, homeworkComposition, calendarActivity = false,
-  frameCount = 1, androidForeground = false, roomStream } = fixture
+  frameCount = 1, androidForeground = false, roomStream, opportunity } = fixture
 assert(frameCount === 1 || (calendarActivity && frameCount === 3), 'Only the calendar replay has a three-frame variant')
 assert(typeof androidForeground === 'boolean' && (!androidForeground || (calendarActivity && frameCount === 1)))
 assert(!androidOutageRecovery || androidForeground, 'Android outage recovery requires the Android foreground fixture.')
 const burst = frameCount > 1
 assert(typeof listenerAlias === 'string' && listenerAlias.length > 0)
 assert(Array.isArray(phoneAliases) && phoneAliases.length > 0)
-assert(Array.isArray(exceptionAliases) && exceptionAliases.length > 0)
+assert(Array.isArray(exceptionAliases) && (exceptionAliases.length > 0 || opportunity?.exception === null))
 assert(typeof calendarActivity === 'boolean' && (!calendarActivity || homeworkComposition))
 assert(!temporaryPermission || (roomStream?.temporaryPermissionPath && homeworkComposition),
   'The temporary permission replay requires a third spoken turn and a homework composition.')
@@ -75,19 +75,20 @@ const sibling = 'sibling'
 const room = { source: 'room-dialogue', endpointId: roomStream ? deviceId : 'fused-room' }
 const camera = { source: 'esp32-sense', endpointId: deviceId }
 const audience = { source: 'connector', endpointId: 'fused-room-audience' }
-const desk = { source: 'connector', endpointId: calendarActivity ? 'fused-calendar' : 'fused-desk' }
-const phone = { source: 'connector', endpointId: 'fused-phone' }
-const siblingPhone = { source: 'connector', endpointId: 'fused-sibling-phone' }
-const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: calendarActivity ? 'calendar-file' : 'desk-presence', phone: 'phone-state' }
-const presence = { key: calendarActivity ? 'calendar.window_active' : 'desk.session', value: true }
-const writing = { key: 'visible.action', value: 'writing' }
-const homework = calendarActivity ? presence : { key: 'activity.purpose', value: 'homework' }
-const freeWriting = { key: 'activity.purpose', value: 'free_writing' }
+const desk = { source: 'connector', endpointId: opportunity?.contextEndpoint ?? (calendarActivity ? 'fused-calendar' : 'fused-desk') }
+const phone = { source: 'connector', endpointId: opportunity?.stateEndpoint ?? 'fused-phone' }
+const siblingPhone = { source: 'connector', endpointId: opportunity?.otherStateEndpoint ?? 'fused-sibling-phone' }
+const sourceKeys = { room: 'room-audio', camera: 'desk-camera', desk: opportunity?.contextEndpoint
+  ?? (calendarActivity ? 'calendar-file' : 'desk-presence'), phone: opportunity?.stateEndpoint ?? 'phone-state' }
+const presence = opportunity?.presence ?? { key: calendarActivity ? 'calendar.window_active' : 'desk.session', value: true }
+const writing = opportunity?.visible ?? { key: 'visible.action', value: 'writing' }
+const homework = opportunity?.context ?? (calendarActivity ? presence : { key: 'activity.purpose', value: 'homework' })
+const freeWriting = opportunity?.otherContext ?? { key: 'activity.purpose', value: 'free_writing' }
 const androidField = 'digital.phone.foreground_category'
-const entertainment = androidForeground
-  ? { key: androidField, value: 'entertainment' } : { key: 'phone.entertainment', value: true }
-const exception = androidForeground
-  ? { key: androidField, value: 'research' } : { key: 'phone.research', value: true }
+const entertainment = opportunity?.trigger ?? (androidForeground
+  ? { key: androidField, value: 'entertainment' } : { key: 'phone.entertainment', value: true })
+const exception = opportunity?.exception === null ? undefined : opportunity?.exception ?? (androidForeground
+  ? { key: androidField, value: 'research' } : { key: 'phone.research', value: true })
 const scopeId = runtime
 const timeZone = 'Asia/Hong_Kong'
 const purpose = 'assist'
@@ -428,7 +429,7 @@ try {
     })
   }
   await bindMember(phone, sourceKeys.phone, { predicateCatalog: [
-    { ...entertainment, aliases: phoneAliases }, { ...exception, aliases: exceptionAliases },
+    { ...entertainment, aliases: phoneAliases }, ...(exception ? [{ ...exception, aliases: exceptionAliases }] : []),
   ] })
   await bindMember(siblingPhone, siblingSource, { devicePersonId: sibling })
   await command('native-bind', { input: { ...shared, ...room, sourceKey: sourceKeys.room,
@@ -543,8 +544,9 @@ try {
   assert.equal(intent.recipientId, actor)
   assert(intent.rule.when.some(item => item.connector?.key === entertainment.key
     && item.connector.value === entertainment.value), JSON.stringify(intent.rule))
-  assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key
+  if (exception) assert(intent.rule.exceptions.flat().some(item => item.connector?.key === exception.key
     && item.connector.value === exception.value), JSON.stringify(intent.rule))
+  else assert.deepEqual(intent.rule.exceptions, [])
   const visualConditions = intent.rule.when.filter(item => !item.connector)
   assert.equal(visualConditions.length, 1, JSON.stringify(intent.rule))
   if (homeworkComposition) {
@@ -568,7 +570,7 @@ try {
     }]))
   }
   const phonePermissions = androidForeground ? [{ key: androidField, values: [entertainment.value, exception.value] }]
-    : [entertainment, exception].map(({ key, value }) => ({ key, values: [value] }))
+    : [entertainment, ...(exception ? [exception] : [])].map(({ key, value }) => ({ key, values: [value] }))
   const issuePhone = endpoint => command('source-credential-issue', { input: { ...endpoint, evidence: phonePermissions } })
   const phoneAuth = await issuePhone(phone)
   const otherPhoneAuth = await issuePhone(siblingPhone)
@@ -610,7 +612,8 @@ try {
       }
       return { status: result.receiptStatus ?? result.status, event: result.event }
     }
-    const evidence = event(id, [{ ...entertainment, truth: category !== 'neutral' }, { ...exception, truth: category === 'research' }])
+    const evidence = event(id, [{ ...entertainment, truth: category !== 'neutral' },
+      ...(exception ? [{ ...exception, truth: category === 'research' }] : [])])
     return { ...await submit(token, evidence), event: evidence }
   }
   let continuity
@@ -866,10 +869,12 @@ try {
   }
   if (homeworkComposition) {
     const cases = [
-      { name: 'homework-without-writing', frame: withoutWritingJpeg, context: [{ ...homework, truth: true }], expectsWriting: false },
+      { name: opportunity?.withoutVisualCase ?? 'homework-without-writing', frame: withoutWritingJpeg,
+        context: [{ ...homework, truth: true }], expectsWriting: false },
     ]
     if (!calendarActivity) {
-      cases.push({ name: 'free-writing', frame: jpeg, context: [{ ...homework, truth: false }, { ...freeWriting, truth: true }], expectsWriting: true })
+      cases.push({ name: opportunity?.otherContextCase ?? 'free-writing', frame: jpeg,
+        context: [{ ...homework, truth: false }, { ...freeWriting, truth: true }], expectsWriting: true })
     }
     for (const control of cases) {
       const { activity, visual } = await startEpisode(control.name, control.frame, control.context)
@@ -969,11 +974,14 @@ try {
     assert.deepEqual(await studyActions(), [])
     await delay(15)
   }
-  assert.equal((await publishPhone(phoneAuth.token, 'research-permitted', 'research')).status, 'recorded')
-  const researchDecision = getDecision(activity.episodeId)?.reason
-  assert.equal(researchDecision, androidForeground ? 'condition_refuted' : 'exception_applies')
-  assert.deepEqual(await studyActions(), [])
-  await delay(15)
+  let researchDecision
+  if (exception) {
+    assert.equal((await publishPhone(phoneAuth.token, 'research-permitted', 'research')).status, 'recorded')
+    researchDecision = getDecision(activity.episodeId)?.reason
+    assert.equal(researchDecision, androidForeground ? 'condition_refuted' : 'exception_applies')
+    assert.deepEqual(await studyActions(), [])
+    await delay(15)
+  }
   const recreation = await publishPhone(phoneAuth.token, 'entertainment')
   assert.equal(recreation.status, 'recorded')
   const decision = getDecision(activity.episodeId)
@@ -1173,8 +1181,11 @@ try {
   } finally { dsh.close() }
   console.log(JSON.stringify({ scopeId, models: ['ASR', 'VLM', 'MODEL'].map(model => process.env['KAIROS_DEV_' + model + '_NAME']),
     basis: intent.basisEvidenceId, evidence: decision.evidence_ids, captures, playbackSamples: playback[0].samples,
-    actionId: delivery.action.id, outbox: 'sent', researchException: 'quiet', wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated',
-    ...(homeworkComposition && { homeworkComposition: { controls, approvalSources: [...origins.keys()].sort() } }),
+    actionId: delivery.action.id, outbox: 'sent', ...(exception && (opportunity ? { exception: 'quiet' } : { researchException: 'quiet' })),
+    wrongMember: 'quiet', duplicate: 'suppressed', board: 'simulated',
+    ...(homeworkComposition && { [opportunity ? 'opportunity' : 'homeworkComposition']: {
+      ...(opportunity && { name: opportunity.name, visible: writing }), controls, approvalSources: [...origins.keys()].sort(),
+    } }),
     ...(calendarActivity && { calendarActivity: { initialContext: 'calendar-file', closures: calendarClosures,
       staleCancellation: 'ignored', publicConnectorEvidence: 403 } }),
     ...(streamedRoom && { streamedRoom, neutralDecision, researchDecision }),

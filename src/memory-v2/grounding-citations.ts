@@ -12,6 +12,9 @@ const visualSetupRelations = [
   /\b(?:sit(?:s|ting)?|sat|seated|stand(?:s|ing)?|stood|kneel(?:ing|s)?|knelt|leaning)\b|(?:坐|站|跪|蹲)(?:在|着|著|於|于)|(?:倚|靠)着/giu,
   /\b(?:rest(?:s|ing)?|placed|positioned|located|visible|seen|near|beside)\b|放[在着著]|摆[在着著]|擺[在著]|位[于於]|(?:畫面|画面|镜头|鏡頭)[裡里中][有是]/giu,
 ]
+const genericPerson = /^(?:a|the|one) (?:person|woman|man|child|girl|boy|adult|individual)(?: (?:with|wearing) (?:a|an|the) [\p{L}\p{N} -]{1,65}?)? is /iu
+const otherPerson = /\b(?:another|second|other|someone|people|person|woman|man|child|girl|boy|adult|individual|he|she|they|who|while|but|and)\b/iu
+const descriptiveEnding = /^(?: with (?:a|an|the) [\p{L}\p{N} -]+)?[.!]?$/iu
 
 /** A quoted setup can establish its own relation, but has no proof of a different activity. */
 export function onlyReportsVisualSetup(quote: string, hypothesis: string): boolean {
@@ -39,6 +42,23 @@ function hasPolarityHazard(text: string): boolean {
 }
 function normalizeCitation(text: string): string {
   return text.normalize('NFC').replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Recover an exact predicate after model abstention from a verified single-person caption.
+ * Use a whole simple caption so a clipped quote cannot change the actor or polarity.
+ */
+export function literalVisualAffirmation(text: string, condition: string): string | undefined {
+  const caption = normalizeCitation(text)
+  const action = normalizeCitation(condition)
+  if (caption.length > maximumWindowLength || hasPolarityHazard(caption) || !/^[a-z]+ing(?: [a-z0-9-]+)+$/iu.test(action)) return
+  const subject = genericPerson.exec(caption)?.[0]
+  if (!subject) return
+  const qualifier = subject.match(/ (?:with|wearing) (.+) is $/iu)?.[1]
+  const description = caption.slice(subject.length)
+  if (otherPerson.test(qualifier ?? '') || otherPerson.test(description)
+    || !description.toLowerCase().startsWith(action.toLowerCase()) || !descriptiveEnding.test(description.slice(action.length))) return
+  return caption
 }
 
 /** Keep offsets so adjacent source sentences preserve punctuation and whitespace verbatim. */
