@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { absoluteTime, DEFAULT_TIME_ZONE, localDate } from './time.ts'
 import type { ResolvedTime } from './time.ts'
+import type { FeishuMessageSource } from './inbox-source.ts'
 
 export type EventStatus = 'active' | 'resolved' | 'expired'
 export type EventFactKind = 'schedule' | 'topic' | 'need' | 'preference' | 'note'
@@ -37,6 +38,8 @@ export interface EventLink {
 export interface EventMemory {
   id: string
   eventKey: string
+  source?: FeishuMessageSource
+  legacyOwnership?: LegacyEventOwnership
   title: string
   time?: string
   timeDetails?: ResolvedTime
@@ -52,8 +55,15 @@ export interface EventMemory {
   updatedAt: string
 }
 
+export interface LegacyEventOwnership {
+  status: 'confirmed' | 'missing' | 'conflicting'
+  references: { messageId: string; chatId?: string; factId?: string }[]
+  conflictingEventId?: string
+}
+
 export interface EventInput {
   eventKey: string
+  source?: FeishuMessageSource
   title: string
   time?: string
   timeDetails?: ResolvedTime
@@ -135,8 +145,15 @@ export class EventStore {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
-  findByKey(eventKey: string): EventMemory | undefined {
-    return this.list().find(event => event.eventKey === eventKey)
+  findByKey(eventKey: string, chatId?: string): EventMemory | undefined {
+    return this.list().find(event => event.eventKey === eventKey && event.source?.chatId === chatId)
+  }
+
+  recordLegacyOwnership(id: string, ownership: LegacyEventOwnership, source?: FeishuMessageSource): void {
+    const event = this.state.get<EventMemory>(this.key(id))
+    if (event === undefined || event.source !== undefined) return
+    if (source === undefined && JSON.stringify(event.legacyOwnership) === JSON.stringify(ownership)) return
+    this.state.set(this.key(id), { ...event, legacyOwnership: ownership, ...(source === undefined ? {} : { source }) })
   }
 
   remove(id: string): void {
@@ -150,7 +167,7 @@ export class EventStore {
   }
 
   upsert(input: EventInput, now = new Date()): EventMemory {
-    const existing = this.findByKey(input.eventKey)
+    const existing = this.findByKey(input.eventKey, input.source?.chatId)
     const at = now.toISOString()
     let time = existing?.time
     if (input.time !== undefined) {
@@ -174,6 +191,8 @@ export class EventStore {
     const event: EventMemory = {
       id: existing?.id ?? randomUUID(),
       eventKey: input.eventKey,
+      ...(input.source === undefined ? {} : { source: input.source }),
+      ...(existing?.legacyOwnership === undefined ? {} : { legacyOwnership: existing.legacyOwnership }),
       title: input.title,
       ...(time === undefined ? {} : { time }),
       timeDetails: input.time === undefined ? existing?.timeDetails : input.timeDetails,

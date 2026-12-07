@@ -11,8 +11,9 @@ import { FactStore } from '../src/facts.ts'
 import { UnitStore } from '../src/units.ts'
 import { tools } from '../src/tools.ts'
 import { speechText } from '../src/source.ts'
+import { ObservationTasks, type InferredObservationPlan } from '../src/observation-tasks.ts'
 
-async function harness() {
+async function harness(stopObservation?: (device: string, capturedAt: string) => string | undefined) {
   const values = new Map<string, unknown>()
   const state = {
     get<V>(key: string) { return values.get(key) as V | undefined },
@@ -28,11 +29,39 @@ async function harness() {
     observations, state, dataDir, notify, timeZone: 'Asia/Hong_Kong',
     host: { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike,
     perception: { transcribeAudio },
+    stopObservation,
   })
   return { voice, observations, prompt, notify, dataDir, transcribeAudio, state }
 }
 
 describe('ESP32 voice turns', () => {
+  it('stops the task linked to a trusted capture without affecting a newer task', async () => {
+    let tasks: ObservationTasks
+    let now = Date.now() - 5_000
+    const { voice, state, prompt } = await harness((device, capturedAt) => tasks.stopFromVoice(device, capturedAt))
+    const inferred: InferredObservationPlan = {
+      conversation: 'oc_family', sourceMessageId: 'original', personId: 'subject',
+      personDescription: '柚子', activityStartCondition: '开始浇水',
+    }
+    tasks = new ObservationTasks(state, {
+      now: () => now,
+      async observe() { return { verdict: 'unknown', summary: '未知', evidenceIds: [] } },
+    })
+    const plan = { requestId: 'start', goal: '浇花', completionCondition: '放下水壶', durationMinutes: 3 }
+    const first = tasks.start(plan, 'board-1', undefined, inferred)
+    const oldAt = new Date(now + 1).toISOString()
+    now += 2000
+    tasks.stop(first.id)
+    const second = tasks.start(plan, 'board-1', undefined, { ...inferred, sourceMessageId: 'new' })
+    const send = (requestId: string, text: string, at: string) => voice.utterance({ deviceId: 'board-1', requestId, turnId: requestId, text, at })
+    expect(await send('old', '结束这次观察感知', oldAt)).toMatchObject({ status: 'accepted' })
+    expect(await send('quote', '她刚才说结束这次观察感知', new Date(now).toISOString())).toMatchObject({ status: 'accepted' })
+    expect(tasks.get(second.id)?.status).toBe('active')
+    expect(await send('current', '结束这次观察感知。', new Date(now).toISOString())).toMatchObject({ status: 'accepted', stoppedTaskId: second.id })
+    expect(tasks.get(second.id)?.status).toBe('cancelled')
+    expect(await send('current', '结束这次观察感知。', new Date(now).toISOString())).toMatchObject({ status: 'duplicate' })
+    expect(prompt.mock.calls.at(-1)?.[2]).toContain(second.id)
+  })
   it('queues a response to the exact originating device and turn', async () => {
     const { voice, observations, prompt, notify } = await harness()
     const input = { deviceId: 'board-1', requestId: 'request-1', turnId: 'turn-1', text: '提醒我开会' }

@@ -1,6 +1,7 @@
 import type { EventInput, EventMemory, EventStore } from './events.ts'
 import type { JsonState } from './data.ts'
 import type { Fact, FactStore } from './facts.ts'
+import { factChannels, factDelivery } from './facts.ts'
 import type { UnitServiceInput, RebuildUnitInput } from './unit-service.ts'
 import { rebuildUnit, resolveServiceTime } from './unit-service.ts'
 import type { ProactiveUnit, UnitServiceSnapshot, UnitStore } from './units.ts'
@@ -27,6 +28,7 @@ export function resolveEventTime(input: TimedEventInput, context: TimeContext): 
 export interface MemoryApplyInput {
   event: TimedEventInput
   services?: readonly UnitServiceInput[]
+  serviceUpdate?: 'reschedule' | 'cancel-reminders'
   fallbackChannel?: RebuildUnitInput['fallbackChannel']
   importance?: RebuildUnitInput['importance']
   now?: Date
@@ -98,6 +100,29 @@ function snapshotFor(fact: {
   }
 }
 
+function rescheduledReminder(fact: Fact, snapshot: UnitServiceSnapshot, dueAt: string, previousTime: string, newTime: string): UnitServiceInput {
+  const intent = fact.dueDetails?.intent
+  const due = intent?.kind === 'before_event'
+    ? { dueIntent: intent }
+    : { dueAt: new Date(Date.parse(newTime) + Date.parse(dueAt) - Date.parse(fact.eventTime ?? previousTime)).toISOString() }
+  return {
+    ...due,
+    serviceKey: snapshot.serviceKey,
+    kind: fact.kind,
+    subject: fact.subject,
+    text: fact.text,
+    speech: fact.speech,
+    speechMode: fact.speechMode,
+    timing: fact.timing,
+    delivery: 'notify',
+    channels: snapshot.channels ?? factChannels(fact),
+    importance: fact.importance,
+    interruptionPolicy: snapshot.interruptionPolicy ?? fact.interruptionPolicy,
+    audience: snapshot.audience ?? fact.audience,
+    observationIds: fact.observationIds,
+  }
+}
+
 export class MemoryGateway {
   constructor(
     private readonly events: EventStore,
@@ -136,9 +161,33 @@ export class MemoryGateway {
   apply(input: MemoryApplyInput): MemoryApplyResult {
     const now = input.now ?? new Date()
     const normalized = resolveEventTime(input.event, this.timeContext)
-    const existing = this.events.findByKey(normalized.eventKey)
+    const existing = this.events.findByKey(normalized.eventKey, normalized.source?.chatId)
     const timeZone = normalized.timeDetails?.timeZone ?? existing?.timeDetails?.timeZone ?? this.timeContext.timeZone
-    const services = (input.services ?? []).map(service => resolveServiceTime(
+    let requestedServices = input.services ?? []
+    const retainFactIds = new Set<string>()
+    if (input.serviceUpdate !== undefined) {
+      if (existing === undefined || requestedServices.length > 0) throw new Error('部分服务更新需要已有事件和空的 services')
+      if (input.serviceUpdate === 'reschedule' && (existing.time === undefined || normalized.time === undefined)) {
+        throw new Error('仅改期需要旧时间和新时间')
+      }
+      if (input.serviceUpdate === 'cancel-reminders' && normalized.time !== undefined && normalized.time !== existing.time) {
+        throw new Error('仅取消提醒时不能同时改期')
+      }
+      const reminders: UnitServiceInput[] = []
+      for (const snapshot of this.units.byEvent(existing.id)?.services ?? []) {
+        const fact = this.facts.get(snapshot.factId)
+        if (fact === undefined || fact.status === 'cancelled') continue
+        if (factDelivery(fact) !== 'notify') {
+          retainFactIds.add(fact.id)
+        } else if (normalized.time !== undefined && existing.time !== undefined && input.serviceUpdate === 'reschedule' && fact.dueAt !== undefined) {
+          reminders.push(rescheduledReminder(fact, snapshot, fact.dueAt, existing.time, normalized.time))
+        } else if (input.serviceUpdate === 'reschedule') {
+          retainFactIds.add(fact.id)
+        }
+      }
+      requestedServices = reminders
+    }
+    const services = requestedServices.map(service => resolveServiceTime(
       service, { ...this.timeContext, timeZone }, normalized.time ?? existing?.time,
     ))
     const { event } = this.writeEvent(normalized, now)
@@ -147,6 +196,7 @@ export class MemoryGateway {
     const rebuilt = rebuildUnit(this.facts, this.units, {
       event,
       services,
+      retainFactIds,
       withdrawReminder: this.withdrawReminder,
       ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
       importance: input.importance ?? unit.importance,

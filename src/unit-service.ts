@@ -10,6 +10,7 @@ import type {
 } from './facts.ts'
 import type { FactStore } from './facts.ts'
 import type { EventMemory } from './events.ts'
+import { feishuChannel } from './inbox-source.ts'
 import type { ChannelTarget } from './delivery.ts'
 import { resolveChannelPlan } from './delivery.ts'
 import type { ProactiveUnit, UnitServiceSnapshot } from './units.ts'
@@ -46,6 +47,7 @@ export interface UnitServiceInput {
 export interface RebuildUnitInput {
   event: EventMemory
   services: readonly UnitServiceInput[]
+  retainFactIds?: ReadonlySet<string>
   fallbackChannel?: FactChannel
   importance?: FactImportance
   now?: Date
@@ -96,6 +98,7 @@ function prepare(
 ): PreparedService[] {
   if (input.services.length > MAX_UNIT_SERVICES) throw new Error(`a proactive unit has at most ${MAX_UNIT_SERVICES} services`)
   const seen = new Set<string>()
+  const origin = input.event.source === undefined ? undefined : feishuChannel(input.event.source.chatId)
   return input.services.map((raw, index) => {
     const context = { ...input.timeContext, timeZone: input.event.timeDetails?.timeZone ?? input.timeContext?.timeZone }
     const service = resolveServiceTime(raw, context, input.event.time)
@@ -112,10 +115,12 @@ function prepare(
       ? `${service.text}\n\n[安全策略] “${guard.reason}”操作不会自动执行，仅作为提醒。`
       : service.text
     const importance = service.importance ?? input.importance ?? 'normal'
+    const channels = origin === undefined ? service.channels : service.channels?.map(channel =>
+      channel.source === origin.source ? origin : channel)
     const channelPlan = resolveChannelPlan({
-      fallback: fallbackChannel,
+      fallback: origin ?? fallbackChannel,
       importance,
-      ...(service.channels === undefined ? {} : { explicitChannels: service.channels }),
+      ...(channels === undefined ? {} : { explicitChannels: channels }),
       ...(service.targets === undefined ? {} : { targets: service.targets }),
       // A deliverable may be voiced only when the Router explicitly asks for ESP32; a pure reminder follows importance.
       allowVoice: guard.delivery === 'notify',
@@ -197,7 +202,7 @@ export function rebuildUnit(
 
   // Everything that can reject the request has run; only now create/update persistent state.
   const unit = units.ensure(input.event, input.importance ?? 'normal', now)
-  const written: Fact[] = []
+  const written: Fact[] = existingFacts.filter(fact => input.retainFactIds?.has(fact.id))
   const cancelled: Fact[] = []
   try {
     for (const service of prepared) {
@@ -235,6 +240,7 @@ export function rebuildUnit(
       }
       if (existing === undefined) {
         written.push(store.record({
+          ...(input.event.source === undefined ? {} : { source: input.event.source }),
           kind: service.kind,
           subject: service.subject,
           text: service.text,
@@ -293,6 +299,7 @@ export function rebuildUnit(
 
     const submitted = new Set(prepared.map(service => service.serviceKey))
     for (const fact of existingFacts) {
+      if (input.retainFactIds?.has(fact.id)) continue
       if (fact.serviceKey === undefined || submitted.has(fact.serviceKey)) continue
       if (fact.status === 'cancelled') continue
       input.withdrawReminder?.(fact)

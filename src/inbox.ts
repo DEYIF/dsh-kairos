@@ -3,7 +3,12 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { InboxConfig } from './inbox-kind.ts'
-import { INBOX_HEALTH, INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import { INBOX_HEALTH, INBOX_KIND } from './inbox-kind.ts'
+import { feishuChannel, rememberInboxRelay } from './inbox-source.ts'
+import type { FeishuMessageSource } from './inbox-source.ts'
+import type { InboxEffects } from './inbox-effects.ts'
+import type { InboxRouterTurn } from './inbox-router-turn.ts'
+import { reconcileLegacyEventOwnership } from './legacy-event-ownership.ts'
 import type { FactChannel, FactStore } from './facts.ts'
 import type { Principal } from './audience.ts'
 import { EventStore, relatedEvents, type EventMemory } from './events.ts'
@@ -19,6 +24,9 @@ export interface InboxMessage {
   at?: string
   capturedAt?: string
   text: string
+  chatType?: string
+  threadId?: string
+  replyTo?: string
 }
 
 export interface InboxScan {
@@ -28,6 +36,8 @@ export interface InboxScan {
 
 export interface InboxWatchOptions {
   ctx: SourceContextLike
+  effects?: InboxEffects
+  routerTurn?: InboxRouterTurn
   host: RuntimeLike
   signal: AbortSignal
   events?: EventStore
@@ -37,6 +47,10 @@ export interface InboxWatchOptions {
   principal?: Principal
   timeZone?: string
   intervalMs?: number
+  conversation?: {
+    id: string
+    prepare(requestId: string, messages: readonly InboxMessage[], recent: readonly InboxMessage[]): string
+  }
 }
 
 const SEEN_PREFIX = 'kairos-inbox:seen:'
@@ -60,11 +74,7 @@ export async function readMemoryRules(stateDir: string): Promise<string | undefi
 /** The chat that wrote a message, used only to send a reminder/result back to the same conversation. */
 export function factChannelFor(message: InboxMessage): FactChannel | undefined {
   if (message.source !== 'feishu' || !message.conversation.startsWith('oc_')) return undefined
-  return {
-    source: INBOX_KIND,
-    thread: message.conversation,
-    address: { chatId: message.conversation, bridgeUrl: INBOX_SEND_URL },
-  }
+  return feishuChannel(message.conversation)
 }
 
 export function inboxDir(stateDir: string, config: InboxConfig | undefined): string {
@@ -80,6 +90,10 @@ function seenKey(message: InboxMessage): string {
   return `${SEEN_PREFIX}${inboxMessageKey(message)}`
 }
 
+function feishuSourceOf(message: InboxMessage): FeishuMessageSource | undefined {
+  return factChannelFor(message) === undefined ? undefined : { chatId: message.conversation, messageId: message.id }
+}
+
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined
 }
@@ -93,7 +107,9 @@ function parseMessage(raw: unknown, directory: string, file: string): InboxMessa
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const value = raw as Record<string, unknown>
   const id = asString(value.id) ?? file.replace(/\.json$/i, '')
-  const source = asString(value.source) ?? directory
+  const declaredSource = asString(value.source)
+  if (declaredSource !== undefined && declaredSource !== directory) return undefined
+  const source = declaredSource ?? directory
   const text = asString(value.text)
   if (!id || !source || !text) return undefined
   const capturedAt = sourceTimestamp(value.capturedAt)
@@ -105,6 +121,9 @@ function parseMessage(raw: unknown, directory: string, file: string): InboxMessa
     sender: asString(value.sender) ?? '',
     ...(at === undefined ? {} : { at }),
     ...(capturedAt === undefined ? {} : { capturedAt }),
+    ...(typeof value.chat_type === 'string' ? { chatType: value.chat_type } : {}),
+    ...(typeof value.thread_id === 'string' ? { threadId: value.thread_id } : {}),
+    ...(typeof value.reply_to === 'string' ? { replyTo: value.reply_to } : {}),
     text,
   }
 }
@@ -264,6 +283,10 @@ export function memoryPrompt(
   const prompt = fillPrompt(template, {
     extra: [
       custom === undefined ? '' : `## 补充整理指令（只收窄关注点，不改变硬边界）\n${custom}`,
+      '## 会议的部分更新\n用户只改期时，用 kairos_memory_apply 保留原 eventKey，填写新时间和 serviceUpdate="reschedule"，services 留空。用户只取消提醒时，用同一工具填写 serviceUpdate="cancel-reminders"，保留原 eventKey，services 留空。只有明确要求整场取消时才取消整个 Unit。两种部分更新都保留已安排的材料工作。',
+      messages.some(message => factChannelFor(message) !== undefined)
+        ? '## 飞书来源\n事件查询和写入限定在本批消息所属的会话。调用 kairos_memory_apply 或 kairos_event_upsert 时，在工具最外层填写触发该操作的本批原始消息 origin（kind 和 id）。绝对时间和相对时间均需标注该来源。'
+        : '',
       ownerId === undefined ? '' : `## Owner 身份\nowner_feishu_user_id: ${ownerId}\n只有发送者 open_id 等于这个值的消息里的“我”才代表 owner。其他家庭成员的行程是家庭上下文，不能直接写成 owner 的 busy。`,
       context.availability === undefined ? '' : `## 用户可用性（全局状态）\n${context.availability}`,
     ].filter(Boolean).join('\n\n'),
@@ -288,7 +311,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * text is interpreted; `sessions.prompt` deduplicates by request id, so a crash between delivery and the seen marker does
  * not create a second extraction.
  */
-export async function watchInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone }: InboxWatchOptions): Promise<void> {
+export async function watchInbox({ ctx, host, events: providedEvents, observations, facts, availability, principal, signal, intervalMs, timeZone, conversation, effects, routerTurn }: InboxWatchOptions): Promise<void> {
   await ctx.ready
   const events = providedEvents ?? new EventStore(ctx.state)
   while (!signal.aborted) {
@@ -303,24 +326,43 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
         } else {
           const root = inboxDir(ctx.deployment.stateDir, config)
           const scan = await scanInbox(root)
-          const fresh = scan.messages.filter(message => !ctx.state.get<boolean>(seenKey(message)))
+          reconcileLegacyEventOwnership(ctx.state, events, facts, scan.messages)
+          const retries = new Map<string, number>()
+          const fresh = scan.messages.filter(message => {
+            if (!ctx.state.get<boolean>(seenKey(message))) return true
+            const source = feishuSourceOf(message)
+            if (source === undefined || effects === undefined || routerTurn?.hasPending(source)) return false
+            const key = inboxMessageKey(message)
+            const attempt = effects.pendingReplay(source, findSourceTime(ctx.state, undefined, { kind: 'message', id: key }))
+            if (attempt === undefined) return false
+            retries.set(key, attempt)
+            return true
+          })
           if (fresh.length === 0) {
             ctx.report(INBOX_HEALTH, {
               state: 'ready',
               detail: `${root}：${scan.messages.length} 条消息，0 条待整理${scan.invalid > 0 ? `；${scan.invalid} 个文件无法解析` : ''}`,
             })
           } else {
-            const batch = fresh.slice(0, Math.max(1, Math.min(20, config.batchSize))).map(message => ({
+            const chatId = factChannelFor(fresh[0]!)?.thread
+            const boundary = fresh.findIndex(message => factChannelFor(message)?.thread !== chatId)
+            const maxBatch = Math.max(1, Math.min(20, config.batchSize))
+            const batch = fresh.slice(0, boundary === -1 ? maxBatch : Math.min(boundary, maxBatch)).map(message => ({
               ...message,
               capturedAt: rememberMessageSourceTime(ctx.state, inboxMessageKey(message), message.capturedAt),
             }))
-            const ids = batch.map(inboxMessageKey).join('|')
+            const ids = batch.map(message => {
+              const key = inboxMessageKey(message)
+              const retry = retries.get(key)
+              return retry === undefined ? key : `${key}:retry:${retry}`
+            }).join('|')
             const requestId = `kairos-inbox:${createHash('sha1').update(ids).digest('hex').slice(0, 16)}`
             const rules = await readMemoryRules(ctx.deployment.configDir ?? ctx.deployment.stateDir)
             const extra = [config.prompt?.trim(), rules?.trim()].filter((text): text is string => Boolean(text)).join('\n\n')
             const batchIds = new Set(batch.map(inboxMessageKey))
             const recent = scan.messages
-              .filter(message => !batchIds.has(inboxMessageKey(message)) && ctx.state.get<boolean>(seenKey(message)))
+              .filter(message => factChannelFor(message)?.thread === chatId
+                && !batchIds.has(inboxMessageKey(message)) && ctx.state.get<boolean>(seenKey(message)))
               .slice(-20)
               .map(message => ({
                 ...message,
@@ -330,7 +372,7 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
               { text: message.text, at: message.capturedAt, timeZone, sender: message.sender },
               { text: message.conversation },
             ])
-            const related = relatedEvents(events, queries, 8)
+            const related = relatedEvents(events, queries, 8, events.list().filter(event => event.source?.chatId === chatId))
             const template = await readPrompt(ctx.deployment.configDir ?? ctx.deployment.stateDir, 'inbox')
             const observationContext = observations?.recent(5) ?? []
             const observationSection = observationContext.length === 0
@@ -342,7 +384,8 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
                 '引用规则：只有与当前消息相关、且 summary/transcript 中明确出现的内容才能引用；写 Event/Fact 时把 observation id 填进 observationIds，不要复制未观察到的内容。',
               ].join('\n')
             const unlinked = (facts?.list() ?? [])
-              .filter(fact => fact.eventId === undefined && fact.status !== 'done' && fact.status !== 'cancelled')
+              .filter(fact => fact.source?.chatId === chatId
+                && fact.eventId === undefined && fact.status !== 'done' && fact.status !== 'cancelled')
               .slice(-5)
             const unlinkedSection = unlinked.length === 0
               ? ''
@@ -352,8 +395,29 @@ export async function watchInbox({ ctx, host, events: providedEvents, observatio
                 ...unlinked.map(fact => `- id=${fact.id} status=${fact.status}${fact.dueAt === undefined ? '' : ` dueAt=${fact.dueAt}`} subject=${fact.subject}`),
                 '关联规则：只有本批消息明确指向其中一件工作时，才调用 kairos_fact_link_event 把它关联到本轮 Event；不确定时先向用户确认，不自动合并，也不要为同一件工作重复建 Ticket。',
               ].join('\n')
+            const sources = batch.flatMap(message => feishuSourceOf(message) ?? [])
+            for (const message of batch) {
+              const source = feishuSourceOf(message)
+              if (source !== undefined) effects?.prepare(source, chatId === conversation?.id && message.chatType === 'group')
+            }
+            const progress = effects === undefined || sources.length === 0 ? '' : [
+              '## 来源消息处理进度',
+              '旧业务和持续感知分别处理。先处理 pending 的旧业务，再独立判断 pending 的观察。有会议、改期或材料工作时用 kairos_memory_apply 提交并携带 origin。已有结果只可按相同的来源消息 ID 沿用。每个 pending 的一侧若没有相应需求，调用 kairos_inbox_effects 传 origin 和对应的 skipBusiness/skipObservation。一个动作失败不影响另一侧。对用户的回复省略无需求的一侧。',
+              ...sources.map(source => {
+                const record = effects.get(source)
+                const business = record?.business?.status ?? 'pending'
+                const observation = record?.observationEnabled ? record.observation?.status ?? 'pending' : 'disabled'
+                return `- feishu:${source.messageId} business=${business} observation=${observation}`
+              }),
+            ].join('\n')
             const prompt = `${memoryPrompt(batch, extra || undefined, { recent, events: related, template, timeZone, ...(principal === undefined ? {} : { principal }), ...(availability === undefined ? {} : { availability: availability.render() }) })}${observationSection}${unlinkedSection}`
-            await host.sessions.prompt(host.masterId, requestId, prompt, 'queue')
+            const observationPrompt = conversation !== undefined && chatId === conversation.id
+              ? conversation.prepare(requestId, batch.filter(message => message.chatType === 'group'), recent.filter(message => message.chatType === 'group'))
+              : ''
+            const relayId = host.sessions.promptedId?.(requestId) ?? `dsh-superagent:${requestId}`
+            rememberInboxRelay(ctx.state, relayId, sources)
+            await host.sessions.prompt(host.masterId, requestId, [prompt, progress, observationPrompt].filter(Boolean).join('\n\n'), 'queue')
+            for (const source of sources) effects?.accepted(source)
             for (const message of batch) ctx.state.set(seenKey(message), true)
             ctx.report(INBOX_HEALTH, {
               state: 'ready',

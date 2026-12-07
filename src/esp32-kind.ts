@@ -20,6 +20,7 @@ export interface Esp32Say {
   display?: string
   turnId?: string
   expiresAt?: string
+  requireAutonomous?: boolean
 }
 
 export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'expired' | 'stale' | 'failed'
@@ -34,12 +35,18 @@ export interface Esp32Health {
   connected: boolean
   autonomous: boolean
   deviceId?: string
+  observationEpoch?: string
+  observationProtocol?: number
+  observationIsolated?: boolean
+  foregroundBusy?: boolean
 }
 
 export interface Esp32Snapshot {
+  sessionId?: string
   path: string
   bytes: number
   contentType: string
+  capturedAt?: string
   /** Bridge heuristic: a tiny JPEG usually means the lens is covered or the sensor has no light. */
   likelyBlank?: boolean
   hint?: string
@@ -81,10 +88,15 @@ function bridgeHeaders(token: string | undefined): Record<string, string> {
   return { 'content-type': 'application/json', ...(token === undefined ? {} : { 'x-kairos-token': token }) }
 }
 
-export async function readEsp32Health(options: BridgeOptions = {}): Promise<Esp32Health> {
+function observationAdminHeaders(token: string | undefined): Record<string, string> {
+  return { 'content-type': 'application/json', ...(token === undefined ? {} : { authorization: 'Bearer ' + token }) }
+}
+
+export async function readEsp32Health(options: BridgeOptions & { signal?: AbortSignal } = {}): Promise<Esp32Health> {
+  const timeout = AbortSignal.timeout(3_000)
   const response = await fetch(bridgeEndpoint('/health', options.bridgeUrl), {
     headers: bridgeHeaders(options.token),
-    signal: AbortSignal.timeout(3_000),
+    signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
   })
   if (!response.ok) throw new Error(`ESP32 gateway health HTTP ${response.status}`)
   const body = await response.json() as Partial<Esp32Health>
@@ -100,7 +112,8 @@ export async function playOnEsp32(
   options: BridgeOptions = {},
 ): Promise<{ status: Esp32PlaybackStatus; detail?: string; retryable?: boolean }> {
   if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.now()) return { status: 'expired' }
-  const response = await fetch(bridgeEndpoint('/say', options.bridgeUrl), {
+  const path = input.requireAutonomous ? '/say/autonomous' : '/say'
+  const response = await fetch(bridgeEndpoint(path, options.bridgeUrl), {
     method: 'POST',
     headers: bridgeHeaders(options.token),
     body: JSON.stringify(input),
@@ -115,13 +128,14 @@ export async function playOnEsp32(
       if (response.ok) return { status: 'played' }
       break
     case 'interrupted':
+    case 'revoked':
     case 'disabled':
     case 'offline':
     case 'expired':
     case 'stale':
     case 'failed':
       return {
-        status: body.status,
+        status: body.status === 'revoked' ? 'disabled' : body.status,
         ...(typeof detail === 'string' ? { detail } : {}),
         ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
       }
@@ -142,20 +156,17 @@ export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): 
 
 /** Ask the bridge for one camera frame; the bridge owns the device URL and local file. */
 export async function snapshotOnEsp32(
-  options: { bridgeUrl?: string; token?: string } = {},
+  options: BridgeOptions & { device?: string; signal?: AbortSignal; requireAutonomous?: boolean } = {},
 ): Promise<Esp32Snapshot | 'gone'> {
-  const base = options.bridgeUrl ?? ESP32_SEND_URL
-  const url = base.replace(/\/say$/, '/camera/snapshot')
-  const response = await fetch(url, {
+  const timeout = AbortSignal.timeout(20_000)
+  const path = options.requireAutonomous ? '/camera/snapshot/autonomous' : '/camera/snapshot'
+  const response = await fetch(bridgeEndpoint(path, options.bridgeUrl), {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(options.token === undefined ? {} : { 'x-kairos-token': options.token }),
-    },
-    body: '{}',
-    signal: AbortSignal.timeout(20_000),
+    headers: bridgeHeaders(options.token),
+    body: JSON.stringify({ deviceId: options.device, requireAutonomous: options.requireAutonomous }),
+    signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
   })
-  if (response.status === 400 || response.status === 404) return 'gone'
+  if (response.status === 400 || response.status === 404 || (options.requireAutonomous && response.status === 409)) return 'gone'
   if (!response.ok) throw new Error(`ESP32 camera snapshot failed: ${response.status} ${await response.text()}`)
   const body = await response.json() as Partial<Esp32Snapshot>
   if (typeof body.path !== 'string' || typeof body.bytes !== 'number') {
@@ -163,11 +174,35 @@ export async function snapshotOnEsp32(
   }
   return {
     path: body.path,
+    ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
     bytes: body.bytes,
     contentType: typeof body.contentType === 'string' ? body.contentType : 'image/jpeg',
+    ...(typeof body.capturedAt === 'string' && Number.isFinite(Date.parse(body.capturedAt)) ? { capturedAt: body.capturedAt } : {}),
     ...(typeof body.likelyBlank === 'boolean' ? { likelyBlank: body.likelyBlank } : {}),
     ...(typeof body.hint === 'string' ? { hint: body.hint } : {}),
   }
+}
+
+export async function discardObservationCapture(sessionId: string, options: BridgeOptions = {}): Promise<void> {
+  const response = await fetch(bridgeEndpoint('/observation/capture/delete', options.bridgeUrl), {
+    method: 'POST',
+    headers: observationAdminHeaders(options.token),
+    body: JSON.stringify({ sessionId }),
+    signal: AbortSignal.timeout(3_000),
+  })
+  await response.body?.cancel()
+  if (!response.ok && response.status !== 404) throw new Error('ESP32 observation capture cleanup failed')
+}
+
+export async function revokeObservationPlayback(id: string, options: BridgeOptions = {}): Promise<void> {
+  const response = await fetch(bridgeEndpoint('/observation/playback/revoke', options.bridgeUrl), {
+    method: 'POST',
+    headers: observationAdminHeaders(options.token),
+    body: JSON.stringify({ id }),
+    signal: AbortSignal.timeout(3_000),
+  })
+  await response.body?.cancel()
+  if (!response.ok) throw new Error('ESP32 observation playback revocation was not confirmed')
 }
 
 /** Ask the bridge to trigger the device's one-shot listen button and save WAV. */
@@ -275,7 +310,8 @@ export async function senseOnEsp32(
 const channel: SourceChannel<Esp32Config> = {
   allowed(address) {
     // The channel is explicit on the fact; a missing device means "use bridge default".
-    return typeof address.bridgeUrl !== 'string' || address.bridgeUrl.length > 0
+    return (address.requireAutonomous === undefined || address.requireAutonomous === 'true')
+      && (typeof address.bridgeUrl !== 'string' || address.bridgeUrl.length > 0)
   },
   async send(_host, message: OutboundMessage) {
     const address = message.channel.address
@@ -288,10 +324,13 @@ const channel: SourceChannel<Esp32Config> = {
         ...(device === undefined ? {} : { device }),
         ...(address.turnId === undefined ? {} : { turnId: address.turnId }),
         ...(address.expiresAt === undefined ? {} : { expiresAt: address.expiresAt }),
+        ...(address.requireAutonomous === 'true' ? { requireAutonomous: true } : {}),
       },
       {
         ...(bridgeUrl === undefined ? {} : { bridgeUrl }),
-        ...(address.token === undefined ? {} : { token: address.token }),
+        ...(address.token !== undefined ? { token: address.token }
+          : address.requireAutonomous === 'true' && process.env.KAIROS_DEVICE_GATEWAY_TOKEN !== undefined
+            ? { token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN } : {}),
       },
     )
   },

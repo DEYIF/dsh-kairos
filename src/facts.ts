@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DeliveryAudience } from './audience.ts'
+import type { FeishuMessageSource } from './inbox-source.ts'
 import { absoluteTime } from './time.ts'
 import type { ResolvedTime } from './time.ts'
 
@@ -22,6 +23,7 @@ export interface FactChannel {
 
 export interface Fact {
   id: string
+  source?: FeishuMessageSource
   kind: FactKind
   subject: string
   text: string
@@ -74,6 +76,7 @@ export interface Fact {
 }
 
 export interface FactInput {
+  source?: FeishuMessageSource
   kind?: FactKind
   subject: string
   text: string
@@ -166,6 +169,7 @@ export class FactStore {
     const at = now.toISOString()
     const fact: Fact = {
       id: randomUUID(),
+      ...(input.source === undefined ? {} : { source: input.source }),
       kind: input.kind ?? 'note',
       subject: input.subject,
       text: input.text,

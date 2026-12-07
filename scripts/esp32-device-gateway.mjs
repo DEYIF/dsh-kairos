@@ -26,6 +26,9 @@ const STREAM_START_BYTES = PLAYBACK_LEAD_FRAMES * AUDIO_FRAME_BYTES
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_SENSE_SECONDS = 8
 const SPEECH_WINDOW_MS = 2500
+const FOREGROUND_TURN_MS = 75_000
+const INTERRUPTION_RECEIPT_MS = 1000
+const DEFAULT_UTTERANCE_URL = 'http://127.0.0.1:3083/kairos/api/esp32/utterance'
 const LOG_PREFIX = '[esp32-device-gateway]'
 const media = { play: 1, sensePcm: 2, senseJpeg: 3, speechPcm: 4, playOpus: 5, speechOpus: 6 }
 
@@ -34,6 +37,18 @@ class GatewayError extends Error {
     super(message)
     Object.assign(this, { status, result, retryable })
   }
+}
+
+function autonomyDisabled() {
+  return new GatewayError('ESP32 autonomous mode is off', 409, 'disabled', false)
+}
+
+function observationIsolatedError() {
+  return new GatewayError('Observation is isolated', 409, 'disabled', false)
+}
+
+function observationBusy() {
+  return new GatewayError('ESP32 is busy with a foreground request', 503, 'busy')
 }
 
 function lengthSafeEqual(a, b) {
@@ -234,9 +249,13 @@ function createPending(session, id, kind, timeoutMs, fields) {
     session.pending.delete(id)
     entry.resolve(result)
   }
-  entry.timer = setTimeout(() => {
-    entry.finish({ status: 'timeout', error: `device ${kind} timed out` })
+  entry.cancel = (result) => {
+    if (session.pending.get(id) !== entry) return
+    entry.finish(result)
     void send(session.socket, { type: 'cancel', id }).catch(() => {})
+  }
+  entry.timer = setTimeout(() => {
+    entry.cancel({ status: 'timeout', error: `device ${kind} timed out` })
   }, timeoutMs).unref()
   session.pending.set(id, entry)
   return entry
@@ -292,7 +311,7 @@ function waitForListen(server, port, host) {
 
 export async function createDeviceGateway({
   host, token, dataDir, port = 8790, wsPort = 8791, tls,
-  utteranceUrl = 'http://127.0.0.1:3083/kairos/api/esp32/utterance',
+  utteranceUrl = DEFAULT_UTTERANCE_URL, observationAuthorizationUrl,
   tts = windowsTts, qwenTts, log = console.log,
 }) {
   if (typeof host !== 'string' || !host || typeof token !== 'string' || token.length < 16) {
@@ -300,16 +319,101 @@ export async function createDeviceGateway({
   }
   dataDir = resolve(dataDir)
   const ledgerDir = join(dataDir, 'esp32-delivery')
+  const revocationDir = join(dataDir, 'observation-playback-revoked')
   const voiceDir = join(dataDir, 'voice', 'esp32')
-  await Promise.all([mkdir(ledgerDir, { recursive: true }), mkdir(voiceDir, { recursive: true })])
+  const observationFrames = join(dataDir, 'observation-frames')
+  const isolationFile = join(dataDir, 'observation-isolated')
+  await Promise.all([ledgerDir, voiceDir, revocationDir].map(path => mkdir(path, { recursive: true })))
+  let observationIsolated = await readFile(isolationFile).then(() => true).catch(error => {
+    if (error.code === 'ENOENT') return false
+    throw error
+  })
+  let isolationChange = Promise.resolve()
+  const observationBoot = randomUUID()
+  let observationRevision = 0
+  const observationEpoch = () => `${observationBoot}:${observationRevision}`
   const trace = (event, fields = {}) => log(LOG_PREFIX, JSON.stringify({ event, ...fields }))
   const ws = new WebSocketServer({ noServer: true, maxPayload: MAX_JPEG_BYTES + 5, perMessageDeflate: false })
   const rejectPublicHttp = (_req, res) => json(res, 404, { error: 'not found' })
   const network = tls ? createHttpsServer(tls, rejectPublicHttp) : createHttpServer(rejectPublicHttp)
   const inFlight = new Map()
+  const revoking = new Set()
   let nextId = 1
   let board
   let closing = false
+
+  function cancelObservation(session, error) {
+    if (!session) return
+    if (session.play?.requireAutonomous) session.play.abort.abort(error)
+    for (const pending of session.pending.values()) {
+      if (!pending.requireAutonomous) continue
+      if (pending.kind === 'play') {
+        interruptObservationPlayback(session, pending)
+      } else pending.cancel({ status: error.result, error: error.message })
+    }
+  }
+
+  function interruptObservationPlayback(session, pending) {
+    if (pending.interruptionRequested) return
+    pending.interruptionRequested = true
+    clearTimeout(pending.timer)
+    pending.timer = setTimeout(() => {
+      session.latePlayback.set(pending.id, pending)
+      if (session.latePlayback.size > 128) session.latePlayback.delete(session.latePlayback.keys().next().value)
+      pending.finish({ status: 'uncertain', error: 'ESP32 did not confirm playback interruption' })
+    }, INTERRUPTION_RECEIPT_MS).unref()
+    void send(session.socket, { type: 'cancel', id: pending.id }).catch(() => {
+      pending.finish({ status: 'uncertain', error: 'ESP32 disconnected before confirming playback interruption' })
+    })
+  }
+
+  async function revokeObservationPlayback(id) {
+    revoking.add(id)
+    const error = new GatewayError('Observation playback is no longer authorized', 409, 'revoked', false)
+    try {
+      if (board?.play?.requireAutonomous && board.play.deliveryId === id) {
+        board.play.abort.abort(error)
+      }
+      for (const pending of board?.pending.values() ?? []) {
+        if (pending.kind === 'play' && pending.requireAutonomous && pending.deliveryId === id) {
+          interruptObservationPlayback(board, pending)
+        }
+      }
+      await writeFile(join(revocationDir, deliveryHash(id)), '')
+    } finally {
+      revoking.delete(id)
+    }
+  }
+
+  function foregroundBusy(session) {
+    return Boolean(session.speech || session.turnExpiresAt > Date.now() || session.play && !session.play.requireAutonomous
+      || [...session.pending.values()].some(pending => pending.kind === 'sense' && !pending.requireAutonomous))
+  }
+
+  function finishTurn(session, turnId) {
+    if (turnId !== undefined && session.turnId === turnId) {
+      session.turnId = undefined
+      session.turnExpiresAt = undefined
+    }
+  }
+
+  function setObservationIsolation(isolated) {
+    const update = isolationChange.catch(() => {}).then(async () => {
+      if (isolated) {
+        observationIsolated = true
+        observationRevision++
+        cancelObservation(board, observationIsolatedError())
+        await writeFile(isolationFile, '')
+        await rm(observationFrames, { recursive: true, force: true })
+      } else {
+        await rm(isolationFile, { force: true })
+        observationIsolated = false
+      }
+      return { observationProtocol: 1, observationIsolated, observationEpoch: observationEpoch() }
+    })
+    isolationChange = update
+    return update
+  }
 
   function getActive(deviceId) {
     if (!board || board.socket.readyState !== WebSocket.OPEN) {
@@ -350,7 +454,7 @@ export async function createDeviceGateway({
       clearTimeout(socket.helloTimeout)
       const session = {
         socket, deviceId: message.deviceId, bootId: message.bootId, autonomous: message.autonomous,
-        opus: message.opus === true, epoch: randomUUID(), pending: new Map(),
+        opus: message.opus === true, epoch: randomUUID(), autonomyRevision: 0, pending: new Map(), latePlayback: new Map(),
         ingress: Promise.resolve(),
         capabilities: Object.fromEntries(['camera', 'audio', 'display'].filter(
           key => typeof message[key] === 'boolean').map(key => [key, message[key]])),
@@ -367,9 +471,14 @@ export async function createDeviceGateway({
     if (message.type === 'state') {
       if (typeof message.autonomous === 'boolean' && session.autonomous !== message.autonomous) {
         session.autonomous = message.autonomous
-        if (!message.autonomous && !session.speech?.override) {
-          clearSpeech(session)
-          session.turnId = undefined
+        if (!message.autonomous) {
+          session.autonomyRevision++
+          observationRevision++
+          if (!session.speech?.override) {
+            clearSpeech(session)
+            finishTurn(session, session.turnId)
+          }
+          cancelObservation(session, autonomyDisabled())
         }
         trace('device.mode', { deviceId: session.deviceId, autonomous: session.autonomous })
       }
@@ -380,7 +489,9 @@ export async function createDeviceGateway({
       const override = Boolean(session.play || session.speechAllowedUntil > Date.now())
       if ((!session.autonomous && !override) || session.speech?.id === message.id) return
       clearSpeech(session)
+      cancelObservation(session, observationBusy())
       session.turnId = `${session.epoch}-${message.id}`
+      session.turnExpiresAt = Date.now() + FOREGROUND_TURN_MS
       session.speech = { id: message.id, turnId: session.turnId, override, chunks: [], bytes: 0, at: new Date().toISOString() }
       trace('speech.start', { deviceId: session.deviceId, turnId: session.turnId, override })
       return
@@ -390,15 +501,30 @@ export async function createDeviceGateway({
         const speech = clearSpeech(session)
         const completed = message.status === undefined || message.status === 'ok'
         if (message.type === 'speech.end' && completed && speech.bytes && !speech.invalid) {
-          session.ingress = session.ingress.then(() => forwardSpeech(session, speech)).catch(error => trace('speech.failed', {
-            deviceId: session.deviceId, turnId: speech.turnId, error: String(error),
-          }))
+          session.ingress = session.ingress.then(() => forwardSpeech(session, speech)).catch(error => {
+            finishTurn(session, speech.turnId)
+            trace('speech.failed', { deviceId: session.deviceId, turnId: speech.turnId, error: String(error) })
+          })
+        } else {
+          finishTurn(session, speech.turnId)
         }
       }
       return
     }
     const pending = session.pending.get(message.id)
-    if (!pending) return
+    if (!pending) {
+      const late = session.latePlayback.get(message.id)
+      if (!late || !['play.done', 'interrupt'].includes(message.type)) return
+      const status = message.type === 'interrupt' ? 'interrupted' : message.status
+      const played = status === 'played' && late.endSent && (message.samples === undefined || message.samples === late.samplesSent)
+      if (status !== 'interrupted' && !played) return
+      session.latePlayback.delete(message.id)
+      const result = { status, ...(Number.isInteger(message.samples) ? { samples: message.samples } : {}) }
+      void late.ledgerSaved.promise.then(saved => saved && writeFile(late.ledger, JSON.stringify(result))).catch(error => {
+        trace('play.receipt.failed', { id: late.deliveryId, error: String(error) })
+      })
+      return
+    }
     if (pending.kind === 'sense' && message.type === 'sense.done') {
       const status = ['ok', 'partial', 'failed', 'interrupted'].includes(message.status) ? message.status : 'failed'
       pending.finish({ status, error: reason(message.error) })
@@ -474,7 +600,7 @@ export async function createDeviceGateway({
       body: JSON.stringify({
         audioPath: audio.path, requestId: speech.turnId, turnId: speech.turnId, deviceId: session.deviceId, at: speech.at,
       }),
-      signal: AbortSignal.timeout(75_000),
+      signal: AbortSignal.timeout(FOREGROUND_TURN_MS),
     })
     if (!result.ok) throw new Error(`Kairos utterance ingress returned HTTP ${result.status}`)
     await result.body?.cancel()
@@ -488,6 +614,7 @@ export async function createDeviceGateway({
     }
     session.play?.abort.abort()
     if (board === session) {
+      observationRevision++
       board = undefined
       trace('device.disconnected', { deviceId: session.deviceId, bootId: session.bootId })
     }
@@ -516,8 +643,23 @@ export async function createDeviceGateway({
     ws.handleUpgrade(req, socket, head, device => ws.emit('connection', device))
   })
 
-  async function sense(body, frameLimit, seconds) {
+  async function sense(body, frameLimit, seconds, signal) {
     const session = getActive(body.deviceId ?? body.device)
+    const requireAutonomous = body.requireAutonomous === true
+    const revision = session.autonomyRevision
+    const observationAtStart = observationRevision
+    const assertCurrent = () => {
+      signal?.throwIfAborted()
+      if (!requireAutonomous) return
+      if (observationIsolated || observationAtStart !== observationRevision) throw observationIsolatedError()
+      if (board !== session || session.socket.readyState !== WebSocket.OPEN) {
+        throw new GatewayError('ESP32 is offline', 503, 'offline')
+      }
+      if (!session.autonomous || revision !== session.autonomyRevision) throw autonomyDisabled()
+      if (foregroundBusy(session)) throw observationBusy()
+    }
+    assertCurrent()
+    if (!requireAutonomous) cancelObservation(session, observationBusy())
     if ([...session.pending.values()].some(pending => pending.kind === 'sense')) {
       throw new GatewayError('ESP32 capture is busy', 503)
     }
@@ -525,22 +667,42 @@ export async function createDeviceGateway({
     const startedAt = new Date().toISOString()
     const sessionId = `sense-${compactTime()}-${randomUUID().slice(0, 8)}`
     const entry = createPending(session, id, 'sense', Math.max(6000, (seconds + 6) * 1000), {
-      frameLimit, seconds, frames: [], audio: { chunks: [], bytes: 0 },
+      frameLimit, seconds, requireAutonomous, frames: [], audio: { chunks: [], bytes: 0 },
     })
+    const abort = () => entry.cancel({ status: 'interrupted', error: 'The host canceled the capture' })
+    signal?.addEventListener('abort', abort, { once: true })
+    let result
     try {
-      await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
-    } catch {
-      entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
+      try {
+        await send(session.socket, { type: 'sense', id, frames: frameLimit, seconds })
+      } catch {
+        entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
+      }
+      result = await entry.promise
+    } finally {
+      signal?.removeEventListener('abort', abort)
     }
-    const result = await entry.promise
-    const dir = join(dataDir, 'perceptions', sessionId)
+    assertCurrent()
+    if (requireAutonomous && result.status === 'busy') throw observationBusy()
+    if (requireAutonomous && result.status !== 'ok') {
+      throw new GatewayError(result.error ?? 'ESP32 did not complete capture', 409, 'interrupted', false)
+    }
+    const dir = join(requireAutonomous ? observationFrames : join(dataDir, 'perceptions'), sessionId)
     await mkdir(dir, { recursive: true })
-    const frames = await Promise.all(entry.frames.map(async ({ bytes, capturedAt }, index) => {
-      const path = join(dir, `frame-${index}.jpg`)
-      await writeFile(path, bytes)
-      return { path, bytes: bytes.length, capturedAt, contentType: 'image/jpeg' }
-    }))
-    const audio = entry.invalidAudio || !entry.audio.bytes ? null : await writeRecording(dir, 'audio.wav', entry.audio)
+    let frames
+    let audio
+    try {
+      frames = await Promise.all(entry.frames.map(async ({ bytes, capturedAt }, index) => {
+        const path = join(dir, `frame-${index}.jpg`)
+        await writeFile(path, bytes)
+        return { path, bytes: bytes.length, capturedAt, contentType: 'image/jpeg' }
+      }))
+      audio = entry.invalidAudio || !entry.audio.bytes ? null : await writeRecording(dir, 'audio.wav', entry.audio)
+      assertCurrent()
+    } catch (error) {
+      await rm(dir, { recursive: true, force: true })
+      throw error
+    }
     const endedAt = new Date().toISOString()
     const complete = result.status === 'ok' && !entry.invalidFrame && frames.length === frameLimit
       && (!seconds || (audio && audio.durationMs >= seconds * 900))
@@ -556,17 +718,46 @@ export async function createDeviceGateway({
 
   function assertPlaybackCurrent(session, body) {
     if (board !== session || session.socket.readyState !== WebSocket.OPEN) throw new GatewayError('ESP32 is offline', 503, 'offline')
-    if (body.turnId && session.turnId !== body.turnId) throw new GatewayError('speech turn is stale', 409, 'stale', false)
+    if (body.requireAutonomous === true) {
+      if (observationIsolated) throw observationIsolatedError()
+      if (!session.autonomous) throw autonomyDisabled()
+      if (foregroundBusy(session)) throw observationBusy()
+    }
+    if (body.turnId && (session.turnId !== body.turnId || session.turnExpiresAt <= Date.now())) {
+      throw new GatewayError('speech turn is stale', 409, 'stale', false)
+    }
     if (body.expiresAt && Number.isFinite(Date.parse(body.expiresAt)) && Date.parse(body.expiresAt) <= Date.now()) {
       throw new GatewayError('playback expired', 409, 'stale', false)
     }
     if (session.speech) throw new GatewayError('ESP32 is listening', 503)
   }
 
+  async function authorizeObservationPlayback(body, session, id, signal) {
+    if (body.requireAutonomous !== true || observationAuthorizationUrl === undefined) return
+    const refused = () => new GatewayError('Observation playback is no longer authorized', 409, 'revoked', false)
+    try {
+      const response = await fetch(observationAuthorizationUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kairos-token': token },
+        body: JSON.stringify({ id, deviceId: session.deviceId }),
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]),
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw refused()
+      }
+      if ((await response.json())?.authorized !== true) throw refused()
+    } catch {
+      signal.throwIfAborted()
+      throw refused()
+    }
+  }
+
   async function play(session, body, deliveryId, ledger) {
     assertPlaybackCurrent(session, body)
     const abort = new AbortController()
-    const active = { abort }
+    const active = { abort, deliveryId, requireAutonomous: body.requireAutonomous === true }
     session.play = active
     let dispatched = false
     let ledgerOwned = false
@@ -580,6 +771,7 @@ export async function createDeviceGateway({
       const frames = playbackFrames(chunks, backend === 'qwen' ? STREAM_START_BYTES : AUDIO_FRAME_BYTES)
       try {
         const first = (await frames.next()).value
+        abort.signal.throwIfAborted()
         assertPlaybackCurrent(session, body)
         if (!ledgerOwned) {
           // After dispatch, a lost device acknowledgement may leave sound already played.
@@ -591,6 +783,8 @@ export async function createDeviceGateway({
             return { status: 'uncertain' }
           }
         }
+        await authorizeObservationPlayback(body, session, deliveryId, abort.signal)
+        abort.signal.throwIfAborted()
         assertPlaybackCurrent(session, body)
         if (chunks.errored) throw chunks.errored
         if (session.opus) {
@@ -600,7 +794,9 @@ export async function createDeviceGateway({
         traceSynthesis(backend, 'ready')
         const id = allocateId()
         const entry = createPending(session, id, 'play', timeoutMs, {
-          deliveryId, synthesisStarted, samplesSent: 0, framesSent: 0, endSent: false,
+          deliveryId, synthesisStarted, requireAutonomous: active.requireAutonomous,
+          ledger, ledgerSaved: Promise.withResolvers(),
+          samplesSent: 0, framesSent: 0, endSent: false,
         })
         const stillPlaying = () => session.pending.has(id) && !abort.signal.aborted
         dispatched = true
@@ -651,7 +847,13 @@ export async function createDeviceGateway({
         const result = await entry.promise
         abort.abort()
         await transmitting
-        await writeFile(ledger, JSON.stringify(result))
+        try {
+          await writeFile(ledger, JSON.stringify(result))
+          entry.ledgerSaved.resolve(true)
+        } catch (error) {
+          entry.ledgerSaved.resolve(false)
+          throw error
+        }
         trace('play.done', {
           id: deliveryId, deviceId: session.deviceId, backend, encoding: codec ? 'opus' : 'pcm',
           sentFrames: entry.framesSent, sentSamples: entry.samplesSent, ...result,
@@ -672,7 +874,7 @@ export async function createDeviceGateway({
           })
           return await start('qwen', stream, MAX_PLAY_BYTES / PCM_BYTES_PER_SECOND * 1000 + 9000)
         } catch (error) {
-          if (dispatched || abort.signal.aborted) throw error
+          if (dispatched || abort.signal.aborted || error instanceof GatewayError && !error.retryable) throw error
           assertPlaybackCurrent(session, body)
           trace('play.synthesis.fallback', { id: deliveryId, deviceId: session.deviceId, error: error.message })
         } finally {
@@ -687,22 +889,31 @@ export async function createDeviceGateway({
       return await start('windows', [pcm], Math.ceil(pcm.length / PCM_BYTES_PER_SECOND * 1000) + 5000)
     } catch (error) {
       if (board !== session && !dispatched) throw new GatewayError('ESP32 disconnected before playback', 503, 'offline')
-      if (!dispatched) throw error
+      if (!dispatched) {
+        if (abort.signal.reason instanceof GatewayError) throw abort.signal.reason
+        throw error
+      }
       trace('play.failed', { id: deliveryId, deviceId: session.deviceId, error: String(error) })
       return { status: 'uncertain', error: 'could not confirm actual playback' }
     } finally {
       abort.abort()
       codec?.delete()
       if (session.play === active) session.play = undefined
+      finishTurn(session, body.turnId)
       if (ledgerOwned && !dispatched) await rm(ledger, { force: true })
     }
+  }
+
+  function deliveryHash(id) {
+    return createHash('sha256').update(id).digest('hex')
   }
 
   async function say(body) {
     const text = typeof body.text === 'string' ? body.text.trim() : ''
     if (!text || text.length > 600) throw new GatewayError('expected 1–600 text characters', 400, 'invalid', false)
     const deliveryId = typeof body.id === 'string' && body.id.length > 0 && body.id.length <= 512 ? body.id : randomUUID()
-    const ledger = join(ledgerDir, `${createHash('sha256').update(deliveryId).digest('hex')}.json`)
+    const hash = deliveryHash(deliveryId)
+    const ledger = join(ledgerDir, `${hash}.json`)
     const existing = inFlight.get(deliveryId)
     if (existing) return { ...await existing, id: deliveryId }
     const request = (async () => {
@@ -712,8 +923,22 @@ export async function createDeviceGateway({
       } catch (error) {
         if (error.code !== 'ENOENT') throw error
       }
+      if (body.requireAutonomous === true) {
+        const revoked = await readFile(join(revocationDir, hash)).then(() => true).catch(error => {
+          if (error.code === 'ENOENT') return false
+          throw error
+        })
+        if (revoked || revoking.has(deliveryId)) {
+          throw new GatewayError('Observation playback is no longer authorized', 409, 'revoked', false)
+        }
+      }
       const session = getActive(body.deviceId ?? body.device)
-      if (session.play) throw new GatewayError('ESP32 playback is busy', 503)
+      assertPlaybackCurrent(session, body)
+      if (body.requireAutonomous !== true && (!session.play || session.play.requireAutonomous)) {
+        cancelObservation(session, observationBusy())
+      } else if (session.play) {
+        throw new GatewayError('ESP32 playback is busy', 503)
+      }
       return play(session, { ...body, text }, deliveryId, ledger)
     })()
     inFlight.set(deliveryId, request)
@@ -730,16 +955,47 @@ export async function createDeviceGateway({
         const connected = board?.socket.readyState === WebSocket.OPEN
         json(res, 200, {
           ok: true, backend: 'device-gateway', ttsBackend: qwenTts ? 'qwen' : 'windows',
+          observationProtocol: 1, observationIsolated, observationEpoch: observationEpoch(),
+          foregroundBusy: connected && foregroundBusy(board),
           connected, autonomous: connected && board.autonomous,
           ...(connected ? { deviceId: board.deviceId, bootId: board.bootId, opus: board.opus, ...board.capabilities } : {}),
         })
         return
       }
-      if (req.method === 'POST' && req.url === '/say') {
-        const result = await say(await requestBody(req))
+      if (req.method === 'POST' && ['/observation/isolation', '/observation/capture/delete', '/observation/playback/revoke'].includes(req.url)) {
+        if (!lengthSafeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
+          json(res, 401, { error: 'unauthorized' })
+          return
+        }
+        const body = await requestBody(req)
+        if (req.url === '/observation/playback/revoke') {
+          if (typeof body.id !== 'string' || !body.id || body.id.length > 512) {
+            throw new GatewayError('invalid observation delivery ID', 400, 'invalid', false)
+          }
+          await revokeObservationPlayback(body.id)
+          json(res, 200, { ok: true })
+          return
+        }
+        if (req.url === '/observation/capture/delete') {
+          if (typeof body.sessionId !== 'string' || !/^sense-\d{8}T\d{9}Z-[a-f0-9]{8}$/.test(body.sessionId)) {
+            throw new GatewayError('invalid observation capture session', 400, 'invalid', false)
+          }
+          await rm(join(observationFrames, body.sessionId), { recursive: true, force: true })
+          json(res, 200, { ok: true })
+          return
+        }
+        if (typeof body.isolated !== 'boolean') throw new GatewayError('expected boolean isolated', 400, 'invalid', false)
+        json(res, 200, { ok: true, ...await setObservationIsolation(body.isolated) })
+        return
+      }
+      if (req.method === 'POST' && ['/say', '/say/autonomous'].includes(req.url)) {
+        const body = await requestBody(req)
+        if (req.url === '/say/autonomous') body.requireAutonomous = true
+        const result = await say(body)
+        if (result.status === 'disabled') throw autonomyDisabled()
         const ok = result.status === 'played' || result.status === 'interrupted'
         json(res, ok ? 200 : 502, {
-          ...(ok ? result : { ...result, status: result.status === 'offline' ? 'offline' : 'failed' }),
+          ...(ok ? result : { ...result, status: ['offline', 'uncertain'].includes(result.status) ? result.status : 'failed' }),
           ok, ...(!ok ? { error: result.error ?? 'ESP32 playback was not confirmed', retryable: false } : {}),
         })
         return
@@ -748,10 +1004,21 @@ export async function createDeviceGateway({
         json(res, 200, await sense(await requestBody(req), 5, 5))
         return
       }
-      if ((req.method === 'GET' || req.method === 'POST') && ['/snapshot', '/camera/snapshot'].includes(req.url)) {
-        const result = await sense(req.method === 'POST' ? await requestBody(req) : {}, 1, 0)
-        if (!result.frames[0]) throw new GatewayError(result.error ?? 'ESP32 returned no frame')
-        json(res, 200, result.frames[0])
+      if ((req.method === 'GET' || req.method === 'POST')
+        && ['/snapshot', '/camera/snapshot', '/camera/snapshot/autonomous'].includes(req.url)) {
+        const abort = new AbortController()
+        const closed = () => abort.abort(new GatewayError('The host canceled the capture', 409, 'interrupted', false))
+        res.once('close', closed)
+        try {
+          const body = req.method === 'POST' ? await requestBody(req) : {}
+          if (req.url === '/camera/snapshot/autonomous') body.requireAutonomous = true
+          if (res.destroyed) closed()
+          const result = await sense(body, 1, 0, abort.signal)
+          if (!result.frames[0]) throw new GatewayError(result.error ?? 'ESP32 returned no frame')
+          json(res, 200, body.requireAutonomous ? { ...result.frames[0], sessionId: result.sessionId } : result.frames[0])
+        } finally {
+          res.removeListener('close', closed)
+        }
         return
       }
       if (req.method === 'POST' && req.url === '/listen') {
@@ -819,12 +1086,14 @@ async function main() {
   const tokenFile = values['token-file']
   const backend = values['tts-backend']
   if (!['windows', 'qwen'].includes(backend)) throw new Error('TTS backend must be windows or qwen')
+  const utteranceUrl = values['utterance-url'] ?? DEFAULT_UTTERANCE_URL
   const gateway = await createDeviceGateway({
     host: values.host, port: Number(values.port ?? 8790), wsPort: Number(values['ws-port'] ?? 8791),
     dataDir: values['data-dir'] ?? process.env.KAIROS_DATA_DIR ?? 'data',
     token: tokenFile ? (await readFile(tokenFile, 'utf8')).replace(/^\uFEFF/, '').trim() : process.env.KAIROS_DEVICE_GATEWAY_TOKEN,
     tls: certFile ? { cert: await readFile(certFile), key: await readFile(keyFile) } : undefined,
-    utteranceUrl: values['utterance-url'],
+    utteranceUrl,
+    observationAuthorizationUrl: new URL('/kairos/api/esp32/observation-authorize', utteranceUrl).href,
     qwenTts: backend === 'qwen' ? {
       url: qwenTtsUrl(values['qwen-tts-region']),
       voice: values['qwen-tts-voice'],

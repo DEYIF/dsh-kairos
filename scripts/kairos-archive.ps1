@@ -69,11 +69,13 @@ function Start-Kairos {
   Wait-PortOpen 8788
 }
 
-function Copy-Tree([string]$source, [string]$destination) {
+function Copy-Tree([string]$source, [string]$destination, [string[]]$excludedEntries = @()) {
   Assert-Path $source "source"
   New-Item -ItemType Directory -Path $destination -Force | Out-Null
   Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $destination -Recurse -Force
+    if ($excludedEntries -notcontains $_.Name) {
+      Copy-Item -LiteralPath $_.FullName -Destination $destination -Recurse -Force
+    }
   }
 }
 
@@ -130,6 +132,8 @@ function Verify-Manifest([string]$snapshotDir) {
   if ($manifest.format -ne 'kairos-memory-archive') { throw 'not a Kairos archive' }
   $checked = 0
   foreach ($file in $manifest.files) {
+    # Older archives included this transient WAL index. Even read-only SQLite opens may rewrite it.
+    if (($file.path -replace '/', '\') -ieq 'host\orchestrator.sqlite-shm') { continue }
     $path = Join-Path $snapshotDir $file.path
     if (-not (Test-Path -LiteralPath $path)) { throw "missing archived file: $($file.path)" }
     if ((Get-Item -LiteralPath $path).Length -ne [long]$file.bytes) { throw "size mismatch: $($file.path)" }
@@ -150,8 +154,8 @@ function New-Archive {
 
   Stop-Kairos
   try {
-    Copy-Tree $dataDir (Join-Path $partialDir 'data')
-    Copy-Tree $stateDir (Join-Path $partialDir 'host')
+    Copy-Tree $dataDir (Join-Path $partialDir 'data') @('observation-frames')
+    Copy-Tree $stateDir (Join-Path $partialDir 'host') @('observation-frames', 'orchestrator.sqlite-shm')
     $configTarget = Join-Path $partialDir 'config'
     if (Test-Path -LiteralPath $configDir) { Copy-Tree $configDir $configTarget }
     $sessionTarget = Join-Path $partialDir 'sessions'
@@ -198,7 +202,7 @@ function Restore-Archive {
       $movedConfig = $true
     }
     Copy-Tree (Join-Path $snapshotDir 'data') $dataDir
-    Copy-Tree (Join-Path $snapshotDir 'host') $stateDir
+    Copy-Tree (Join-Path $snapshotDir 'host') $stateDir @('orchestrator.sqlite-shm')
     $archivedConfig = Join-Path $snapshotDir 'config'
     if (Test-Path -LiteralPath $archivedConfig) { Copy-Tree $archivedConfig $configDir }
     Start-Kairos

@@ -5,9 +5,12 @@ import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { factChannels, primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import { inboxRelaySources, type FeishuMessageSource, type InboxSources, type RelayMessage } from './inbox-source.ts'
+import { InboxEffects } from './inbox-effects.ts'
+import type { KeyValueState } from './data.ts'
 import { listenOnEsp32, playOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import type { SenseOutcome } from './sense-service.ts'
-import { EventStore, relatedEvents } from './events.ts'
+import { EventStore, relatedEvents, type EventMemory } from './events.ts'
 import type { ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
 import { guardDelivery } from './safety.ts'
@@ -29,6 +32,8 @@ import type { TimeContext } from './time.ts'
 import type { Fact } from './facts.ts'
 
 export interface ToolExtras {
+  inboxState?: Pick<KeyValueState, 'get' | 'set'>
+  inboxEffects?: InboxEffects
   availability?: AvailabilityStore
   reports?: ReportStore
   workspaceDir?: string
@@ -43,7 +48,35 @@ interface FactTool {
   name: string
   description: string
   schema: z.ZodType
-  execute(args: unknown, signal: AbortSignal | undefined): Promise<unknown>
+  execute(args: unknown, signal: AbortSignal | undefined, inbox?: InboxSources): Promise<unknown>
+}
+
+const messageOriginSchema = z.object({ kind: z.literal('message'), id: z.string().min(1) })
+
+function meetingSource(
+  inbox: InboxSources | undefined,
+  origin?: z.infer<typeof messageOriginSchema>,
+): FeishuMessageSource | undefined {
+  if (inbox === undefined || inbox?.length === 0) return undefined
+  const source = origin === undefined
+    ? (inbox?.length === 1 ? inbox[0] : undefined)
+    : inbox?.find(message => origin.id === `feishu:${message.messageId}`)
+  if (source === undefined) throw new Error('缺少本轮可核验的飞书来源消息')
+  return source
+}
+
+function canAccessEvent(event: EventMemory, inbox?: InboxSources): boolean {
+  return inbox === undefined || (inbox !== null && event.source?.chatId === inbox[0]?.chatId)
+}
+
+function canAccessFact(fact: Fact, events: EventStore | undefined, inbox?: InboxSources): boolean {
+  if (inbox === undefined) return true
+  if (inbox === null) return false
+  const chatId = inbox[0]?.chatId
+  if (fact.eventId === undefined) return fact.source?.chatId === chatId
+  const event = events?.get(fact.eventId)
+  return event !== undefined && event.source?.chatId === chatId
+    && (fact.source === undefined || fact.source.chatId === chatId)
 }
 
 function decisionIsCurrent(fact: Fact, version: number | undefined, units: UnitStore | undefined): boolean {
@@ -180,8 +213,12 @@ const eventUpsertSchema = z.object({
   links: z.array(eventLinkSchema).optional().describe('与已有事件的关系，必须有证据'),
   status: z.enum(['active', 'resolved', 'expired']).optional(),
 })
+const eventUpsertToolSchema = eventUpsertSchema.extend({
+  origin: messageOriginSchema.optional().describe('触发操作的本轮原始飞书消息 origin'),
+})
 
 const eventListSchema = z.object({
+  origin: messageOriginSchema.optional().describe('触发查询的本轮原始飞书消息 origin'),
   query: z.string().optional().describe('按语义/关键词查找相关事件；省略则按更新时间列出'),
   onDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('按用户时区查询事件发生的本地日期 YYYY-MM-DD'),
   status: z.enum(['active', 'resolved', 'expired']).optional(),
@@ -216,6 +253,8 @@ const unitServiceSchema = z.object({
 
 const memoryApplySchema = z.object({
   event: eventUpsertSchema,
+  origin: messageOriginSchema.optional().describe('触发操作的本轮原始飞书消息 origin'),
+  serviceUpdate: z.enum(['reschedule', 'cancel-reminders']).optional().describe('只改期用 reschedule 并传新时间，只取消提醒用 cancel-reminders。这两种操作都保留材料工作，services 留空。'),
   services: z.array(unitServiceSchema).max(20).default([])
     .describe('该 Event 的完整子服务列表；可以为空，表示这件事情暂时没有要执行的动作'),
   importance: importanceSchema.optional().describe('整个单元的重要性，子服务可覆盖'),
@@ -266,6 +305,7 @@ export function tools(
   sense?: SenseRunner,
   extras: ToolExtras = {},
 ): FactTool[] {
+  const inboxEffects = extras.inboxEffects ?? (extras.inboxState === undefined ? undefined : new InboxEffects(extras.inboxState))
   const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
@@ -300,9 +340,10 @@ export function tools(
       name: 'kairos_fact_list',
       description: '列出已记录的记忆事实，按创建时间倒序。用于回答“你记得什么”、检查待办、或确认是否已经记录过。',
       schema: listSchema,
-      async execute(raw) {
+      async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof listSchema>
-        const facts = store.list().filter(fact => input.status === undefined || fact.status === input.status).slice(0, input.limit)
+        const facts = store.list().filter(fact => canAccessFact(fact, events, inbox)
+          && (input.status === undefined || fact.status === input.status)).slice(0, input.limit)
         return { ok: true, facts }
       },
     },
@@ -310,13 +351,14 @@ export function tools(
       name: 'kairos_fact_cancel',
       description: '取消一条记忆事实，使它不再产生主动候选。用户说“不用提醒了/那件事取消了”时调用。',
       schema: cancelSchema,
-      async execute(raw) {
+      async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof cancelSchema>
         const previous = store.get(input.id)
-        if (input.deliveryVersion !== undefined && (previous?.deliveryVersion ?? 0) !== input.deliveryVersion) {
+        if (previous === undefined || !canAccessFact(previous, events, inbox)) return { ok: false, error: `没有找到事实 ${input.id}` }
+        if (input.deliveryVersion !== undefined && (previous.deliveryVersion ?? 0) !== input.deliveryVersion) {
           return { ok: false, error: '服务已重新排程，请使用最新的计划决策' }
         }
-        if (previous !== undefined) extras.withdrawReminder?.(previous)
+        extras.withdrawReminder?.(previous)
         const fact = store.cancel(input.id)
         return fact === undefined ? { ok: false, error: `没有找到事实 ${input.id}` } : { ok: true, fact }
       },
@@ -325,10 +367,10 @@ export function tools(
       name: 'kairos_fact_deliver',
       description: '为一条已到期、interruptionPolicy=sense 的提醒做最终投递决策。通常先调用 kairos_device_sense，再按观察结果选择 text（会议/有人说话）、voice（摄像头遮挡、unknown 或独处安静）或 both。它只记录决策并更新渠道，下一次 memory watch 才发送；不要伪造观察，也不要用它直接回复用户。',
       schema: factDeliverSchema,
-      async execute(raw) {
+      async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof factDeliverSchema>
         const fact = store.get(input.factId)
-        if (fact === undefined) return { ok: false, error: `没有找到事实 ${input.factId}` }
+        if (fact === undefined || !canAccessFact(fact, events, inbox)) return { ok: false, error: `没有找到事实 ${input.factId}` }
         if (!decisionIsCurrent(fact, input.deliveryVersion, units)) {
           return { ok: false, error: '提醒当前无法投递，请核对到期时间、状态和投递版本' }
         }
@@ -536,10 +578,10 @@ export function tools(
           reportId: z.string().optional(),
           audience: audienceSchema.optional(),
         }),
-        async execute(raw) {
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as { factId: string; subject: string; text: string; reportId?: string; audience?: DeliveryAudience; deliveryVersion?: number }
           const previous = store.get(input.factId)
-          if (previous === undefined) return { ok: false, error: '没有找到到期事实' }
+          if (previous === undefined || !canAccessFact(previous, events, inbox)) return { ok: false, error: '没有找到到期事实' }
           if (!decisionIsCurrent(previous, input.deliveryVersion, units)) {
             return { ok: false, error: '服务当前无法执行，请核对到期时间、状态和投递版本' }
           }
@@ -583,29 +625,66 @@ export function tools(
   // written through an Event and its Unit so every schedulable Fact has an aggregate root.
   const durableFacts = facts.filter(tool => tool.name !== 'kairos_fact_record' && tool.name !== 'kairos_fact_update')
   if (events === undefined) return [...durableFacts, ...extraTools]
+  const scopedEvent = (
+    event: z.infer<typeof eventUpsertSchema>,
+    inbox: InboxSources | undefined,
+    origin: z.infer<typeof messageOriginSchema> | undefined,
+  ) => {
+    const source = meetingSource(inbox, origin)
+    if (inbox !== undefined && event.links?.some(link => {
+      const target = events.get(link.toEventId)
+      return target === undefined || !canAccessEvent(target, inbox)
+    })) throw new Error('事件关系只能指向本会话内已确认的事件')
+    return { ...event, ...(source === undefined ? {} : { source }) }
+  }
   return [
     ...durableFacts,
+    ...(inboxEffects === undefined ? [] : [
+      {
+        name: 'kairos_inbox_effects',
+        description: '查询当前飞书消息的旧业务和观察进度。明确没有相应需求时可将仍未完成的一侧标为跳过。',
+        schema: z.object({ origin: messageOriginSchema, skipBusiness: z.boolean().optional(), skipObservation: z.boolean().optional() }),
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
+          const input = raw as { origin: z.infer<typeof messageOriginSchema>; skipBusiness?: boolean; skipObservation?: boolean }
+          try {
+            const source = meetingSource(inbox, input.origin)
+            if (source === undefined) return { ok: false, error: '需要当前飞书消息来源' }
+            if (input.skipBusiness) inboxEffects.skip(source, 'business')
+            if (input.skipObservation && inboxEffects.get(source)?.observationEnabled) inboxEffects.skip(source, 'observation')
+            return { ok: true, effects: inboxEffects.get(source) }
+          } catch (error) {
+            return { ok: false, error: String(error) }
+          }
+        },
+      },
+    ]),
     ...(memory === undefined ? [] : [
       {
         name: 'kairos_memory_apply',
-        description: '唯一的记忆写入口：创建/更新一个 Event，并用一份完整的 services 列表同步它的 ProactiveUnit。Event 是记忆根；services 可以为空。不要再用裸的 Fact 工具。事件已有服务时，未提交的未完成服务会被取消；重复提交完整列表即可更新。',
+        description: '创建或更新 Event 和 ProactiveUnit。只改期或只取消提醒时使用 serviceUpdate 并留空 services，原材料继续执行。其余更新提交完整 services，未提交的未完成服务会被取消。Event 是记忆根，不使用裸 Fact 工具。',
         schema: memoryApplySchema,
-        async execute(raw: unknown) {
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof memoryApplySchema>
           try {
-            const result = memory.apply({
-              event: input.event,
+            const event = scopedEvent(input.event, inbox, input.origin)
+            const apply = () => memory.apply({
+              event,
               services: input.services,
+              ...(input.serviceUpdate === undefined ? {} : { serviceUpdate: input.serviceUpdate }),
               ...(input.importance === undefined ? {} : { importance: input.importance }),
-              ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
+              fallbackChannel: input.fallbackChannel,
             })
-            return {
-              ok: true,
-              event: result.event,
-              unit: result.unit,
-              facts: result.facts,
-              cancelled: result.cancelled,
-            }
+            if (inboxEffects === undefined || event.source === undefined) return { ok: true, ...apply() }
+            const receipt = inboxEffects.applyBusiness(event.source, event.eventKey, () => {
+              const result = apply()
+              return {
+                eventId: result.event.id, unitId: result.unit.id,
+                factIds: result.facts.map(fact => fact.id), cancelledIds: result.cancelled.map(fact => fact.id),
+              }
+            })
+            return { ok: true, receipt, event: events.get(receipt.eventId), unit: units?.get(receipt.unitId),
+              facts: receipt.factIds.flatMap(id => store.get(id) ?? []),
+              cancelled: receipt.cancelledIds.flatMap(id => store.get(id) ?? []) }
           } catch (error) {
             return { ok: false, error: String(error), unitStaysPaused: true }
           }
@@ -615,12 +694,13 @@ export function tools(
     {
       name: 'kairos_event_upsert',
       description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。更新会递增 event revision，并把该事件已有的主动单元标为 stale；同轮应调用 kairos_unit_rebuild 或 kairos_unit_cancel，不要只改一个子 Fact。',
-      schema: eventUpsertSchema,
-      async execute(raw) {
-        const input = raw as z.infer<typeof eventUpsertSchema>
+      schema: eventUpsertToolSchema,
+      async execute(raw, _signal, inbox) {
+        const { origin, ...input } = raw as z.infer<typeof eventUpsertToolSchema>
         try {
+          const event = scopedEvent(input, inbox, origin)
           if (memory !== undefined) {
-            const result = memory.upsertEvent(input)
+            const result = memory.upsertEvent(event)
             return {
               ok: true,
               event: result.event,
@@ -628,7 +708,7 @@ export function tools(
               ...(result.createdUnit ? { createdUnit: true } : { unitStaysPaused: true }),
             }
           }
-          return { ok: true, event: events.upsert(resolveEventTime(input, extras.timeContext ?? {})) }
+          return { ok: true, event: events.upsert(resolveEventTime(event, extras.timeContext ?? {})) }
         } catch (error) {
           return { ok: false, error: String(error) }
         }
@@ -638,11 +718,17 @@ export function tools(
       name: 'kairos_event_list',
       description: '查找已有事件记忆。有 query 时按关键词/参与人/时间做本地相关检索并展开一跳链接；没有 query 时按更新时间列出。用于回答“那件事是什么/后来怎样了”。',
       schema: eventListSchema,
-      async execute(raw) {
+      async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof eventListSchema>
+        try {
+          if (inbox === null || input.origin !== undefined) meetingSource(inbox, input.origin)
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
         const timeZone = extras.timeContext?.timeZone ?? DEFAULT_TIME_ZONE
         const candidates = events.list().filter(event =>
-          (input.status === undefined || event.status === input.status)
+          canAccessEvent(event, inbox)
+          && (input.status === undefined || event.status === input.status)
           && (input.onDate === undefined || (event.time !== undefined && localDate(event.time, timeZone) === input.onDate)))
         const found = input.query === undefined || input.query.trim() === ''
           ? candidates
@@ -655,13 +741,13 @@ export function tools(
         name: 'kairos_fact_link_event',
         description: '把一个已经存在的 Fact 关联到 Event，并把它加入该 Event 的主动单元（没有单元则创建）。用于新消息明确指向前几天已经产生的调研/准备工作，避免重复建 Ticket；证据不明确时先问用户，不要自动合并。',
         schema: factLinkSchema,
-        async execute(raw: unknown) {
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof factLinkSchema>
           const fact = store.get(input.factId)
-          if (fact === undefined) return { ok: false, error: `没有找到事实 ${input.factId}` }
+          if (fact === undefined || !canAccessFact(fact, events, inbox)) return { ok: false, error: `没有找到事实 ${input.factId}` }
           if (fact.status === 'cancelled') return { ok: false, error: '已取消的事实不能关联' }
           const event = events.get(input.eventId)
-          if (event === undefined) return { ok: false, error: `没有找到事件 ${input.eventId}` }
+          if (event === undefined || !canAccessEvent(event, inbox)) return { ok: false, error: `没有找到事件 ${input.eventId}` }
           if (fact.eventId !== undefined && fact.eventId !== event.id) {
             return { ok: false, error: `事实已关联到另一个事件 ${fact.eventId}，不能静默改挂` }
           }
@@ -722,10 +808,10 @@ export function tools(
         name: 'kairos_unit_rebuild',
         description: '用一份完整的子服务列表重建某个事件的主动服务单元。事件更新后，原先的子服务已暂停（stale）；优先用它一次性提交提醒、交付物等全部服务，未提交的未完成服务会被取消。不要只改单个 Fact。',
         schema: unitRebuildSchema,
-        async execute(raw: unknown) {
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof unitRebuildSchema>
           const event = events.get(input.eventId)
-          if (event === undefined) return { ok: false, error: `没有找到事件 ${input.eventId}` }
+          if (event === undefined || !canAccessEvent(event, inbox)) return { ok: false, error: `没有找到事件 ${input.eventId}` }
           try {
             const result = rebuildUnit(store, units, {
               event,
@@ -733,7 +819,7 @@ export function tools(
               timeContext: extras.timeContext,
               withdrawReminder: extras.withdrawReminder,
               ...(input.importance === undefined ? {} : { importance: input.importance }),
-              ...(input.fallbackChannel === undefined ? {} : { fallbackChannel: input.fallbackChannel }),
+              fallbackChannel: input.fallbackChannel,
             })
             return { ok: true, unit: result.unit, facts: result.facts, cancelled: result.cancelled }
           } catch (error) {
@@ -745,12 +831,16 @@ export function tools(
         name: 'kairos_unit_cancel',
         description: '取消一个主动服务单元及其所有未完成子服务，用于“这个会不开了/不用再提醒了”。已完成的历史交付物保留。',
         schema: unitCancelSchema,
-        async execute(raw: unknown) {
+        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof unitCancelSchema>
           const unit = input.unitId !== undefined
             ? units.get(input.unitId)
             : input.eventId !== undefined ? units.byEvent(input.eventId) : undefined
           if (unit === undefined) return { ok: false, error: '没有找到主动单元' }
+          if (inbox !== undefined) {
+            const event = events.get(unit.eventId)
+            if (event === undefined || !canAccessEvent(event, inbox)) return { ok: false, error: '没有找到主动单元' }
+          }
           const result = cancelUnit(store, units, unit.id, new Date(), extras.withdrawReminder)
           return result === undefined ? { ok: false, error: '主动单元不存在' } : { ok: true, unit: result.unit, cancelled: result.cancelled }
         },
@@ -961,11 +1051,17 @@ export function tools(
 
 interface AgentLike {
   id: string
+  session?: { id: string }
   ctx: { tools: { register(definition: Record<string, unknown>): () => void } }
 }
 
-interface ToolContext {
+export interface ToolContext {
   on(event: 'agent/created', listener: (payload: { agent: AgentLike }) => void): (() => void) | void
+  on(event: 'agent/status', listener: (payload: { agent: AgentLike; status: string }) => void): (() => void) | void
+  on(event: 'session/event', listener: (session: { id: string }, event: {
+    type: string
+    data?: RelayMessage
+  }) => void): (() => void) | void
   agents: { get(id: string): AgentLike | undefined }
 }
 
@@ -999,10 +1095,28 @@ export function registerFactTools(
   extras: ToolExtras = {},
 ): () => void {
   const disposers: (() => void)[] = []
-  const seen = new Set<string>()
+  const seen = new WeakSet<AgentLike>()
+  let inboxSources: InboxSources | undefined
+  if (extras.inboxState !== undefined) {
+    const inboxState = extras.inboxState
+    const offSession = ctx.on('session/event', (session, event) => {
+      if (session.id !== host.masterId) return
+      const active = ctx.agents.get(host.masterId)?.session
+      if (active !== undefined && active !== session) return
+      if (event.type === 'turn/start' || event.type === 'turn/end') inboxSources = undefined
+      if (event.type !== 'user/message' || event.data?.source === undefined) return
+      const sources = inboxRelaySources(inboxState, event.data)
+      if (sources !== undefined) inboxSources = sources
+    })
+    const offStatus = ctx.on('agent/status', ({ agent, status }) => {
+      if (agent.id === host.masterId && status === 'idle') inboxSources = undefined
+    })
+    if (typeof offSession === 'function') disposers.push(offSession)
+    if (typeof offStatus === 'function') disposers.push(offStatus)
+  }
   const install = (agent: AgentLike | undefined): void => {
-    if (!agent || agent.id !== host.masterId || seen.has(agent.id)) return
-    seen.add(agent.id)
+    if (!agent || agent.id !== host.masterId || seen.has(agent)) return
+    seen.add(agent)
     for (const spec of tools(store, events, units, observations, perception, sense, extras)) {
       const exposed = applyToolPrompts(configDir, {
         name: spec.name,
@@ -1018,7 +1132,7 @@ export function registerFactTools(
           render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
         async execute(args: unknown, execution: { signal?: AbortSignal }) {
-          const result = await spec.execute(spec.schema.parse(args), execution?.signal)
+          const result = await spec.execute(spec.schema.parse(args), execution?.signal, inboxSources)
           return omitUndefinedProperties(result)
         },
       }))

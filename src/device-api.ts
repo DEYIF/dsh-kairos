@@ -5,6 +5,7 @@ import { esp32UtteranceSchema, type Esp32UtteranceInput } from './esp32-voice.ts
 
 const DEVICE_EVENT_PATH = '/kairos/api/esp32/event'
 const DEVICE_UTTERANCE_PATH = '/kairos/api/esp32/utterance'
+const OBSERVATION_AUTHORIZE_PATH = '/kairos/api/esp32/observation-authorize'
 const MAX_BODY_BYTES = 8 * 1024
 const DEVICE_PROMPT = [
   '用户刚刚在 ESP32 的屏幕上按下了主动感知按钮。',
@@ -35,6 +36,7 @@ export interface DeviceEventOptions {
   sense?: () => Promise<DeviceSenseSummary>
   utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string }>
   gatewayToken?: string
+  authorizeObservation?: (id: string, deviceId: string) => boolean | Promise<boolean>
 }
 
 function sensePrompt(summary: DeviceSenseSummary): string {
@@ -134,6 +136,31 @@ export function registerDeviceApi(
   host: RuntimeLike,
   options: DeviceEventOptions = {},
 ): () => void {
+  const authorizeObservation = options.authorizeObservation
+  const disposeAuthorization = authorizeObservation === undefined ? undefined : webServer.register({
+    kind: 'exact',
+    path: OBSERVATION_AUTHORIZE_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        await writeResponse(res, json({ error: 'method not allowed' }, 405))
+        return
+      }
+      if (!authorized(req, options.gatewayToken)) {
+        await writeResponse(res, json({ authorized: false }, 401))
+        return
+      }
+      try {
+        const body = await readBody(req) as { id?: unknown; deviceId?: unknown } | null
+        if (typeof body?.id !== 'string' || typeof body.deviceId !== 'string') {
+          await writeResponse(res, json({ authorized: false }, 400))
+          return
+        }
+        await writeResponse(res, json({ authorized: await authorizeObservation(body.id, body.deviceId) }))
+      } catch {
+        await writeResponse(res, json({ authorized: false }, 503))
+      }
+    },
+  })
   const disposeEvent = webServer.register({
     kind: 'exact',
     path: DEVICE_EVENT_PATH,
@@ -161,7 +188,10 @@ export function registerDeviceApi(
     },
   })
   const utterance = options.utterance
-  if (utterance === undefined) return disposeEvent
+  if (utterance === undefined) return () => {
+    disposeAuthorization?.()
+    disposeEvent()
+  }
   const disposeUtterance = webServer.register({
     kind: 'exact',
     path: DEVICE_UTTERANCE_PATH,
@@ -195,6 +225,7 @@ export function registerDeviceApi(
     },
   })
   return () => {
+    disposeAuthorization?.()
     disposeUtterance()
     disposeEvent()
   }

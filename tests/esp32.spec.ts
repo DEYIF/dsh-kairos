@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
+import { ESP32_SEND_URL, discardObservationCapture, esp32Kind, listenOnEsp32, revokeObservationPlayback, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -16,6 +16,21 @@ function message(overrides: Record<string, unknown> = {}) {
 }
 
 describe('ESP32 output channel', () => {
+  it('authenticates observation cleanup and playback revocation as gateway admin requests', async () => {
+    const send = vi.fn(async (_url: string, init: RequestInit) =>
+      new Response(null, { status: new Headers(init.headers).get('authorization') === 'Bearer test-gateway-token' ? 204 : 401 }))
+    vi.stubGlobal('fetch', send)
+    try {
+      const options = { token: 'test-gateway-token' }
+      await discardObservationCapture('sense-20260101T000000000Z-0123abcd', options)
+      await revokeObservationPlayback('delivery-1', options)
+      expect(send.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        '/observation/capture/delete', '/observation/playback/revoke',
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
   it('posts an announcement to the bridge', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, status: 'played' }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
@@ -71,6 +86,25 @@ describe('ESP32 output channel', () => {
     fetchMock.mockResolvedValueOnce(new Response('boom', { status: 502 }))
     await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).rejects.toThrow('ESP32 bridge send failed: 502')
     vi.unstubAllGlobals()
+  })
+
+  it('routes autonomous operations through gateway paths that enforce the device mode', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('{"status":"disabled"}', { status: 409 }))
+      .mockResolvedValueOnce(new Response('{"status":"disabled"}', { status: 409 }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const delivery = message()
+      const channel = { ...delivery.channel, address: { device: 'kairos-szpi', requireAutonomous: 'true' } }
+      await expect(esp32Kind.channel?.send({ commands: {} }, { ...delivery, channel })).resolves.toBe('gone')
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8790/say/autonomous')
+      expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body)).toMatchObject({ requireAutonomous: true })
+      await expect(snapshotOnEsp32({ device: 'lckfb-szpi', requireAutonomous: true })).resolves.toBe('gone')
+      expect(fetchMock.mock.calls[1]?.[0]).toBe('http://127.0.0.1:8790/camera/snapshot/autonomous')
+      expect(JSON.parse(fetchMock.mock.calls[1]?.[1]?.body)).toEqual({ deviceId: 'lckfb-szpi', requireAutonomous: true })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('requests a one-shot voice recording from the bridge', async () => {

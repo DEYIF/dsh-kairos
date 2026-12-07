@@ -124,6 +124,7 @@ export interface SourceKindLike<C extends Record<string, unknown> = Record<strin
 }
 
 export interface SessionsLike {
+  promptedId?(requestId: string): string
   prompt(
     sessionId: string,
     requestId: string,

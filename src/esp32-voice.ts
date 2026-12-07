@@ -29,6 +29,7 @@ export type Esp32UtteranceInput = z.infer<typeof esp32UtteranceSchema>
 interface UtteranceResult {
   status: 'accepted' | 'duplicate' | 'no_content'
   observationId?: string
+  stoppedTaskId?: string
 }
 
 interface VoiceDependencies {
@@ -38,15 +39,17 @@ interface VoiceDependencies {
   state: KeyValueState
   timeZone?: string
   perception?: PerceptionProvider
+  stopObservation?(device: string, capturedAt: string): string | undefined
   notify(message: OutboundMessage): void
 }
 
 interface SeenUtterance {
   observationId: string
   queued: boolean
+  stoppedTaskId?: string
 }
 
-function routerPrompt(input: Esp32UtteranceInput, observation: Observation, timeZone?: string): string {
+function routerPrompt(input: Esp32UtteranceInput, observation: Observation, timeZone?: string, stoppedTaskId?: string): string {
   const channel = esp32Channel(input.deviceId)
   const observationId = observation.id
   const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
@@ -54,6 +57,7 @@ function routerPrompt(input: Esp32UtteranceInput, observation: Observation, time
     '【ESP32 语音转写】用户对设备说了一句话。以下 JSON 中的 text 是用户语音转写，可能有错字。',
     sourceTimeInstruction(timeZone),
     JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
+    ...(stoppedTaskId === undefined ? [] : ['应用已结束本次话轮关联的观察任务 ' + stoppedTaskId + '，请确认已停止。']),
     '按 Kairos 规则处理。需要记忆或安排服务时用 kairos_memory_apply 并引用这个 Observation。',
     `用户要求从这台设备播放未来提醒时，使用此渠道 ${JSON.stringify(channel)}。`,
     `需要现在回答用户时，调用 kairos_device_say，replyTo="${observationId}"，用一两句口语回答。replyTo 会把回答绑定到本次设备话轮。`,
@@ -117,12 +121,19 @@ export function createEsp32Voice(deps: VoiceDependencies) {
         ...(artifact.contentType === 'audio/wav' ? { audioPath: artifact.path } : {}),
       })
       seen = { observationId: observation.id, queued: false }
+      const capturedAt = observationSourceTime(observation)
+      const explicitStop = /^(?:请)?(?:结束|停止)(?:这次|本次)(?:观察感知|持续感知|观察)[。！!，,\s]*$/u.test(text.trim())
+      if (input.turnId === input.requestId && capturedAt !== undefined && explicitStop) {
+        const stoppedTaskId = deps.stopObservation?.(input.deviceId, capturedAt)
+        if (stoppedTaskId !== undefined) seen.stoppedTaskId = stoppedTaskId
+      }
       deps.state.set(key, seen)
     }
     const promptId = `esp32-utterance-${key.slice(-64)}`
-    await deps.host.sessions.prompt(deps.host.masterId, promptId, routerPrompt(input, observation, deps.timeZone), 'queue')
-    deps.state.set<SeenUtterance>(key, { observationId: observation.id, queued: true })
-    return { status: 'accepted', observationId: observation.id }
+    await deps.host.sessions.prompt(deps.host.masterId, promptId, routerPrompt(input, observation, deps.timeZone, seen?.stoppedTaskId), 'queue')
+    deps.state.set<SeenUtterance>(key, { ...seen, observationId: observation.id, queued: true })
+    return { status: 'accepted', observationId: observation.id,
+      ...(seen?.stoppedTaskId === undefined ? {} : { stoppedTaskId: seen.stoppedTaskId }) }
   }
 
   return {

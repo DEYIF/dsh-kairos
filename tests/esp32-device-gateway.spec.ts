@@ -1,8 +1,8 @@
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import OpusScript from 'opusscript'
 import { expect, test } from 'vitest'
@@ -49,13 +49,431 @@ async function connect(port: number, handler: (socket: WebSocket) => (message: B
 }
 
 function client(port: number) {
-  return async (path: string, body?: Record<string, unknown>) => {
+  return async (path: string, body?: Record<string, unknown>, signal?: AbortSignal) => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, body === undefined ? undefined : {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
     })
     return { status: response.status, data: await response.json() }
   }
 }
+
+test('isolates observation while the Host is unavailable and keeps it isolated across gateway restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-isolation-'))
+  const settings = {
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    tts: () => Promise.resolve(Buffer.alloc(640)),
+  }
+  let gateway = await createDeviceGateway(settings)
+  let captureCount = 0
+  const bringBoardOnline = async () => {
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'sense') {
+        captureCount++
+        sendPcm(socket, 3, message.id, jpeg)
+        socket.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
+      }
+    })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    const request = client(gateway.localAddress.port)
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    return request
+  }
+  try {
+    let request = await bringBoardOnline()
+    const first = (await request('/health')).data
+    expect(first.observationEpoch).toEqual(expect.any(String))
+    expect(await request('/observation/isolation', { isolated: true })).toMatchObject({ status: 401 })
+    const result = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/observation/isolation`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ isolated: true }),
+    })
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ observationIsolated: true })
+    expect(await request('/health')).toMatchObject({ data: { observationProtocol: 1, observationIsolated: true } })
+    const isolatedEpoch = (await request('/health')).data.observationEpoch
+    expect(isolatedEpoch).not.toBe(first.observationEpoch)
+    expect(await request('/camera/snapshot/autonomous', {})).toMatchObject({ status: 409 })
+    expect(await request('/say/autonomous', { text: 'observation reminder' })).toMatchObject({ status: 409 })
+    expect(captureCount).toBe(0)
+    expect(await request('/camera/snapshot', {})).toMatchObject({ status: 200, data: { bytes: jpeg.length } })
+    expect(captureCount).toBe(1)
+
+    await gateway.close()
+    gateway = await createDeviceGateway(settings)
+    request = await bringBoardOnline()
+    expect(await request('/health')).toMatchObject({ data: { observationIsolated: true } })
+    expect((await request('/health')).data.observationEpoch).not.toBe(isolatedEpoch)
+    expect(await request('/camera/snapshot/autonomous', {})).toMatchObject({ status: 409 })
+    expect(captureCount).toBe(1)
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('gates autonomous snapshots and cancels a capture on board OFF or host abort', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-autonomous-capture-'))
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+  })
+  try {
+    let requested = Promise.withResolvers<number>()
+    let canceled = Promise.withResolvers<number>()
+    const frames: number[] = []
+    const board = await connect(gateway.deviceAddress.port, () => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'sense') {
+        frames.push(message.id)
+        requested.resolve(message.id)
+      }
+      if (message.type === 'cancel') canceled.resolve(message.id)
+    })
+    const request = client(gateway.localAddress.port)
+    const route = '/camera/snapshot/autonomous'
+    const mode = async (autonomous: boolean) => {
+      board.send(JSON.stringify({ type: 'state', autonomous }))
+      await expect.poll(async () => (await request('/health')).data.autonomous).toBe(autonomous)
+    }
+    expect(await request(route, {})).toMatchObject({ status: 409, data: { status: 'disabled', retryable: false } })
+    expect(frames).toHaveLength(0)
+    await mode(true)
+    const startEpoch = (await request('/health')).data.observationEpoch
+
+    const withdrawn = request(route, {})
+    const withdrawnId = await requested.promise
+    sendPcm(board, 3, withdrawnId, jpeg)
+    await mode(false)
+    expect(await canceled.promise).toBe(withdrawnId)
+    expect(await withdrawn).toMatchObject({ status: 409, data: { status: 'disabled', retryable: false } })
+    expect(await readdir(dir)).not.toContain('perceptions')
+
+    requested = Promise.withResolvers<number>()
+    canceled = Promise.withResolvers<number>()
+    await mode(true)
+    expect((await request('/health')).data.observationEpoch).not.toBe(startEpoch)
+    const controller = new AbortController()
+    const aborted = expect(request(route, {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    const abortedId = await requested.promise
+    controller.abort()
+    await aborted
+    expect(await canceled.promise).toBe(abortedId)
+    expect(await readdir(dir)).not.toContain('perceptions')
+
+    requested = Promise.withResolvers<number>()
+    await mode(false)
+    const direct = request('/camera/snapshot', {})
+    const directId = await requested.promise
+    sendPcm(board, 3, directId, jpeg)
+    board.send(JSON.stringify({ type: 'sense.done', id: directId, status: 'ok' }))
+    expect(await direct).toMatchObject({ status: 200, data: { bytes: jpeg.length } })
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('checks current Host authorization after synthesis before observation audio can start', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-authorized-play-'))
+  const synthesisStarted = Promise.withResolvers<void>()
+  const synthesize = Promise.withResolvers<Buffer>()
+  let authorized = true
+  const checks: unknown[] = []
+  const host = createServer(async (req, res) => {
+    const chunks = []
+    for await (const bytes of req) chunks.push(bytes)
+    checks.push({ token: req.headers['x-kairos-token'], body: JSON.parse(Buffer.concat(chunks).toString()) })
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ authorized }))
+  })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const { port } = host.address() as { port: number }
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    observationAuthorizationUrl: `http://127.0.0.1:${port}/authorize`,
+    tts: async (words: string) => {
+      if (words === 'wait') {
+        synthesisStarted.resolve()
+        return synthesize.promise
+      }
+      return Buffer.alloc(640)
+    },
+  })
+  try {
+    let starts = 0
+    let frames = 0
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) { frames++; return }
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'play') starts++
+      if (message.type === 'play.end') {
+        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+      }
+    })
+    const request = client(gateway.localAddress.port)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const revoked = request('/say/autonomous', { text: 'wait', id: 'stopped-task' })
+    await synthesisStarted.promise
+    authorized = false
+    synthesize.resolve(Buffer.alloc(640))
+    expect(await revoked).toMatchObject({ status: 409, data: { status: 'revoked', retryable: false } })
+    expect(checks).toEqual([{ token, body: { id: 'stopped-task', deviceId: 'lckfb-szpi' } }])
+    expect([starts, frames]).toEqual([0, 0])
+
+    authorized = true
+    expect(await request('/say/autonomous', { text: 'active', id: 'valid-task' })).toMatchObject({
+      status: 200, data: { status: 'played', id: 'valid-task' },
+    })
+    expect([starts, frames]).toEqual([1, 1])
+  } finally {
+    await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('foreground Sense cancels an in-flight observation capture and observation can resume', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-priority-'))
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+  })
+  try {
+    const firstSense = Promise.withResolvers<number>()
+    const canceled = Promise.withResolvers<number>()
+    let requests = 0
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'cancel') canceled.resolve(message.id)
+      if (message.type !== 'sense') return
+      if (++requests === 1) {
+        firstSense.resolve(message.id)
+      } else {
+        sendPcm(socket, 3, message.id, jpeg)
+        socket.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
+      }
+    })
+    const request = client(gateway.localAddress.port)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const background = request('/camera/snapshot/autonomous', {}).catch(error => error)
+    const id = await firstSense.promise
+    expect(await request('/camera/snapshot', {})).toMatchObject({ status: 200, data: { bytes: jpeg.length } })
+    expect(await canceled.promise).toBe(id)
+    expect(await background).toMatchObject({ status: 503, data: { status: 'busy', retryable: true } })
+    expect(await request('/camera/snapshot/autonomous', {})).toMatchObject({ status: 200, data: { bytes: jpeg.length } })
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('isolates observation frames from ordinary captures and deletes only observation data', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-retention-'))
+  const gateway = await createDeviceGateway({ host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {} })
+  try {
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'sense') {
+        sendPcm(socket, 3, message.id, jpeg)
+        socket.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
+      }
+    })
+    const request = client(gateway.localAddress.port)
+    const operator = async (path: string, body: Record<string, unknown>) => fetch(`http://127.0.0.1:${gateway.localAddress.port}${path}`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const ordinary = (await request('/camera/snapshot', {})).data
+    const observed = (await request('/camera/snapshot/autonomous', {})).data
+    expect(basename(dirname(dirname(observed.path)))).toBe('observation-frames')
+    expect(observed.sessionId).toBe(basename(dirname(observed.path)))
+    expect(await readFile(observed.path)).toEqual(jpeg)
+    expect((await operator('/observation/capture/delete', { sessionId: '../perceptions' })).status).toBe(400)
+    expect((await request('/observation/capture/delete', { sessionId: observed.sessionId })).status).toBe(401)
+    expect((await operator('/observation/capture/delete', { sessionId: observed.sessionId })).status).toBe(200)
+    await expect(readFile(observed.path)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    const another = (await request('/camera/snapshot/autonomous', {})).data
+    expect((await operator('/observation/isolation', { isolated: true })).status).toBe(200)
+    await expect(readFile(another.path)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(ordinary.path)).toEqual(jpeg)
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('observation yields throughout a foreground speech turn until the reply finishes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-turn-'))
+  const utterance = Promise.withResolvers<{ turnId: string }>()
+  const host = createServer(async (req, res) => {
+    const chunks = []
+    for await (const bytes of req) chunks.push(bytes)
+    res.end('{}')
+    utterance.resolve(JSON.parse(Buffer.concat(chunks).toString()))
+  })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const { port } = host.address() as { port: number }
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    utteranceUrl: `http://127.0.0.1:${port}/utterance`,
+    tts: () => Promise.resolve(Buffer.alloc(640)),
+  })
+  try {
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'sense') {
+        sendPcm(socket, 3, message.id, jpeg)
+        socket.send(JSON.stringify({ type: 'sense.done', id: message.id, status: 'ok' }))
+      }
+      if (message.type === 'play.end') {
+        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+      }
+    })
+    const request = client(gateway.localAddress.port)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    board.send(JSON.stringify({ type: 'speech.start', id: 18 }))
+    sendPcm(board, 4, 18, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 18 }))
+    const { turnId } = await utterance.promise
+    expect(await request('/health')).toMatchObject({ data: { foregroundBusy: true } })
+    expect(await request('/camera/snapshot/autonomous', {})).toMatchObject({ status: 503, data: { status: 'busy' } })
+    expect(await request('/say/autonomous', { text: 'background' })).toMatchObject({ status: 503, data: { status: 'busy' } })
+    expect(await request('/say', { text: 'foreground reply', turnId })).toMatchObject({ status: 200, data: { status: 'played' } })
+    expect(await request('/health')).toMatchObject({ data: { foregroundBusy: false } })
+    expect(await request('/camera/snapshot/autonomous', {})).toMatchObject({ status: 200, data: { bytes: jpeg.length } })
+  } finally {
+    await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('rechecks autonomous playback before dispatch, cancels it during playback, and requires its receipt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-autonomous-playback-'))
+  const synthStarted = Promise.withResolvers<void>()
+  const synthAudio = Promise.withResolvers<Buffer>()
+  let syntheses = 0
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    tts: async (text: string) => {
+      syntheses++
+      if (text === 'wait for synthesis') {
+        synthStarted.resolve()
+        return synthAudio.promise
+      }
+      return Buffer.alloc(640)
+    },
+  })
+  try {
+    let starts = 0
+    let acknowledge = false
+    const played = Promise.withResolvers<number>()
+    const canceled = Promise.withResolvers<number>()
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'play') {
+        starts++
+        played.resolve(message.id)
+      }
+      if (message.type === 'play.end' && acknowledge) {
+        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+      }
+      if (message.type === 'cancel') {
+        canceled.resolve(message.id)
+        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'interrupted' }))
+      }
+    })
+    const request = client(gateway.localAddress.port)
+    const route = '/say/autonomous'
+    const mode = async (autonomous: boolean) => {
+      board.send(JSON.stringify({ type: 'state', autonomous }))
+      await expect.poll(async () => (await request('/health')).data.autonomous).toBe(autonomous)
+    }
+    const disabled = { status: 409, data: { status: 'disabled', retryable: false } }
+    expect(await request(route, { text: 'already off' })).toMatchObject(disabled)
+    expect(syntheses).toBe(0)
+    await mode(true)
+    const pending = request(route, { text: 'wait for synthesis', id: 'revoked-before-play' })
+    await synthStarted.promise
+    await mode(false)
+    await mode(true)
+    synthAudio.resolve(Buffer.alloc(640))
+    expect(await pending).toMatchObject(disabled)
+    expect(starts).toBe(0)
+
+    const playing = request(route, { text: 'playing', id: 'revoked-during-play' })
+    const playingId = await played.promise
+    await mode(false)
+    expect(await canceled.promise).toBe(playingId)
+    const interrupted = { status: 200, data: { status: 'interrupted' } }
+    expect(await playing).toMatchObject(interrupted)
+    await mode(true)
+    expect(await request(route, { text: 'playing', id: 'revoked-during-play' })).toMatchObject(interrupted)
+    expect(starts).toBe(1)
+
+    acknowledge = true
+    expect(await request(route, { text: 'confirmed', id: 'confirmed' })).toMatchObject({
+      status: 200, data: { status: 'played', samples: 320 },
+    })
+    expect(starts).toBe(2)
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('reconciles a late interruption receipt by delivery ID without replaying the observation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-receipt-'))
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    tts: () => Promise.resolve(Buffer.alloc(640)),
+  })
+  try {
+    const media = Promise.withResolvers<number>()
+    const canceled = Promise.withResolvers<number>()
+    let starts = 0
+    const board = await connect(gateway.deviceAddress.port, () => (payload, binary) => {
+      if (binary) { media.resolve(payload.readUInt32BE(1)); return }
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'play') starts++
+      if (message.type === 'cancel') canceled.resolve(message.id)
+    })
+    const request = client(gateway.localAddress.port)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const body = { id: 'late-receipt', text: 'watching' }
+    const playing = request('/say/autonomous', body).catch(error => error)
+    const wire = await media.promise
+    const response = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/observation/playback/revoke`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: body.id }),
+    })
+    expect(response.status).toBe(200)
+    expect(await canceled.promise).toBe(wire)
+    expect(await playing).toMatchObject({ status: 502, data: { status: 'uncertain', retryable: false } })
+    expect(await request('/say/autonomous', body)).toMatchObject({ status: 502, data: { status: 'uncertain' } })
+    expect(starts).toBe(1)
+    board.send(JSON.stringify({ type: 'play.done', id: wire, status: 'interrupted' }))
+    await expect.poll(async () => (await request('/say/autonomous', body)).data.status).toBe('interrupted')
+    expect(starts).toBe(1)
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 async function qwenFixture(run: (fixture: {
   request: ReturnType<typeof client>
@@ -380,6 +798,7 @@ test('reconnecting the same ESP32 closes the old socket and completes its pendin
     })
     const closed = once(initial, 'close')
     const request = client(gateway.localAddress.port)
+    const before = (await request('/health')).data.observationEpoch
     const pending = request('/sense', {})
     await started
     await connect(gateway.deviceAddress.port, socket => (bytes, isBinary) => {
@@ -393,6 +812,7 @@ test('reconnecting the same ESP32 closes the old socket and completes its pendin
     await closed
     expect((await pending).data.status).toBe('offline')
     expect((await request('/health')).data).toMatchObject({ connected: true, bootId: 'test-reboot' })
+    expect((await request('/health')).data.observationEpoch).not.toBe(before)
     expect((await request('/camera/snapshot', {})).data.bytes).toBe(jpeg.length)
   } finally {
     await gateway.close()
