@@ -25,6 +25,8 @@ const PLAYBACK_LEAD_MS = (PLAYBACK_LEAD_FRAMES - 1) * AUDIO_FRAME_MS
 const STREAM_START_BYTES = PLAYBACK_LEAD_FRAMES * AUDIO_FRAME_BYTES
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_SENSE_SECONDS = 8
+const ENROLLMENT_VOICE_SECONDS = 4
+const ENROLLMENT_TIMEOUT_MS = 35_000
 const SPEECH_WINDOW_MS = 2500
 const FOREGROUND_TURN_MS = 75_000
 const INTERRUPTION_RECEIPT_MS = 1000
@@ -390,6 +392,10 @@ export async function createDeviceGateway({
       || [...session.pending.values()].some(pending => pending.kind === 'sense' && !pending.requireAutonomous))
   }
 
+  function enrolling(session) {
+    return [...session.pending.values()].some(pending => pending.enrollment)
+  }
+
   function finishTurn(session, turnId) {
     if (turnId !== undefined && session.turnId === turnId) {
       session.turnId = undefined
@@ -456,7 +462,7 @@ export async function createDeviceGateway({
         socket, deviceId: message.deviceId, bootId: message.bootId, autonomous: message.autonomous,
         opus: message.opus === true, epoch: randomUUID(), autonomyRevision: 0, pending: new Map(), latePlayback: new Map(),
         ingress: Promise.resolve(),
-        capabilities: Object.fromEntries(['camera', 'audio', 'display'].filter(
+        capabilities: Object.fromEntries(['camera', 'audio', 'display', 'personEnrollment'].filter(
           key => typeof message[key] === 'boolean').map(key => [key, message[key]])),
       }
       board = socket.session = session
@@ -486,13 +492,17 @@ export async function createDeviceGateway({
     }
     if (!wireId(message.id)) return
     if (message.type === 'speech.start') {
+      if (enrolling(session)) return
       const override = Boolean(session.play || session.speechAllowedUntil > Date.now())
       if ((!session.autonomous && !override) || session.speech?.id === message.id) return
       clearSpeech(session)
       cancelObservation(session, observationBusy())
       session.turnId = `${session.epoch}-${message.id}`
       session.turnExpiresAt = Date.now() + FOREGROUND_TURN_MS
-      session.speech = { id: message.id, turnId: session.turnId, override, chunks: [], bytes: 0, at: new Date().toISOString() }
+      session.speech = {
+        id: message.id, turnId: session.turnId, override, chunks: [], bytes: 0, at: new Date().toISOString(),
+        observationEpoch: observationEpoch(), duringPlayback: Boolean(session.play),
+      }
       trace('speech.start', { deviceId: session.deviceId, turnId: session.turnId, override })
       return
     }
@@ -501,6 +511,8 @@ export async function createDeviceGateway({
         const speech = clearSpeech(session)
         const completed = message.status === undefined || message.status === 'ok'
         if (message.type === 'speech.end' && completed && speech.bytes && !speech.invalid) {
+          speech.endedAt = new Date().toISOString()
+          speech.duringPlayback ||= Boolean(session.play)
           session.ingress = session.ingress.then(() => forwardSpeech(session, speech)).catch(error => {
             finishTurn(session, speech.turnId)
             trace('speech.failed', { deviceId: session.deviceId, turnId: speech.turnId, error: String(error) })
@@ -525,7 +537,12 @@ export async function createDeviceGateway({
       })
       return
     }
-    if (pending.kind === 'sense' && message.type === 'sense.done') {
+    if (pending.enrollment && message.type === 'enroll.confirm') {
+      if (message.status === 'ok') pending.confirmed = true
+      else pending.finish({ status: 'cancelled', error: 'Enrollment was not confirmed on the ESP32' })
+      return
+    }
+    if (pending.kind === 'sense' && message.type === 'sense.done' && (!pending.enrollment || pending.confirmed)) {
       const status = ['ok', 'partial', 'failed', 'interrupted'].includes(message.status) ? message.status : 'failed'
       pending.finish({ status, error: reason(message.error) })
     }
@@ -582,7 +599,9 @@ export async function createDeviceGateway({
     }
     const pending = session.pending.get(id)
     if (pending?.kind !== 'sense') return
+    if (pending.enrollment && !pending.confirmed) return
     if (payload[0] === media.sensePcm) {
+      if (pending.enrollment && !pending.seconds) return
       if (!collectPcm(pending.audio, bytes, pending.seconds * PCM_BYTES_PER_SECOND + AUDIO_FRAME_BYTES)) pending.invalidAudio = true
     } else if (payload[0] === media.senseJpeg && pending.frames.length < pending.frameLimit) {
       if (validJpeg(bytes)) pending.frames.push({ bytes, capturedAt: new Date().toISOString() })
@@ -598,12 +617,15 @@ export async function createDeviceGateway({
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-kairos-token': token },
       body: JSON.stringify({
-        audioPath: audio.path, requestId: speech.turnId, turnId: speech.turnId, deviceId: session.deviceId, at: speech.at,
+        audioPath: audio.path, requestId: speech.turnId, turnId: speech.turnId, deviceId: session.deviceId,
+        at: speech.at, endedAt: speech.endedAt, observationEpoch: speech.observationEpoch,
+        duringPlayback: speech.duringPlayback,
       }),
       signal: AbortSignal.timeout(FOREGROUND_TURN_MS),
     })
     if (!result.ok) throw new Error(`Kairos utterance ingress returned HTTP ${result.status}`)
-    await result.body?.cancel()
+    const disposition = await result.json().catch(() => undefined)
+    if (disposition?.releaseTurn === true) finishTurn(session, speech.turnId)
     trace('speech.forwarded', { deviceId: session.deviceId, turnId: speech.turnId, durationMs: audio.durationMs })
   }
 
@@ -642,6 +664,52 @@ export async function createDeviceGateway({
     }
     ws.handleUpgrade(req, socket, head, device => ws.emit('connection', device))
   })
+
+  async function enrollPerson(body, signal) {
+    const voice = body.modality === 'voice'
+    if (!name(body.deviceId) || (!voice && body.modality !== 'face')) {
+      throw new GatewayError('Invalid person enrollment request', 400, 'invalid', false)
+    }
+    const session = getActive(body.deviceId)
+    const sensor = voice ? 'audio' : 'camera'
+    if (session.deviceId !== body.deviceId || !session.capabilities.personEnrollment || session.capabilities[sensor] !== true) {
+      throw new GatewayError('ESP32 enrollment is unavailable for this sensor', 409, 'unavailable', false)
+    }
+    if (foregroundBusy(session) || session.play) throw observationBusy()
+    signal.throwIfAborted()
+    cancelObservation(session, observationBusy())
+    const id = allocateId()
+    const seconds = voice ? ENROLLMENT_VOICE_SECONDS : 0
+    const entry = createPending(session, id, 'sense', ENROLLMENT_TIMEOUT_MS, {
+      enrollment: true, confirmed: false, frameLimit: voice ? 0 : 1, seconds, frames: [], audio: { chunks: [], bytes: 0 },
+    })
+    const abort = () => entry.cancel({ status: 'cancelled' })
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      try {
+        await send(session.socket, { type: 'enroll.request', id, modality: body.modality })
+      } catch {
+        entry.finish({ status: 'offline' })
+      }
+      const result = await entry.promise
+      signal.throwIfAborted()
+      if (result.status === 'offline') throw new GatewayError('ESP32 disconnected during enrollment', 503, 'offline', false)
+      if (result.status !== 'ok') throw new GatewayError('Enrollment did not complete on the ESP32', 409, result.status, false)
+      if (!voice) {
+        if (entry.invalidFrame || !entry.frames[0]) {
+          throw new GatewayError('ESP32 returned no valid enrollment photo', 422, 'failed', false)
+        }
+        return { contentType: 'image/jpeg', base64: entry.frames[0].bytes.toString('base64') }
+      }
+      if (entry.invalidAudio || entry.audio.bytes < seconds * PCM_BYTES_PER_SECOND * 0.9) {
+        throw new GatewayError('ESP32 returned an incomplete voice sample', 422, 'failed', false)
+      }
+      const sample = wavFromPcm(Buffer.concat(entry.audio.chunks, entry.audio.bytes))
+      return { contentType: 'audio/wav', base64: sample.toString('base64') }
+    } finally {
+      signal.removeEventListener('abort', abort)
+    }
+  }
 
   async function sense(body, frameLimit, seconds, signal) {
     const session = getActive(body.deviceId ?? body.device)
@@ -718,6 +786,7 @@ export async function createDeviceGateway({
 
   function assertPlaybackCurrent(session, body) {
     if (board !== session || session.socket.readyState !== WebSocket.OPEN) throw new GatewayError('ESP32 is offline', 503, 'offline')
+    if (enrolling(session)) throw observationBusy()
     if (body.requireAutonomous === true) {
       if (observationIsolated) throw observationIsolatedError()
       if (!session.autonomous) throw autonomyDisabled()
@@ -800,6 +869,7 @@ export async function createDeviceGateway({
         })
         const stillPlaying = () => session.pending.has(id) && !abort.signal.aborted
         dispatched = true
+        if (session.speech) session.speech.duringPlayback = true
         const transmitting = (async () => {
           let phase = 'device'
           try {
@@ -1002,6 +1072,24 @@ export async function createDeviceGateway({
       }
       if (req.method === 'POST' && req.url === '/sense') {
         json(res, 200, await sense(await requestBody(req), 5, 5))
+        return
+      }
+      if (req.method === 'POST' && req.url === '/person-enrollment') {
+        if (!lengthSafeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
+          json(res, 401, { error: 'unauthorized' })
+          return
+        }
+        const controller = new AbortController()
+        const closed = () => controller.abort(new GatewayError('The Host cancelled enrollment', 409, 'cancelled', false))
+        res.once('close', closed)
+        try {
+          const body = await requestBody(req)
+          if (res.destroyed) closed()
+          const sample = await enrollPerson(body, controller.signal)
+          json(res, 200, { ok: true, status: 'ok', sample })
+        } finally {
+          res.removeListener('close', closed)
+        }
         return
       }
       if ((req.method === 'GET' || req.method === 'POST')

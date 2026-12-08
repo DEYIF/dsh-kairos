@@ -106,6 +106,32 @@ export async function readEsp32Health(options: BridgeOptions & { signal?: AbortS
   return body as Esp32Health
 }
 
+export async function capturePersonEnrollment(
+  input: { deviceId: string; modality: 'voice' | 'face'; displayName: string },
+  options: BridgeOptions,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  const url = new URL(bridgeEndpoint('/person-enrollment', options.bridgeUrl))
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !options.token) throw new Error('Local enrollment gateway unavailable')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: observationAdminHeaders(options.token),
+    body: JSON.stringify(input),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+  })
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new Error('Board enrollment capture failed')
+  }
+  const result = await response.json() as { status?: string; sample?: { contentType?: string; base64?: string } }
+  const sample = result.sample
+  if (result.status !== 'ok' || sample?.contentType !== (input.modality === 'voice' ? 'audio/wav' : 'image/jpeg')
+    || typeof sample.base64 !== 'string' || sample.base64.length === 0 || sample.base64.length > 6 * 1024 * 1024) {
+    throw new Error('Board returned an invalid enrollment sample')
+  }
+  return Buffer.from(sample.base64, 'base64')
+}
+
 /** Wait for the device's playback result, including an intentional interruption. */
 export async function playOnEsp32(
   input: Esp32Say,

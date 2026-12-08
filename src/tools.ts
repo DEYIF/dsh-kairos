@@ -5,9 +5,10 @@ import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { factChannels, primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import type { Esp32EventCorrectionTurn } from './esp32-voice.ts'
 import { inboxRelaySources, type FeishuMessageSource, type InboxSources, type RelayMessage } from './inbox-source.ts'
 import { InboxEffects } from './inbox-effects.ts'
-import type { KeyValueState } from './data.ts'
+import type { JsonState, KeyValueState } from './data.ts'
 import { listenOnEsp32, playOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import type { SenseOutcome } from './sense-service.ts'
 import { EventStore, relatedEvents, type EventMemory } from './events.ts'
@@ -30,9 +31,10 @@ import type { DeliveryAudience, Principal } from './audience.ts'
 import { DEFAULT_TIME_ZONE, localDate, resolveTime, timeIntentSchema } from './time.ts'
 import type { TimeContext } from './time.ts'
 import type { Fact } from './facts.ts'
+import { handleVoiceEventCorrection, voiceEventCorrectionSchema } from './voice-event-correction.ts'
 
 export interface ToolExtras {
-  inboxState?: Pick<KeyValueState, 'get' | 'set'>
+  inboxState?: Pick<KeyValueState, 'get' | 'set'> & Partial<Pick<JsonState, 'transaction'>>
   inboxEffects?: InboxEffects
   availability?: AvailabilityStore
   reports?: ReportStore
@@ -42,13 +44,14 @@ export interface ToolExtras {
   timeContext?: TimeContext
   withdrawReminder?: (fact: Fact) => void
   esp32Reply?: (observationId: string, text: string) => { ok: boolean; error?: string }
+  esp32Correction?: (message: RelayMessage) => Esp32EventCorrectionTurn | undefined
 }
 
 interface FactTool {
   name: string
   description: string
   schema: z.ZodType
-  execute(args: unknown, signal: AbortSignal | undefined, inbox?: InboxSources): Promise<unknown>
+  execute(args: unknown, signal: AbortSignal | undefined, inbox?: InboxSources, correction?: Esp32EventCorrectionTurn): Promise<unknown>
 }
 
 const messageOriginSchema = z.object({ kind: z.literal('message'), id: z.string().min(1) })
@@ -659,6 +662,17 @@ export function tools(
       },
     ]),
     ...(memory === undefined ? [] : [
+      ...(extras.esp32Correction === undefined ? [] : [{
+        name: 'kairos_voice_event_correction',
+        description: '在已经确认由 ESP32 发起的前台话轮中，查询或改期同一授权飞书群内的已有事件，并保留原事件及关联服务。',
+        schema: voiceEventCorrectionSchema,
+        async execute(raw: unknown, _signal: AbortSignal | undefined, _inbox?: InboxSources, correction?: Esp32EventCorrectionTurn) {
+          return handleVoiceEventCorrection(raw as z.infer<typeof voiceEventCorrectionSchema>, correction, events, input => {
+            const apply = () => memory.apply(input)
+            return extras.inboxState?.transaction?.(apply) ?? apply()
+          }, extras.timeContext ?? {})
+        },
+      }]),
       {
         name: 'kairos_memory_apply',
         description: '创建或更新 Event 和 ProactiveUnit。只改期或只取消提醒时使用 serviceUpdate 并留空 services，原材料继续执行。其余更新提交完整 services，未提交的未完成服务会被取消。Event 是记忆根，不使用裸 Fact 工具。',
@@ -1097,19 +1111,28 @@ export function registerFactTools(
   const disposers: (() => void)[] = []
   const seen = new WeakSet<AgentLike>()
   let inboxSources: InboxSources | undefined
-  if (extras.inboxState !== undefined) {
+  let correction: Esp32EventCorrectionTurn | undefined
+  if (extras.inboxState !== undefined || extras.esp32Correction !== undefined) {
     const inboxState = extras.inboxState
     const offSession = ctx.on('session/event', (session, event) => {
       if (session.id !== host.masterId) return
       const active = ctx.agents.get(host.masterId)?.session
       if (active !== undefined && active !== session) return
-      if (event.type === 'turn/start' || event.type === 'turn/end') inboxSources = undefined
+      if (event.type === 'turn/start' || event.type === 'turn/end') {
+        inboxSources = undefined
+        correction = undefined
+      }
       if (event.type !== 'user/message' || event.data?.source === undefined) return
-      const sources = inboxRelaySources(inboxState, event.data)
+      const sources = inboxState === undefined ? undefined : inboxRelaySources(inboxState, event.data)
       if (sources !== undefined) inboxSources = sources
+      const voice = extras.esp32Correction?.(event.data)
+      if (voice !== undefined) correction = voice
     })
     const offStatus = ctx.on('agent/status', ({ agent, status }) => {
-      if (agent.id === host.masterId && status === 'idle') inboxSources = undefined
+      if (agent.id === host.masterId && status === 'idle') {
+        inboxSources = undefined
+        correction = undefined
+      }
     })
     if (typeof offSession === 'function') disposers.push(offSession)
     if (typeof offStatus === 'function') disposers.push(offStatus)
@@ -1132,7 +1155,15 @@ export function registerFactTools(
           render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
         async execute(args: unknown, execution: { signal?: AbortSignal }) {
-          const result = await spec.execute(spec.schema.parse(args), execution?.signal, inboxSources)
+          const input = spec.schema.parse(args)
+          const voice = correction
+          if (voice !== undefined && spec.name !== 'kairos_voice_event_correction') {
+            const replyTo = typeof input === 'object' && input !== null && 'replyTo' in input ? input.replyTo : undefined
+            if (spec.name !== 'kairos_device_say' || replyTo !== voice.observationId) {
+              return { ok: false, error: '请按当前设备话轮查询或更正指定事件，再回复本话轮' }
+            }
+          }
+          const result = await spec.execute(input, execution?.signal, inboxSources, inboxSources === undefined ? voice : undefined)
           return omitUndefinedProperties(result)
         },
       }))

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { SourceContextLike } from './contracts.ts'
+import type { PersonBindingMatch } from './person-enrollment-api.ts'
 
 export const observationTaskInput = z.object({
   requestId: z.string().trim().min(1).max(256),
@@ -21,6 +22,15 @@ interface InterventionRule {
   agreementRevision: string
   condition: string
   speech: string
+  recipientPersonId?: string
+  identityObservationId?: string
+}
+
+export interface ActivityRoleAssignment {
+  label: string
+  personId: string
+  evidence: { messageId: string; quote: string }
+  speakerObservationId?: string
 }
 
 export interface InferredObservationPlan {
@@ -32,6 +42,10 @@ export interface InferredObservationPlan {
   activityStartCondition: string
   agreementId?: string
   intervention?: InterventionRule
+  recipientRole?: string
+  roleAssignment?: ActivityRoleAssignment
+  allowRoleHandoff?: boolean
+  handoffPending?: string
 }
 
 export interface ObservationIntervention extends InterventionRule {
@@ -45,6 +59,14 @@ interface Incident extends ObservationIntervention {
   withdrawn?: boolean
 }
 
+type IdentityChange = 'binding_removed' | 'identity_corrected'
+type IdentityPlayback = ObservationIntervention & {
+  identityBindingIds: string[]
+  identityChange?: IdentityChange
+  changedAt?: number
+  actualPlayback?: 'played' | 'withdrawn'
+}
+
 export interface ObservationEvidence {
   id: string
   observedAt: string
@@ -55,9 +77,44 @@ export interface ObservationEvidence {
   sessionId?: string
   activity?: ActivityObservation
   intervention?: InterventionObservation
+  presentPeople?: PersonBindingMatch[]
 }
 
-type RoundResult = Omit<ObservationEvidence, 'id' | 'observedAt'> & { observedAt?: string }
+export type SpeakerHint = (PersonBindingMatch & { modality: 'voice' })
+  | { personId: string; modality: 'text' | 'workbench'; quote?: string }
+
+export interface ObservationSpeechEvidence {
+  observationId: string
+  transcript: string
+  capturedAt: string
+  endedAt: string
+  frameEvidenceId?: string
+  speakerHints?: SpeakerHint[]
+  identityChange?: IdentityChange
+}
+
+export function speakerIdentity(
+  speech: ObservationSpeechEvidence | undefined,
+  bindingActive?: (match: PersonBindingMatch) => boolean,
+) {
+  const hints = speech?.speakerHints?.filter(hint => hint.modality !== 'voice' || bindingActive?.(hint) !== false) ?? []
+  const ids = [...new Set(hints.map(hint => hint.personId))]
+  if (ids.length === 1) return { status: 'identified' as const, personId: ids[0]!, hints }
+  return { status: ids.length > 1 ? 'conflict' as const : 'unresolved' as const, hints }
+}
+
+export interface RoleHandoffObservation {
+  observationId: string
+  status: 'candidate' | 'confirmed'
+}
+
+type RoundResult = Omit<ObservationEvidence, 'id' | 'observedAt'> & { observedAt?: string; handoff?: RoleHandoffObservation }
+
+interface ObservationFrame {
+  path: string
+  capturedAt: string
+  sessionId?: string
+}
 
 export interface ObservationTask {
   id: string
@@ -72,6 +129,8 @@ export interface ObservationTask {
   confirmationRounds: number
   status: 'active' | 'completed' | 'expired' | 'cancelled'
   evidence: ObservationEvidence[]
+  latestFrame?: ObservationFrame
+  speechEvidence?: ObservationSpeechEvidence[]
   closedAt?: number
   terminalReason?: 'completed' | 'expired' | 'confirmation_expired' | 'explicit_stop' | 'binding_revoked' | 'device_revoked' | 'authorization_lost'
   completionEvidenceIds?: string[]
@@ -81,6 +140,7 @@ export interface ObservationTask {
   confirmationDeadlineAt?: number
   activityStartedAt?: string
   incident?: Incident
+  identityPlayback?: IdentityPlayback[]
 }
 
 type InferredObservationTask = ObservationTask & { inferred: InferredObservationPlan }
@@ -93,7 +153,8 @@ export function activityReference(task: ObservationTask): ObservationEvidence | 
 
 function sameRule(a: InterventionRule | undefined, b: InterventionRule | undefined): boolean {
   return a?.agreementId === b?.agreementId && a?.agreementRevision === b?.agreementRevision
-    && a?.condition === b?.condition && a?.speech === b?.speech
+    && a?.condition === b?.condition && a?.speech === b?.speech && a?.recipientPersonId === b?.recipientPersonId
+    && a?.identityObservationId === b?.identityObservationId
 }
 
 interface Dependencies {
@@ -102,17 +163,23 @@ interface Dependencies {
     task: ObservationTask
     recent: readonly ObservationEvidence[]
     signal: AbortSignal
+    recordFrame(frame: ObservationFrame): boolean
   }): Promise<RoundResult>
   resolveInferred?(task: InferredObservationTask, signal: AbortSignal):
     InferredObservationPlan | undefined | Promise<InferredObservationPlan | undefined>
   dispatchIntervention?(task: InferredObservationTask, intervention: ObservationIntervention): void
   withdrawIntervention?(id: string): void
+  bindingActive?(conversation: string, match: PersonBindingMatch): boolean
+  playbackReceipt?(id: string): 'played' | undefined
   discardCapture?(sessionId: string): void
+  recordedObservation?(task: ObservationTask, evidence: ObservationEvidence): void
+  closedObservation?(id: string): void
   publishResult?(task: ObservationTask): Promise<void | false>
   deliver?(task: ObservationTask): 'queued' | 'unavailable'
 }
 
 export class ObservationDeviceBusy extends Error {}
+class ObservationIdentityChanged extends Error {}
 
 const PREFIX = 'kairos-memory:observation-task:'
 const RECENT_EVIDENCE = 8
@@ -177,6 +244,29 @@ export class ObservationTasks {
     return current?.status === 'active' ? this.close(current, 'cancelled', this.now()) : current
   }
 
+  speechTask(device: string, capturedAt: string, endedAt: string): ObservationTask | undefined {
+    const start = Date.parse(capturedAt)
+    const end = Date.parse(endedAt)
+    const now = this.now()
+    if (!(now - 2 * 60_000 <= start && start <= end && end <= now)) return undefined
+    return this.list().find(task => task.inferred !== undefined && task.device === device && task.status === 'active'
+      && task.startedAt <= start && now < roundDeadline(task))
+  }
+
+  recordSpeech(taskId: string, device: string, evidence: ObservationSpeechEvidence): boolean {
+    const task = this.speechTask(device, evidence.capturedAt, evidence.endedAt)
+    if (task?.id !== taskId) return false
+    if (task.speechEvidence?.some(item => item.observationId === evidence.observationId)) return true
+    const frame = task.evidence.findLast(item => item.artifactPath !== undefined && item.observedAt <= evidence.endedAt)
+    this.save({
+      ...task,
+      speechEvidence: [...(task.speechEvidence ?? []), {
+        ...evidence, ...(frame === undefined ? {} : { frameEvidenceId: frame.id }),
+      }],
+    })
+    return true
+  }
+
   stopFromVoice(device: string, capturedAt: string): string | undefined {
     const at = Date.parse(capturedAt)
     const now = this.now()
@@ -222,9 +312,119 @@ export class ObservationTasks {
     const plan = await this.deps.resolveInferred?.({ ...candidate, inferred: candidate.inferred }, signal ?? new AbortController().signal)
     const current = this.get(candidate.id)
     if (current?.status !== 'active' || current.incident?.id !== id || current.incident.withdrawn
-      || plan?.intervention === undefined || !sameRule(current.incident, plan.intervention)) return false
+      || plan?.intervention === undefined || !sameRule(current.incident, plan.intervention)
+      || !this.recipientIdentityValid({ ...current, inferred: plan }, current.incident)) return false
     const age = this.now() - Date.parse(current.incident.observedAt)
     return age >= 0 && age <= maxAgeMs && this.now() < current.deadlineAt
+  }
+
+  speaker(task: ObservationTask, observationId: string) {
+    const conversation = task.inferred?.conversation
+    return speakerIdentity(task.speechEvidence?.find(item => item.observationId === observationId), conversation === undefined
+      ? undefined : match => this.deps.bindingActive?.(conversation, match) !== false)
+  }
+
+  private applyRoleHandoff(task: InferredObservationTask, handoff: RoleHandoffObservation, frameTime: number): InferredObservationTask {
+    const plan = task.inferred
+    if (!plan.allowRoleHandoff || plan.recipientRole === undefined || task.activityStartedAt === undefined
+      || plan.roleAssignment?.speakerObservationId === handoff.observationId) return task
+    const speech = task.speechEvidence?.find(item => item.observationId === handoff.observationId)
+    if (speech === undefined) return task
+    const ended = Date.parse(speech.endedAt)
+    if (!(ended >= Date.parse(task.activityStartedAt) && ended <= frameTime && frameTime - ended <= 20_000)) return task
+    const speaker = this.speaker(task, speech.observationId)
+    const assignment = handoff.status === 'confirmed' && speaker.status === 'identified'
+      ? {
+          label: plan.recipientRole, personId: speaker.personId, speakerObservationId: speech.observationId,
+          evidence: { messageId: speech.observationId, quote: speech.transcript },
+        }
+      : undefined
+    if (assignment === undefined && plan.handoffPending === speech.observationId) return task
+    const updated = {
+      ...task, inferred: {
+        ...plan, intervention: undefined, roleAssignment: assignment,
+        handoffPending: assignment === undefined ? speech.observationId : undefined,
+      },
+    }
+    const retired = this.withdrawIncident(updated)
+    const { incident: _retired, ...next } = retired
+    this.save(next)
+    return next as InferredObservationTask
+  }
+
+  presence(task: ObservationTask): PersonBindingMatch[] {
+    const conversation = task.inferred?.conversation
+    const latest = task.evidence.at(-1)?.presentPeople ?? []
+    return conversation === undefined ? [] : latest.filter(match => match.modality === 'face'
+      && this.deps.bindingActive?.(conversation, match) !== false)
+  }
+
+  invalidateBinding(conversation: string, match: PersonBindingMatch): void {
+    if (match.modality !== 'voice') return
+    for (const task of this.list()) {
+      if (task.inferred?.conversation !== conversation) continue
+      const affected = new Set<string>()
+      const speechEvidence = task.speechEvidence?.map(speech => {
+        const hints = speech.speakerHints?.filter(hint => hint.modality !== 'voice' || hint.bindingId !== match.bindingId)
+        if (hints?.length === speech.speakerHints?.length) return speech
+        affected.add(speech.observationId)
+        return { ...speech, speakerHints: hints, identityChange: 'binding_removed' as const }
+      })
+      if (affected.size) this.applyIdentityChange({ ...task, speechEvidence }, 'binding_removed', affected,
+        entry => entry.identityBindingIds.includes(match.bindingId))
+    }
+  }
+
+  correctSpeaker(conversation: string, taskId: string, observationId: string, personId?: string): boolean {
+    const task = this.get(taskId)
+    if (task?.inferred?.conversation !== conversation || !task.speechEvidence?.some(item => item.observationId === observationId)) return false
+    const speakerHints: SpeakerHint[] = personId === undefined ? [] : [{ personId, modality: 'workbench' }]
+    const speechEvidence = task.speechEvidence.map(item => item.observationId !== observationId ? item : {
+      ...item, speakerHints, identityChange: 'identity_corrected' as const,
+    })
+    this.applyIdentityChange({ ...task, speechEvidence }, 'identity_corrected', new Set([observationId]),
+      entry => entry.identityObservationId === observationId)
+    return true
+  }
+
+  identityHistory(conversation: string) {
+    return this.list().filter(task => task.inferred?.conversation === conversation)
+      .flatMap(task => [...(task.identityPlayback ?? [])].reverse())
+      .filter(entry => entry.identityChange !== undefined)
+      .sort((a, b) => (b.changedAt ?? 0) - (a.changedAt ?? 0))
+      .map(({ id, recipientPersonId, observedAt, identityChange, actualPlayback }) => ({
+        id, recipientPersonId, observedAt, identityChange,
+        actualPlayback: this.deps.playbackReceipt?.(id) ?? actualPlayback,
+      }))
+  }
+
+  private applyIdentityChange(
+    task: ObservationTask, reason: IdentityChange, observations: ReadonlySet<string>, affects: (entry: IdentityPlayback) => boolean,
+  ): void {
+    const now = this.now()
+    const pending: string[] = []
+    const identityPlayback = task.identityPlayback?.map(entry => {
+      if (!affects(entry) || entry.identityChange !== undefined) return entry
+      const actualPlayback = this.deps.playbackReceipt?.(entry.id) ?? ('withdrawn' as const)
+      if (actualPlayback !== 'played') pending.push(entry.id)
+      return { ...entry, identityChange: reason, changedAt: now, actualPlayback }
+    })
+    const withdrawCurrent = task.incident !== undefined && pending.includes(task.incident.id)
+    const role = task.inferred?.roleAssignment?.speakerObservationId ?? task.inferred?.handoffPending
+    const reevaluate = task.status === 'active' && (withdrawCurrent || (role !== undefined && observations.has(role)))
+    this.save({
+      ...task, identityPlayback,
+      ...(withdrawCurrent ? { incident: undefined } : {}),
+      ...(reevaluate ? { nextCheckAt: Math.min(task.nextCheckAt, now) } : {}),
+    })
+    if (reevaluate && this.currentRound?.id === task.id) this.currentRound.controller.abort(new ObservationIdentityChanged())
+    for (const id of pending) this.deps.withdrawIntervention?.(id)
+  }
+
+  private recipientIdentityValid(task: InferredObservationTask, rule: InterventionRule): boolean {
+    if (rule.identityObservationId === undefined) return true
+    const identity = this.speaker(task, rule.identityObservationId)
+    return identity.status === 'identified' && identity.personId === rule.recipientPersonId
   }
 
   private save(task: ObservationTask): ObservationTask {
@@ -244,11 +444,14 @@ export class ObservationTasks {
     if (status === 'cancelled') delete closed.notification
     // The closed state is committed before any asynchronous round can resume.
     this.save(closed)
+    this.deps.closedObservation?.(task.id)
     if (this.currentRound?.id === task.id) this.currentRound.controller.abort()
     if (task.inferred !== undefined) {
       for (const evidence of task.evidence) {
         if (evidence.sessionId !== undefined) this.deps.discardCapture?.(evidence.sessionId)
       }
+      const latest = task.latestFrame?.sessionId
+      if (latest !== undefined && !task.evidence.some(evidence => evidence.sessionId === latest)) this.deps.discardCapture?.(latest)
     }
     return this.withdrawIncident(closed)
   }
@@ -328,7 +531,20 @@ export class ObservationTasks {
         this.close(current, 'expired', this.now())
         return
       }
-      result = await this.deps.observe({ task: current, recent, signal: roundSignal })
+      result = await this.deps.observe({ task: current, recent, signal: roundSignal,
+        recordFrame: frame => {
+          const active = this.get(task.id)
+          const capturedAt = Date.parse(frame.capturedAt)
+          if (roundSignal.aborted || active?.status !== 'active' || roundDeadline(active) <= this.now()
+            || !Number.isFinite(capturedAt) || capturedAt < active.startedAt || capturedAt > this.now()
+            || (active.latestFrame !== undefined && capturedAt <= Date.parse(active.latestFrame.capturedAt))) return false
+          this.save({ ...active, latestFrame: frame })
+          const previous = active.latestFrame?.sessionId
+          if (active.inferred !== undefined && previous !== undefined && previous !== frame.sessionId
+            && !active.evidence.some(evidence => evidence.sessionId === previous)) this.deps.discardCapture?.(previous)
+          return true
+        },
+      })
       captureSessionId = result.sessionId
       roundSignal.throwIfAborted()
       if (current.inferred !== undefined) {
@@ -340,7 +556,10 @@ export class ObservationTasks {
         authorizedRule = current.inferred.intervention
       }
     } catch (error) {
-      if (captureSessionId !== undefined) this.deps.discardCapture?.(captureSessionId)
+      if (captureSessionId !== undefined && this.get(task.id)?.latestFrame?.sessionId !== captureSessionId) {
+        this.deps.discardCapture?.(captureSessionId)
+      }
+      if (roundSignal.reason instanceof ObservationIdentityChanged) return
       if (error instanceof ObservationDeviceBusy || roundSignal.reason instanceof ObservationDeviceBusy) {
         const current = this.get(task.id)
         if (current?.status === 'active') this.save({ ...current, nextCheckAt: this.now() + 1_000 })
@@ -363,7 +582,9 @@ export class ObservationTasks {
     const fresh = Number.isFinite(captureTime) && captureTime >= task.startedAt && captureTime <= now
       && (current.inferred === undefined || result.observedAt !== undefined)
       && (previous === undefined || captureTime > Date.parse(previous.observedAt))
-    if (!fresh && result.sessionId !== undefined) this.deps.discardCapture?.(result.sessionId)
+    if (!fresh && result.sessionId !== undefined && current.latestFrame?.sessionId !== result.sessionId) {
+      this.deps.discardCapture?.(result.sessionId)
+    }
     const reference = activityReference(current)
     const linked = fresh ? [...new Set(result.evidenceIds)].filter(id => id === reference?.id
       || recent.some(item => item.id === id && item.verdict !== 'unknown')) : []
@@ -379,11 +600,17 @@ export class ObservationTasks {
       evidenceIds: linked,
       ...(fresh && result.artifactPath !== undefined ? { artifactPath: result.artifactPath } : {}),
       ...(fresh && result.sessionId !== undefined ? { sessionId: result.sessionId } : {}),
+      ...(fresh && result.presentPeople !== undefined ? { presentPeople: result.presentPeople } : {}),
       ...(activity === undefined ? {} : { activity }),
       ...(intervention === undefined ? {} : { intervention }),
     }
     if (current.inferred !== undefined) {
-      this.recordInferredRound({ ...current, inferred: current.inferred }, evidence, now)
+      const active = { ...current, inferred: current.inferred }
+      const updated = fresh && activity === 'started' && result.handoff !== undefined
+        ? this.applyRoleHandoff(active, result.handoff, captureTime) : active
+      this.recordInferredRound(updated, evidence, now)
+      const recorded = this.get(task.id)
+      if (recorded?.status === 'active') this.deps.recordedObservation?.(recorded, evidence)
       return
     }
     const confirmsPrevious = previous !== undefined && (
@@ -403,6 +630,7 @@ export class ObservationTasks {
       this.close({ ...updated, completionEvidenceIds }, 'completed', now)
     } else {
       this.save(updated)
+      this.deps.recordedObservation?.(updated, evidence)
     }
   }
 
@@ -429,7 +657,8 @@ export class ObservationTasks {
       this.withdrawIncident(updated)
       delete updated.incident
     }
-    if (evidence.intervention !== 'detected' || rule === undefined || this.deps.dispatchIntervention === undefined) {
+    if (evidence.intervention !== 'detected' || rule === undefined || this.deps.dispatchIntervention === undefined
+      || !this.recipientIdentityValid(task, rule)) {
       this.save(updated)
       return
     }
@@ -445,7 +674,13 @@ export class ObservationTasks {
     this.save(dispatching)
     if (incident.queued || incident.withdrawn) return
     this.deps.dispatchIntervention(dispatching, incident)
-    this.save({ ...dispatching, incident: { ...incident, queued: true } })
+    const playedIdentity = incident.identityObservationId === undefined ? undefined : this.speaker(dispatching, incident.identityObservationId)
+    const identityPlayback = playedIdentity === undefined ? dispatching.identityPlayback : [
+      ...(dispatching.identityPlayback ?? []), { ...incident,
+        identityBindingIds: playedIdentity.hints.flatMap(hint => hint.modality === 'voice' ? [hint.bindingId] : []),
+      },
+    ]
+    this.save({ ...dispatching, incident: { ...incident, queued: true }, identityPlayback })
   }
 }
 

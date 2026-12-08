@@ -1,8 +1,9 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ServerResponse } from 'node:http'
 import { z } from 'zod'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { DeviceApiHost } from './device-api.ts'
 import { deleteEvent, type EventDeletionStores } from './memory.ts'
+import { isLocalPanelRequest } from './panel-access.ts'
 import { retainPendingCompletion, withdrawFactReminders } from './source.ts'
 
 const EVENT_DELETE_PATH = '/kairos/api/events/delete'
@@ -17,15 +18,6 @@ export interface EventDeleteApiHost extends DeviceApiHost {
 interface EventDeleteApiOptions extends EventDeletionStores {
   source: SourceContextLike
   outbox?: RuntimeLike['outbox']
-}
-
-function isSameOriginManagementRequest(req: IncomingMessage, server: EventDeleteApiHost): boolean {
-  const host = req.headers.host
-  return server.host === '127.0.0.1'
-    && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
-    && (host === `127.0.0.1:${server.port}` || host === `localhost:${server.port}`)
-    && req.headers.origin === `http://${host}`
-    && req.headers['x-kairos-request'] === '1'
 }
 
 function json(res: ServerResponse, status: number, body: Record<string, unknown>): void {
@@ -45,7 +37,7 @@ export function registerEventDeleteApi(webServer: EventDeleteApiHost, options: E
     path: EVENT_DELETE_PATH,
     handler: async (req, res) => {
       if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' })
-      if (!isSameOriginManagementRequest(req, webServer)) {
+      if (!isLocalPanelRequest(req, webServer, { mutation: true })) {
         return json(res, 403, { error: 'Same-origin management request required' })
       }
       if (req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {

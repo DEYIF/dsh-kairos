@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { RuntimeLike } from './contracts.ts'
 import { observationTaskInput, type ObservationTask, type ObservationTasks } from './observation-tasks.ts'
+import type { ObservationShadowResult } from './observation-shadow.ts'
 
 interface TurnEvent {
   readonly type: string
@@ -52,7 +53,7 @@ export function directRequest(execution: Execution | undefined, masterId: string
   return undefined
 }
 
-function taskView(task: ObservationTask) {
+function taskView(task: ObservationTask, shadow?: readonly ObservationShadowResult[]) {
   return {
     id: task.id,
     goal: task.goal,
@@ -66,6 +67,7 @@ function taskView(task: ObservationTask) {
     ...(task.notification === undefined ? {} : { notification: task.notification }),
     completionEvidenceIds: task.completionEvidenceIds ?? [],
     evidenceCount: task.evidence.length,
+    ...(shadow === undefined ? {} : { shadow }),
     evidence: task.evidence.slice(-12).map(({ id, observedAt, summary, verdict, evidenceIds }) => ({
       id, observedAt, summary, verdict, evidenceIds,
     })),
@@ -79,6 +81,7 @@ export function registerObservationTaskTools(
   tasks: ObservationTasks,
   device: () => string | Promise<string>,
   ownerId: () => string | undefined,
+  shadowResults?: (task: ObservationTask) => readonly ObservationShadowResult[] | undefined,
 ): () => void {
   const seen = new WeakSet<AgentLike>()
   const disposers: (() => void)[] = []
@@ -122,12 +125,17 @@ export function registerObservationTaskTools(
 
     register('kairos_observation_task_status', '查询本控制台观察任务的状态、最近证据和最终证据编号。省略 id 时列出最近的任务。', statusInput, input => {
       const owner = ownerId()
+      const visible = (task: ObservationTask) => {
+        const shadow = shadowResults?.(task)
+        return task.ownerId === owner || shadow !== undefined ? taskView(task, shadow) : undefined
+      }
       if (input.id === undefined) {
-        return { ok: true, tasks: tasks.list().filter(task => task.ownerId === owner).slice(0, 12).map(taskView) }
+        return { ok: true, tasks: tasks.list().map(visible).filter(task => task !== undefined).slice(0, 12) }
       }
       const task = tasks.get(input.id)
-      return task !== undefined && task.ownerId === owner
-        ? { ok: true, task: taskView(task) }
+      const view = task === undefined ? undefined : visible(task)
+      return view !== undefined
+        ? { ok: true, task: view }
         : { ok: false, error: '未找到观察任务' }
     })
 

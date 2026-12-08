@@ -10,7 +10,7 @@ const conversation = 'oc_observation'
 const device = 'board-test'
 const activity = '柚子现在开始浇花。托盘积水时请提醒她放下水壶。'
 
-async function startObservationRuntime() {
+async function startObservationRuntime(shadow?: { ctx: object }) {
   const host = await startRuntime()
   const dataDir = join(host.directory, 'kairos')
   const inboxDir = join(dataDir, 'inbox')
@@ -25,6 +25,7 @@ async function startObservationRuntime() {
     orchestrator: host.runtime,
     agents: host.agents,
     on: host.ctx.on.bind(host.ctx),
+    ...shadow?.ctx,
     webServer: { host: '127.0.0.1', register: () => () => {} },
     effect(work: () => void | (() => void)) {
       const dispose = work()
@@ -40,6 +41,7 @@ async function startObservationRuntime() {
     observationEnabledAt: '2026-01-01T00:00:00Z',
     observationAuthorizedSenders: ['ou_adult'],
     observationAllowVlmImages: true,
+    ...(shadow === undefined ? {} : { observationShadowModel: { provider: 'vision-test', model: 'flash-test' } }),
   }))
 
   const tool = (name: string, input: unknown) => host.runTool(host.runtime.masterId, name, { input })
@@ -80,7 +82,18 @@ const startAssessment = { start: true, quote: '柚子现在开始浇花', person
   serviceQuote: '托盘积水时请提醒她放下水壶' }
 
 it('admits a cited temporary observation and delivers the detected behavior through DSH Outbox', async () => {
-  const host = await startObservationRuntime()
+  const shadowTurns: unknown[] = []
+  const shadowAgent = {
+    session: { append() {} },
+    ctx: { tools: { register: () => () => {}, restrict: () => () => {} } },
+    followup(message: unknown) { shadowTurns.push(message) },
+    cancel() {},
+  }
+  const host = await startObservationRuntime({ ctx: {
+    sessionController: { async resolveAgent() { return { agent: shadowAgent } }, async create() {} },
+    attachments: { async admitPromptContent(parts: readonly unknown[]) { return parts } },
+    llm: { async resolveCallConfig(model: unknown) { return model } },
+  } })
   try {
     mkdirSync(host.dataDir, { recursive: true })
     const frame = join(host.dataDir, 'sample.jpg')
@@ -119,6 +132,13 @@ it('admits a cited temporary observation and delivers the detected behavior thro
       expect(playback).toEqual(['kairos-observation-intervention:' + String(result.taskId) + '-1'])
       expect(host.outbox.status(playback[0]!)).toBe('sent')
     }, { timeout: 2200 })
+    await vi.waitFor(() => expect(shadowTurns).toEqual([expect.objectContaining({
+      id: 'dsh-kairos-shadow:' + String(result.taskId) + '-1',
+      content: [
+        expect.objectContaining({ type: 'text', text: expect.stringContaining(String(result.taskId)) }),
+        { type: 'image', mediaType: 'image/jpeg', data: '/9j/2Q==' },
+      ],
+    })]), { timeout: 2200 })
   } finally {
     await host.close()
   }

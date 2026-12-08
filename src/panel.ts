@@ -250,6 +250,8 @@ export interface PanelApiHost {
 
 interface PanelCapabilities {
   canDeleteEvents: boolean
+  canViewObservationTask?: boolean
+  canViewPeople?: boolean
   statusUrl?: string
 }
 

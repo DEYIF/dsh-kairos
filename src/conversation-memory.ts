@@ -32,12 +32,18 @@ export const conversationPersonInputSchema = z.strictObject({
 })
 
 export const conversationPersonCandidateSchema = z.strictObject({ name, evidence: citations })
+export const conversationRelationshipSchema = z.strictObject({
+  personId: reference, relatedPersonId: reference, label: name,
+})
+export const relationshipClueReasonSchema = z.enum(['joke', 'hearsay', 'unclear_attribution'])
 
 const agreementSource = { messageId: reference, evidence: citations }
 const agreementTerms = { activity: description, condition: description, response: description }
 export const standingAgreementChangeSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('create'), ...agreementSource, subjectPersonId: reference, ...agreementTerms }),
-  z.strictObject({ kind: z.literal('amend'), ...agreementSource, agreementId: reference, ...agreementTerms }),
+  z.strictObject({ kind: z.literal('create'), ...agreementSource, subjectPersonId: reference, ...agreementTerms,
+    recipientRole: name.optional(), allowRoleHandoff: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('amend'), ...agreementSource, agreementId: reference, ...agreementTerms,
+    recipientRole: name.nullable().optional(), allowRoleHandoff: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('revoke'), ...agreementSource, agreementId: reference }),
 ])
 
@@ -46,6 +52,9 @@ export type PersonAttribution = z.infer<typeof personAttributionSchema>
 export type AttributedTurnInput = z.infer<typeof attributedTurnSchema>
 export type ConversationPersonInput = z.infer<typeof conversationPersonInputSchema>
 export type ConversationPersonCandidate = z.infer<typeof conversationPersonCandidateSchema>
+export type ConversationRelationshipInput = z.infer<typeof conversationRelationshipSchema>
+export type ConversationRelationship = ConversationRelationshipInput & { evidence: ConversationCitation[] }
+export type RelationshipClue = { reason: z.infer<typeof relationshipClueReasonSchema>; citation: ConversationCitation }
 export type StandingAgreementChange = z.infer<typeof standingAgreementChangeSchema>
 
 export interface ConversationMessage {
@@ -82,6 +91,8 @@ export interface StandingAgreement {
   activity: string
   condition: string
   response: string
+  recipientRole?: string
+  allowRoleHandoff?: boolean
   messageId: string
   evidence: ConversationCitation[]
   capturedAt?: string
@@ -94,7 +105,7 @@ export type AgreementChangeResult =
   | { status: 'conflict'; agreements: StandingAgreement[] }
   | { status: 'unverified' }
 
-function prefix(conversation: string, collection: 'person' | 'turn' | 'agreement'): string {
+function prefix(conversation: string, collection: 'person' | 'relationship' | 'relationship-clue' | 'turn' | 'agreement'): string {
   return `kairos-memory:conversation:${JSON.stringify(conversation)}:${collection}:`
 }
 
@@ -141,6 +152,46 @@ export class ConversationMemory {
   searchPeople(conversation: string, label: string): ConversationPerson[] {
     return this.people(conversation).filter(person => [person.name, ...person.aliases]
       .some(candidate => comparable(candidate) === comparable(label)))
+  }
+
+  relationships(conversation: string): ConversationRelationship[] {
+    return this.list(prefix(conversation, 'relationship'))
+  }
+
+  relationshipClues(conversation: string): RelationshipClue[] {
+    return this.list(prefix(conversation, 'relationship-clue'))
+  }
+
+  recordRelationshipClue(conversation: string, clue: RelationshipClue, message: ConversationMessage): boolean {
+    if (message.conversation !== conversation || !justified([clue.citation], [message])) return false
+    const key = prefix(conversation, 'relationship-clue') + JSON.stringify([clue.citation.messageId, clue.citation.quote])
+    this.state.set(key, clue)
+    return true
+  }
+
+  recordRelationship(
+    conversation: string,
+    input: ConversationRelationshipInput,
+    messageId: string,
+    evidence: ConversationCitation[],
+    messages: readonly ConversationMessage[],
+  ): ConversationRelationship | undefined {
+    const { personId, relatedPersonId, label } = input
+    if (personId === relatedPersonId || this.person(conversation, personId) === undefined
+      || this.person(conversation, relatedPersonId) === undefined) return undefined
+    if (!evidence.some(item => item.messageId === messageId && comparable(item.quote).includes(comparable(label)))
+      || !justified(evidence, messages.filter(message => message.conversation === conversation))) return undefined
+
+    const key = prefix(conversation, 'relationship') + JSON.stringify([personId, relatedPersonId, comparable(label)])
+    const previous = this.state.get<ConversationRelationship>(key)
+    const recorded = { ...input, evidence: [...(previous?.evidence ?? [])] }
+    for (const citation of evidence) {
+      if (!recorded.evidence.some(item => item.messageId === citation.messageId && item.quote === citation.quote)) {
+        recorded.evidence.push(citation)
+      }
+    }
+    this.state.set(key, recorded)
+    return recorded
   }
 
   recordPerson(conversation: string, input: ConversationPersonCandidate, messages: readonly ConversationMessage[]): ConversationPerson | undefined {
@@ -274,6 +325,8 @@ export class ConversationMemory {
     const current = change.kind === 'create' ? undefined : this.agreement(conversation, change.agreementId)
     if (change.kind !== 'create' && current?.status !== 'active') return undefined
     const subjectPersonId = change.kind === 'create' ? change.subjectPersonId : current!.subjectPersonId
+    const recipientRole = change.kind === 'revoke' || change.recipientRole === undefined ? current?.recipientRole : change.recipientRole ?? undefined
+    const allowRoleHandoff = change.kind === 'revoke' ? current?.allowRoleHandoff : change.allowRoleHandoff ?? current?.allowRoleHandoff
     const next: StandingAgreement = {
       id: current?.id ?? randomUUID(), revision: (current?.revision ?? 0) + 1,
       status: change.kind === 'revoke' ? 'revoked' : 'active',
@@ -282,6 +335,8 @@ export class ConversationMemory {
       activity: change.kind === 'revoke' ? current!.activity : change.activity,
       condition: change.kind === 'revoke' ? current!.condition : change.condition,
       response: change.kind === 'revoke' ? current!.response : change.response,
+      ...(recipientRole === undefined ? {} : { recipientRole }),
+      ...(recipientRole === undefined || allowRoleHandoff === undefined ? {} : { allowRoleHandoff }),
       messageId: change.messageId, evidence: change.evidence, capturedAt: basis.capturedAt, resolvedByMessageId,
     }
     const save = () => {
@@ -315,17 +370,21 @@ export class ConversationMemory {
     const latest = this.agreements(conversation)
     if (change.kind === 'create') {
       if (!this.person(conversation, change.subjectPersonId)) return { status: 'unverified' }
-      const { activity, condition, response, subjectPersonId } = change
+      const { activity, condition, response, subjectPersonId, recipientRole, allowRoleHandoff } = change
       const matchesTerms = (item: StandingAgreement) => item.subjectPersonId === subjectPersonId
         && comparable(item.activity) === comparable(activity) && comparable(item.condition) === comparable(condition)
       const replayed = latest.find(item => this.agreementHistory(conversation, item.id)
         .some(revision => revision.messageId === messageId && matchesTerms(revision)))
       if (replayed) return { status: 'duplicate', agreement: replayed }
       const active = latest.filter(item => item.status === 'active' && matchesTerms(item))
-      if (active.some(item => comparable(item.response) !== comparable(response))) return { status: 'conflict', agreements: active }
+      if (active.some(item => comparable(item.response) !== comparable(response)
+        || comparable(item.recipientRole ?? '') !== comparable(recipientRole ?? '')
+        || (item.allowRoleHandoff === true) !== (recipientRole !== undefined && allowRoleHandoff === true))) return { status: 'conflict', agreements: active }
       if (active[0] !== undefined) return { status: 'duplicate', agreement: active[0] }
       return this.saveAgreement(conversation, {
         id: randomUUID(), revision: 1, status: 'active', makerPersonId, subjectPersonId, activity, condition, response, ...source,
+        ...(recipientRole === undefined ? {} : { recipientRole }),
+        ...(recipientRole === undefined || allowRoleHandoff === undefined ? {} : { allowRoleHandoff }),
       })
     }
     const current = latest.find(item => item.id === change.agreementId)
@@ -341,11 +400,15 @@ export class ConversationMemory {
     const revision = { ...current, ...source, revision: current.revision + 1 }
     if (change.kind === 'revoke') return this.saveAgreement(conversation, { ...revision, status: 'revoked' })
     const { activity, condition, response } = change
+    const recipientRole = change.recipientRole === undefined ? current.recipientRole : change.recipientRole ?? undefined
+    const allowRoleHandoff = recipientRole === undefined ? undefined : change.allowRoleHandoff ?? current.allowRoleHandoff
     const conflicts = latest.filter(item => item.id !== current.id && item.status === 'active'
       && item.subjectPersonId === current.subjectPersonId && comparable(item.activity) === comparable(activity)
-      && comparable(item.condition) === comparable(condition) && comparable(item.response) !== comparable(response))
+      && comparable(item.condition) === comparable(condition) && (comparable(item.response) !== comparable(response)
+        || comparable(item.recipientRole ?? '') !== comparable(recipientRole ?? '')
+        || (item.allowRoleHandoff === true) !== (allowRoleHandoff === true)))
     if (conflicts.length) return { status: 'conflict', agreements: [current, ...conflicts] }
-    return this.saveAgreement(conversation, { ...revision, activity, condition, response })
+    return this.saveAgreement(conversation, { ...revision, activity, condition, response, recipientRole, allowRoleHandoff })
   }
 
   private saveAgreement(conversation: string, agreement: StandingAgreement): AgreementChangeResult {

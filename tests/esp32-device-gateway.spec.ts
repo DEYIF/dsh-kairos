@@ -5,10 +5,18 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import OpusScript from 'opusscript'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
+import type { RuntimeLike } from '../src/contracts.ts'
+import type { KeyValueState } from '../src/data.ts'
+import { registerDeviceApi, type DeviceApiHost } from '../src/device-api.ts'
+import { readEsp32Health } from '../src/esp32-kind.ts'
+import { createEsp32Voice } from '../src/esp32-voice.ts'
+import { ObservationTasks } from '../src/observation-tasks.ts'
+import { ObservationStore } from '../src/observations.ts'
+import { createPerception } from '../src/perception.ts'
 
 const token = 'a-local-test-token-20'
 const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9])
@@ -356,6 +364,135 @@ test('observation yields throughout a foreground speech turn until the reply fin
   } finally {
     await gateway.close()
     await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a household utterance between snapshots becomes timed evidence for the active task', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-household-turn-'))
+  const values = new Map<string, unknown>()
+  const state: KeyValueState = {
+    get: <T>(key: string) => values.get(key) as T | undefined,
+    set: (key, value) => { values.set(key, value) },
+    keys: prefix => [...values.keys()].filter(key => key.startsWith(prefix)),
+  }
+  const tasks = new ObservationTasks(state, {
+    resolveInferred: task => task.inferred,
+    observe: async () => ({
+      verdict: 'continue', summary: '小宇正在写作业', activity: 'started',
+      observedAt: new Date().toISOString(), artifactPath: join(dir, 'current.jpg'), evidenceIds: [],
+    }),
+  })
+  const router: string[] = []
+  const runtime = { masterId: 'master', sessions: { prompt: async (_: string, __: string, content: string) => { router.push(content) } } } as unknown as RuntimeLike
+  const delayed = Promise.withResolvers<Response>()
+  const model = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"addressee":"household"}' } }] }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"addressee":"unknown"}' } }] }))
+    .mockImplementationOnce(() => delayed.promise)
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"addressee":"device"}' } }] }))
+    .mockRejectedValueOnce(new Error('Classifier unavailable'))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"addressee":"unknown","eventCorrection":"reschedule"}' } }] }))
+  const transcribeAudio = vi.fn()
+    .mockResolvedValueOnce({ transcript: '外婆，我来接手。' })
+    .mockResolvedValueOnce({ transcript: '知道了。' })
+    .mockResolvedValueOnce({ transcript: '外婆，我稍后来接手。' })
+    .mockResolvedValueOnce({ transcript: 'Kairos，几点了？' })
+    .mockResolvedValueOnce({ transcript: '计时还剩几分钟？' })
+    .mockResolvedValueOnce({ transcript: '哦，我好像记错了，原来考试不是明天是后天。' })
+  const voice = createEsp32Voice({
+    dataDir: dir, state, host: runtime, observations: new ObservationStore(state), notify() {},
+    perception: {
+      ...createPerception({ vlmUrl: 'http://127.0.0.1:1', vlmModel: 'test-model' }, {}, model),
+      transcribeAudio,
+    },
+    observationTasks: () => tasks,
+    readDeviceHealth: () => readEsp32Health({ bridgeUrl: `http://127.0.0.1:${gateway.localAddress.port}/say` }),
+  })
+  const routes: Parameters<DeviceApiHost['register']>[0][] = []
+  const dispose = registerDeviceApi({ register(route) { routes.push(route); return () => {} } }, runtime, {
+    utterance: voice.utterance, gatewayToken: token,
+  })
+  const host = createServer((req, res) => {
+    const route = routes.find(item => item.path === req.url)
+    if (route !== undefined) void route.handler(req, res)
+    else { res.statusCode = 404; res.end() }
+  })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const { port } = host.address() as { port: number }
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    utteranceUrl: `http://127.0.0.1:${port}/kairos/api/esp32/utterance`,
+  })
+  try {
+    const board = await connect(gateway.deviceAddress.port, () => () => {})
+    const request = client(gateway.localAddress.port)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    let observationEpoch = (await request('/health')).data.observationEpoch as string
+    const start = (sourceMessageId: string) => tasks.start({
+      requestId: 'homework', goal: '写作业', completionCondition: '写完作业',
+      durationMinutes: 3, intervalSeconds: 5,
+    }, 'lckfb-szpi', undefined, {
+      conversation: 'family', sourceMessageId, personId: 'xiaoyu',
+      personDescription: '小宇', activityStartCondition: '开始写作业', observationEpoch,
+    })
+    const task = start('chat-1')
+    await tasks.tick()
+    const frame = tasks.get(task.id)?.evidence[0]
+    expect(frame).toMatchObject({ summary: '小宇正在写作业' })
+    board.send(JSON.stringify({ type: 'speech.start', id: 34 }))
+    sendPcm(board, 4, 34, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 34 }))
+    await expect.poll(() => tasks.get(task.id)?.speechEvidence?.[0]).toMatchObject({
+      transcript: '外婆，我来接手。', frameEvidenceId: frame!.id,
+    })
+    const speech = tasks.get(task.id)!.speechEvidence![0]!
+    expect(Date.parse(speech.capturedAt)).toBeGreaterThanOrEqual(Date.parse(frame!.observedAt))
+    expect(Date.parse(speech.endedAt)).toBeGreaterThanOrEqual(Date.parse(speech.capturedAt))
+    expect(Date.parse(speech.endedAt)).toBeLessThan(Date.parse(frame!.observedAt) + 5_000)
+    await expect.poll(async () => (await request('/health')).data.foregroundBusy).toBe(false)
+    expect(router).toEqual([])
+    board.send(JSON.stringify({ type: 'speech.start', id: 35 }))
+    sendPcm(board, 4, 35, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 35 }))
+    await expect.poll(() => model.mock.calls.length).toBe(2)
+    await expect.poll(async () => (await request('/health')).data.foregroundBusy).toBe(false)
+    expect(router).toEqual([])
+    board.send(JSON.stringify({ type: 'speech.start', id: 36 }))
+    sendPcm(board, 4, 36, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 36 }))
+    await expect.poll(() => model.mock.calls.length).toBe(3)
+    board.send(JSON.stringify({ type: 'state', autonomous: false }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(false)
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    observationEpoch = (await request('/health')).data.observationEpoch as string
+    delayed.resolve(Response.json({ choices: [{ message: { content: '{"addressee":"household"}' } }] }))
+    await expect.poll(() => tasks.get(task.id)?.status).toBe('cancelled')
+    const newer = start('chat-2')
+    board.send(JSON.stringify({ type: 'speech.start', id: 37 }))
+    sendPcm(board, 4, 37, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 37 }))
+    await expect.poll(() => router[0]).toContain('Kairos，几点了？')
+    expect(tasks.get(task.id)?.speechEvidence).toHaveLength(1)
+    expect(tasks.get(newer.id)?.speechEvidence).toBeUndefined()
+    expect(await request('/health')).toMatchObject({ data: { foregroundBusy: true } })
+    board.send(JSON.stringify({ type: 'speech.start', id: 38 }))
+    sendPcm(board, 4, 38, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 38 }))
+    await expect.poll(() => router[1]).toContain('计时还剩几分钟？')
+    board.send(JSON.stringify({ type: 'speech.start', id: 39 }))
+    sendPcm(board, 4, 39, Buffer.alloc(640))
+    board.send(JSON.stringify({ type: 'speech.end', id: 39 }))
+    await expect.poll(() => router[2]).toContain('考试不是明天是后天')
+    expect(router[2]).toContain('请先确认这句话是否在向设备更正事件')
+    expect(tasks.get(newer.id)?.speechEvidence).toBeUndefined()
+  } finally {
+    await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    dispose()
     await rm(dir, { recursive: true, force: true })
   }
 })

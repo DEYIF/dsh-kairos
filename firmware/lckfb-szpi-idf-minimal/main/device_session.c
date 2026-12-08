@@ -37,6 +37,8 @@
 #define PLAYBACK_VOICE_MS 96
 #define MAX_SENSE_SECONDS 8
 #define MAX_SENSE_FRAMES 6
+#define ENROLLMENT_PROMPT_MS 26000
+#define ENROLLMENT_VOICE_SECONDS 4
 
 static const char *TAG = "kairos-session";
 static esp_websocket_client_handle_t socket_client;
@@ -53,6 +55,7 @@ static atomic_uint sense_id;
 static atomic_uint sense_samples;
 static atomic_uint sense_audio_error;
 static atomic_bool sense_audio_armed;
+static atomic_uint enrollment_capture;
 static atomic_uint connection;
 static QueueHandle_t playback_queue;
 static QueueHandle_t sense_queue;
@@ -74,6 +77,19 @@ struct sense_job {
     uint32_t id;
     unsigned frames, seconds, connection;
 };
+
+enum enrollment_modality { ENROLLMENT_VOICE, ENROLLMENT_FACE };
+
+struct enrollment_prompt {
+    uint32_t id;
+    uint32_t expires_ms;
+    unsigned connection;
+    enum enrollment_modality modality;
+    bool shown;
+};
+
+static struct enrollment_prompt enrollment;
+static portMUX_TYPE enrollment_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static uint32_t read_id(const uint8_t *data)
 {
@@ -103,7 +119,7 @@ static bool send_bytes(const uint8_t *bytes, size_t length)
            esp_websocket_client_send_bin(socket_client, (const char *)bytes, length, pdMS_TO_TICKS(150)) == (int)length;
 }
 
-static void send_status(const char *type, uint32_t id, const char *status, const char *error)
+static bool send_status(const char *type, uint32_t id, const char *status, const char *error)
 {
     char json[230];
     if (error) {
@@ -115,7 +131,24 @@ static void send_status(const char *type, uint32_t id, const char *status, const
     } else {
         snprintf(json, sizeof(json), "{\"type\":\"%s\",\"id\":%lu}", type, (unsigned long)id);
     }
-    if (atomic_load(&online)) send_text(json);
+    return atomic_load(&online) && send_text(json);
+}
+
+static struct enrollment_prompt current_enrollment(void)
+{
+    portENTER_CRITICAL(&enrollment_lock);
+    struct enrollment_prompt prompt = enrollment;
+    portEXIT_CRITICAL(&enrollment_lock);
+    return prompt;
+}
+
+static void clear_enrollment(uint32_t id)
+{
+    portENTER_CRITICAL(&enrollment_lock);
+    if (!id || enrollment.id == id) enrollment = (struct enrollment_prompt){0};
+    portEXIT_CRITICAL(&enrollment_lock);
+    if (!id) atomic_store(&enrollment_capture, 0);
+    else atomic_compare_exchange_strong(&enrollment_capture, &id, 0);
 }
 
 static bool send_pcm(enum media_type type, uint32_t id, const int16_t *pcm, size_t count)
@@ -192,6 +225,57 @@ static void finish_play(uint32_t id, const char *status, const char *error)
     send_status("play.done", id, status, error);
 }
 
+static void request_enrollment(uint32_t id, const char *modality)
+{
+    bool voice = modality && strcmp(modality, "voice") == 0;
+    bool face = modality && strcmp(modality, "face") == 0;
+    if ((!voice && !face) || !device_hw_display_ready() ||
+        (voice && !device_hw_audio_ready()) || (face && !device_hw_camera_ready())) {
+        send_status("enroll.confirm", id, "failed", "enrollment unavailable");
+        return;
+    }
+    uint32_t expires_ms = (uint32_t)(esp_timer_get_time() / 1000) + ENROLLMENT_PROMPT_MS;
+    portENTER_CRITICAL(&enrollment_lock);
+    bool free = !enrollment.id && !atomic_load(&sense_id) && !atomic_load(&playing) && !atomic_load(&speaking);
+    if (free) {
+        enrollment = (struct enrollment_prompt) {
+            .id = id, .expires_ms = expires_ms, .connection = atomic_load(&connection),
+            .modality = voice ? ENROLLMENT_VOICE : ENROLLMENT_FACE,
+        };
+    }
+    portEXIT_CRITICAL(&enrollment_lock);
+    if (!free) send_status("enroll.confirm", id, "failed", "ESP32 busy");
+}
+
+static bool confirm_enrollment(void)
+{
+    uint32_t now_ms = esp_timer_get_time() / 1000;
+    portENTER_CRITICAL(&enrollment_lock);
+    struct enrollment_prompt prompt = enrollment;
+    bool ready = prompt.id && prompt.shown && (int32_t)(prompt.expires_ms - now_ms) > 0;
+    bool same_connection = prompt.connection == atomic_load(&connection) && atomic_load(&online);
+    uint32_t idle = 0;
+    bool accepted = ready && same_connection && atomic_compare_exchange_strong(&sense_id, &idle, prompt.id);
+    if (accepted) {
+        atomic_store(&enrollment_capture, prompt.id);
+        enrollment = (struct enrollment_prompt){0};
+    }
+    portEXIT_CRITICAL(&enrollment_lock);
+    if (!accepted) return prompt.id != 0;
+
+    bool voice = prompt.modality == ENROLLMENT_VOICE;
+    struct sense_job job = {
+        .id = prompt.id, .frames = voice ? 0 : 1, .seconds = voice ? ENROLLMENT_VOICE_SECONDS : 0,
+        .connection = prompt.connection,
+    };
+    if (send_status("enroll.confirm", prompt.id, "ok", NULL) && xQueueSend(sense_queue, &job, 0) == pdTRUE) return true;
+    uint32_t failed_id = prompt.id;
+    atomic_compare_exchange_strong(&sense_id, &failed_id, 0);
+    clear_enrollment(prompt.id);
+    send_status("sense.done", prompt.id, "failed", "enrollment capture unavailable");
+    return true;
+}
+
 static void on_command(const uint8_t *bytes, size_t length)
 {
     cJSON *root = cJSON_ParseWithLength((const char *)bytes, length);
@@ -211,7 +295,9 @@ static void on_command(const uint8_t *bytes, size_t length)
         send_text(status);
         ESP_LOGI(TAG, "gateway ready");
     } else if (type && id && atomic_load(&online)) {
-        if (strcmp(type, "sense") == 0) {
+        if (strcmp(type, "enroll.request") == 0) {
+            request_enrollment(id, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "modality")));
+        } else if (strcmp(type, "sense") == 0) {
             const cJSON *frames = cJSON_GetObjectItemCaseSensitive(root, "frames");
             const cJSON *seconds = cJSON_GetObjectItemCaseSensitive(root, "seconds");
             struct sense_job job = {
@@ -221,7 +307,7 @@ static void on_command(const uint8_t *bytes, size_t length)
                 .connection = atomic_load(&connection),
             };
             uint32_t idle = 0;
-            if (!atomic_compare_exchange_strong(&sense_id, &idle, id)) {
+            if (current_enrollment().id || !atomic_compare_exchange_strong(&sense_id, &idle, id)) {
                 send_status("sense.done", id, "failed", "sensor busy");
             } else if (xQueueSend(sense_queue, &job, 0) != pdTRUE) {
                 atomic_store(&sense_id, 0);
@@ -230,7 +316,9 @@ static void on_command(const uint8_t *bytes, size_t length)
         } else if (strcmp(type, "play") == 0) {
             uint32_t previous = atomic_load(&playing);
             if (!device_hw_audio_ready()) send_status("play.done", id, "failed", "speaker unavailable");
-            else if (previous != 0) send_status("play.done", id, "failed", "speaker busy");
+            else if (previous != 0 || current_enrollment().id || atomic_load(&enrollment_capture)) {
+                send_status("play.done", id, "failed", "speaker busy");
+            }
             else {
                 xQueueReset(playback_queue);
                 atomic_store(&playback_audio_id, 0);
@@ -245,7 +333,9 @@ static void on_command(const uint8_t *bytes, size_t length)
             if (xQueueSend(playback_queue, &item, 0) != pdTRUE) finish_play(id, "failed", "playback buffer full");
         } else if (strcmp(type, "cancel") == 0) {
             finish_play(id, "interrupted", NULL);
-            if (atomic_compare_exchange_strong(&sense_id, &id, 0)) atomic_store(&sense_audio_armed, false);
+            uint32_t sense = id;
+            if (atomic_compare_exchange_strong(&sense_id, &sense, 0)) atomic_store(&sense_audio_armed, false);
+            clear_enrollment(id);
         }
     }
     cJSON_Delete(root);
@@ -283,10 +373,10 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
         char greeting[255];
         snprintf(greeting, sizeof(greeting),
                  "{\"type\":\"hello\",\"version\":2,\"deviceId\":\"lckfb-szpi\",\"bootId\":\"%s\","
-                 "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s}", boot_id,
+                 "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s,\"personEnrollment\":%s}", boot_id,
                  atomic_load(&autonomous) ? "true" : "false", device_hw_camera_ready() ? "true" : "false",
                  device_hw_audio_ready() ? "true" : "false", device_hw_display_ready() ? "true" : "false",
-                 opus_ready ? "true" : "false");
+                 opus_ready ? "true" : "false", device_hw_display_ready() ? "true" : "false");
         send_text(greeting);
     } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED) {
         atomic_store(&online, false);
@@ -296,6 +386,7 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
         atomic_store(&sense_id, 0);
         atomic_store(&speaking, 0);
         atomic_store(&sense_audio_armed, false);
+        clear_enrollment(0);
         inbound_length = 0;
         message_kind = 0;
         ESP_LOGW(TAG, "gateway disconnected");
@@ -454,6 +545,7 @@ static void sense_task(void *arg)
             if (good == job.frames && (!job.seconds || audio)) send_status("sense.done", job.id, "ok", NULL);
             else send_status("sense.done", job.id, good || audio ? "partial" : "failed",
                              audio ? "camera capture incomplete" : good ? "audio capture incomplete" : "no camera frames or audio");
+            clear_enrollment(job.id);
         }
     }
 }
@@ -474,7 +566,8 @@ static void capture_task(void *arg)
         uint32_t current_sense = atomic_load(&sense_id);
         bool sensing = current_sense != 0 && atomic_load(&sense_audio_armed) && atomic_load(&sense_samples) > 0;
         uint32_t capture_play = atomic_load(&playing);
-        bool active = atomic_load(&autonomous) || capture_play || atomic_load(&speaking);
+        bool registering = current_enrollment().id || atomic_load(&enrollment_capture);
+        bool active = !registering && (atomic_load(&autonomous) || capture_play || atomic_load(&speaking));
         bool capture = atomic_load(&online) && device_hw_audio_ready() && (sensing || active);
         device_hw_audio_capture(capture);
         if (!capture) {
@@ -503,7 +596,7 @@ static void capture_task(void *arg)
                 atomic_compare_exchange_strong(&sense_samples, &remaining, remaining - count);
             }
         }
-        if (!atomic_load(&online) || !active) {
+        if (!atomic_load(&online) || !active || current_enrollment().id || atomic_load(&enrollment_capture)) {
             previous_samples = 0;
             previous_active = false;
             voice_gate = (device_voice_gate_t){0};
@@ -593,12 +686,23 @@ static void ui_task(void *arg)
         if (unchanged == 5 && raw != stable) {
             stable = raw;
             if (!stable) {
+                if (confirm_enrollment()) continue;
+                uint32_t enrolling = atomic_load(&enrollment_capture);
+                if (enrolling) {
+                    uint32_t sense = enrolling;
+                    if (atomic_compare_exchange_strong(&sense_id, &sense, 0)) {
+                        atomic_store(&sense_audio_armed, false);
+                        send_status("sense.done", enrolling, "interrupted", "enrollment cancelled locally");
+                    }
+                    clear_enrollment(enrolling);
+                    continue;
+                }
                 bool enabled = !atomic_load(&autonomous);
                 atomic_store(&autonomous, enabled);
                 if (!enabled) {
                     uint32_t speech = atomic_exchange(&speaking, 0);
                     if (speech) send_status("speech.end", speech, "failed", "disabled locally");
-                        uint32_t play = atomic_load(&playing);
+                    uint32_t play = atomic_load(&playing);
                     if (play) finish_play(play, "interrupted", NULL);
                     uint32_t sense = atomic_exchange(&sense_id, 0);
                     atomic_store(&sense_audio_armed, false);
@@ -610,12 +714,30 @@ static void ui_task(void *arg)
             }
         }
         char state[sizeof(visible)];
+        struct enrollment_prompt prompt = current_enrollment();
+        uint32_t now_ms = esp_timer_get_time() / 1000;
+        if (prompt.id && (int32_t)(prompt.expires_ms - now_ms) <= 0) {
+            clear_enrollment(prompt.id);
+            send_status("enroll.confirm", prompt.id, "timeout", "enrollment confirmation expired");
+            prompt = (struct enrollment_prompt){0};
+        }
         const char *activity = atomic_load(&playing) ? "PLAYING" : atomic_load(&speaking) ? "LISTENING" :
                                atomic_load(&sense_id) ? "SENSING" : "IDLE";
-        snprintf(state, sizeof(state), "KAIROS\n%s / %s\n%s", atomic_load(&autonomous) ? "ON" : "OFF",
-                 atomic_load(&online) ? "ONLINE" : "OFFLINE", activity);
+        if (prompt.id) {
+            snprintf(state, sizeof(state), "KAIROS\n%s ENROLLMENT\nPRESS BOOT", prompt.modality == ENROLLMENT_VOICE ? "VOICE" : "FACE");
+        } else if (atomic_load(&enrollment_capture)) {
+            snprintf(state, sizeof(state), "KAIROS\nENROLLING\nBOOT: CANCEL");
+        } else {
+            snprintf(state, sizeof(state), "KAIROS\n%s / %s\n%s", atomic_load(&autonomous) ? "ON" : "OFF",
+                     atomic_load(&online) ? "ONLINE" : "OFFLINE", activity);
+        }
         if (device_hw_display_ready() && strcmp(visible, state)) {
             if (device_hw_display(state) == ESP_OK) strcpy(visible, state);
+        }
+        if (prompt.id && !prompt.shown && !strcmp(visible, state)) {
+            portENTER_CRITICAL(&enrollment_lock);
+            if (enrollment.id == prompt.id) enrollment.shown = true;
+            portEXIT_CRITICAL(&enrollment_lock);
         }
         device_hw_poll_controls();
         vTaskDelayUntil(&tick, pdMS_TO_TICKS(10));

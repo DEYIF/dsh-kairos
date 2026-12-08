@@ -138,7 +138,7 @@ export interface SessionsLike {
 export interface RuntimeLike {
   masterId: string
   sessions: SessionsLike
-  outbox?: { withdraw(id: string): void }
+  outbox?: { withdraw(id: string): void; status?(id: string): string | undefined }
   sources: { register<C extends Record<string, unknown>>(kind: SourceKindLike<C>): () => void }
   context(kind: { kind: string; health: readonly string[] }): SourceContextLike
 }

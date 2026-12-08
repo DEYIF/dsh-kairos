@@ -12,7 +12,7 @@ import { agendaKind, AGENDA_KIND } from './agenda-kind.ts'
 import { watchAgenda } from './agenda.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
 import {
-  ESP32_HEALTH, ESP32_KIND, discardObservationCapture, esp32Kind, readEsp32Health,
+  ESP32_HEALTH, ESP32_KIND, capturePersonEnrollment, discardObservationCapture, esp32Kind, readEsp32Health,
   revokeObservationPlayback, senseOnEsp32, snapshotOnEsp32, type Esp32Config, type Esp32Snapshot,
 } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
@@ -21,6 +21,10 @@ import { memoryKind, MEMORY_KIND } from './kind.ts'
 import { registerDeviceApi, type DeviceApiHost } from './device-api.ts'
 import { createDuetVoice, DUET_KIND, registerDuetTools } from './duet.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
+import { registerIdentityCorrectionApi, registerPeoplePanelApi } from './people-panel-api.ts'
+import { createPersonEnrollment, registerPersonEnrollmentApi } from './person-enrollment-api.ts'
+import { personFeatureProvider } from './person-feature-provider.ts'
+import { registerObservationPanelApi, type ObservationInferenceView } from './observation-panel-api.ts'
 import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
 import { PerceptionSessionStore } from './perception-sessions.ts'
@@ -38,6 +42,7 @@ import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { Principal } from './audience.ts'
 import { activityReference, ObservationDeviceBusy, ObservationTasks, watchObservationTasks } from './observation-tasks.ts'
 import { registerObservationTaskTools } from './observation-task-tools.ts'
+import { createObservationShadow, type ObservationShadowContext, type ObservationShadowResult, type ObservationShadowStatus } from './observation-shadow.ts'
 import { ConversationMemory } from './conversation-memory.ts'
 import { registerConversationMemoryTools } from './conversation-memory-tools.ts'
 import { ConversationObservation, registerConversationObservationTools } from './conversation-observation.ts'
@@ -72,8 +77,19 @@ export const Config = z.object({
   observationConflictTimeoutMinutes: z.number().int().min(1).max(1440).default(30),
   observationConflictTimeout: z.enum(['pause', 'keep_original']).default('pause'),
   observationAllowVlmImages: z.boolean().default(false).describe('明确允许向所配置的 VLM 提交现场帧'),
+  observationShadowModel: z.strictObject({
+    provider: z.string().trim().min(1),
+    model: z.string().trim().min(1),
+    reasoningEffort: z.string().trim().min(1).optional(),
+  }).optional().describe('任务影子推理的 DSH 模型。仅在明确允许 VLM 画面时生效'),
+  observationInferenceAuthority: z.enum(['legacy', 'dsh-session']).default('legacy')
+    .describe('持续感知每轮生效的推理路径。选择 DSH Session 时，缺少有效工具结果的轮次保持未知。'),
   observationAllowVlmContext: z.boolean().default(false).describe('允许向 VLM 提交当前消息之外的同群语境'),
   observationAllowDeviceVoiceStop: z.boolean().default(false).describe('允许使用已绑定 ESP32 的受信话轮停止观察'),
+  personFeaturePython: z.string().trim().default('').describe('本地人物特征 Python 可执行文件'),
+  personFeatureModels: z.string().trim().default('').describe('本地人物特征模型目录'),
+  observationAllowDeviceEventCorrection: z.boolean().default(false)
+    .describe('显式授权已绑定的家庭 ESP32 在持续感知期间查询或改期本群事件。启用前请确认设备及其使用范围。'),
   observationEvidenceAgeSeconds: z.number().int().min(1).max(120).default(20).describe('观察提醒所用帧的最大有效秒数'),
   observationIntervalSeconds: z.number().int().min(5).max(300).default(30).describe('持续感知采样间隔'),
 })
@@ -82,6 +98,7 @@ export type KairosConfig = z.infer<typeof Config>
 
 interface PluginContext extends ToolContext {
   effect(work: () => (() => void) | void, label?: string): void
+  inject?(names: string[], initialize: (context: PluginContext & ObservationShadowContext) => void): unknown
   provide?(name: string, value: unknown): (() => void) | void
   webServer: PanelApiHost & DeviceApiHost & EventDeleteApiHost
 }
@@ -149,6 +166,20 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   const esp32Voice = createEsp32Voice({
     host, observations, dataDir, state, timeZone: options.timeZone,
     ...(perception === undefined ? {} : { perception }),
+    observationTasks: () => authorizedConversation() === undefined ? undefined : inferredTasks,
+    readDeviceHealth: () => readEsp32Health(bridgeOptions()),
+    async identifySpeaker(conversation, transcript, audioPath) {
+      const named = transcript.match(/^\s*(?:我是|我叫)\s*([^，,。！？!？]+)(?:[，,。！？!？]|$)/u)
+      const people = named === null ? [] : conversationMemory.searchPeople(conversation, named[1]!.trim())
+      const voice = audioPath === undefined ? [] : await personEnrollment.match(conversation, 'voice', audioPath, AbortSignal.timeout(5000))
+        .catch(() => [])
+      return [
+        ...voice.map(match => ({ ...match, modality: 'voice' as const })),
+        ...(people.length === 1 ? [{ personId: people[0]!.id, modality: 'text' as const, quote: named![0] }] : []),
+      ]
+    },
+    authorizeEventCorrection: task => options.observationAllowDeviceEventCorrection && task.device === options.observationDeviceId
+      && task.startedAt >= enabledAt && task.inferred?.conversation === authorizedConversation(),
     notify: message => esp32.notify(message),
     stopObservation: (device, capturedAt) => options.observationAllowDeviceVoiceStop && device === options.observationDeviceId
       ? inferredTasks?.stopFromVoice(device, capturedAt) : undefined,
@@ -167,6 +198,23 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     }
   }
   const conversationMemory = new ConversationMemory(state)
+  const extractFeatures = options.personFeaturePython !== '' && options.personFeatureModels !== ''
+    ? personFeatureProvider(options.personFeaturePython, options.personFeatureModels) : undefined
+  const personEnrollment = createPersonEnrollment({
+    state, memory: conversationMemory, authorizedConversation,
+    onUnbind: (conversation, match) => inferredTasks?.invalidateBinding(conversation, match),
+    supports: () => extractFeatures !== undefined,
+    async capture(request, signal) {
+      const sample = await capturePersonEnrollment({
+        deviceId: options.observationDeviceId, modality: request.modality, displayName: request.name,
+      }, bridgeOptions(), signal)
+      return { sample, release: async () => { sample.fill(0) } }
+    },
+    async extract(modality, sample, signal) {
+      if (extractFeatures === undefined) throw new Error('本机人物特征模型未配置')
+      return extractFeatures(modality, sample, signal)
+    },
+  })
   const conversationObservation = authorizedConversation() === undefined ? undefined : new ConversationObservation({
     conversation: options.observationGroupId, device: options.observationDeviceId, memory: conversationMemory, inbox,
     tasks: () => inferredTasks,
@@ -198,9 +246,53 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     ctx.effect(() => registerConversationObservationTools(ctx, host.masterId, conversationObservation), 'dsh-kairos: conversation observation tools')
   }
 
-  if (perception?.observeTask !== undefined) {
-    const observeTask = perception.observeTask
+  const shadowModel = options.observationAllowVlmImages ? options.observationShadowModel : undefined
+  const dshAuthority = options.observationInferenceAuthority === 'dsh-session'
+  const shadowResults = (taskId: string) => state.get<ObservationShadowResult[]>('kairos-memory:observation-shadow:' + taskId)
+  const taskInference = (task: { id: string; evidence: readonly { artifactPath?: string }[] }): ObservationInferenceView | undefined => {
+    if (shadowModel === undefined) return undefined
+    const saved = state.get<ObservationShadowStatus>('kairos-memory:observation-shadow-status:' + task.id)
+    const lastResult = shadowResults(task.id)?.at(-1)
+    return {
+      ...(dshAuthority ? { authority: 'dsh-session' as const } : {}),
+      ...(dshAuthority
+        ? (lastResult === undefined || saved?.actualModel === undefined ? {} : { decisionModel: saved.actualModel })
+        : (task.evidence.some(item => item.artifactPath !== undefined) ? { decisionModel: options.vlmModel.trim() } : {})),
+      shadow: { ...(saved ?? { state: 'configured' }), configuredModel: shadowModel.model },
+      ...(lastResult === undefined ? {} : { lastResult: {
+        roundId: lastResult.roundId, capturedAt: lastResult.capturedAt, summary: lastResult.summary,
+      } }),
+    }
+  }
+  if (perception?.observeTask !== undefined || dshAuthority) {
+    const observeTask = perception?.observeTask
     const ownerId = () => principal.feishuUserId
+    let shadow: ReturnType<typeof createObservationShadow> | undefined
+    if (shadowModel !== undefined) {
+      const activate = (context: PluginContext & ObservationShadowContext) => context.effect(() => {
+        const observer = createObservationShadow(context, {
+          provider: shadowModel.provider, model: shadowModel.model,
+          ...(shadowModel.reasoningEffort === undefined ? {} : { reasoningEffort: shadowModel.reasoningEffort }),
+        }, result => state.transaction(() => {
+          const recent = shadowResults(result.taskId) ?? []
+          if (recent.some(item => item.roundId === result.roundId)) return
+          state.set('kairos-memory:observation-shadow:' + result.taskId, [...recent, result].slice(-12))
+        }), status => state.set('kairos-memory:observation-shadow-status:' + status.taskId, status), { cwd: dataDir })
+        shadow = observer
+        return () => {
+          if (shadow === observer) shadow = undefined
+          observer.dispose()
+        }
+      }, 'dsh-kairos: observation shadow')
+      if (ctx.inject !== undefined) {
+        ctx.inject(['sessionController', 'attachments', 'llm'], activate)
+      } else {
+        const context = ctx as PluginContext & Partial<ObservationShadowContext>
+        if (context.sessionController !== undefined && context.attachments !== undefined && context.llm !== undefined) {
+          activate(context as PluginContext & ObservationShadowContext)
+        }
+      }
+    }
     const discard = async (frame: Esp32Snapshot) => {
       if (frame.sessionId !== undefined) await discardObservationCapture(frame.sessionId, bridgeOptions()).catch(() => undefined)
     }
@@ -209,6 +301,8 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       keys: prefix => state.keys(prefix),
       set: (key, value) => state.transaction(() => state.set(key, value)),
     }, {
+      bindingActive: personEnrollment.bindingActive,
+      playbackReceipt: id => host.outbox?.status?.(id) === 'sent' ? 'played' : undefined,
       async resolveInferred(task, signal) {
         const plan = conversationObservation?.resolvePlan(task)
         if (plan === undefined || task.startedAt < enabledAt) return undefined
@@ -241,7 +335,23 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       discardCapture(sessionId) {
         void discardObservationCapture(sessionId, bridgeOptions()).catch(() => undefined)
       },
-      async observe({ task, recent, signal }) {
+      recordedObservation(task, evidence) {
+        if (dshAuthority || shadow === undefined || evidence.artifactPath === undefined) return
+        void shadow.observe({
+          taskId: task.id, evidenceId: evidence.id, device: task.device, frame: evidence.artifactPath,
+          capturedAt: evidence.observedAt, goal: task.goal, condition: task.completionCondition,
+          priorEvidence: task.evidence.slice(-9, -1).filter(item => item.artifactPath !== undefined)
+            .map(({ id, observedAt }) => ({ id, observedAt })),
+        }, () => {
+          const current = inferredTasks?.get(task.id)
+          return current?.status === 'active' && current.evidence.some(item => item.id === evidence.id)
+            && current.deadlineAt > Date.now()
+        }).catch(() => console.warn('Kairos observation shadow: round unavailable'))
+      },
+      closedObservation(id) {
+        shadow?.cancel(id)
+      },
+      async observe({ task, recent, signal, recordFrame }) {
         const frame = await snapshotOnEsp32({
           ...bridgeOptions(), device: task.device, signal, requireAutonomous: task.inferred !== undefined,
         })
@@ -260,6 +370,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
             if (!health.connected || health.deviceId !== task.device) throw new Error('设备离线，本轮没有可用观察')
             if (health.foregroundBusy) throw new ObservationDeviceBusy()
           }
+          retain = recordFrame({ path: frame.path, capturedAt: frame.capturedAt, sessionId: frame.sessionId })
           const previous = recent.at(-1)
           const previousFrame = previous?.artifactPath === undefined ? undefined : {
             id: previous.id, path: previous.artifactPath, contentType: 'image/jpeg', capturedAt: previous.observedAt,
@@ -268,7 +379,21 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
           const activityReferenceFrame = reference?.artifactPath === undefined ? undefined : {
             id: reference.id, path: reference.artifactPath, contentType: 'image/jpeg', capturedAt: reference.observedAt,
           }
-          const result = await observeTask({
+          const presence = task.inferred === undefined ? Promise.resolve(undefined)
+            : personEnrollment.match(task.inferred.conversation, 'face', frame.path, signal).catch(() => [])
+          const captured = Date.parse(frame.capturedAt)
+          const handoffSpeech = task.inferred?.allowRoleHandoff === true && task.activityStartedAt !== undefined
+            ? (task.speechEvidence ?? []).filter(speech => {
+              const ended = Date.parse(speech.endedAt)
+              return speech.observationId !== task.inferred?.roleAssignment?.speakerObservationId
+                && ended <= captured && captured - ended <= 20_000
+            }).slice(-3).map(({ observationId, transcript, endedAt }) => {
+              const speaker = inferredTasks?.speaker(task, observationId)
+              const person = speaker?.status === 'identified' && task.inferred !== undefined
+                ? conversationMemory.person(task.inferred.conversation, speaker.personId) : undefined
+              return { observationId, transcript, endedAt, ...(person === undefined ? {} : { speakerName: person.name }) }
+            }) : []
+          const legacyInput = {
             path: frame.path, contentType: frame.contentType, capturedAt: frame.capturedAt, goal: task.goal,
             completionCondition: task.completionCondition, recent, signal,
             ...(task.inferred === undefined ? {} : {
@@ -276,10 +401,33 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
             }),
             ...(previousFrame === undefined ? {} : { previousFrame }),
             ...(activityReferenceFrame === undefined ? {} : { activityReferenceFrame }),
-          })
+            ...(handoffSpeech.length === 0 ? {} : { handoffSpeech }),
+          }
+          const currentEvidenceId = task.id + '-' + (task.evidence.length + 1)
+          const decision = dshAuthority ? await shadow?.decide({
+            taskId: task.id, roundId: currentEvidenceId + '@' + frame.capturedAt, evidenceId: currentEvidenceId,
+            device: task.device, frame: frame.path, capturedAt: frame.capturedAt, goal: task.goal, condition: task.completionCondition,
+            priorEvidence: recent,
+            ...(task.inferred === undefined ? {} : {
+              activity: { personDescription: task.inferred.personDescription,
+                startCondition: task.inferred.activityStartCondition, started: task.activityStartedAt !== undefined,
+                interventionCondition: task.inferred.intervention?.condition },
+            }),
+            handoffSpeech,
+          }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])) : undefined
+          const result = dshAuthority
+            ? (decision?.verdict === undefined ? undefined : {
+              summary: decision.summary, verdict: decision.verdict, evidenceIds: decision.evidenceIds,
+              activity: decision.activity, intervention: decision.intervention, handoff: decision.handoff,
+            })
+            : await observeTask?.(legacyInput)
           signal.throwIfAborted()
           retain = true
-          return { ...result, observedAt: frame.capturedAt, artifactPath: frame.path, sessionId: frame.sessionId }
+          const presentPeople = await presence
+          signal.throwIfAborted()
+          return { ...(result ?? { summary: '本轮没有已接受的观察结果', verdict: 'unknown' as const, evidenceIds: [] }),
+            observedAt: frame.capturedAt, artifactPath: frame.path, sessionId: frame.sessionId,
+            ...(presentPeople === undefined ? {} : { presentPeople }) }
         } finally {
           if (!retain) await discard(frame)
         }
@@ -330,7 +478,12 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       const health = await readEsp32Health(bridgeOptions())
       if (!health.connected || !health.deviceId) throw new Error('ESP32 摄像头设备当前未连接')
       return health.deviceId
-    }, ownerId), 'dsh-kairos: observation task tools')
+    }, ownerId, task => {
+      if (task.inferred !== undefined
+        && (task.inferred.conversation !== authorizedConversation() || task.startedAt < enabledAt)) return undefined
+      if (task.inferred === undefined && task.ownerId !== ownerId()) return undefined
+      return shadowResults(task.id)
+    }), 'dsh-kairos: observation task tools')
   }
 
 
@@ -468,6 +621,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       if (host.outbox !== undefined) withdrawFactReminders(fact, host.outbox)
     },
     esp32Reply: esp32Voice.reply,
+    esp32Correction: esp32Voice.correctionTurn,
   }), 'dsh-kairos: Router fact tools')
   const localPanel = ctx.webServer.host === '127.0.0.1'
   const statusPort = Number(process.env.KAIROS_STATUS_PORT ?? 3084)
@@ -476,10 +630,22 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     : undefined
   ctx.effect(() => registerPanelApi(ctx.webServer, source, facts, availability, { events, units }, {
     canDeleteEvents: localPanel,
+    canViewObservationTask: localPanel,
+    canViewPeople: localPanel && authorizedConversation() !== undefined,
     ...(statusUrl === undefined ? {} : { statusUrl }),
   }), 'dsh-kairos: panel overview API')
   if (localPanel) {
     ctx.effect(() => registerEventDeleteApi(ctx.webServer, { events, units, facts, state, source, outbox: host.outbox }), 'dsh-kairos: panel event deletion API')
+    ctx.effect(() => {
+      const dispose = registerPersonEnrollmentApi(ctx.webServer, personEnrollment)
+      return () => { personEnrollment.dispose(); dispose() }
+    }, 'dsh-kairos: panel person enrollment API')
+    ctx.effect(() => registerPeoplePanelApi(ctx.webServer, conversationMemory, authorizedConversation, () => inferredTasks, personEnrollment), 'dsh-kairos: panel people API')
+    ctx.effect(() => registerIdentityCorrectionApi(ctx.webServer, conversationMemory, authorizedConversation, () => inferredTasks),
+      'dsh-kairos: panel identity correction API')
+  }
+  if (localPanel) {
+    ctx.effect(() => registerObservationPanelApi(ctx.webServer, inferredTasks, taskInference), 'dsh-kairos: observation panel API')
   }
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     utterance: esp32Voice.utterance,

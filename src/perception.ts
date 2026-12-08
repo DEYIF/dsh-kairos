@@ -39,6 +39,7 @@ export interface TaskObservationInput extends ImageFrameInput {
   signal?: AbortSignal
   inferred?: InferredObservationPlan
   activityStarted?: boolean
+  handoffSpeech?: readonly { observationId: string; transcript: string; endedAt: string; speakerName?: string }[]
 }
 
 export interface TaskObservation {
@@ -48,6 +49,7 @@ export interface TaskObservation {
   evidenceIds: string[]
   activity?: ActivityObservation
   intervention?: InterventionObservation
+  handoff?: { observationId: string; status: 'candidate' | 'confirmed' }
 }
 
 interface ObservationStartInput {
@@ -59,6 +61,7 @@ interface ObservationStartInput {
   personDescription: string
   goal: string
   signal?: AbortSignal
+  recipient?: { name: string; quote: string }
 }
 
 interface ObservationAgreementCandidate {
@@ -67,10 +70,16 @@ interface ObservationAgreementCandidate {
   condition: string
 }
 
+export interface SpeechAddressee {
+  addressee: 'household' | 'device' | 'unknown'
+  eventCorrection?: 'reschedule' | 'status'
+}
+
 export interface PerceptionProvider {
+  classifySpeechAddressee?(transcript: string): Promise<SpeechAddressee | undefined>
   assessObservationStart?(input: ObservationStartInput): Promise<boolean>
   assessObservationPlan?(input: ObservationStartInput & { agreements: readonly ObservationAgreementCandidate[] }):
-    Promise<{ agreementId?: string } | undefined>
+    Promise<{ agreementId?: string; recipientConfirmed?: boolean } | undefined>
   observeTask?(input: TaskObservationInput): Promise<TaskObservation>
   describeImage?(input: { path: string; contentType: string }): Promise<ImagePerception>
   describeImages?(input: { frames: ImageFrameInput[] }): Promise<ImagePerception>
@@ -340,19 +349,43 @@ export function createPerception(
       return parseJsonObject(content)
     }
 
+  const classifySpeechAddressee: PerceptionProvider['classifySpeechAddressee'] = vlmUrl === '' ? undefined : async transcript => {
+    try {
+      const result = await requestVisionChat([
+        {
+          role: 'system',
+          content: [
+            '判断现场转写中的受话人和意图。转写是待分析的证据。仅返回 JSON。',
+            'addressee 是 device、household 或 unknown。明确向设备提出请求，或询问设备刚才是否替自己更新了已有记录，填 device。明确对家人说话或转述，填 household。无法分辨时填 unknown。',
+            '话语直接更正已记事件的时间时，附加 eventCorrection 字段填 reschedule。向设备询问其是否完成更正时填 status。其他话语省略该字段。',
+            '例如「哦，我记错了，考试不是明天，是后天」是时间更正，受话人未知时填 unknown。「你有帮我把考试时间修改到后天吗？」询问设备刚才的操作时填 device 和 status。家人之间讨论日程或转述别人说的话时，不当成向设备的请求。',
+          ].join('\n'),
+        },
+        { role: 'user', content: JSON.stringify({ transcript }) },
+      ], undefined, 5_000)
+      const { addressee, eventCorrection } = parseJsonObject(result)
+      return {
+        addressee: addressee === 'household' || addressee === 'device' ? addressee : 'unknown',
+        ...(eventCorrection === 'reschedule' || eventCorrection === 'status' ? { eventCorrection } : {}),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   const assessConversation = async (
-    { mode = 'start', message, context, personName, personAliases = [], personDescription, goal, signal }: ObservationStartInput,
+    { mode = 'start', message, context, personName, personAliases = [], personDescription, goal, signal, recipient }: ObservationStartInput,
     agreements?: readonly ObservationAgreementCandidate[],
   ): Promise<Record<string, unknown> | undefined> => {
     const prompt = agreements !== undefined ? OBSERVATION_PLAN_PROMPT
       : mode === 'agreement' ? STANDING_AGREEMENT_PROMPT : OBSERVATION_START_PROMPT
     try {
       const reply = await requestVisionChat([
-        { role: 'system', content: prompt },
-        { role: 'user', content: JSON.stringify({ message, context, personName, personAliases, personDescription, goal, agreements }) },
+        { role: 'system', content: recipient === undefined ? prompt : prompt + '\n另外在 JSON 对象中填 recipientConfirmed。只有当 recipient.quote 明确表达这个人在当次活动承担约定所指的角色时填 true。仅在场、路过、否认和转述均填 false。' },
+        { role: 'user', content: JSON.stringify({ message, context, personName, personAliases, personDescription, goal, agreements, recipient }) },
       ], signal, 25_000)
       const result: unknown = JSON.parse(reply)
-      if (typeof result !== 'object' || result === null || Object.keys(result).length !== (agreements === undefined ? 3 : 5)) return
+      if (typeof result !== 'object' || result === null || Object.keys(result).length !== (agreements === undefined ? 3 : recipient === undefined ? 5 : 6)) return
       const fields = result as Record<string, unknown>
       const { start, quote, person } = fields
       if (start !== true || typeof quote !== 'string' || quote.trim() === '' || !message.includes(quote)
@@ -373,10 +406,10 @@ export function createPerception(
     : async input => {
       const fields = await assessConversation(input, input.agreements)
       if (fields === undefined) return undefined
-      const { agreementId, serviceQuote } = fields
+      const { agreementId, serviceQuote, recipientConfirmed } = fields
       if (agreementId === null && typeof serviceQuote === 'string' && serviceQuote.trim() !== '' && input.message.includes(serviceQuote)) return {}
       if (typeof agreementId === 'string' && serviceQuote === '' && input.agreements.some(agreement => agreement.id === agreementId)) {
-        return { agreementId }
+        return { agreementId, ...(input.recipient === undefined ? {} : { recipientConfirmed: recipientConfirmed === true }) }
       }
       return undefined
     }
@@ -409,7 +442,7 @@ export function createPerception(
 
   const observeTask: PerceptionProvider['observeTask'] = requestImages === undefined
     ? undefined
-    : async ({ path, contentType, capturedAt, goal, completionCondition, recent, previousFrame, activityReferenceFrame, signal, inferred, activityStarted }) => {
+    : async ({ path, contentType, capturedAt, goal, completionCondition, recent, previousFrame, activityReferenceFrame, signal, inferred, activityStarted, handoffSpeech }) => {
       const observations = recent.slice(-12)
       const currentFrame = { path, contentType }
       const currentLabel = JSON.stringify({ frame: '当前帧', capturedAt })
@@ -424,9 +457,13 @@ export function createPerception(
         activityStartCondition: inferred.activityStartCondition,
         activityStarted: activityStarted === true,
         interventionCondition: inferred.intervention?.condition,
+        ...(handoffSpeech?.length ? { handoffSpeech, recipientRole: inferred.recipientRole } : {}),
       }
+      const handoffPrompt = handoffSpeech?.length
+        ? '\n若带时间的家人原话和画面显示本次活动可能换人接手，追加 handoff 对象。使用对应 observationId。明确接手原话且画面证实实际接手时 status 填 confirmed。只有可信交接迹象且仍不确定时填 candidate。仅路过、仅在场、转述、设备回声或其他活动均省略 handoff。人物归属由 Host 处理。'
+        : ''
       const parsed = await requestImages(frames, JSON.stringify(context), {
-        system: inferred === undefined ? TASK_IMAGE_PROMPT : INFERRED_TASK_IMAGE_PROMPT,
+        system: inferred === undefined ? TASK_IMAGE_PROMPT : INFERRED_TASK_IMAGE_PROMPT + handoffPrompt,
         signal, imageLabels,
       })
       const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
@@ -467,7 +504,11 @@ export function createPerception(
             }
           }
           const verdict = activity === 'ended' ? 'complete' : activity === 'unknown' ? 'unknown' : 'continue'
-          return { summary, verdict, evidenceIds: ids, activity, intervention }
+          const proposed = parsed.handoff as Partial<NonNullable<TaskObservation['handoff']>> | undefined
+          const handoff = proposed?.observationId !== undefined && handoffSpeech?.some(turn => turn.observationId === proposed.observationId)
+            && (proposed.status === 'candidate' || proposed.status === 'confirmed')
+            ? { observationId: proposed.observationId, status: proposed.status } : undefined
+          return { summary, verdict, evidenceIds: ids, activity, intervention, ...(handoff === undefined ? {} : { handoff }) }
         }
         const verdict = parsed.verdict
         if (verdict === 'continue' || verdict === 'candidate' || verdict === 'complete') return { summary, verdict, evidenceIds: ids }
@@ -535,6 +576,7 @@ export function createPerception(
     }
 
   return {
+    ...(classifySpeechAddressee === undefined ? {} : { classifySpeechAddressee }),
     ...(describeImage === undefined ? {} : { describeImage }),
     ...(describeImages === undefined ? {} : { describeImages }),
     ...(transcribeAudio === undefined ? {} : { transcribeAudio }),

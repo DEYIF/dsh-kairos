@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { registerObservationTaskTools } from '../src/observation-task-tools.ts'
 import { ObservationTasks } from '../src/observation-tasks.ts'
+import type { ObservationShadowResult } from '../src/observation-shadow.ts'
 
 const plan = {
   goal: '看托盘上是否出现新的包裹',
@@ -12,7 +13,7 @@ function message(id: string, kind = 'user') {
   return { type: 'user/message', data: { id, source: { kind, rpcId: `rpc-${id}` } } }
 }
 
-function setup() {
+function setup(readShadow?: (task: { id: string; inferred?: { conversation: string } }) => ObservationShadowResult[] | undefined) {
   const state = new Map<string, unknown>()
   const tasks = new ObservationTasks({
     get<T>(key: string): T | undefined { return state.get(key) as T | undefined },
@@ -33,7 +34,7 @@ function setup() {
   const agent = { id: 'master', ctx: { tools: { register: install } } }
   const device = vi.fn(() => 'camera-1')
   let owner = 'ou_owner'
-  const dispose = registerObservationTaskTools({ on: () => undefined, agents: { get: () => agent } }, { masterId: 'master' }, tasks, device, () => owner)
+  const dispose = registerObservationTaskTools({ on: () => undefined, agents: { get: () => agent } }, { masterId: 'master' }, tasks, device, () => owner, readShadow)
   const execute = (tool: string, input: unknown, events: readonly unknown[], agentId = 'master') => {
     return registered.get(`kairos_observation_task_${tool}`)!.execute(input, {
       agent: { id: agentId, session: { snapshotEvents: () => events } },
@@ -43,6 +44,26 @@ function setup() {
 }
 
 describe('observation task Router tools', () => {
+  it('lets a direct workbench request inspect authorized household shadow results', async () => {
+    const { tasks, execute, dispose } = setup(task => task.inferred?.conversation === 'oc_household' ? [{
+      taskId: task.id, roundId: task.id + '-1', summary: '托盘里有包裹', evidenceIds: [task.id + '-1'],
+      capturedAt: '2026-12-03T02:00:00.000Z', device: 'camera-1',
+    }] : undefined)
+    try {
+      const inference = { sourceMessageId: 'message-1', personId: 'person-1', activityStartCondition: '有人打开水龙头', personDescription: '甲' }
+      const allowed = tasks.start({ ...plan, requestId: 'a' }, 'camera-1', undefined, { ...inference, conversation: 'oc_household' })
+      const other = tasks.start({ ...plan, requestId: 'b' }, 'camera-2', undefined, { ...inference, conversation: 'oc_other' })
+      const status = [{ type: 'turn/start' }, message('status')]
+      expect(await execute('status', { id: allowed.id }, status)).toMatchObject({
+        ok: true, task: { id: allowed.id, shadow: [{ roundId: allowed.id + '-1' }] },
+      })
+      expect(await execute('status', { id: other.id }, status)).toMatchObject({ ok: false })
+      expect(await execute('status', { id: allowed.id }, [{ type: 'turn/start' }, message('relay', 'dsh-superagent')])).toMatchObject({ ok: false })
+    } finally {
+      dispose()
+    }
+  })
+
   it('starts once per direct request and returns frozen evidence without the media path', async () => {
     const { tasks, execute, changeOwner, dispose } = setup()
     const start = [{ type: 'turn/start' }, message('start')]

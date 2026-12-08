@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import {
-  attributedTurnSchema, conversationPersonCandidateSchema, personAttributionSchema, standingAgreementChangeSchema,
+  attributedTurnSchema, conversationCitationSchema, conversationPersonCandidateSchema, conversationRelationshipSchema,
+  personAttributionSchema, relationshipClueReasonSchema, standingAgreementChangeSchema,
   type ConversationMemory, type ConversationMessage, type StandingAgreement, type StandingAgreementChange,
 } from './conversation-memory.ts'
 import { factChannelFor, type InboxMessage } from './inbox.ts'
@@ -29,6 +30,9 @@ const conflictDecision = z.discriminatedUnion('kind', [
 
 const reviewSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('person'), messageId: id, person: conversationPersonCandidateSchema }),
+  z.strictObject({ kind: z.literal('relationship'), messageId: id, relation: conversationRelationshipSchema,
+    evidence: z.array(conversationCitationSchema).min(1).max(12) }),
+  z.strictObject({ kind: z.literal('relationship_clue'), ...source, reason: relationshipClueReasonSchema }),
   z.strictObject({ kind: z.literal('turn'), messageId: id, turn: attributedTurnSchema }),
   z.strictObject({ kind: z.literal('correct'), ...source, targetMessageId: id,
     role: z.enum(['speaker', 'addressee', 'activitySubject']),
@@ -41,6 +45,7 @@ const observationSchema = z.discriminatedUnion('kind', [
     goal: detail, activityStartCondition: detail, completionCondition: detail,
     durationMinutes: z.number().int().min(1).max(120).optional(),
     service: z.strictObject({ condition: detail, speech: detail }).optional(),
+    recipient: z.strictObject({ personId: id, quote: detail }).optional(),
   }),
   z.strictObject({ kind: z.literal('stop'), ...taskChange }),
   z.strictObject({ kind: z.literal('exception'), ...taskChange }),
@@ -212,10 +217,17 @@ export class ConversationObservation {
         '记录有语义依据的说话人、受话人、被提及者与活动主体。' +
         '没有可引用依据的角色填 null。每项已归属的角色都至少引用被归属消息的一段原文；同时可引用其他同群消息补充线索。先查下方人物，' +
         '需要新人物才登记。称谓可能指向多人，账号或 Router 其他会话的内容不能用作身份依据。',
+      '明确陈述家庭关系且两端都已归属到具体人物时，用 relationship 记录 relation:{personId,relatedPersonId,label}。' +
+        '方向是 personId 是 relatedPersonId 的 label，例如妈妈是小宇的「妈妈」。evidence 至少引用当前消息中包含关系称谓的原话。' +
+        '已确认的关系可供同群后续活动解析称谓，当前活动角色另按当次证据确定。' +
+        '玩笑、传闻或指代不明的陈述仅用 relationship_clue 提交 messageId、quote 和 reason（joke / hearsay / unclear_attribution）。' +
+        '线索仅供之后核实，证据充足才可归属人物。',
       '群内有明确纠正时用 correct，填写当前原话 messageId/quote、被纠正的 targetMessageId、role 和带引用的 attribution。',
       '长期约定只记录明确适用于以后多次活动的约束或服务期望。记录制定者发言的归属后再写入约定。' +
       '今天的例外不改长期约定。用户明确答复约定冲突时，用 resolve_conflict 提交 decision（keep / accept_proposal / once），' +
         '长期变更可在证据充足时通过制定者的 amend 或 revoke 完成。在 create/amend 中遇到语义冲突而无法明确替代时，在 conflictsWith 列出冲突的生效约定 ID。',
+      '长期约定按当次活动角色寻址时，提供 recipientRole（例如「陪小宇写作业的人」），response 填对该角色说的内容。' +
+        '只有约定明确允许活动中换人接手时才填 allowRoleHandoff:true。开始任务时，仅当当前消息明确说明具体人物承担该角色，才提交 recipient:{personId,quote}，引用有角色依据的原话。已有家庭关系可用于解析称谓。',
       '有明确的当前活动要开始，且具备持续服务依据时，用 kairos_conversation_observe 建立有时限的观察。' +
         '先记录当前消息的活动主体。选择一条适用的长期约定；若对话本身明确表达持续服务条件，填写 service 的可观察条件和简短语音。' +
         '开始条件与完成条件应能由现场看到。把对话中已有依据的衣着、活动位置等线索写入条件，勿补写未提到的特征。转述、假设、计划讨论和主体不明时保持静默。' +
@@ -225,6 +237,8 @@ export class ConversationObservation {
       '新消息 ID：' + JSON.stringify(manifest.fresh.map(item => item.id)),
       '同群证据：' + JSON.stringify(context),
       '长期人物：' + JSON.stringify(this.memory.people(this.conversation)),
+      '长期人物关系：' + JSON.stringify(this.memory.relationships(this.conversation)),
+      '待确认人物关系线索：' + JSON.stringify(this.memory.relationshipClues(this.conversation)),
       '生效约定：' + JSON.stringify(this.memory.agreements(this.conversation).filter(item => item.status === 'active')),
       '待确认冲突：' + JSON.stringify(this.conflicts().filter(item => item.choice === undefined && item.timedOut !== true)),
       reporting,
@@ -277,6 +291,17 @@ export class ConversationObservation {
     if (input.kind === 'person') {
       const person = this.memory.recordPerson(this.conversation, input.person, messages)
       return person === undefined ? { ok: false } : { ok: true, person }
+    }
+    if (input.kind === 'relationship') {
+      const relation = this.memory.recordRelationship(this.conversation, input.relation, messageId, input.evidence,
+        messages.filter(message => this.deps.authorize?.(message) ?? true))
+      return relation === undefined ? { ok: false } : { ok: true, relation }
+    }
+    if (input.kind === 'relationship_clue') {
+      const message = manifest.fresh.find(item => item.id === messageId && item.conversation === this.conversation)
+      if (message === undefined) return { ok: false }
+      return { ok: this.memory.recordRelationshipClue(this.conversation,
+        { reason: input.reason, citation: { messageId, quote: input.quote } }, message) }
     }
     if (input.kind === 'turn') {
       if (input.turn.messageId !== messageId) {
@@ -378,7 +403,7 @@ export class ConversationObservation {
     if (turn?.corrections?.some(item => item.role === 'activitySubject') && turn.activitySubject?.personId !== task.inferred.personId) {
       return undefined
     }
-    const { intervention: _previous, ...original } = task.inferred
+    const { intervention: _previous, recipientRole: _previousRole, allowRoleHandoff: _previousPermission, ...original } = task.inferred
     if (original.agreementId === undefined) return task.inferred
     const previous = this.memory.agreement(this.conversation, original.agreementId)
     const plan = previous?.replacedBy === undefined ? original : { ...original, agreementId: previous.replacedBy }
@@ -387,11 +412,22 @@ export class ConversationObservation {
     if (agreement === undefined) return plan
     const exception = this.state.get<true | NonNullable<InferredObservationPlan['intervention']>>(EXCEPTION_PREFIX + task.id)
     if (exception !== undefined) return exception === true ? plan : { ...plan, intervention: exception }
+    const role = agreement.recipientRole
+    const allowRoleHandoff = role !== undefined && agreement.allowRoleHandoff === true
+    const assignment = role === undefined || plan.roleAssignment?.label !== role ? undefined : plan.roleAssignment
+    const speechId = assignment?.speakerObservationId
+    const speaker = speechId === undefined ? undefined : this.deps.tasks()?.speaker(task, speechId)
+    const personId = speechId === undefined ? assignment?.personId : speaker?.status === 'identified' ? speaker.personId : undefined
+    const recipient = personId === undefined ? undefined : this.memory.person(this.conversation, personId)
+    if (role !== undefined && recipient === undefined) return { ...plan, recipientRole: role, allowRoleHandoff }
     return {
       ...plan,
+      ...(role === undefined ? {} : { recipientRole: role, allowRoleHandoff }),
       intervention: {
         agreementId: agreement.id, agreementRevision: String(agreement.revision),
-        condition: agreement.condition, speech: agreement.response,
+        condition: agreement.condition, speech: recipient === undefined ? agreement.response : recipient.name + '，' + agreement.response,
+        ...(recipient === undefined ? {} : { recipientPersonId: recipient.id }),
+        ...(speechId === undefined ? {} : { identityObservationId: speechId }),
       },
     }
   }
@@ -510,6 +546,7 @@ export class ConversationObservation {
     }
     const personDescription = [person.name, person.appearance, ...turn.activitySubject.evidence.map(item => item.quote)]
       .filter(Boolean).join('，').slice(0, 1200)
+    const recipientCandidate = input.recipient === undefined ? undefined : this.memory.person(this.conversation, input.recipient.personId)
     let assessment: Awaited<ReturnType<NonNullable<Dependencies['assessPlan']>>>
     try {
       assessment = await this.deps.assessPlan?.({
@@ -519,6 +556,9 @@ export class ConversationObservation {
         personName: person.name, personAliases: person.aliases,
         context: this.nearbyMessages(manifest!, message),
         agreements: eligible.map(({ id, activity, condition }) => ({ id, activity, condition })),
+        ...(recipientCandidate === undefined || input.recipient === undefined ? {} : {
+          recipient: { name: recipientCandidate.name, quote: input.recipient.quote },
+        }),
         ...(execution?.signal === undefined ? {} : { signal: execution.signal }),
       })
     } catch {
@@ -532,6 +572,8 @@ export class ConversationObservation {
     if (agreement === undefined && (assessment.agreementId !== undefined || input.service === undefined)) {
       return rejectStart('当前没有可执行的约定或服务')
     }
+    const assignment = agreement?.recipientRole === undefined || input.recipient === undefined || assessment.recipientConfirmed !== true ? undefined
+      : this.recipientAssignment(agreement.recipientRole, person.id, input.recipient, message)
     let task: ObservationTask
     try {
       task = tasks.start({
@@ -548,7 +590,12 @@ export class ConversationObservation {
             agreementId: 'message:' + message.id, agreementRevision: '1',
             condition: input.service!.condition, speech: input.service!.speech,
           },
-        } : { agreementId: agreement.id }),
+        } : {
+          agreementId: agreement.id,
+          ...(agreement.recipientRole === undefined ? {} : { recipientRole: agreement.recipientRole }),
+          ...(agreement.allowRoleHandoff === true ? { allowRoleHandoff: true } : {}),
+          ...(assignment === undefined ? {} : { roleAssignment: assignment }),
+        }),
       })
     } catch (error) {
       const current = this.activeTasks().find(item => item.device === this.deps.device)
@@ -557,6 +604,20 @@ export class ConversationObservation {
     }
     effects?.recordObservation(source, { status: 'started', taskId: task.id })
     return { ok: true, taskId: task.id, replayed: false, progress: observationProgress(task) }
+  }
+
+  private recipientAssignment(label: string, subjectId: string, recipient: { personId: string; quote: string }, message: ConversationMessage) {
+    if (!message.text.includes(recipient.quote)) return undefined
+    const person = this.memory.person(this.conversation, recipient.personId)
+    if (person === undefined) return undefined
+    const household = this.memory.people(this.conversation)
+    const uniqueName = [person.name, ...person.aliases].some(name => recipient.quote.includes(name)
+      && household.every(other => other.id === person.id || ![other.name, ...other.aliases].includes(name)))
+    const relationships = this.memory.relationships(this.conversation).filter(item => item.relatedPersonId === subjectId)
+    const uniqueRelation = relationships.some(item => item.personId === person.id && recipient.quote.includes(item.label)
+      && relationships.every(other => other.label !== item.label || other.personId === person.id))
+    if (!uniqueName && !uniqueRelation) return undefined
+    return { label, personId: person.id, evidence: { messageId: message.id, quote: recipient.quote } }
   }
 }
 
@@ -596,7 +657,7 @@ export function registerConversationObservationTools(
         return execute(input, { signal: execution?.signal, inboxRelayId })
       },
     }))
-    register('kairos_conversation_remember', '飞书群聊唯一的人物及约定写入口。input.kind=person 返回人物 ID，turn 记录话语角色，agreement 保存长期约定。引用当前群聊原文。',
+    register('kairos_conversation_remember', '飞书群聊唯一的人物及约定写入口。input.kind=person 返回人物 ID，turn 记录话语角色，relationship 保存人物关系，relationship_clue 保留线索，agreement 保存长期约定。引用当前群聊原文。',
       reviewSchema, (input, execution) => workflow.review(input, execution))
     register('kairos_conversation_observe', '以当前飞书群聊的新消息为依据启动或停止持续观察、登记当次例外或确认冲突。外层只传 input，kind 和其它参数都在 input 内。',
       observationSchema, (input, execution) => workflow.change(input, execution))

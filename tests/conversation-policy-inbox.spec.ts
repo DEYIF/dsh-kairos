@@ -30,12 +30,13 @@ async function startConversation(conflictTimeout?: 'pause' | 'keep_original') {
   const enabledAt = now - 1_000
   let workflow: ConversationObservation
   const withdrawn: string[] = []
+  const spoken: string[] = []
   const tasks = new ObservationTasks(inbox.state, {
     now: () => now,
     observe: async () => ({ summary: '已开始浇水，托盘积水', activity: 'started', intervention: 'detected',
       verdict: 'continue', evidenceIds: [], observedAt: new Date(now).toISOString() }),
     resolveInferred: async task => workflow.resolvePlan(task),
-    dispatchIntervention() {},
+    dispatchIntervention(_task, reminder) { spoken.push(reminder.speech) },
     withdrawIntervention: id => { withdrawn.push(id) },
   })
   const posts: { id: string; chatId?: string; text: string }[] = []
@@ -57,7 +58,10 @@ async function startConversation(conflictTimeout?: 'pause' | 'keep_original') {
       conversation: group, device, inbox: inbox as never, memory, tasks: () => tasks, ...authorization,
       ...(conflictTimeout === undefined ? {} : { conflictTimeout, conflictTimeoutMs: 20_000 }),
       now: () => now, assessStart: async () => true,
-      assessPlan: async ({ agreements }) => ({ agreementId: agreements[0]?.id }),
+      assessPlan: async ({ agreements, recipient }) => ({
+        agreementId: agreements[0]?.id,
+        ...(recipient === undefined ? {} : { recipientConfirmed: recipient.quote.includes('今晚') && recipient.quote.includes('陪他') }),
+      }),
     }, runtime as never)
     return registerConversationObservationTools(host.ctx as never, runtime.masterId, workflow)
   }
@@ -132,7 +136,7 @@ async function startConversation(conflictTimeout?: 'pause' | 'keep_original') {
     const resolver = await person(messageId, '阿冰', evidence)
     await turn(messageId, evidence, resolver, null)
   }
-  return { remember, observe, finish, relay, agreement, challenge, person, turn, tasks, withdrawn, posts,
+  return { remember, observe, finish, relay, agreement, challenge, person, turn, tasks, withdrawn, posts, spoken,
     relayText: (messageId: string) => host.deliveries.mock.calls.find(([call]) => call.text.includes('id=' + messageId + ')'))?.[0].text,
     startActivity, authorizeDecision, outbox: runtime.outbox,
     advance: (ms: number) => { now += ms },
@@ -152,6 +156,135 @@ async function startConversation(conflictTimeout?: 'pause' | 'keep_original') {
       try { await host.stop() } finally { vi.unstubAllGlobals() }
     } }
 }
+
+it('names a different companion from the same standing agreement on different evenings', async () => {
+  const h = await startConversation()
+  try {
+    const household = 'om_role_household'
+    const evidence = await h.relay(household, '阿远说：林岚是小宇的妈妈，周琴是小宇的外婆。以后陪小宇写作业的人在他拿手机时提醒他先休息。')
+    const maker = await h.person(household, '阿远', evidence)
+    const child = await h.person(household, '小宇', evidence)
+    const mother = await h.person(household, '林岚', evidence)
+    const grandmother = await h.person(household, '周琴', evidence)
+    for (const [personId, label] of [[mother, '妈妈'], [grandmother, '外婆']]) {
+      expect(await h.remember({ kind: 'relationship', messageId: household, evidence,
+        relation: { personId, relatedPersonId: child, label },
+      })).toMatchObject({ ok: true })
+    }
+    await h.turn(household, evidence, maker, child)
+    expect(await h.remember({ kind: 'agreement', change: {
+      kind: 'create', messageId: household, evidence, subjectPersonId: child, activity: '写作业', condition: '小宇拿手机',
+      response: '请提醒小宇先休息', recipientRole: '陪小宇写作业的人',
+    } })).toMatchObject({ status: 'applied', agreement: { recipientRole: '陪小宇写作业的人' } })
+    h.finish()
+    for (const [label, personId] of [['妈妈', mother], ['外婆', grandmother]]) {
+      const messageId = 'om_companion_' + label
+      const quote = '小宇开始写作业了，今晚小宇的' + label + '陪他。'
+      const source = await h.relay(messageId, quote)
+      await h.turn(messageId, source, maker, child)
+      const result = await h.observe({ kind: 'start', messageId, quote, personId: child, goal: '小宇写作业',
+        activityStartCondition: '小宇开始写作业', completionCondition: '小宇收好作业',
+        recipient: { personId, quote },
+      })
+      expect(result).toMatchObject({ ok: true })
+      const taskId = result.taskId as string
+      await h.tasks.tick()
+      expect(h.tasks.get(taskId)?.inferred?.roleAssignment).toMatchObject({
+        personId, label: '陪小宇写作业的人', evidence: { messageId, quote },
+      })
+      h.tasks.stop(taskId)
+      h.advance(24 * 60 * 60_000)
+      h.finish()
+    }
+    expect(h.spoken).toEqual(['林岚，请提醒小宇先休息', '周琴，请提醒小宇先休息'])
+    const messageId = 'om_companion_unclear'
+    const quote = '小宇开始写作业了，小宇的妈妈只路过。'
+    const source = await h.relay(messageId, quote)
+    await h.turn(messageId, source, maker, child)
+    const pending = await h.observe({ kind: 'start', messageId, quote, personId: child, goal: '小宇写作业',
+      activityStartCondition: '小宇开始写作业', completionCondition: '小宇收好作业', recipient: { personId: mother, quote },
+    })
+    expect(pending).toMatchObject({ ok: true })
+    await h.tasks.tick()
+    expect(h.tasks.get(pending.taskId as string)?.inferred?.roleAssignment).toBeUndefined()
+    expect(h.spoken).toHaveLength(2)
+  } finally {
+    await h.close()
+  }
+})
+
+it('lets the authorized household reuse a learned relationship with its original quote', async () => {
+  const h = await startConversation()
+  try {
+    const messageId = 'om_household_relationship'
+    const quote = '我是林岚，是小宇的妈妈。'
+    const evidence = await h.relay(messageId, quote)
+    const mother = await h.person(messageId, '林岚', evidence)
+    const child = await h.person(messageId, '小宇', evidence)
+    expect(await h.remember({ kind: 'relationship', messageId, evidence,
+      relation: { personId: mother, relatedPersonId: child, label: '妈妈' },
+    })).toMatchObject({ ok: true })
+    h.finish()
+
+    const grandmotherMessageId = 'om_grandmother_relationship'
+    const grandmotherEvidence = await h.relay(grandmotherMessageId, '我是宋禾，是小宇的外婆。')
+    const grandmother = await h.person(grandmotherMessageId, '宋禾', grandmotherEvidence)
+    expect(await h.remember({ kind: 'relationship', messageId: grandmotherMessageId, evidence: grandmotherEvidence,
+      relation: { personId: grandmother, relatedPersonId: child, label: '外婆' },
+    })).toMatchObject({ ok: true })
+    h.finish()
+
+    const next = 'om_use_household_relationship'
+    await h.relay(next, '今晚小宇的妈妈陪小宇写作业，外婆明晚来陪。')
+    const catalog = h.relayText(next)?.match(/^长期人物关系：(.+)$/m)?.[1]
+    expect(JSON.parse(catalog ?? 'null')).toEqual(expect.arrayContaining([
+      { personId: mother, relatedPersonId: child, label: '妈妈', evidence },
+      { personId: grandmother, relatedPersonId: child, label: '外婆', evidence: grandmotherEvidence },
+    ]))
+  } finally { await h.close() }
+})
+
+it('retains quoted relationship clues alongside an empty confirmed catalog', async () => {
+  const h = await startConversation()
+  try {
+    const messageId = 'om_uncertain_household_relationship'
+    const quote = '听说她是小宇的外婆，我也没见过。'
+    await h.relay(messageId, quote)
+    expect(await h.remember({ kind: 'relationship_clue', messageId, quote, reason: 'hearsay' })).toMatchObject({ ok: true })
+    h.finish()
+
+    const next = 'om_use_uncertain_household_relationship'
+    await h.relay(next, '小宇的外婆是谁？')
+    const nextPrompt = h.relayText(next)
+    expect(nextPrompt).toContain('长期人物关系：[]')
+    expect(nextPrompt).toContain('待确认人物关系线索：' + JSON.stringify([
+      { reason: 'hearsay', citation: { messageId, quote } },
+    ]))
+  } finally { await h.close() }
+})
+
+it('keeps the established household relationship inside its authorized group and verifies source quotes', async () => {
+  const h = await startConversation()
+  try {
+    const source = 'om_household_established'
+    const evidence = await h.relay(source, '我是林岚，是小宇的妈妈。')
+    const mother = await h.person(source, '林岚', evidence)
+    const child = await h.person(source, '小宇', evidence)
+    const relation = { personId: mother, relatedPersonId: child, label: '妈妈' }
+    expect(await h.remember({ kind: 'relationship', messageId: source, relation,
+      evidence: [{ messageId: source, quote: '小宇的妈妈是其他人。' }],
+    })).toMatchObject({ ok: false })
+    expect(await h.remember({ kind: 'relationship', messageId: source, evidence, relation })).toMatchObject({ ok: true })
+    h.finish()
+
+    const other = 'om_other_group'
+    const otherEvidence = await h.relay(other, '林岚是小宇的外婆。', 'ou_maker', 'oc_other')
+    expect(h.relayText(other)).not.toContain('长期人物关系：')
+    expect(await h.remember({ kind: 'relationship', messageId: other, evidence: otherEvidence,
+      relation: { ...relation, label: '外婆' },
+    })).toMatchObject({ ok: false })
+  } finally { await h.close() }
+})
 
 it('reports capture progress on replay and distinguishes a new group message from the running observation', async () => {
   const h = await startConversation()

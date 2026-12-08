@@ -11,6 +11,59 @@ type Round = Pick<Evidence, 'summary' | 'verdict'> & {
 const START = Date.parse('2026-12-03T09:00:00.000Z')
 const DEVICE = 'test-camera'
 
+it('withdraws the old companion reminder and names a confirmed new speaker without reusing the old delivery', async () => {
+  let now = START
+  const queued: { id: string; speech: string }[] = []
+  const withdrawn: string[] = []
+  let handoff: { observationId: string; status: 'candidate' | 'confirmed' } | undefined
+  const tasks = new ObservationTasks(memoryState(), {
+    now: () => now,
+    observe: async () => ({
+      verdict: 'continue', activity: 'started', intervention: 'detected',
+      summary: '小宇在写作业', observedAt: new Date(now).toISOString(), evidenceIds: [], handoff,
+    }),
+    resolveInferred(task) {
+      const plan = task.inferred
+      if (plan.handoffPending !== undefined) return plan
+      const personId = plan.roleAssignment!.personId
+      return { ...plan, intervention: {
+        agreementId: 'agreement', agreementRevision: '1', condition: '拿手机',
+        recipientPersonId: personId, speech: personId + '，请提醒小宇休息',
+        identityObservationId: plan.roleAssignment?.speakerObservationId,
+      } }
+    },
+    dispatchIntervention(_task, rule) { queued.push({ id: rule.id, speech: rule.speech }) },
+    withdrawIntervention(id) { withdrawn.push(id) },
+  })
+  const task = tasks.start({
+    requestId: 'homework-handoff', goal: '写作业', completionCondition: '收作业', durationMinutes: 3, intervalSeconds: 5,
+  }, DEVICE, undefined, {
+    conversation: 'family', sourceMessageId: 'source', personId: '小宇', personDescription: '小宇',
+    activityStartCondition: '开始写作业', recipientRole: '陪伴人', allowRoleHandoff: true,
+    roleAssignment: { label: '陪伴人', personId: '外婆', evidence: { messageId: 'source', quote: '外婆陪小宇' } },
+  })
+  await tasks.tick()
+  const old = queued[0]!
+  expect(old.speech).toBe('外婆，请提醒小宇休息')
+  now += 2_000
+  const capturedAt = new Date(now).toISOString()
+  expect(tasks.recordSpeech(task.id, DEVICE, {
+    observationId: 'handoff-speech', transcript: '外婆，我来接手', capturedAt, endedAt: capturedAt,
+    speakerHints: [{ modality: 'text', personId: '妈妈' }],
+  })).toBe(true)
+  now += 3_000
+  handoff = { observationId: 'handoff-speech', status: 'confirmed' }
+  await tasks.tick()
+  expect(withdrawn).toContain(old.id)
+  expect(await tasks.authorizeIntervention(old.id, DEVICE, 15_000)).toBe(false)
+  expect(tasks.get(task.id)?.inferred?.roleAssignment).toMatchObject({ personId: '妈妈', speakerObservationId: 'handoff-speech' })
+  now += 5_000
+  handoff = undefined
+  await tasks.tick()
+  expect(queued[1]).toMatchObject({ speech: '妈妈，请提醒小宇休息' })
+  expect(queued[1]!.id).not.toBe(old.id)
+})
+
 function memoryState(): SourceContextLike['state'] {
   const records = new Map<string, unknown>()
   return {
