@@ -7,7 +7,7 @@ from typing import Any
 from scope import SCOPEOptimizer
 from scope.models import Message as ScopeMessage, ModelResponse, SyncModelAdapter
 
-from config import ServiceConfig
+from config import ServiceConfig, load_prompt
 from memoproagent.backends.base import ChatBackend, GenerationConfig, Message
 from memory_engine import MemoryEngine, _parse_json_obj
 from playbook import PlaybookRule, PlaybookSlot, PlaybookStore, SLOTS, utc_now
@@ -112,8 +112,9 @@ class RSIEngine:
             f"## 轨迹上下文\n{trace_context or '无'}\n\n"
             f"## 待策展的用户反馈/反思诊断\n{feedback_or_diagnosis}"
         )
+        curator_prompt = load_prompt(self.config.prompts_dir, "rsi-curator", CURATOR_SYSTEM_PROMPT)
         raw = self.chat_backend.chat(
-            [Message(role="system", text=CURATOR_SYSTEM_PROMPT), Message(role="user", text=user_prompt)],
+            [Message(role="system", text=curator_prompt), Message(role="user", text=user_prompt)],
             GenerationConfig(max_tokens=1024, temperature=0.0),
         )
         try:
@@ -124,7 +125,7 @@ class RSIEngine:
                 + "\n\n注意：上一轮输出未包含合法 JSON。请直接输出严格合法的单个 JSON 对象，不要附加任何解释或 Markdown。"
             )
             retry_raw = self.chat_backend.chat(
-                [Message(role="system", text=CURATOR_SYSTEM_PROMPT), Message(role="user", text=strict_prompt)],
+                [Message(role="system", text=curator_prompt), Message(role="user", text=strict_prompt)],
                 GenerationConfig(max_tokens=1024, temperature=0.0),
             )
             return _parse_json_obj(retry_raw)

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
+import { readPrompt } from './prompts.ts'
 
 export class EmptyTranscriptError extends Error {
   constructor() { super('ASR returned no transcript') }
@@ -40,6 +41,7 @@ export interface PerceptionOptions {
   vlmModel?: string
   asrUrl?: string
   asrModel?: string
+  configDir?: string
 }
 
 export interface PerceptionEnvironment {
@@ -66,8 +68,8 @@ const MULTI_IMAGE_PROMPT = [
   'confidence 是 0 到 1 的数值；看不清就降低 confidence，不要编造。',
 ].join('\n')
 
-function imagePrompt(frameCount: number, focusHint?: string): string {
-  const base = frameCount > 1 ? MULTI_IMAGE_PROMPT : IMAGE_PROMPT
+function imagePrompt(frameCount: number, focusHint?: string, override?: string): string {
+  const base = override?.trim() || (frameCount > 1 ? MULTI_IMAGE_PROMPT : IMAGE_PROMPT)
   const trimmed = focusHint?.trim()
   if (!trimmed) return base
   return `${base}\n\n动态关注线索（来自个人策略与近期活跃记忆；仅在画面中真实看到时才描述，严禁编造或脑补）：\n${trimmed}`
@@ -239,11 +241,15 @@ export function createPerception(
       return parseJsonObject(content)
     }
 
+  const configDir = options.configDir?.trim() || undefined
+
   const analyzeImages = requestImages === undefined
     ? undefined
     : async (frames: ImageFrameInput[], focusHint?: string): Promise<ImagePerception> => {
+      const promptName = frames.length > 1 ? 'perception-multi-image' : 'perception-image'
+      const override = await readPrompt(configDir, promptName)
       const labels = frames.map((frame, index) => `第 ${index + 1} 帧${frame.capturedAt === undefined ? '' : `，拍摄于 ${frame.capturedAt}`}`)
-      const parsed = await requestImages(frames, `${imagePrompt(frames.length, focusHint)}\n\n帧顺序：${labels.join('；')}`)
+      const parsed = await requestImages(frames, `${imagePrompt(frames.length, focusHint, override)}\n\n帧顺序：${labels.join('；')}`)
       const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
       if (summary === '') throw new Error('VLM returned no summary')
       return {

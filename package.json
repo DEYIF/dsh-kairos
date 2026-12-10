@@ -43,8 +43,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "pnpm build && pnpm typecheck && pnpm test",
-    "bridge:feishu": "node scripts/feishu-bridge.mjs",
-    "bridge:wechat": "node scripts/wechat-bridge.mjs"
+    "bridge:feishu": "node scripts/feishu-bridge.mjs"
   },
   "dependencies": {
     "@js-temporal/polyfill": "0.5.1",

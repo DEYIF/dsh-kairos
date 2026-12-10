@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import { handleDeviceEvent, registerDeviceApi } from '../src/device-api.ts'
+import { registerDeviceApi } from '../src/device-api.ts'
 import type { DeviceApiHost } from '../src/device-api.ts'
 import type { RuntimeLike } from '../src/contracts.ts'
 
@@ -24,11 +24,13 @@ function runtime(prompt = vi.fn().mockResolvedValue(undefined)) {
 }
 
 describe('ESP32 device event API', () => {
-  it('registers a POST-capable handler route', () => {
+  it('registers only active utterance and barge-in routes when callbacks are provided', () => {
     const { host, routes } = webServer()
-    registerDeviceApi(host, runtime())
-    expect(routes).toHaveLength(1)
-    expect(routes[0]!.path).toBe('/kairos/api/esp32/event')
+    registerDeviceApi(host, runtime(), {
+      utterance: vi.fn(),
+      bargeIn: vi.fn(),
+    })
+    expect(routes.map(r => r.path)).toEqual(['/kairos/api/esp32/barge-in', '/kairos/api/esp32/utterance'])
   })
 
   it('accepts utterances only from the authenticated device gateway', async () => {
@@ -70,47 +72,5 @@ describe('ESP32 device event API', () => {
     expect((await call('wrong-token', payload))[0]).toBe(401)
     expect(await call('gateway-secret', payload)).toEqual([200, { ok: true }])
     expect(bargeIn).toHaveBeenCalledWith(payload)
-  })
-
-  it('prompts the Router with a fixed prompt for a sense action', async () => {
-    const prompt = vi.fn().mockResolvedValue(undefined)
-    const response = await handleDeviceEvent({ action: 'sense' }, runtime(prompt))
-    expect(response.status).toBe(200)
-    expect(prompt).toHaveBeenCalledWith('master', expect.stringMatching(/^esp32-sense-/), expect.stringContaining('ESP32'), 'queue')
-    const promptText = prompt.mock.calls[0]![2] as string
-    expect(promptText).not.toContain('user text')
-  })
-
-  it('captures a Sense window before prompting the Router', async () => {
-    const prompt = vi.fn().mockResolvedValue(undefined)
-    const sense = vi.fn(async () => ({
-      sessionId: 'sense-1',
-      status: 'ok',
-      observations: [{ id: 'obs-1', modality: 'audio', summary: '下午三点开会', transcript: '下午三点开会' }],
-      message: 'Sense 完成',
-    }))
-    const response = await handleDeviceEvent({ action: 'sense' }, runtime(prompt), { sense })
-    expect(response.status).toBe(200)
-    expect(sense).toHaveBeenCalledTimes(1)
-    expect(prompt).toHaveBeenCalledTimes(1)
-    const promptText = prompt.mock.calls[0]![2] as string
-    expect(promptText).toContain('sense-1')
-    expect(promptText).toContain('obs-1')
-    expect(promptText).toContain('下午三点开会')
-    await expect(response.json()).resolves.toMatchObject({ ok: true, action: 'sense', sessionId: 'sense-1', status: 'ok' })
-  })
-
-  it('accepts the proactive action', async () => {
-    const prompt = vi.fn().mockResolvedValue(undefined)
-    const response = await handleDeviceEvent({ action: 'proactive' }, runtime(prompt))
-    expect(response.status).toBe(200)
-    expect(prompt).toHaveBeenCalledTimes(1)
-  })
-
-  it('rejects unsupported actions without prompting the Router', async () => {
-    const prompt = vi.fn().mockResolvedValue(undefined)
-    const response = await handleDeviceEvent({ action: 'delete-memory' }, runtime(prompt))
-    expect(response.status).toBe(400)
-    expect(prompt).not.toHaveBeenCalled()
   })
 })

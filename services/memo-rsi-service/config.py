@@ -17,12 +17,29 @@ if VENDOR_MPA.is_dir() and str(VENDOR_MPA) not in sys.path:
 from memoproagent.backends.base import GenerationConfig, Message, l2_normalize  # noqa: E402
 
 
+DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "config" / "prompts"
+
+
 def resolve_api_key() -> str:
     for name in ("MEMO_RSI_API_KEY", "KAIROS_VLM_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY"):
         val = os.environ.get(name, "").strip()
         if val:
             return val
     return ""
+
+
+def load_prompt(prompts_dir: Path | None, name: str, fallback: str) -> str:
+    """Hot-load an editable prompt override from config/prompts/<name>.md with clean fallback."""
+    if prompts_dir is not None:
+        candidate = prompts_dir / f"{name}.md"
+        try:
+            if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8-sig").strip()
+                if text:
+                    return text
+        except Exception:
+            pass
+    return fallback
 
 
 @dataclass(frozen=True)
@@ -34,6 +51,7 @@ class ServiceConfig:
     gate_model: str
     embed_model: str
     api_key: str
+    prompts_dir: Path = DEFAULT_PROMPTS_DIR
     host: str = "127.0.0.1"
     port: int = 8795
     rebuild_debounce_seconds: float = 0.25
@@ -41,6 +59,8 @@ class ServiceConfig:
     @classmethod
     def from_env(cls, data_dir: Path | None = None, backend: str | None = None) -> "ServiceConfig":
         raw_dir = data_dir or Path(os.environ.get("MEMO_RSI_DATA_DIR", "./data/memo-rsi")).expanduser()
+        raw_prompts = os.environ.get("MEMO_RSI_PROMPTS_DIR", "").strip()
+        prompts_dir = Path(raw_prompts).expanduser().resolve() if raw_prompts else DEFAULT_PROMPTS_DIR
         api_key = resolve_api_key()
         chosen_backend = (backend or os.environ.get("MEMO_RSI_BACKEND") or ("qwen" if api_key else "fake")).strip().lower()
         return cls(
@@ -51,6 +71,7 @@ class ServiceConfig:
             gate_model=os.environ.get("MEMO_RSI_GATE_MODEL", "qwen3.8-flash").strip(),
             embed_model=os.environ.get("MEMO_RSI_EMBED_MODEL", "qwen3.7-text-embedding-flash").strip(),
             api_key=api_key,
+            prompts_dir=prompts_dir,
             host=os.environ.get("MEMO_RSI_HOST", "127.0.0.1").strip(),
             port=int(os.environ.get("MEMO_RSI_PORT", "8795")),
             rebuild_debounce_seconds=float(os.environ.get("MEMO_RSI_REBUILD_DEBOUNCE", "0.25")),

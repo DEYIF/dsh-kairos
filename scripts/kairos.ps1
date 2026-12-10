@@ -66,17 +66,9 @@ $esp32BridgeEnabled = $false
 if ($cfg.PSObject.Properties.Name -contains 'esp32BridgeEnabled') {
   $esp32BridgeEnabled = [bool]$cfg.esp32BridgeEnabled
 }
-$esp32DeviceUrl = ''
-if ($cfg.PSObject.Properties.Name -contains 'esp32DeviceUrl') {
-  $esp32DeviceUrl = ([string]$cfg.esp32DeviceUrl).TrimEnd('/')
-}
 $esp32BridgePort = 8790
 if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePort') {
   $esp32BridgePort = [int]$cfg.esp32BridgePort
-}
-$esp32BridgePython = 'E:\Kairos\tools\esphome-venv\Scripts\python.exe'
-if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePython' -and $cfg.esp32BridgePython) {
-  $esp32BridgePython = [string]$cfg.esp32BridgePython
 }
 
 $profileName = 'kairos'
@@ -103,7 +95,7 @@ $memoRsiPattern = 'uvicorn.*app:app'
 $serverPattern = "--profile\s+$([regex]::Escape($profileName))"
 $bridgePattern = 'feishu-bridge\.mjs'
 $voiceGatewayPattern = 'src[\\/]index\.mjs'
-$esp32BridgePattern = 'esp32-(idf-bridge\.py|device-gateway\.mjs)'
+$esp32BridgePattern = 'esp32-device-gateway\.mjs'
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
@@ -376,42 +368,8 @@ function Start-Esp32BridgeProcess {
     Append-Log "esp32 gateway started pid=$($process.Id) host=$esp32GatewayHost port=$esp32GatewayPort"
     return $process
   }
-  if ([string]::IsNullOrWhiteSpace($esp32DeviceUrl)) {
-    Append-Log 'esp32 bridge skipped: esp32DeviceUrl is empty'
-    return $null
-  }
-  if (-not (Test-Path -LiteralPath $esp32BridgePython)) {
-    Append-Log "esp32 bridge skipped: missing $esp32BridgePython"
-    return $null
-  }
-  if (Test-Esp32BridgeReady) {
-    Append-Log "esp32 bridge already listening on port $esp32BridgePort"
-    return $null
-  }
-  $scriptPath = Join-Path ([string]$cfg.repoDir) 'scripts\esp32-idf-bridge.py'
-  if (-not (Test-Path -LiteralPath $scriptPath)) {
-    Append-Log "esp32 bridge skipped: missing $scriptPath"
-    return $null
-  }
-  Rotate-Log $esp32BridgeOut
-  Rotate-Log $esp32BridgeErr
-  $arguments = @(
-    $scriptPath,
-    '--device', $esp32DeviceUrl,
-    '--data-dir', $dataDir,
-    '--port', [string]$esp32BridgePort
-  )
-  $process = Start-Process -FilePath $esp32BridgePython `
-    -ArgumentList $arguments `
-    -WorkingDirectory ([string]$cfg.repoDir) `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $esp32BridgeOut `
-    -RedirectStandardError $esp32BridgeErr `
-    -PassThru
-  $encoding = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($esp32BridgePidPath, [string]$process.Id, $encoding)
-  Append-Log "esp32 bridge started pid=$($process.Id) device=$esp32DeviceUrl port=$esp32BridgePort"
-  return $process
+  Append-Log 'esp32 gateway skipped: esp32GatewayHost is empty'
+  return $null
 }
 
 function Stop-Esp32BridgeProcess {
@@ -455,6 +413,7 @@ function Start-MemoRsiProcess {
   $serviceDir = Join-Path ([string]$cfg.repoDir) 'services\memo-rsi-service'
   $prevDir = $env:MEMO_RSI_DATA_DIR
   $prevPort = $env:MEMO_RSI_PORT
+  $prevPromptsDir = $env:MEMO_RSI_PROMPTS_DIR
   $secretNames = @('MEMO_RSI_API_KEY', 'KAIROS_VLM_API_KEY', 'QWEN_API_KEY', 'DASHSCOPE_API_KEY')
   $previousSecrets = @{}
   foreach ($name in $secretNames) {
@@ -467,6 +426,9 @@ function Start-MemoRsiProcess {
   try {
     $env:MEMO_RSI_DATA_DIR = (Join-Path $dataDir 'memo-rsi')
     $env:MEMO_RSI_PORT = [string]$memoRsiPort
+    if ($configDir) {
+      $env:MEMO_RSI_PROMPTS_DIR = (Join-Path $configDir 'prompts')
+    }
     $process = Start-Process -FilePath $memoRsiPython `
       -ArgumentList @('-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', [string]$memoRsiPort) `
       -WorkingDirectory $serviceDir `
@@ -480,6 +442,7 @@ function Start-MemoRsiProcess {
   } finally {
     if ($null -eq $prevDir) { Remove-Item Env:\MEMO_RSI_DATA_DIR -ErrorAction SilentlyContinue } else { $env:MEMO_RSI_DATA_DIR = $prevDir }
     if ($null -eq $prevPort) { Remove-Item Env:\MEMO_RSI_PORT -ErrorAction SilentlyContinue } else { $env:MEMO_RSI_PORT = $prevPort }
+    if ($null -eq $prevPromptsDir) { Remove-Item Env:\MEMO_RSI_PROMPTS_DIR -ErrorAction SilentlyContinue } else { $env:MEMO_RSI_PROMPTS_DIR = $prevPromptsDir }
     foreach ($name in $secretNames) {
       if ($null -eq $previousSecrets[$name]) {
         Remove-Item "Env:$name" -ErrorAction SilentlyContinue

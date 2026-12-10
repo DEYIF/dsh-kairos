@@ -237,6 +237,21 @@ async function inspectFirmware(repoDir) {
   return { files, constants }
 }
 
+async function inspectPrompts(repoDir) {
+  const promptsDir = join(repoDir, 'config', 'prompts')
+  const names = await scanDirectory(promptsDir, name => name.endsWith('.md'))
+  const files = []
+  for (const name of names) {
+    const content = await readTextSafe(join(promptsDir, name))
+    if (content === undefined) continue
+    files.push({
+      name: `config/prompts/${name}`,
+      lines: lineCount(content),
+    })
+  }
+  return files
+}
+
 async function inspectProfileAndHarness(profileName) {
   if (!profileName) return { profile: {}, harness: {} }
   const profileDir = join(homedir(), '.dsh', 'profiles', profileName)
@@ -350,10 +365,11 @@ export async function buildArchitectureSnapshot(config = {}) {
     memoRsi: config.memoRsiPort ?? 8795,
   }
 
-  const [tsInfo, pyInfo, fwInfo, profInfo, localData, memoProbe, espProbe, bridgeProbe, serverProbe] = await Promise.all([
+  const [tsInfo, pyInfo, fwInfo, promptFiles, profInfo, localData, memoProbe, espProbe, bridgeProbe, serverProbe] = await Promise.all([
     inspectTypeScript(repoDir),
     inspectPython(repoDir),
     inspectFirmware(repoDir),
+    inspectPrompts(repoDir),
     inspectProfileAndHarness(config.profileName),
     readLocalData(dataDir),
     probeJson(`http://127.0.0.1:${ports.memoRsi}/overview`),
@@ -379,6 +395,7 @@ export async function buildArchitectureSnapshot(config = {}) {
       typescript: tsInfo,
       python: pyInfo,
       firmware: fwInfo,
+      prompts: promptFiles,
     },
     live: {
       dshServer: { online: serverProbe.reachable },

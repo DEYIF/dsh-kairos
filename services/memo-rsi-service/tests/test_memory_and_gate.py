@@ -7,7 +7,7 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
-from config import FakeChatBackend, FakeEmbeddingBackend, ServiceConfig
+from config import FakeChatBackend, FakeEmbeddingBackend, ServiceConfig, load_prompt
 from memory_engine import MemoryEngine, _format_local_time
 
 
@@ -108,3 +108,11 @@ def test_upsert_hot_cold_rebuild_and_instant_revocation(tmp_path: Path) -> None:
 def test_format_local_time_respects_timezone(monkeypatch) -> None:
     monkeypatch.setenv("MEMO_RSI_TZ_OFFSET_HOURS", "8")
     assert _format_local_time("2026-12-10T02:06:57.148Z") == "2026-12-10 10:06:57+08:00"
+
+
+def test_load_prompt_hot_reload_and_fallback(tmp_path: Path) -> None:
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    assert load_prompt(prompts_dir, "memo-gate", "FALLBACK_GATE") == "FALLBACK_GATE"
+    (prompts_dir / "memo-gate.md").write_text("\ufeffGATE_DECISION_JSON: CUSTOM GATE OVERRIDE", encoding="utf-8")
+    assert load_prompt(prompts_dir, "memo-gate", "FALLBACK_GATE") == "GATE_DECISION_JSON: CUSTOM GATE OVERRIDE"

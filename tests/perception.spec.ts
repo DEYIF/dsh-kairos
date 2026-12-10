@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPerception, parseJsonObject } from '../src/perception.ts'
@@ -195,5 +195,31 @@ describe('perception adapter', () => {
     expect(prompts[0]).not.toContain('动态关注线索')
     expect(prompts[1]).toContain('动态关注线索')
     expect(prompts[1]).toContain('近期活跃记忆实体（MemoProAgent）：门禁卡、会议材料')
+  })
+
+  it('hot-loads perception-image.md override from configDir and still appends focusHint', async () => {
+    const path = await fixture('frame.jpg', Buffer.from([1, 2, 3, 4]))
+    const configDir = await mkdtemp(join(tmpdir(), 'kairos-cfg-'))
+    dirs.push(configDir)
+    await mkdir(join(configDir, 'prompts'), { recursive: true })
+    await writeFile(join(configDir, 'prompts', 'perception-image.md'), 'CUSTOM_PERCEPTION_BASE', 'utf8')
+
+    let sentPrompt = ''
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: Array<{ type: string; text?: string }> }> }
+      sentPrompt = body.messages[0]!.content.find(part => part.type === 'text')?.text ?? ''
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ summary: '桌面画面', confidence: 0.9 }) } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const provider = createPerception(
+      { vlmUrl: 'http://127.0.0.1:9000/v1', vlmModel: 'vision-test', configDir },
+      {},
+      fakeFetch,
+    )
+    await provider?.describeImage?.({ path, contentType: 'image/jpeg', focusHint: '动态实体A' })
+    expect(sentPrompt).toContain('CUSTOM_PERCEPTION_BASE')
+    expect(sentPrompt).toContain('动态实体A')
   })
 })

@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from config import ServiceConfig, VENDOR_MPA
+from config import ServiceConfig, VENDOR_MPA, load_prompt
 
 import sys
 
@@ -176,8 +176,9 @@ class MemoryEngine:
                 return cached, True
 
         user_msg = f"[来源={modality} | 发送人={actor or '未知'} | 时间={occurred_at}]\n{text}"
+        extract_prompt = load_prompt(self.config.prompts_dir, "memo-extract", EXTRACT_SYSTEM_PROMPT)
         raw = self.extractor.chat(
-            [Message(role="system", text=EXTRACT_SYSTEM_PROMPT), Message(role="user", text=user_msg)],
+            [Message(role="system", text=extract_prompt), Message(role="user", text=user_msg)],
             GenerationConfig(max_tokens=400, temperature=0.0),
         )
         try:
@@ -573,7 +574,7 @@ class MemoryEngine:
                 "gateReason": "No relevant non-revoked memory retrieved",
             }
 
-        system_prompt = GATE_SYSTEM_PROMPT
+        system_prompt = load_prompt(self.config.prompts_dir, "memo-gate", GATE_SYSTEM_PROMPT)
         if gate_rules_text.strip():
             system_prompt += f"\n\n## 当前生效的个人策略 Gate 规则 (Playbook v{playbook_version})\n{gate_rules_text.strip()}"
 
