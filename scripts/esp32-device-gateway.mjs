@@ -11,6 +11,7 @@ import { parseArgs } from 'node:util'
 import OpusScript from 'opusscript'
 import { WebSocket, WebSocketServer } from 'ws'
 import { qwenRealtimeTts, qwenTtsUrl } from './qwen-realtime-tts.mjs'
+import { createOmniRealtimeClient, omniRealtimeUrl } from './qwen-omni-realtime.mjs'
 
 const SAMPLE_RATE = 16000
 const PCM_BYTES_PER_SECOND = SAMPLE_RATE * 2
@@ -313,13 +314,14 @@ function waitForListen(server, port, host) {
 
 export async function createDeviceGateway({
   host, token, dataDir, port = 8790, wsPort = 8791, tls,
-  utteranceUrl = DEFAULT_UTTERANCE_URL, observationAuthorizationUrl,
-  tts = windowsTts, qwenTts, log = console.log,
+  utteranceUrl = DEFAULT_UTTERANCE_URL, observationAuthorizationUrl, bargeInUrl,
+  tts = windowsTts, qwenTts, omniRealtime, log = console.log,
 }) {
   if (typeof host !== 'string' || !host || typeof token !== 'string' || token.length < 16) {
     throw new Error('An explicit device bind address and a gateway token of at least 16 characters are required')
   }
   dataDir = resolve(dataDir)
+  const effectiveBargeInUrl = bargeInUrl
   const ledgerDir = join(dataDir, 'esp32-delivery')
   const revocationDir = join(dataDir, 'observation-playback-revoked')
   const voiceDir = join(dataDir, 'voice', 'esp32')
@@ -335,6 +337,13 @@ export async function createDeviceGateway({
   let observationRevision = 0
   const observationEpoch = () => `${observationBoot}:${observationRevision}`
   const trace = (event, fields = {}) => log(LOG_PREFIX, JSON.stringify({ event, ...fields }))
+  const omniClient = omniRealtime?.apiKey ? createOmniRealtimeClient({
+    url: omniRealtime.url,
+    apiKey: omniRealtime.apiKey,
+    voice: omniRealtime.voice ?? 'Tina',
+    loadInstructions: omniRealtime.loadInstructions,
+    onTrace: trace,
+  }) : undefined
   const ws = new WebSocketServer({ noServer: true, maxPayload: MAX_JPEG_BYTES + 5, perMessageDeflate: false })
   const rejectPublicHttp = (_req, res) => json(res, 404, { error: 'not found' })
   const network = tls ? createHttpsServer(tls, rejectPublicHttp) : createHttpServer(rejectPublicHttp)
@@ -504,6 +513,7 @@ export async function createDeviceGateway({
         observationEpoch: observationEpoch(), duringPlayback: Boolean(session.play),
       }
       trace('speech.start', { deviceId: session.deviceId, turnId: session.turnId, override })
+      omniClient?.beginSpeech()
       return
     }
     if (message.type === 'speech.end' || message.type === 'speech.cancel') {
@@ -513,11 +523,14 @@ export async function createDeviceGateway({
         if (message.type === 'speech.end' && completed && speech.bytes && !speech.invalid) {
           speech.endedAt = new Date().toISOString()
           speech.duringPlayback ||= Boolean(session.play)
-          session.ingress = session.ingress.then(() => forwardSpeech(session, speech)).catch(error => {
+          session.ingress = session.ingress.then(() =>
+            omniClient ? handleOmniSpeech(session, speech) : forwardSpeech(session, speech)
+          ).catch(error => {
             finishTurn(session, speech.turnId)
             trace('speech.failed', { deviceId: session.deviceId, turnId: speech.turnId, error: String(error) })
           })
         } else {
+          omniClient?.cancelSpeech()
           finishTurn(session, speech.turnId)
         }
       }
@@ -553,7 +566,10 @@ export async function createDeviceGateway({
       })
       if (message.type === 'play.done' || message.type === 'interrupt') {
         const status = message.type === 'interrupt' ? 'interrupted' : message.status
-        if (status === 'interrupted') session.speechAllowedUntil = Date.now() + SPEECH_WINDOW_MS
+        if (status === 'interrupted') {
+          session.speechAllowedUntil = Date.now() + SPEECH_WINDOW_MS
+          if (pending.isProactive) reportProactiveBargeIn(session, pending.deliveryId)
+        }
         if (status === 'played' && !pending.endSent) {
           pending.finish({ status: 'failed', error: 'ESP32 acknowledged playback before the end of the stream' })
           void send(socket, { type: 'cancel', id: message.id }).catch(() => {})
@@ -591,7 +607,11 @@ export async function createDeviceGateway({
           pcm = speech.decoder.decode(bytes)
           if (pcm.length !== AUDIO_FRAME_BYTES) throw new Error('Opus packet needs one 20ms frame')
         }
-        if (!collectPcm(speech, pcm, MAX_SPEECH_BYTES)) speech.invalid = true
+        if (!collectPcm(speech, pcm, MAX_SPEECH_BYTES)) {
+          speech.invalid = true
+        } else {
+          omniClient?.appendAudio(pcm)
+        }
       } catch {
         speech.invalid = true
       }
@@ -609,24 +629,210 @@ export async function createDeviceGateway({
     }
   }
 
+  function reportProactiveBargeIn(session, playbackId) {
+    if (!effectiveBargeInUrl) return
+    void fetch(effectiveBargeInUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-kairos-token': token },
+      body: JSON.stringify({
+        deviceId: session.deviceId,
+        playbackId,
+        reason: 'user_voice_barge_in',
+        at: new Date().toISOString(),
+      }),
+      signal: AbortSignal.timeout(5000),
+    }).then(() => trace('barge_in.reported', { deviceId: session.deviceId, playbackId })).catch(error => {
+      trace('barge_in.report_failed', { deviceId: session.deviceId, playbackId, error: String(error) })
+    })
+  }
+
+  async function postUtterancePayload(payload) {
+    const result = await fetch(utteranceUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-kairos-token': token },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(FOREGROUND_TURN_MS),
+    })
+    if (!result.ok) throw new Error(`Kairos utterance ingress returned HTTP ${result.status}`)
+    return await result.json().catch(() => undefined)
+  }
+
+  async function streamAudioChunks(session, chunks, { deliveryId, timeoutMs, abort, isProactive, onDispatch }) {
+    const frames = playbackFrames(chunks, STREAM_START_BYTES)
+    let codec
+    try {
+      const first = (await frames.next()).value
+      abort.signal.throwIfAborted()
+      if (chunks.errored) throw chunks.errored
+      if (!first) return { status: 'failed', error: 'empty audio stream' }
+      onDispatch?.()
+      if (session.opus) {
+        codec = createOpus()
+        codec.setBitrate(24_000)
+      }
+      const id = allocateId()
+      const entry = createPending(session, id, 'play', timeoutMs, {
+        deliveryId, synthesisStarted: performance.now(), requireAutonomous: false, isProactive,
+        ledger: join(ledgerDir, `stream-${id}.json`),
+        ledgerSaved: { promise: Promise.resolve(false), resolve() {} },
+        samplesSent: 0, framesSent: 0, endSent: false,
+      })
+      const stillPlaying = () => session.pending.has(id) && !abort.signal.aborted
+      if (session.speech) session.speech.duringPlayback = true
+      const transmitting = (async () => {
+        try {
+          await send(session.socket, { type: 'play', id })
+          let frame = first
+          let nextFrameAt = performance.now() - PLAYBACK_LEAD_MS
+          while (frame && stillPlaying()) {
+            const now = performance.now()
+            nextFrameAt = Math.max(nextFrameAt, now - PLAYBACK_LEAD_MS)
+            const waitMs = Math.ceil(nextFrameAt - now)
+            if (waitMs > 0) await delay(waitMs, undefined, { signal: abort.signal })
+            if (!stillPlaying()) return
+            const bytes = codec ? opusFrame(codec, frame) : frame
+            await send(session.socket, binary(codec ? media.playOpus : media.play, id, bytes))
+            entry.framesSent++
+            entry.samplesSent += (codec ? AUDIO_FRAME_BYTES : frame.length) / 2
+            nextFrameAt += AUDIO_FRAME_MS
+            if (chunks.errored) throw chunks.errored
+            frame = (await frames.next()).value
+          }
+          if (stillPlaying()) {
+            entry.endSent = true
+            await send(session.socket, { type: 'play.end', id, samples: entry.samplesSent })
+          }
+        } catch (error) {
+          if (!stillPlaying()) return
+          entry.finish({ status: 'failed', error: error.message })
+          void send(session.socket, { type: 'cancel', id }).catch(() => {})
+        }
+      })()
+      const result = await entry.promise
+      abort.abort()
+      await transmitting
+      return result
+    } finally {
+      codec?.delete()
+      await frames.return().catch(() => {})
+    }
+  }
+
+  async function handleOmniSpeech(session, speech) {
+    if (board !== session || session.turnId !== speech.turnId || closing) return
+    const abort = new AbortController()
+    const active = { abort, deliveryId: speech.turnId, requireAutonomous: false }
+    session.play = active
+    let dispatched = false
+    try {
+      const omniTurn = await omniClient.commitSpeech(abort.signal)
+      const [playResult, transcript, frontReply] = await Promise.all([
+        streamAudioChunks(session, omniTurn.audioStream, {
+          deliveryId: speech.turnId,
+          timeoutMs: MAX_PLAY_BYTES / PCM_BYTES_PER_SECOND * 1000 + 10_000,
+          abort,
+          isProactive: false,
+          onDispatch: () => { dispatched = true },
+        }).catch(error => ({ status: 'failed', error: String(error) })),
+        omniTurn.transcriptPromise.catch(() => ''),
+        omniTurn.frontReplyPromise.catch(() => ''),
+      ])
+      if (board !== session || closing) return
+      const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : ''
+      if (!cleanTranscript && !dispatched) {
+        await forwardSpeech(session, speech)
+        return
+      }
+      if (!cleanTranscript) {
+        finishTurn(session, speech.turnId)
+        return
+      }
+      const cleanFrontReply = typeof frontReply === 'string' ? frontReply.trim() : ''
+      await postUtterancePayload({
+        text: cleanTranscript,
+        frontHandled: true,
+        ...(cleanFrontReply ? { frontReply: cleanFrontReply } : {}),
+        requestId: speech.turnId,
+        turnId: speech.turnId,
+        deviceId: session.deviceId,
+        at: speech.at,
+        endedAt: speech.endedAt,
+        observationEpoch: speech.observationEpoch,
+        duringPlayback: speech.duringPlayback,
+      })
+      finishTurn(session, speech.turnId)
+      trace('omni.speech.handled', {
+        deviceId: session.deviceId,
+        turnId: speech.turnId,
+        playStatus: playResult?.status,
+        transcriptLen: cleanTranscript.length,
+        frontReplyLen: cleanFrontReply.length,
+      })
+    } catch (error) {
+      if (!dispatched && board === session && !closing) {
+        trace('omni.speech.fallback', { deviceId: session.deviceId, turnId: speech.turnId, error: String(error) })
+        await forwardSpeech(session, speech)
+      } else {
+        finishTurn(session, speech.turnId)
+        throw error
+      }
+    } finally {
+      abort.abort()
+      if (session.play === active) session.play = undefined
+    }
+  }
+
   async function forwardSpeech(session, speech) {
     if (board !== session || session.turnId !== speech.turnId || closing) return
     const audio = await writeRecording(voiceDir, `esp32-${speech.turnId}.wav`, speech)
     if (board !== session || session.turnId !== speech.turnId || closing) return
-    const result = await fetch(utteranceUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-kairos-token': token },
-      body: JSON.stringify({
-        audioPath: audio.path, requestId: speech.turnId, turnId: speech.turnId, deviceId: session.deviceId,
-        at: speech.at, endedAt: speech.endedAt, observationEpoch: speech.observationEpoch,
-        duringPlayback: speech.duringPlayback,
-      }),
-      signal: AbortSignal.timeout(FOREGROUND_TURN_MS),
+    const disposition = await postUtterancePayload({
+      audioPath: audio.path, requestId: speech.turnId, turnId: speech.turnId, deviceId: session.deviceId,
+      at: speech.at, endedAt: speech.endedAt, observationEpoch: speech.observationEpoch,
+      duringPlayback: speech.duringPlayback,
     })
-    if (!result.ok) throw new Error(`Kairos utterance ingress returned HTTP ${result.status}`)
-    const disposition = await result.json().catch(() => undefined)
     if (disposition?.releaseTurn === true) finishTurn(session, speech.turnId)
     trace('speech.forwarded', { deviceId: session.deviceId, turnId: speech.turnId, durationMs: audio.durationMs })
+  }
+
+  async function captureFrame(body, signal) {
+    const session = getActive(body.deviceId ?? body.device)
+    if (foregroundBusy(session) || session.play || session.speech
+      || [...session.pending.values()].some(pending => pending.kind === 'sense')) {
+      throw new GatewayError('ESP32 is busy with voice or sensing', 409, 'busy', true)
+    }
+    if (session.capabilities?.camera === false) {
+      throw new GatewayError('ESP32 camera unavailable', 409, 'unavailable', false)
+    }
+    const id = allocateId()
+    const entry = createPending(session, id, 'sense', 8000, {
+      frameLimit: 1, seconds: 0, requireAutonomous: false, frames: [], audio: { chunks: [], bytes: 0 },
+    })
+    const abort = () => entry.cancel({ status: 'interrupted', error: 'The host canceled the capture' })
+    signal?.addEventListener('abort', abort, { once: true })
+    let result
+    try {
+      try {
+        await send(session.socket, { type: 'sense', id, frames: 1, seconds: 0 })
+      } catch {
+        entry.finish({ status: 'offline', error: 'ESP32 disconnected' })
+      }
+      result = await entry.promise
+    } finally {
+      signal?.removeEventListener('abort', abort)
+    }
+    if (result.status !== 'ok' || entry.invalidFrame || !entry.frames[0]) {
+      throw new GatewayError(result.error ?? 'ESP32 returned no frame', 502, 'failed', true)
+    }
+    const frame = entry.frames[0]
+    return {
+      ok: true,
+      deviceId: session.deviceId,
+      bytes: frame.bytes.length,
+      contentType: 'image/jpeg',
+      capturedAt: frame.capturedAt,
+      base64: frame.bytes.toString('base64'),
+    }
   }
 
   function releaseBoard(session) {
@@ -826,6 +1032,7 @@ export async function createDeviceGateway({
   async function play(session, body, deliveryId, ledger) {
     assertPlaybackCurrent(session, body)
     const abort = new AbortController()
+    const isProactive = body.isProactive === true || (body.turnId === undefined && body.isProactive !== false)
     const active = { abort, deliveryId, requireAutonomous: body.requireAutonomous === true }
     session.play = active
     let dispatched = false
@@ -837,7 +1044,7 @@ export async function createDeviceGateway({
     })
 
     async function start(backend, chunks, timeoutMs) {
-      const frames = playbackFrames(chunks, backend === 'qwen' ? STREAM_START_BYTES : AUDIO_FRAME_BYTES)
+      const frames = playbackFrames(chunks, (backend === 'qwen' || backend === 'omni') ? STREAM_START_BYTES : AUDIO_FRAME_BYTES)
       try {
         const first = (await frames.next()).value
         abort.signal.throwIfAborted()
@@ -863,7 +1070,7 @@ export async function createDeviceGateway({
         traceSynthesis(backend, 'ready')
         const id = allocateId()
         const entry = createPending(session, id, 'play', timeoutMs, {
-          deliveryId, synthesisStarted, requireAutonomous: active.requireAutonomous,
+          deliveryId, synthesisStarted, requireAutonomous: active.requireAutonomous, isProactive,
           ledger, ledgerSaved: Promise.withResolvers(),
           samplesSent: 0, framesSent: 0, endSent: false,
         })
@@ -935,6 +1142,19 @@ export async function createDeviceGateway({
     }
 
     try {
+      if (omniClient) {
+        let omniHandle
+        try {
+          omniHandle = await omniClient.speakText(body.text, abort.signal)
+          return await start('omni', omniHandle.audioStream, MAX_PLAY_BYTES / PCM_BYTES_PER_SECOND * 1000 + 9000)
+        } catch (error) {
+          if (dispatched || abort.signal.aborted || error instanceof GatewayError && !error.retryable) throw error
+          assertPlaybackCurrent(session, body)
+          trace('play.synthesis.fallback', { id: deliveryId, deviceId: session.deviceId, backend: 'omni', error: error.message })
+        } finally {
+          omniHandle?.cancel()
+        }
+      }
       if (qwenTts) {
         let stream
         try {
@@ -1025,6 +1245,7 @@ export async function createDeviceGateway({
         const connected = board?.socket.readyState === WebSocket.OPEN
         json(res, 200, {
           ok: true, backend: 'device-gateway', ttsBackend: qwenTts ? 'qwen' : 'windows',
+          omniRealtime: Boolean(omniClient),
           observationProtocol: 1, observationIsolated, observationEpoch: observationEpoch(),
           foregroundBusy: connected && foregroundBusy(board),
           connected, autonomous: connected && board.autonomous,
@@ -1092,6 +1313,19 @@ export async function createDeviceGateway({
         }
         return
       }
+      if ((req.method === 'GET' || req.method === 'POST') && req.url === '/camera/frame') {
+        const abort = new AbortController()
+        const closed = () => abort.abort(new GatewayError('The host canceled the capture', 409, 'interrupted', false))
+        res.once('close', closed)
+        try {
+          const body = req.method === 'POST' ? await requestBody(req) : {}
+          if (res.destroyed) closed()
+          json(res, 200, await captureFrame(body, abort.signal))
+        } finally {
+          res.removeListener('close', closed)
+        }
+        return
+      }
       if ((req.method === 'GET' || req.method === 'POST')
         && ['/snapshot', '/camera/snapshot', '/camera/snapshot/autonomous'].includes(req.url)) {
         const abort = new AbortController()
@@ -1139,6 +1373,7 @@ export async function createDeviceGateway({
 
   async function close() {
     closing = true
+    omniClient?.close()
     clearInterval(pingTimer)
     for (const socket of ws.clients) socket.terminate()
     await Promise.all([network, local].map(server => new Promise(resolve => {
@@ -1158,15 +1393,67 @@ export async function createDeviceGateway({
   }
 }
 
+async function buildOmniInstructionLoader(promptsDir, memoRsiUrl) {
+  const sections = []
+  if (promptsDir) {
+    try {
+      const base = (await readFile(join(promptsDir, 'voice-front.md'), 'utf8')).replace(/^\uFEFF/, '').trim()
+      if (base) sections.push(base)
+    } catch {
+      // optional prompt override
+    }
+  }
+  if (memoRsiUrl) {
+    const baseUrl = memoRsiUrl.replace(/\/+$/, '')
+    try {
+      let res = await fetch(`${baseUrl}/overview`, { signal: AbortSignal.timeout(2500) })
+      if (!res.ok) {
+        res = await fetch(`${baseUrl}/playbook/active`, { signal: AbortSignal.timeout(2500) })
+      }
+      if (res.ok) {
+        const data = await res.json()
+        const pb = data?.playbook ?? data
+        if (pb) {
+          const actionRules = pb?.rendered?.action?.trim()
+          const lines = [`## 当前策略状态 (Playbook v${pb.version ?? 0})`]
+          if (actionRules) lines.push(actionRules)
+          sections.push(lines.join('\n'))
+        }
+        if (Array.isArray(data?.activeMemories) && data.activeMemories.length > 0) {
+          const items = data.activeMemories
+            .slice(0, 8)
+            .map(m => {
+              const date = String(m?.occurredAt || '').slice(0, 10) || '近期'
+              const text = String(m?.rewrite || m?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+              return text ? `- [${date}] ${text}` : ''
+            })
+            .filter(Boolean)
+          if (items.length > 0) {
+            sections.push(`## 最近长期记忆摘要（仅供实时对话参考）\n${items.join('\n')}`)
+          }
+        }
+      }
+    } catch {
+      // sidecar offline; keep base instructions
+    }
+  }
+  return sections.join('\n\n')
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     host: { type: 'string' }, port: { type: 'string' }, 'ws-port': { type: 'string' },
     'data-dir': { type: 'string' }, 'token-file': { type: 'string' },
     'tls-key-file': { type: 'string' }, 'tls-cert-file': { type: 'string' },
     'utterance-url': { type: 'string' },
+    'barge-in-url': { type: 'string' },
     'tts-backend': { type: 'string', default: 'windows' },
     'qwen-tts-region': { type: 'string', default: 'beijing' },
     'qwen-tts-voice': { type: 'string', default: 'Cherry' },
+    'omni-model': { type: 'string' },
+    'omni-voice': { type: 'string', default: 'Tina' },
+    'memo-rsi-url': { type: 'string' },
+    'prompts-dir': { type: 'string' },
   } })
   const certFile = values['tls-cert-file']
   const keyFile = values['tls-key-file']
@@ -1175,17 +1462,26 @@ async function main() {
   const backend = values['tts-backend']
   if (!['windows', 'qwen'].includes(backend)) throw new Error('TTS backend must be windows or qwen')
   const utteranceUrl = values['utterance-url'] ?? DEFAULT_UTTERANCE_URL
+  const omniModel = values['omni-model']?.trim()
+  const omniKey = process.env.KAIROS_VLM_API_KEY?.trim() || process.env.QWEN_API_KEY?.trim() || process.env.DASHSCOPE_API_KEY?.trim()
   const gateway = await createDeviceGateway({
     host: values.host, port: Number(values.port ?? 8790), wsPort: Number(values['ws-port'] ?? 8791),
     dataDir: values['data-dir'] ?? process.env.KAIROS_DATA_DIR ?? 'data',
     token: tokenFile ? (await readFile(tokenFile, 'utf8')).replace(/^\uFEFF/, '').trim() : process.env.KAIROS_DEVICE_GATEWAY_TOKEN,
     tls: certFile ? { cert: await readFile(certFile), key: await readFile(keyFile) } : undefined,
     utteranceUrl,
+    bargeInUrl: values['barge-in-url'] ?? new URL('/kairos/api/esp32/barge-in', utteranceUrl).href,
     observationAuthorizationUrl: new URL('/kairos/api/esp32/observation-authorize', utteranceUrl).href,
     qwenTts: backend === 'qwen' ? {
       url: qwenTtsUrl(values['qwen-tts-region']),
       voice: values['qwen-tts-voice'],
       apiKey: process.env.KAIROS_TTS_API_KEY,
+    } : undefined,
+    omniRealtime: omniModel && omniKey ? {
+      url: omniRealtimeUrl(omniModel),
+      apiKey: omniKey,
+      voice: values['omni-voice'] ?? 'Tina',
+      loadInstructions: () => buildOmniInstructionLoader(values['prompts-dir'], values['memo-rsi-url']),
     } : undefined,
   })
   console.log(LOG_PREFIX, `device=${certFile ? 'wss' : 'ws'}://${gateway.deviceAddress.address}:${gateway.deviceAddress.port}/device local=http://127.0.0.1:${gateway.localAddress.port}`)

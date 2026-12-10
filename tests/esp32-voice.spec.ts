@@ -98,4 +98,54 @@ describe('ESP32 voice turns', () => {
     await expect(voice.utterance({ ...input, requestId: 'request-2', audioPath: join(dataDir, 'other.wav') }))
       .rejects.toThrow('必须由网关保存在语音目录')
   })
+
+  it('forwards frontReply anti-duplication instruction, uses steer during playback, and suppresses replyTo duplicate playback', async () => {
+    const { voice, prompt, notify, observations, state } = await harness()
+    const res = await voice.utterance({
+      deviceId: 'board-1',
+      requestId: 'omni-turn-1',
+      turnId: 'omni-turn-1',
+      text: '下周评审会记得提醒我带门禁卡',
+      frontReply: '好，帮你记下了。',
+      duringPlayback: true,
+    })
+    expect(res.status).toBe('accepted')
+    expect(res.releaseTurn).toBe(true)
+    expect(prompt).toHaveBeenCalledWith(
+      'master',
+      expect.stringMatching(/^esp32-utterance-/),
+      expect.stringContaining('【实时语音前台已先行口头回复】：好，帮你记下了。'),
+      'steer',
+    )
+    expect(prompt.mock.calls[0]![2]).toContain('静默后台模式')
+    expect(prompt.mock.calls[0]![2]).toContain('严禁调用 kairos_device_say')
+    expect(voice.reply(res.observationId!, '重复确认')).toEqual({ ok: true, suppressed: true })
+    expect(notify).not.toHaveBeenCalled()
+
+    const facts = new FactStore(state)
+    const events = new EventStore(state)
+    const sayTool = tools(facts, events, undefined, observations, undefined, undefined, {
+      esp32Reply: (obsId, text) => voice.reply(obsId, text),
+    }).find(tool => tool.name === 'kairos_device_say')!
+    const toolResult = await sayTool.execute(sayTool.schema.parse({ text: '重复确认', replyTo: res.observationId }), undefined)
+    expect(toolResult).toMatchObject({ ok: true, status: 'suppressed' })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('suppresses replyTo when frontHandled is true even if frontReply is empty (superseded half-turn)', async () => {
+    const { voice, prompt, notify } = await harness()
+    const res = await voice.utterance({
+      deviceId: 'board-1',
+      requestId: 'omni-turn-2',
+      turnId: 'omni-turn-2',
+      text: '那个那个',
+      frontHandled: true,
+    })
+    expect(res.status).toBe('accepted')
+    expect(res.releaseTurn).toBe(true)
+    expect(prompt.mock.calls[0]![2]).toContain('【实时语音前台已接管本轮话轮')
+    expect(prompt.mock.calls[0]![2]).not.toContain(`replyTo="${res.observationId}"`)
+    expect(voice.reply(res.observationId!, '不该补播')).toEqual({ ok: true, suppressed: true })
+    expect(notify).not.toHaveBeenCalled()
+  })
 })

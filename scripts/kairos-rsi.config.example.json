@@ -21,6 +21,8 @@
   "esp32GatewayPort": 8799,
   "esp32BridgePort": 8796,
   "esp32TtsBackend": "windows",
+  "esp32OmniModel": "qwen3.8-omni-flash-realtime",
+  "esp32OmniVoice": "Tina",
   "memoRsiEnabled": true,
   "memoRsiPort": 8795,
   "taskName": "Kairos-RSI-Supervisor"

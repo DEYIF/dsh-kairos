@@ -39,7 +39,7 @@ export interface ToolExtras {
   principal?: Principal
   timeContext?: TimeContext
   withdrawReminder?: (fact: Fact) => void
-  esp32Reply?: (observationId: string, text: string) => { ok: boolean; error?: string }
+  esp32Reply?: (observationId: string, text: string) => { ok: boolean; suppressed?: boolean; error?: string }
   extraTools?: readonly FactTool[]
 }
 
@@ -823,6 +823,9 @@ export function tools(
         if (input.replyTo !== undefined) {
           const queued = extras.esp32Reply?.(input.replyTo, input.text)
           if (queued === undefined) return { ok: false, error: 'ESP32 语音回复通道未注册' }
+          if (queued.ok && queued.suppressed) {
+            return { ok: true, status: 'suppressed', message: '实时语音前台已回复该话轮，已自动抑制重复播报；请仅在后台完成记忆或排程。' }
+          }
           return queued.ok ? { ok: true, status: 'queued', message: '已提交到本次 ESP32 话轮' } : queued
         }
         const result = await playOnEsp32({

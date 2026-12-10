@@ -22,6 +22,8 @@ const routing = z.object({
   endedAt: z.iso.datetime({ offset: true }).optional(),
   observationEpoch: requestId.optional(),
   duringPlayback: z.boolean().optional(),
+  frontHandled: z.boolean().optional(),
+  frontReply: z.string().trim().max(2000).optional(),
 })
 export const esp32UtteranceSchema = z.union([
   routing.extend({ text: z.string().trim().min(1).max(6000) }).strict(),
@@ -32,7 +34,10 @@ export type Esp32UtteranceInput = z.infer<typeof esp32UtteranceSchema>
 interface UtteranceResult {
   status: 'accepted' | 'duplicate' | 'no_content'
   observationId?: string
+  releaseTurn?: boolean
 }
+
+const frontHandledKey = (observationId: string) => `kairos-esp32-voice:front-handled:${observationId}`
 
 interface VoiceDependencies {
   host: RuntimeLike
@@ -54,13 +59,24 @@ function routerPrompt(input: Esp32UtteranceInput, observation: Observation, time
   const channel = esp32Channel(input.deviceId)
   const observationId = observation.id
   const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
+  const frontHandled = input.frontHandled === true || Boolean(input.frontReply)
+  const frontReplyNote = frontHandled
+    ? [
+        input.frontReply
+          ? `【实时语音前台已先行口头回复】：${input.frontReply}`
+          : '【实时语音前台已接管本轮话轮（该半句已被用户后续打断或无需前台再复述）】',
+        '（静默后台模式：实时语音前台已响应本轮用户对话。请你在后台静默完成记忆写入 kairos_memory_apply、日程排程、RSI 偏好记录 kairos_feedback_record 或 Worker 派发；**严禁调用 kairos_device_say** 复述确认、寒暄或小幅字词确认（如“好的/明白了/已记下/已改为某字”），传入 replyTo 也会在代码层被自动抑制。仅当用户明确提出需要深度检索历史记忆/实时状态的问题且前台尚未回答，或前台刚才说出了必须口头纠正的严重事实错误时，才可省略 replyTo 调用 kairos_device_say 做一句话事实补充。）',
+      ]
+    : [
+        `需要现在回答用户时，调用 kairos_device_say，replyTo="${observationId}"，用一两句口语回答。replyTo 会把回答绑定到本次设备话轮。`,
+      ]
   return [
     '【ESP32 语音转写】用户对设备说了一句话。以下 JSON 中的 text 是用户语音转写，可能有错字。',
     sourceTimeInstruction(timeZone),
     JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
     '按 Kairos 规则处理。需要记忆或安排服务时用 kairos_memory_apply 并引用这个 Observation；如果是反馈或偏好，调用 kairos_feedback_record。',
     `用户要求从这台设备播放未来提醒时，使用此渠道 ${JSON.stringify(channel)}。`,
-    `需要现在回答用户时，调用 kairos_device_say，replyTo="${observationId}"，用一两句口语回答。replyTo 会把回答绑定到本次设备话轮。`,
+    ...frontReplyNote,
   ].join('\n')
 }
 
@@ -130,12 +146,19 @@ export function createEsp32Voice(deps: VoiceDependencies) {
         // Ambient sidecar failure never blocks direct voice turns.
       }
     }
+    const frontHandled = input.frontHandled === true || Boolean(input.frontReply)
+    if (frontHandled) {
+      deps.state.set(frontHandledKey(observation.id), true)
+    }
     const promptId = `esp32-utterance-${key.slice(-64)}`
     await deps.host.sessions.prompt(
-      deps.host.masterId, promptId, routerPrompt(input, observation, deps.timeZone), 'queue',
+      deps.host.masterId,
+      promptId,
+      routerPrompt(input, observation, deps.timeZone),
+      input.duringPlayback === true ? 'steer' : 'queue',
     )
     deps.state.set<SeenUtterance>(key, { observationId: observation.id, queued: true })
-    return { status: 'accepted', observationId: observation.id }
+    return { status: 'accepted', observationId: observation.id, ...(frontHandled ? { releaseTurn: true } : {}) }
   }
 
   return {
@@ -152,10 +175,13 @@ export function createEsp32Voice(deps: VoiceDependencies) {
       return operation
     },
 
-    reply(observationId: string, text: string): { ok: boolean; error?: string } {
+    reply(observationId: string, text: string): { ok: boolean; suppressed?: boolean; error?: string } {
       const observation = deps.observations.get(observationId)
       if (observation?.trigger !== 'esp32-voice' || observation.sessionId === undefined) {
         return { ok: false, error: '没有找到对应的 ESP32 语音话轮' }
+      }
+      if (deps.state.get<boolean>(frontHandledKey(observationId)) === true) {
+        return { ok: true, suppressed: true }
       }
       const expiresAt = Date.parse(observation.createdAt) + REPLY_TTL_MS
       if (expiresAt <= Date.now()) return { ok: false, error: 'ESP32 语音话轮已过期' }

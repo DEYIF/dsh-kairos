@@ -147,4 +147,23 @@ describe('ESP32 output channel', () => {
     expect(esp32Kind.channel?.allowed({ device: 'kairos-szpi' }, {} as never)).toBe(true)
     expect(esp32Kind.channel?.allowed({ bridgeUrl: '' }, {} as never)).toBe(false)
   })
+
+  it('drops stale turnId replies as gone without a fallback retry', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ status: 'stale', retryable: false }), { status: 409 }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const delivery = message({
+        id: 'kairos-esp32-reply:obs-1',
+        channel: {
+          source: 'kairos-esp32',
+          thread: 'esp32:kairos-szpi',
+          address: { device: 'kairos-szpi', turnId: 'old-turn', expiresAt: new Date(Date.now() + 60_000).toISOString() },
+        },
+      })
+      await expect(esp32Kind.channel?.send({ commands: {} } as never, delivery as never)).resolves.toBe('gone')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

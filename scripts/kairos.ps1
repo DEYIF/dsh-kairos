@@ -327,8 +327,21 @@ function Start-Esp32BridgeProcess {
       '--token-file', ('"{0}"' -f $esp32GatewayToken),
       '--tls-cert-file', ('"{0}"' -f $esp32GatewayCert),
       '--tls-key-file', ('"{0}"' -f $esp32GatewayKey),
-      '--utterance-url', ('http://127.0.0.1:{0}/kairos/api/esp32/utterance' -f $cfg.serverPort)
+      '--utterance-url', ('http://127.0.0.1:{0}/kairos/api/esp32/utterance' -f $cfg.serverPort),
+      '--barge-in-url', ('http://127.0.0.1:{0}/kairos/api/esp32/barge-in' -f $cfg.serverPort)
     )
+    if ($memoRsiEnabled) {
+      $arguments += @('--memo-rsi-url', ('http://127.0.0.1:{0}' -f $memoRsiPort))
+    }
+    if ($configDir) {
+      $arguments += @('--prompts-dir', ('"{0}"' -f (Join-Path $configDir 'prompts')))
+    }
+    if ($cfg.PSObject.Properties.Name -contains 'esp32OmniModel' -and $cfg.esp32OmniModel) {
+      $arguments += @('--omni-model', ('"{0}"' -f [string]$cfg.esp32OmniModel))
+      if ($cfg.PSObject.Properties.Name -contains 'esp32OmniVoice' -and $cfg.esp32OmniVoice) {
+        $arguments += @('--omni-voice', ('"{0}"' -f [string]$cfg.esp32OmniVoice))
+      }
+    }
     $ttsBackend = [string]$cfg.esp32TtsBackend
     if ($ttsBackend) {
       $arguments += @('--tts-backend', ('"{0}"' -f $ttsBackend))
@@ -350,18 +363,24 @@ function Start-Esp32BridgeProcess {
       RedirectStandardError = $esp32BridgeErr
       PassThru = $true
     }
-    $previousTtsKey = $env:KAIROS_TTS_API_KEY
-    try {
-      if ($ttsBackend -eq 'qwen' -and -not $previousTtsKey) {
-        $userTtsKey = [Environment]::GetEnvironmentVariable('KAIROS_TTS_API_KEY', 'User')
-        if ($userTtsKey) { $env:KAIROS_TTS_API_KEY = $userTtsKey }
+    $envNames = @('KAIROS_TTS_API_KEY', 'KAIROS_VLM_API_KEY', 'QWEN_API_KEY', 'DASHSCOPE_API_KEY')
+    $prevEnv = @{}
+    foreach ($name in $envNames) {
+      $prevEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+      if (-not $prevEnv[$name]) {
+        $userVal = [Environment]::GetEnvironmentVariable($name, 'User')
+        if ($userVal) { Set-Item -Path "Env:$name" -Value $userVal }
       }
+    }
+    try {
       $process = Start-Process @launch
     } finally {
-      if ($null -eq $previousTtsKey) {
-        Remove-Item Env:\KAIROS_TTS_API_KEY -ErrorAction SilentlyContinue
-      } else {
-        $env:KAIROS_TTS_API_KEY = $previousTtsKey
+      foreach ($name in $envNames) {
+        if ($null -eq $prevEnv[$name]) {
+          Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+          Set-Item -Path "Env:$name" -Value $prevEnv[$name]
+        }
       }
     }
     [System.IO.File]::WriteAllText($esp32BridgePidPath, [string]$process.Id, [Text.UTF8Encoding]::new($false))

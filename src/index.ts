@@ -9,7 +9,7 @@ import { ReportStore } from './reports.ts'
 import { EventStore } from './events.ts'
 import { registerEventDeleteApi, type EventDeleteApiHost } from './event-delete-api.ts'
 import { inboxKind, INBOX_KIND } from './inbox-kind.ts'
-import { ESP32_HEALTH, ESP32_KIND, esp32Kind, readEsp32Health, senseOnEsp32, snapshotOnEsp32, type Esp32Config } from './esp32-kind.ts'
+import { ESP32_HEALTH, ESP32_KIND, captureFrameOnEsp32, esp32Kind, readEsp32Health, senseOnEsp32, type Esp32Config } from './esp32-kind.ts'
 import { createEsp32Voice } from './esp32-voice.ts'
 import { watchInbox } from './inbox.ts'
 import { memoryKind, MEMORY_KIND } from './kind.ts'
@@ -56,7 +56,7 @@ export const Config = z.object({
   feishuChatId: z.string().trim().default('').describe('Owner private Feishu chat_id (oc_...) if it already exists'),
   memoRsiUrl: z.string().trim().default('http://127.0.0.1:8795').describe('MemoProAgent + RSI Python sidecar 服务地址；留空则禁用主动记忆检索与自演进'),
   ambientEnabled: z.boolean().default(false).describe('启用无任务的 7x24 常驻多模态环境感知（需配合 ESP32 在线）'),
-  ambientIntervalSeconds: z.number().int().min(5).max(300).default(20).describe('常驻环境感知采样间隔秒数'),
+  ambientIntervalSeconds: z.number().int().min(1).max(300).default(1).describe('常驻环境感知采样间隔秒数'),
   ambientAudioCueEnabled: z.boolean().default(false).describe('启用本地声学提示音分类入口'),
 })
 
@@ -236,8 +236,10 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
         observations,
         ...(perception === undefined ? {} : { perception }),
         readHealth: signal => readEsp32Health({ ...bridgeOptions(), signal }),
-        captureSnapshot: (device, signal) => snapshotOnEsp32({ ...bridgeOptions(), ...(device === undefined ? {} : { device }), signal }),
+        captureFrame: (device, signal) => captureFrameOnEsp32({ ...bridgeOptions(), ...(device === undefined ? {} : { device }), signal }),
+        dataDir,
         intervalMs: options.ambientIntervalSeconds * 1_000,
+        cooldownMs: 5_000,
         signal: controller.signal,
       })
       void source.ready.then(() => observer.run()).catch(() => undefined)

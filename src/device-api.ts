@@ -8,7 +8,7 @@ const DEVICE_BARGE_IN_PATH = '/kairos/api/esp32/barge-in'
 const MAX_BODY_BYTES = 8 * 1024
 
 export interface DeviceEventOptions {
-  utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string }>
+  utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string; releaseTurn?: boolean }>
   bargeIn?: (input: { deviceId: string; playbackId?: string; reason?: string; at?: string }) => void | Promise<void>
   gatewayToken?: string
 }

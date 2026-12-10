@@ -114,4 +114,69 @@ describe('AmbientObserver & cross-modal coalescing', () => {
     const due = resolveTime({ kind: 'calendar', date: '2026-12-09', localTime: '20:00' }, { timeZone: 'Asia/Hong_Kong' })
     expect(due.at).toBe('2026-12-09T12:00:00.000Z')
   })
+
+  it('runs 1Hz zero-disk settle funnel, packs before+after frames on motion settle, and enforces 5s cooldown', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'kairos-ambient-1hz-'))
+    tempDirs.push(dataDir)
+
+    const bytesA = Buffer.alloc(3200, 0x11)
+    const bytesB = Buffer.alloc(5200, 0x77)
+    const frames = [
+      { bytes: Buffer.alloc(800, 0x00), contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:00Z' }, // blank
+      { bytes: bytesA, contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:01Z' }, // baseline
+      { bytes: bytesA, contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:02Z' }, // static
+      { bytes: bytesB, contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:03Z' }, // motion starts
+      { bytes: bytesB, contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:04Z' }, // settled -> 1 VLM call!
+      { bytes: bytesA, contentType: 'image/jpeg', capturedAt: '2026-12-10T10:00:05Z' }, // within 5s cooldown
+    ]
+
+    let idx = 0
+    let fakeNow = 100_000
+    const describeImages = vi.fn().mockResolvedValue({
+      summary: '用户从工位起身走向门口',
+      changes: ['人物站起拿起门禁卡'],
+      confidence: 0.92,
+    })
+    const observeAndRoute = vi.fn().mockResolvedValue(undefined)
+    const refreshVisualFocus = vi.fn().mockResolvedValue('近期活跃记忆实体（MemoProAgent）：门禁卡')
+    const stateMap = new Map<string, unknown>()
+    const state = {
+      get: <V>(k: string) => stateMap.get(k) as V | undefined,
+      set: <V>(k: string, v: V | undefined) => { if (v === undefined) stateMap.delete(k); else stateMap.set(k, v) },
+      keys: (p: string) => [...stateMap.keys()].filter(k => k.startsWith(p)),
+    }
+
+    const observer = new AmbientObserver({
+      bridge: { observeAndRoute, refreshVisualFocus } as unknown as ProactiveBridge,
+      observations: new ObservationStore(state),
+      perception: { describeImages },
+      readHealth: async () => ({ connected: true, autonomous: true, foregroundBusy: false, deviceId: 'board-1' }),
+      captureFrame: async () => frames[idx++]!,
+      dataDir,
+      intervalMs: 1_000,
+      cooldownMs: 5_000,
+      settleFrames: 1,
+      now: () => fakeNow,
+      signal: new AbortController().signal,
+    })
+
+    expect(await observer.tick()).toBe('skipped_blank')
+    fakeNow += 1_000
+    expect(await observer.tick()).toBe('skipped_static') // baseline recorded, 0 VLM
+    fakeNow += 1_000
+    expect(await observer.tick()).toBe('skipped_static') // unchanged, 0 VLM
+    fakeNow += 1_000
+    expect(await observer.tick()).toBe('tracking_motion') // change onset, waiting for settle
+    fakeNow += 1_000
+    expect(await observer.tick()).toBe('observed') // settled -> 1 describeImages call with 2 frames
+    fakeNow += 1_000
+    expect(await observer.tick()).toBe('skipped_cooldown') // 5s cooldown skips before calling captureFrame
+
+    expect(idx).toBe(5)
+    expect(describeImages).toHaveBeenCalledTimes(1)
+    expect(describeImages.mock.calls[0]![0].frames).toHaveLength(2)
+    expect(describeImages.mock.calls[0]![0].focusHint).toBe('近期活跃记忆实体（MemoProAgent）：门禁卡')
+    expect(observeAndRoute).toHaveBeenCalledTimes(1)
+    expect(observeAndRoute.mock.calls[0]![0].text).toContain('人物站起拿起门禁卡')
+  })
 })

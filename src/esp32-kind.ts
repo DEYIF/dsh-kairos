@@ -64,6 +64,13 @@ export interface Esp32Snapshot {
   hint?: string
 }
 
+export interface Esp32MemoryFrame {
+  bytes: Buffer
+  contentType: string
+  capturedAt: string
+  deviceId?: string
+}
+
 export interface Esp32Listen {
   path: string
   bytes: number
@@ -160,6 +167,34 @@ export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): 
     throw new Error(`ESP32 playback ${result.status}${result.detail === undefined ? '' : `: ${result.detail}`}`)
   }
   return 'gone'
+}
+
+/** Capture a single JPEG frame in memory without writing temporary disk files. */
+export async function captureFrameOnEsp32(
+  options: BridgeOptions & { device?: string; signal?: AbortSignal } = {},
+): Promise<Esp32MemoryFrame | 'busy' | 'gone'> {
+  const timeout = AbortSignal.timeout(8_000)
+  const response = await fetch(bridgeEndpoint('/camera/frame', options.bridgeUrl), {
+    method: 'POST',
+    headers: bridgeHeaders(options.token),
+    body: JSON.stringify({ deviceId: options.device }),
+    signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
+  })
+  if (response.status === 409 || response.status === 503) return 'busy'
+  if (response.status === 400 || response.status === 404) return 'gone'
+  if (!response.ok) throw new Error(`ESP32 frame capture failed: ${response.status} ${await response.text()}`)
+  const body = await response.json() as { base64?: unknown; contentType?: unknown; capturedAt?: unknown; deviceId?: unknown }
+  if (typeof body.base64 !== 'string' || body.base64.length === 0) {
+    throw new Error('ESP32 frame capture returned an invalid payload')
+  }
+  return {
+    bytes: Buffer.from(body.base64, 'base64'),
+    contentType: typeof body.contentType === 'string' ? body.contentType : 'image/jpeg',
+    capturedAt: typeof body.capturedAt === 'string' && Number.isFinite(Date.parse(body.capturedAt))
+      ? body.capturedAt
+      : new Date().toISOString(),
+    ...(typeof body.deviceId === 'string' ? { deviceId: body.deviceId } : {}),
+  }
 }
 
 /** Ask the bridge for one camera frame; the bridge owns the device URL and local file. */
@@ -319,10 +354,6 @@ const channel: SourceChannel<Esp32Config> = {
     }
     const result = await playOnEsp32(sayInput, bridgeOpts)
     if (result.status === 'played') return 'sent'
-    const notExpired = sayInput.expiresAt === undefined || Date.parse(sayInput.expiresAt) > Date.now()
-    if (result.status === 'stale' && sayInput.turnId !== undefined && sayInput.requireAutonomous !== true && notExpired) {
-      return sayOnEsp32({ ...sayInput, id: `${sayInput.id}:fallback`, turnId: undefined }, bridgeOpts)
-    }
     if (result.retryable !== false && (result.status === 'failed' || (result.status === 'offline' && sayInput.turnId === undefined))) {
       throw new Error(`ESP32 playback ${result.status}${result.detail === undefined ? '' : `: ${result.detail}`}`)
     }

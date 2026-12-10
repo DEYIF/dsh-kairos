@@ -7,6 +7,7 @@
 - `unit.md`：Event 变更后整单元重审提示词
 - `ticket.md`：Worker 交付型任务（`delivery=ticket`）提示词
 - `perception-image.md` / `perception-multi-image.md`：视觉 VLM 单帧/多帧客观描述基础提示词
+- `voice-front.md`：ESP32 全双工语音前台（Omni Realtime）系统提示词，运行时与 `Playbook[action]` 叠加
 - `proactive-router.md`：MemoProAgent 门控唤醒 DSH Router 时的候选仲裁模板
 - `memo-extract.md`：MemoProAgent 长期记忆抽取器系统提示词（保留 `EXTRACT_MEMORY_JSON:` 前缀）
 - `memo-gate.md`：MemoProAgent 介入判断门控（Gate）基础提示词（保留 `GATE_DECISION_JSON:` 前缀）
