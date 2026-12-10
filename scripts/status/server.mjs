@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { buildArchitectureSnapshot } from './architecture/introspect.mjs'
 
 const execute = promisify(execFile)
 const host = '127.0.0.1'
@@ -13,6 +14,9 @@ const staticFiles = {
   '/': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
+  '/architecture': ['architecture/index.html', 'text/html'],
+  '/architecture/app.js': ['architecture/app.js', 'text/javascript'],
+  '/architecture/style.css': ['architecture/style.css', 'text/css'],
 }
 const publicErrors = {
   status: '无法读取 Kairos Supervisor 状态，请运行 kairos.cmd status。',
@@ -25,7 +29,7 @@ function json(response, code, body) {
   response.end(JSON.stringify(body))
 }
 
-export function createStatusServer({ supervisorPort, runSupervisor }) {
+export function createStatusServer({ supervisorPort, runSupervisor, readArchitecture }) {
   const profileOrigin = `http://${host}:${supervisorPort}`
   const profileLocalhostOrigin = `http://localhost:${supervisorPort}`
   const csrfToken = randomBytes(32).toString('hex')
@@ -106,6 +110,15 @@ export function createStatusServer({ supervisorPort, runSupervisor }) {
       json(response, 200, { ...status, csrfToken })
       return
     }
+    if (method === 'GET' && url === '/api/architecture') {
+      if (typeof readArchitecture !== 'function') {
+        json(response, 503, { error: '架构视图数据源未配置。' })
+        return
+      }
+      const snapshot = await readArchitecture()
+      json(response, 200, snapshot)
+      return
+    }
     if (method === 'POST' && ['/api/start', '/api/stop', '/api/open-kairos'].includes(url)) {
       const supplied = Buffer.from(request.headers[csrfHeader] ?? '')
       if (!trustedOrigin || supplied.length !== csrfBytes.length || !timingSafeEqual(supplied, csrfBytes)) {
@@ -140,20 +153,25 @@ export function createStatusServer({ supervisorPort, runSupervisor }) {
 }
 
 async function main() {
-  const config = JSON.parse(await readFile(new URL('../kairos.config.json', import.meta.url), 'utf8'))
+  const configFilePath = process.argv[2] || process.env.KAIROS_CONFIG_PATH || fileURLToPath(new URL('../kairos.config.json', import.meta.url))
+  const config = JSON.parse(await readFile(configFilePath, 'utf8'))
   const statusPort = config.statusPort ?? 3084
   const supervisorScript = fileURLToPath(new URL('../kairos.ps1', import.meta.url))
   const runSupervisor = async (action) => {
     const { stdout } = await execute(config.powershellExe, [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', supervisorScript,
-      '-Action', action, '-SkipStatusUi',
+      '-Action', action, '-ConfigPath', configFilePath, '-SkipStatusUi',
     ], {
       windowsHide: true,
       timeout: action === 'start' ? 110_000 : 40_000,
     })
     return stdout
   }
-  const server = createStatusServer({ supervisorPort: config.serverPort, runSupervisor })
+  const server = createStatusServer({
+    supervisorPort: config.serverPort,
+    runSupervisor,
+    readArchitecture: () => buildArchitectureSnapshot(config),
+  })
   server.on('error', error => { console.error(`Kairos status UI failed: ${error.code ?? 'listen failure'}`); process.exitCode = 1 })
   server.listen(statusPort, host, () => console.log(`Kairos status UI listening on http://${host}:${statusPort}/`))
 }

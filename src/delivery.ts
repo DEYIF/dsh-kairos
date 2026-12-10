@@ -1,6 +1,6 @@
 import type { FactChannel, FactImportance } from './facts.ts'
 import { uniqueChannels } from './facts.ts'
-import { ESP32_SEND_URL } from './esp32-kind.ts'
+import { resolveEsp32SendUrl } from './esp32-kind.ts'
 
 export type ChannelTarget = 'feishu' | 'esp32'
 
@@ -27,7 +27,7 @@ export function esp32Channel(device = 'kairos-szpi'): FactChannel {
   return {
     source: 'kairos-esp32',
     thread: `esp32:${device}`,
-    address: { bridgeUrl: ESP32_SEND_URL, device },
+    address: { bridgeUrl: resolveEsp32SendUrl(), device },
   }
 }
 

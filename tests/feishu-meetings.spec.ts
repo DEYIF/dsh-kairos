@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { startRuntime } from '../../dsh-superagent-prototype/tests/fixtures/host.ts'
+import { startRuntime } from '@upstream-fixtures/host.ts'
 import { EventStore, type EventMemory } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
 import { watchInbox } from '../src/inbox.ts'

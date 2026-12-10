@@ -135,10 +135,65 @@ export interface SessionsLike {
   ): Promise<void>
 }
 
+export interface CalibrationSection {
+  id: string
+  version: string
+  roles?: readonly ('orchestrator' | 'worker')[]
+  text: string
+}
+
+export type CalibrationProvider = (context: {
+  sessionId: string
+  role: 'orchestrator' | 'worker'
+  ticketId?: string
+}) => CalibrationSection | undefined
+
+export type HarnessTelemetryEvent =
+  | {
+    type: 'session.turn'
+    sessionId: string
+    role: 'orchestrator' | 'worker'
+    calibrationVersions: Record<string, string>
+    event: unknown
+    at: string
+  }
+  | {
+    type: 'outbox.settled'
+    messageId: string
+    source: string
+    thread: string
+    status: string
+    ticketId?: string
+    at: string
+  }
+  | {
+    type: 'engine.event'
+    event: unknown
+    at: string
+  }
+
 export interface RuntimeLike {
   masterId: string
   sessions: SessionsLike
   outbox?: { withdraw(id: string): void; status?(id: string): string | undefined }
   sources: { register<C extends Record<string, unknown>>(kind: SourceKindLike<C>): () => void }
   context(kind: { kind: string; health: readonly string[] }): SourceContextLike
+  calibration?: {
+    register(provider: CalibrationProvider): () => void
+    notifyChanged(version: string, summary: string): void
+  }
+  telemetry?: {
+    subscribe(listener: (event: HarnessTelemetryEvent) => void): () => void
+  }
+  harnessPrompts?: {
+    current(): unknown
+    proposePolicyUpdate(patch: {
+      reason: string
+      baseRevision?: number
+      communication?: string
+      scope?: string
+      delivery?: string
+      skills?: Record<string, string>
+    }): Promise<{ applied: boolean; revision: number; effect: 'next-request' }>
+  }
 }

@@ -3,8 +3,20 @@ import type { SourceKindLike } from './contracts.ts'
 
 export const INBOX_KIND = 'kairos-inbox'
 export const INBOX_HEALTH = 'kairos-inbox'
-/** Loopback endpoint exposed by scripts/feishu-bridge.mjs for an outbound reply to the chat that wrote the message. */
+/** Default loopback endpoint exposed by scripts/feishu-bridge.mjs for an outbound reply to the chat that wrote the message. */
 export const INBOX_SEND_URL = 'http://127.0.0.1:8788/send'
+
+/** Resolves the active Feishu bridge send endpoint from channel metadata or process env before falling back to 8788. */
+export function resolveInboxSendUrl(addressBridgeUrl?: string): string {
+  if (typeof addressBridgeUrl === 'string' && addressBridgeUrl.trim() !== '') {
+    return addressBridgeUrl.trim()
+  }
+  const envUrl = process.env.KAIROS_BRIDGE_URL?.trim()
+  if (envUrl) return envUrl
+  const envPort = process.env.KAIROS_BRIDGE_PORT?.trim()
+  if (envPort) return `http://127.0.0.1:${envPort}/send`
+  return INBOX_SEND_URL
+}
 
 const inboxSchema = z.object({
   dir: z.string().default('').describe('消息目录；留空时使用 <stateDir>/kairos-inbox'),
@@ -78,7 +90,10 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       if (userId !== undefined && userId !== '' && !userId.startsWith('ou_')) return 'gone'
       if ((chatId === undefined || chatId === '') && (userId === undefined || userId === '')) return 'gone'
       const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
-      const response = await fetch(INBOX_SEND_URL, {
+      const sendUrl = resolveInboxSendUrl(
+        typeof message.channel.address.bridgeUrl === 'string' ? message.channel.address.bridgeUrl : undefined,
+      )
+      const response = await fetch(sendUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({

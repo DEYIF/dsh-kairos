@@ -53,11 +53,11 @@ describe('ESP32 device event API', () => {
     expect(utterance).toHaveBeenCalledWith(body)
   })
 
-  it('authorizes an observation delivery only for the authenticated gateway and current device', async () => {
+  it('accepts barge-in signals only from the authenticated device gateway', async () => {
     const { host, routes } = webServer()
-    const authorizeObservation = (id: string, deviceId: string) => id === 'delivery-1' && deviceId === 'board-1'
-    registerDeviceApi(host, runtime(), { gatewayToken: 'gateway-secret', authorizeObservation })
-    const route = routes.find(item => item.path === '/kairos/api/esp32/observation-authorize')
+    const bargeIn = vi.fn()
+    registerDeviceApi(host, runtime(), { gatewayToken: 'gateway-secret', bargeIn })
+    const route = routes.find(item => item.path === '/kairos/api/esp32/barge-in')
     expect(route).toBeDefined()
     const call = async (token: string, payload: unknown) => {
       const req = Object.assign(Readable.from([JSON.stringify(payload)]),
@@ -66,10 +66,10 @@ describe('ESP32 device event API', () => {
       await route!.handler(req, res as unknown as ServerResponse)
       return [res.writeHead.mock.calls[0]?.[0], JSON.parse(String(res.end.mock.calls[0]?.[0]))]
     }
-    const delivery = { id: 'delivery-1', deviceId: 'board-1' }
-    expect((await call('wrong-token', delivery))[0]).toBe(401)
-    expect(await call('gateway-secret', delivery)).toEqual([200, { authorized: true }])
-    expect(await call('gateway-secret', { ...delivery, deviceId: 'board-2' })).toEqual([200, { authorized: false }])
+    const payload = { deviceId: 'board-1', playbackId: 'play-1', reason: 'user_voice' }
+    expect((await call('wrong-token', payload))[0]).toBe(401)
+    expect(await call('gateway-secret', payload)).toEqual([200, { ok: true }])
+    expect(bargeIn).toHaveBeenCalledWith(payload)
   })
 
   it('prompts the Router with a fixed prompt for a sense action', async () => {

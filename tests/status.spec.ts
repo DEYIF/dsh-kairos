@@ -1,6 +1,8 @@
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
+import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { buildArchitectureSnapshot } from '../scripts/status/architecture/introspect.mjs'
 import { createStatusServer } from '../scripts/status/server.mjs'
 
 describe('Kairos status monitor', () => {
@@ -103,6 +105,54 @@ describe('Kairos status monitor', () => {
       expect(await laterRead).toMatchObject(expected)
     } finally {
       staleProbe.resolve('')
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('serves the architecture view assets and returns a gracefully degraded introspected snapshot', async () => {
+    const server = createStatusServer({
+      supervisorPort: 3083,
+      runSupervisor: async () => '{}',
+      readArchitecture: () => buildArchitectureSnapshot({
+        repoDir: resolve(process.cwd()),
+        serverPort: 59991,
+        bridgePort: 59992,
+        esp32BridgePort: 59993,
+        memoRsiPort: 59994,
+      }),
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const monitor = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    try {
+      const html = await fetch(monitor + '/architecture')
+      expect(html.status).toBe(200)
+      expect(html.headers.get('content-security-policy')).toContain("default-src 'self'")
+      expect(await html.text()).toContain('Kairos × MemoProAgent × RSI')
+
+      expect((await fetch(monitor + '/architecture/app.js')).status).toBe(200)
+      expect((await fetch(monitor + '/architecture/style.css')).status).toBe(200)
+
+      const api = await fetch(monitor + '/api/architecture')
+      expect(api.status).toBe(200)
+      const body = await api.json() as {
+        code: {
+          typescript: { files: Array<{ name: string }>; tools: string[]; frameDeltaThreshold: number }
+          python: { files: Array<{ name: string }>; routes: string[] }
+          firmware: { constants: Record<string, unknown> }
+        }
+        live: { memoRsi: { online: boolean }; esp32: { online: boolean } }
+      }
+      expect(body.code.typescript.files.some(f => f.name === 'src/ambient-observer.ts')).toBe(true)
+      expect(body.code.typescript.tools).toContain('kairos_feedback_record')
+      expect(body.code.typescript.frameDeltaThreshold).toBe(0.04)
+      expect(body.code.python.files.some(f => f.name.endsWith('memory_engine.py'))).toBe(true)
+      expect(body.code.python.routes).toContain('POST /observe')
+      expect(body.code.firmware.constants.PLAYBACK_AEC_WARMUP_MS).toBe(500)
+      expect(body.live.memoRsi.online).toBe(false)
+      expect(body.live.esp32.online).toBe(false)
+      expect(JSON.stringify(body)).not.toContain('KAIROS_WIFI_PASSWORD')
+    } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })

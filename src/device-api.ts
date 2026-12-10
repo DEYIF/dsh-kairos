@@ -5,7 +5,7 @@ import { esp32UtteranceSchema, type Esp32UtteranceInput } from './esp32-voice.ts
 
 const DEVICE_EVENT_PATH = '/kairos/api/esp32/event'
 const DEVICE_UTTERANCE_PATH = '/kairos/api/esp32/utterance'
-const OBSERVATION_AUTHORIZE_PATH = '/kairos/api/esp32/observation-authorize'
+const DEVICE_BARGE_IN_PATH = '/kairos/api/esp32/barge-in'
 const MAX_BODY_BYTES = 8 * 1024
 const DEVICE_PROMPT = [
   '用户刚刚在 ESP32 的屏幕上按下了主动感知按钮。',
@@ -35,8 +35,8 @@ export interface DeviceSenseSummary {
 export interface DeviceEventOptions {
   sense?: () => Promise<DeviceSenseSummary>
   utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string }>
+  bargeIn?: (input: { deviceId: string; playbackId?: string; reason?: string; at?: string }) => void | Promise<void>
   gatewayToken?: string
-  authorizeObservation?: (id: string, deviceId: string) => boolean | Promise<boolean>
 }
 
 function sensePrompt(summary: DeviceSenseSummary): string {
@@ -136,28 +136,34 @@ export function registerDeviceApi(
   host: RuntimeLike,
   options: DeviceEventOptions = {},
 ): () => void {
-  const authorizeObservation = options.authorizeObservation
-  const disposeAuthorization = authorizeObservation === undefined ? undefined : webServer.register({
+  const bargeIn = options.bargeIn
+  const disposeBargeIn = bargeIn === undefined ? undefined : webServer.register({
     kind: 'exact',
-    path: OBSERVATION_AUTHORIZE_PATH,
+    path: DEVICE_BARGE_IN_PATH,
     handler: async (req, res) => {
       if (req.method !== 'POST') {
         await writeResponse(res, json({ error: 'method not allowed' }, 405))
         return
       }
       if (!authorized(req, options.gatewayToken)) {
-        await writeResponse(res, json({ authorized: false }, 401))
+        await writeResponse(res, json({ error: 'unauthorized device gateway' }, 401))
         return
       }
       try {
-        const body = await readBody(req) as { id?: unknown; deviceId?: unknown } | null
-        if (typeof body?.id !== 'string' || typeof body.deviceId !== 'string') {
-          await writeResponse(res, json({ authorized: false }, 400))
+        const body = await readBody(req) as { deviceId?: unknown; playbackId?: unknown; reason?: unknown; at?: unknown } | null
+        if (typeof body?.deviceId !== 'string' || body.deviceId.trim() === '') {
+          await writeResponse(res, json({ error: 'invalid deviceId' }, 400))
           return
         }
-        await writeResponse(res, json({ authorized: await authorizeObservation(body.id, body.deviceId) }))
-      } catch {
-        await writeResponse(res, json({ authorized: false }, 503))
+        await bargeIn({
+          deviceId: body.deviceId,
+          ...(typeof body.playbackId === 'string' ? { playbackId: body.playbackId } : {}),
+          ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+          ...(typeof body.at === 'string' ? { at: body.at } : {}),
+        })
+        await writeResponse(res, json({ ok: true }))
+      } catch (error) {
+        await writeResponse(res, json({ error: error instanceof Error ? error.message : String(error) }, 400))
       }
     },
   })
@@ -189,7 +195,7 @@ export function registerDeviceApi(
   })
   const utterance = options.utterance
   if (utterance === undefined) return () => {
-    disposeAuthorization?.()
+    disposeBargeIn?.()
     disposeEvent()
   }
   const disposeUtterance = webServer.register({
@@ -225,7 +231,7 @@ export function registerDeviceApi(
     },
   })
   return () => {
-    disposeAuthorization?.()
+    disposeBargeIn?.()
     disposeUtterance()
     disposeEvent()
   }

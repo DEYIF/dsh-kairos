@@ -9,3 +9,8 @@ __pycache__/
 *.pyc
 config/.legacy-files-migrated
 promo
+services/memo-rsi-service/.venv/
+services/memo-rsi-service/vendor/
+services/memo-rsi-service/.pytest_cache/
+data/
+scripts/kairos-rsi.config.json

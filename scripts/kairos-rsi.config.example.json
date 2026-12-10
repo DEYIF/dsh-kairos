@@ -1,0 +1,27 @@
+{
+  "profileName": "kairos-rsi",
+  "repoDir": "C:\\Users\\deyif\\.gemini\\antigravity\\worktrees\\dsh-kairos\\agent_memoproagent_dsh_harness",
+  "stateDir": "E:\\dsh-kairos-rsi-state",
+  "dataDir": "E:\\Kairos-RSI\\data",
+  "configDir": "C:\\Users\\deyif\\.gemini\\antigravity\\worktrees\\dsh-kairos\\agent_memoproagent_dsh_harness\\config",
+  "dshExe": "D:\\deepseekharness\\DeepSeek Harness.exe",
+  "dshCli": "D:\\deepseekharness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
+  "nodeExe": "C:\\Program Files\\nodejs\\node.exe",
+  "powershellExe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  "feishuChatId": "oc_a7016b6071a8e14c3312cfe0537c0f60",
+  "feishuAllowedChats": [
+    "oc_a7016b6071a8e14c3312cfe0537c0f60"
+  ],
+  "serverPort": 3093,
+  "statusPort": 3094,
+  "bridgePort": 8798,
+  "voiceGatewayEnabled": false,
+  "esp32BridgeEnabled": true,
+  "esp32GatewayHost": "192.168.137.1",
+  "esp32GatewayPort": 8799,
+  "esp32BridgePort": 8796,
+  "esp32TtsBackend": "windows",
+  "memoRsiEnabled": true,
+  "memoRsiPort": 8795,
+  "taskName": "Kairos-RSI-Supervisor"
+}

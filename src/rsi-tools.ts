@@ -1,0 +1,138 @@
+import { z } from 'zod'
+import type { MemoRsiClient, PlaybookSnapshot } from './memo-rsi-client.ts'
+import type { FactTool } from './tools.ts'
+
+export interface RsiToolsDeps {
+  client: MemoRsiClient
+  onPlaybookUpdated?(snapshot: PlaybookSnapshot): void
+  onSourceRevoked?(sourceId: string): void
+  defaultActor?: string
+}
+
+const feedbackSchema = z.object({
+  text: z.string().trim().min(1).max(2000).describe('用户的明确偏好、纠偏或习惯规则原文'),
+  linkedTraceId: z.string().trim().min(1).max(128).optional().describe('可选：关联的主动介入 traceId（如 tr_...）'),
+  modality: z.enum(['feishu', 'voice', 'vision', 'audio_cue']).optional().describe('反馈来源模态'),
+  actor: z.string().trim().min(1).max(120).optional().describe('反馈人标识；缺省为 owner'),
+}).strict()
+
+const rollbackSchema = z.object({
+  targetVersion: z.number().int().min(0).describe('要回滚到的历史 Playbook 版本号'),
+  reason: z.string().trim().min(1).max(500).describe('回滚原因'),
+}).strict()
+
+const revokeSchema = z.object({
+  sourceId: z.string().trim().min(1).max(256).describe('要立即撤回/遗忘的来源记录 ID（如 feishu:om_...）'),
+  reason: z.string().trim().min(1).max(500).describe('撤回或纠正原因'),
+}).strict()
+
+export function rsiTools(deps: RsiToolsDeps): FactTool[] {
+  return [
+    {
+      name: 'kairos_feedback_record',
+      description: '当用户明确表达对主动服务时机、频率、渠道、内容风格的偏好、抱怨或纠偏（如“以后准备出门再提醒”“别用音箱播，直接私聊飞书”）时调用。立即更新个人策略 Playbook 版本，并实时同步到 MemoProAgent Gate 与后续所有 DSH 会话。',
+      schema: feedbackSchema,
+      async execute(raw, signal) {
+        const input = raw as z.infer<typeof feedbackSchema>
+        try {
+          const result = await deps.client.recordFeedback({
+            feedbackId: `fb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+            actor: input.actor ?? deps.defaultActor ?? 'owner',
+            text: input.text,
+            ...(input.linkedTraceId === undefined ? {} : { linkedTraceId: input.linkedTraceId }),
+            ...(input.modality === undefined ? {} : { modality: input.modality }),
+            occurredAt: new Date().toISOString(),
+          }, signal)
+          const snapshot = await deps.client.activePlaybook(signal)
+          deps.onPlaybookUpdated?.(snapshot)
+          return {
+            ok: true,
+            playbookVersion: result.playbookVersion,
+            changedSlots: result.changedSlots,
+            diffSummary: result.diffSummary,
+          }
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
+      },
+    },
+    {
+      name: 'kairos_playbook_status',
+      description: '查看当前生效的个人主动策略 Playbook 版本号和各阶段规则（gate / agenda / arbitration / action）。',
+      schema: z.object({}).strict(),
+      async execute(_raw, signal) {
+        try {
+          const snapshot = await deps.client.activePlaybook(signal)
+          deps.onPlaybookUpdated?.(snapshot)
+          return {
+            ok: true,
+            version: snapshot.version,
+            parentVersion: snapshot.parentVersion,
+            triggerType: snapshot.triggerType,
+            changeSummary: snapshot.changeSummary,
+            rules: snapshot.rules.filter(rule => rule.status === 'active').map(rule => ({
+              id: rule.id,
+              slot: rule.slot,
+              kind: rule.kind,
+              text: rule.text,
+              confidence: rule.confidence,
+            })),
+          }
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
+      },
+    },
+    {
+      name: 'kairos_playbook_rollback',
+      description: '将个人主动策略 Playbook 回滚到指定历史版本（v0, v1, ...），用于撤销不合适的自适应策略。',
+      schema: rollbackSchema,
+      async execute(raw, signal) {
+        const input = raw as z.infer<typeof rollbackSchema>
+        try {
+          const snapshot = await deps.client.rollbackPlaybook(input.targetVersion, input.reason, signal)
+          deps.onPlaybookUpdated?.(snapshot)
+          return {
+            ok: true,
+            playbookVersion: snapshot.version,
+            changeSummary: snapshot.changeSummary,
+          }
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
+      },
+    },
+    {
+      name: 'kairos_rsi_reflect',
+      description: '触发一次慢回路反思与历史回放回归门禁（基于隐式打断/忽略/采纳轨迹生成候补策略，零回归才晋升版本）。',
+      schema: z.object({}).strict(),
+      async execute(_raw, signal) {
+        try {
+          const report = await deps.client.reflect(signal)
+          if (report.promoted) {
+            const snapshot = await deps.client.activePlaybook(signal)
+            deps.onPlaybookUpdated?.(snapshot)
+          }
+          return { ok: true, ...report }
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
+      },
+    },
+    {
+      name: 'kairos_source_revoke',
+      description: '当用户明确要求遗忘、撤回或作废某条历史消息/记忆来源时调用，立即阻断其参与后续检索与主动介入。',
+      schema: revokeSchema,
+      async execute(raw, signal) {
+        const input = raw as z.infer<typeof revokeSchema>
+        try {
+          const result = await deps.client.revokeSource(input.sourceId, input.reason, signal)
+          deps.onSourceRevoked?.(input.sourceId)
+          return result
+        } catch (error) {
+          return { ok: false, error: String(error) }
+        }
+      },
+    },
+  ]
+}

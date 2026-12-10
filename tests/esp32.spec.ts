@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ESP32_SEND_URL, discardObservationCapture, esp32Kind, listenOnEsp32, revokeObservationPlayback, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
+import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -16,21 +16,6 @@ function message(overrides: Record<string, unknown> = {}) {
 }
 
 describe('ESP32 output channel', () => {
-  it('authenticates observation cleanup and playback revocation as gateway admin requests', async () => {
-    const send = vi.fn(async (_url: string, init: RequestInit) =>
-      new Response(null, { status: new Headers(init.headers).get('authorization') === 'Bearer test-gateway-token' ? 204 : 401 }))
-    vi.stubGlobal('fetch', send)
-    try {
-      const options = { token: 'test-gateway-token' }
-      await discardObservationCapture('sense-20260101T000000000Z-0123abcd', options)
-      await revokeObservationPlayback('delivery-1', options)
-      expect(send.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
-        '/observation/capture/delete', '/observation/playback/revoke',
-      ])
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
   it('posts an announcement to the bridge', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, status: 'played' }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)

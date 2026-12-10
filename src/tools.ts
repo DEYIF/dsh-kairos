@@ -5,9 +5,7 @@ import type { FactChannel, FactImportance, FactStore } from './facts.ts'
 import { factChannels, primaryChannel } from './facts.ts'
 import type { RuntimeLike } from './contracts.ts'
 import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
-import type { Esp32EventCorrectionTurn } from './esp32-voice.ts'
 import { inboxRelaySources, type FeishuMessageSource, type InboxSources, type RelayMessage } from './inbox-source.ts'
-import { InboxEffects } from './inbox-effects.ts'
 import type { JsonState, KeyValueState } from './data.ts'
 import { listenOnEsp32, playOnEsp32, snapshotOnEsp32 } from './esp32-kind.ts'
 import type { SenseOutcome } from './sense-service.ts'
@@ -31,11 +29,9 @@ import type { DeliveryAudience, Principal } from './audience.ts'
 import { DEFAULT_TIME_ZONE, localDate, resolveTime, timeIntentSchema } from './time.ts'
 import type { TimeContext } from './time.ts'
 import type { Fact } from './facts.ts'
-import { handleVoiceEventCorrection, voiceEventCorrectionSchema } from './voice-event-correction.ts'
 
 export interface ToolExtras {
   inboxState?: Pick<KeyValueState, 'get' | 'set'> & Partial<Pick<JsonState, 'transaction'>>
-  inboxEffects?: InboxEffects
   availability?: AvailabilityStore
   reports?: ReportStore
   workspaceDir?: string
@@ -44,14 +40,14 @@ export interface ToolExtras {
   timeContext?: TimeContext
   withdrawReminder?: (fact: Fact) => void
   esp32Reply?: (observationId: string, text: string) => { ok: boolean; error?: string }
-  esp32Correction?: (message: RelayMessage) => Esp32EventCorrectionTurn | undefined
+  extraTools?: readonly FactTool[]
 }
 
-interface FactTool {
+export interface FactTool {
   name: string
   description: string
   schema: z.ZodType
-  execute(args: unknown, signal: AbortSignal | undefined, inbox?: InboxSources, correction?: Esp32EventCorrectionTurn): Promise<unknown>
+  execute(args: unknown, signal: AbortSignal | undefined, inbox?: InboxSources): Promise<unknown>
 }
 
 const messageOriginSchema = z.object({ kind: z.literal('message'), id: z.string().min(1) })
@@ -308,7 +304,6 @@ export function tools(
   sense?: SenseRunner,
   extras: ToolExtras = {},
 ): FactTool[] {
-  const inboxEffects = extras.inboxEffects ?? (extras.inboxState === undefined ? undefined : new InboxEffects(extras.inboxState))
   const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
@@ -462,7 +457,7 @@ export function tools(
       },
     },
   ]
-  const extraTools: FactTool[] = []
+  const extraTools: FactTool[] = [...(extras.extraTools ?? [])]
   if (extras.availability !== undefined) {
     const availability = extras.availability
     extraTools.push(
@@ -642,37 +637,7 @@ export function tools(
   }
   return [
     ...durableFacts,
-    ...(inboxEffects === undefined ? [] : [
-      {
-        name: 'kairos_inbox_effects',
-        description: '查询当前飞书消息的旧业务和观察进度。明确没有相应需求时可将仍未完成的一侧标为跳过。',
-        schema: z.object({ origin: messageOriginSchema, skipBusiness: z.boolean().optional(), skipObservation: z.boolean().optional() }),
-        async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
-          const input = raw as { origin: z.infer<typeof messageOriginSchema>; skipBusiness?: boolean; skipObservation?: boolean }
-          try {
-            const source = meetingSource(inbox, input.origin)
-            if (source === undefined) return { ok: false, error: '需要当前飞书消息来源' }
-            if (input.skipBusiness) inboxEffects.skip(source, 'business')
-            if (input.skipObservation && inboxEffects.get(source)?.observationEnabled) inboxEffects.skip(source, 'observation')
-            return { ok: true, effects: inboxEffects.get(source) }
-          } catch (error) {
-            return { ok: false, error: String(error) }
-          }
-        },
-      },
-    ]),
     ...(memory === undefined ? [] : [
-      ...(extras.esp32Correction === undefined ? [] : [{
-        name: 'kairos_voice_event_correction',
-        description: '在已经确认由 ESP32 发起的前台话轮中，查询或改期同一授权飞书群内的已有事件，并保留原事件及关联服务。',
-        schema: voiceEventCorrectionSchema,
-        async execute(raw: unknown, _signal: AbortSignal | undefined, _inbox?: InboxSources, correction?: Esp32EventCorrectionTurn) {
-          return handleVoiceEventCorrection(raw as z.infer<typeof voiceEventCorrectionSchema>, correction, events, input => {
-            const apply = () => memory.apply(input)
-            return extras.inboxState?.transaction?.(apply) ?? apply()
-          }, extras.timeContext ?? {})
-        },
-      }]),
       {
         name: 'kairos_memory_apply',
         description: '创建或更新 Event 和 ProactiveUnit。只改期或只取消提醒时使用 serviceUpdate 并留空 services，原材料继续执行。其余更新提交完整 services，未提交的未完成服务会被取消。Event 是记忆根，不使用裸 Fact 工具。',
@@ -681,24 +646,13 @@ export function tools(
           const input = raw as z.infer<typeof memoryApplySchema>
           try {
             const event = scopedEvent(input.event, inbox, input.origin)
-            const apply = () => memory.apply({
+            return { ok: true, ...memory.apply({
               event,
               services: input.services,
               ...(input.serviceUpdate === undefined ? {} : { serviceUpdate: input.serviceUpdate }),
               ...(input.importance === undefined ? {} : { importance: input.importance }),
               fallbackChannel: input.fallbackChannel,
-            })
-            if (inboxEffects === undefined || event.source === undefined) return { ok: true, ...apply() }
-            const receipt = inboxEffects.applyBusiness(event.source, event.eventKey, () => {
-              const result = apply()
-              return {
-                eventId: result.event.id, unitId: result.unit.id,
-                factIds: result.facts.map(fact => fact.id), cancelledIds: result.cancelled.map(fact => fact.id),
-              }
-            })
-            return { ok: true, receipt, event: events.get(receipt.eventId), unit: units?.get(receipt.unitId),
-              facts: receipt.factIds.flatMap(id => store.get(id) ?? []),
-              cancelled: receipt.cancelledIds.flatMap(id => store.get(id) ?? []) }
+            }) }
           } catch (error) {
             return { ok: false, error: String(error), unitStaysPaused: true }
           }
@@ -1111,8 +1065,7 @@ export function registerFactTools(
   const disposers: (() => void)[] = []
   const seen = new WeakSet<AgentLike>()
   let inboxSources: InboxSources | undefined
-  let correction: Esp32EventCorrectionTurn | undefined
-  if (extras.inboxState !== undefined || extras.esp32Correction !== undefined) {
+  if (extras.inboxState !== undefined) {
     const inboxState = extras.inboxState
     const offSession = ctx.on('session/event', (session, event) => {
       if (session.id !== host.masterId) return
@@ -1120,18 +1073,14 @@ export function registerFactTools(
       if (active !== undefined && active !== session) return
       if (event.type === 'turn/start' || event.type === 'turn/end') {
         inboxSources = undefined
-        correction = undefined
       }
       if (event.type !== 'user/message' || event.data?.source === undefined) return
-      const sources = inboxState === undefined ? undefined : inboxRelaySources(inboxState, event.data)
+      const sources = inboxRelaySources(inboxState, event.data)
       if (sources !== undefined) inboxSources = sources
-      const voice = extras.esp32Correction?.(event.data)
-      if (voice !== undefined) correction = voice
     })
     const offStatus = ctx.on('agent/status', ({ agent, status }) => {
       if (agent.id === host.masterId && status === 'idle') {
         inboxSources = undefined
-        correction = undefined
       }
     })
     if (typeof offSession === 'function') disposers.push(offSession)
@@ -1156,14 +1105,7 @@ export function registerFactTools(
         },
         async execute(args: unknown, execution: { signal?: AbortSignal }) {
           const input = spec.schema.parse(args)
-          const voice = correction
-          if (voice !== undefined && spec.name !== 'kairos_voice_event_correction') {
-            const replyTo = typeof input === 'object' && input !== null && 'replyTo' in input ? input.replyTo : undefined
-            if (spec.name !== 'kairos_device_say' || replyTo !== voice.observationId) {
-              return { ok: false, error: '请按当前设备话轮查询或更正指定事件，再回复本话轮' }
-            }
-          }
-          const result = await spec.execute(input, execution?.signal, inboxSources, inboxSources === undefined ? voice : undefined)
+          const result = await spec.execute(input, execution?.signal, inboxSources)
           return omitUndefinedProperties(result)
         },
       }))

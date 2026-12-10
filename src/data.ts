@@ -198,7 +198,13 @@ export function scopedContext(base: SourceContextLike, dataDir: string, state: K
   return new Proxy(base, {
     get(target, property, receiver) {
       if (property === 'state') return state
-      if (property === 'deployment') return { ...target.deployment, stateDir: dataDir, configDir }
+      if (property === 'deployment') {
+        try {
+          return { ...target.deployment, stateDir: dataDir, configDir }
+        } catch {
+          return { stateDir: dataDir, configDir }
+        }
+      }
       const value = Reflect.get(target, property, target)
       return typeof value === 'function' ? value.bind(target) : value
     },

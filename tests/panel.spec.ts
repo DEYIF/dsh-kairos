@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { reviewedKey } from '../src/agenda.ts'
 import type { Availability, AvailabilityStore } from '../src/availability.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
 import { EventStore } from '../src/events.ts'
@@ -33,20 +32,17 @@ function fact(overrides: Partial<Fact> & Pick<Fact, 'id' | 'status'>): Fact {
 }
 
 function sourceWith(overrides: {
-  reviewed?: Fact[]
   threads?: Record<string, unknown>
   tickets?: Record<string, unknown>
-  agenda?: Record<string, unknown>
-}): SourceContextLike {
-  const reviewed = new Set((overrides.reviewed ?? []).map(item => reviewedKey(item)))
+} = {}): SourceContextLike {
   return {
     deployment: { stateDir: 'E:/dsh-kairos-state' },
     ready: Promise.resolve(),
     configured: () => true,
-    config: () => overrides.agenda ?? { intervalSeconds: 60, maxFacts: 3 },
+    config: () => undefined,
     receive: () => 'stored',
     state: {
-      get: key => (reviewed.has(key) ? true : undefined),
+      get: () => undefined,
       set: () => undefined,
       keys: () => [],
     },
@@ -67,7 +63,7 @@ function sourceWith(overrides: {
 }
 
 describe('panel overview', () => {
-  it('projects status counts, review state and attached tickets', () => {
+  it('projects status counts and attached tickets', () => {
     const stored = fact({ id: 'stored-1', status: 'stored', delivery: 'ticket', createdAt: '2026-11-20T00:00:00.000Z' })
     const notify = fact({ id: 'notify-1', status: 'stored', delivery: 'notify', createdAt: '2026-11-21T00:00:00.000Z' })
     const waiting = fact({ id: 'waiting-1', status: 'waiting', delivery: 'notify', dueAt: '2026-11-27T00:00:00.000Z', createdAt: '2026-11-22T00:00:00.000Z' })
@@ -98,30 +94,14 @@ describe('panel overview', () => {
       due: 1,
       done: 1,
       cancelled: 1,
-      reviewed: 0,
-      pendingReview: 1,
     })
     expect(overview.facts.map(item => item.id)).toEqual([
       'stored-1', 'notify-1', 'waiting-1', 'due-1', 'done-1', 'cancelled-1',
     ])
     expect(overview.facts[0]).toMatchObject({
       delivery: 'ticket',
-      reviewed: false,
       tickets: [{ id: 'ticket-1', title: '整理清单', state: 'open', stage: 'working' }],
     })
-    expect(overview.agenda).toEqual({ intervalSeconds: 60, maxFacts: 3, reviewed: 0, pendingReview: 1 })
-  })
-
-  it('counts reviewed stored facts and excludes them from the pending agenda', () => {
-    const reviewed = fact({ id: 'reviewed-1', status: 'stored', delivery: 'ticket' })
-    const pending = fact({ id: 'pending-1', status: 'stored', delivery: 'ticket' })
-    const source = sourceWith({ reviewed: [reviewed] })
-
-    const overview = buildOverview(source, [reviewed, pending])
-    expect(overview.counts.reviewed).toBe(1)
-    expect(overview.counts.pendingReview).toBe(1)
-    expect(overview.agenda.reviewed).toBe(1)
-    expect(overview.agenda.pendingReview).toBe(1)
   })
 
   it('lists each event once and associates live services with their event or legacy unit', () => {

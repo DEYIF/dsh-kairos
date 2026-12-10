@@ -1,5 +1,3 @@
-import { AGENDA_KIND, type AgendaConfig } from './agenda-kind.ts'
-import { reviewedKey } from './agenda.ts'
 import type { Availability, AvailabilityStore } from './availability.ts'
 import type { SourceContextLike } from './contracts.ts'
 import type { EventMemory, EventStore } from './events.ts'
@@ -22,7 +20,6 @@ export interface PanelTicket {
 
 export interface PanelFact extends Fact {
   delivery: FactDelivery
-  reviewed: boolean
   tickets: PanelTicket[]
 }
 
@@ -42,8 +39,6 @@ export interface PanelCounts {
   due: number
   done: number
   cancelled: number
-  reviewed: number
-  pendingReview: number
 }
 
 export interface PanelAvailability {
@@ -56,12 +51,6 @@ export interface PanelOverview {
   generatedAt: string
   stateDir: string
   counts: PanelCounts
-  agenda: {
-    intervalSeconds: number
-    maxFacts: number
-    reviewed: number
-    pendingReview: number
-  }
   availability: PanelAvailability
   facts: PanelFact[]
   events: PanelEvent[]
@@ -183,13 +172,9 @@ function count(facts: readonly PanelFact[]): PanelCounts {
     due: 0,
     done: 0,
     cancelled: 0,
-    reviewed: 0,
-    pendingReview: 0,
   }
   for (const fact of facts) {
     counts[fact.status] += 1
-    if (fact.reviewed) counts.reviewed += 1
-    if (fact.status === 'stored' && fact.delivery !== 'notify' && !fact.reviewed) counts.pendingReview += 1
   }
   return counts
 }
@@ -205,18 +190,15 @@ export function buildOverview(
   memory?: PanelMemory,
 ): PanelOverview {
   const rows: PanelFact[] = facts.map(fact => {
-    const reviewed = Boolean(source.state.get<boolean>(reviewedKey(fact)))
     const tickets = ticketIds(source.threads.get(factThreadKey(fact))).map(id => ticketView(source, id))
     return {
       ...fact,
       delivery: factDelivery(fact),
-      reviewed,
       tickets,
     }
   }).sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 
   const counts = count(rows)
-  const agenda = source.config<AgendaConfig>(AGENDA_KIND)
   const availabilityItems = (availability?.list() ?? [])
     .filter(item => Date.parse(item.endAt) > now.getTime())
     .sort((a, b) => a.startAt.localeCompare(b.startAt))
@@ -224,12 +206,6 @@ export function buildOverview(
     generatedAt: now.toISOString(),
     stateDir: source.deployment.stateDir,
     counts,
-    agenda: {
-      intervalSeconds: agenda?.intervalSeconds ?? 900,
-      maxFacts: agenda?.maxFacts ?? 8,
-      reviewed: counts.reviewed,
-      pendingReview: counts.pendingReview,
-    },
     availability: {
       busy: (availability?.busy(now).length ?? 0) > 0,
       nextAvailableAt: availability?.nextAvailableAt(now) ?? now.toISOString(),
@@ -250,8 +226,7 @@ export interface PanelApiHost {
 
 interface PanelCapabilities {
   canDeleteEvents: boolean
-  canViewObservationTask?: boolean
-  canViewPeople?: boolean
+  canViewRsi?: boolean
   statusUrl?: string
 }
 

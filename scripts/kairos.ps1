@@ -1,14 +1,15 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [Parameter(Mandatory = $true, Position = 0)]
   [ValidateSet('install', 'uninstall', 'start', 'stop', 'status', 'status-json', 'status-ui', 'status-start', 'status-stop', 'status-state', 'status-serve', 'profile-url', 'logs', 'supervise')]
   [string]$Action,
+  [string]$ConfigPath = '',
   [switch]$SkipStatusUi
 )
 
 $ErrorActionPreference = 'Stop'
 $scriptDir = $PSScriptRoot
-$configPath = Join-Path $scriptDir 'kairos.config.json'
+$configPath = if ([string]::IsNullOrWhiteSpace($ConfigPath)) { Join-Path $scriptDir 'kairos.config.json' } else { (Resolve-Path -LiteralPath $ConfigPath).Path }
 if (-not (Test-Path -LiteralPath $configPath)) {
   throw "Missing config: $configPath"
 }
@@ -78,7 +79,28 @@ if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePython' -and $cfg.esp32B
   $esp32BridgePython = [string]$cfg.esp32BridgePython
 }
 
-$serverPattern = '--profile\s+kairos'
+$profileName = 'kairos'
+if ($cfg.PSObject.Properties.Name -contains 'profileName' -and $cfg.profileName) {
+  $profileName = [string]$cfg.profileName
+}
+$memoRsiEnabled = $false
+if ($cfg.PSObject.Properties.Name -contains 'memoRsiEnabled') {
+  $memoRsiEnabled = [bool]$cfg.memoRsiEnabled
+}
+$memoRsiPort = 8795
+if ($cfg.PSObject.Properties.Name -contains 'memoRsiPort' -and $cfg.memoRsiPort) {
+  $memoRsiPort = [int]$cfg.memoRsiPort
+}
+$memoRsiPython = Join-Path ([string]$cfg.repoDir) 'services\memo-rsi-service\.venv\Scripts\python.exe'
+if ($cfg.PSObject.Properties.Name -contains 'memoRsiPython' -and $cfg.memoRsiPython) {
+  $memoRsiPython = [string]$cfg.memoRsiPython
+}
+$memoRsiOut = Join-Path $logDir 'memo-rsi.out.log'
+$memoRsiErr = Join-Path $logDir 'memo-rsi.err.log'
+$memoRsiPidPath = Join-Path $runDir 'memo-rsi.pid'
+$memoRsiPattern = 'uvicorn.*app:app'
+
+$serverPattern = "--profile\s+$([regex]::Escape($profileName))"
 $bridgePattern = 'feishu-bridge\.mjs'
 $voiceGatewayPattern = 'src[\\/]index\.mjs'
 $esp32BridgePattern = 'esp32-(idf-bridge\.py|device-gateway\.mjs)'
@@ -408,6 +430,80 @@ function Wait-Esp32BridgeReady([int]$seconds = 20) {
   return $false
 }
 
+function Test-MemoRsiReady {
+  if (-not $memoRsiEnabled) { return $true }
+  return Test-Http ("http://127.0.0.1:{0}/health" -f $memoRsiPort)
+}
+
+function Get-MemoRsiPid {
+  if (-not (Test-Path -LiteralPath $memoRsiPidPath)) { return 0 }
+  try { return [int](Get-Content -LiteralPath $memoRsiPidPath -Raw).Trim() } catch { return 0 }
+}
+
+function Start-MemoRsiProcess {
+  if (-not $memoRsiEnabled) { return $null }
+  if (Test-MemoRsiReady) {
+    Append-Log "memo-rsi sidecar already healthy on port $memoRsiPort"
+    return $null
+  }
+  if (-not (Test-Path -LiteralPath $memoRsiPython)) {
+    Append-Log "memo-rsi python not found: $memoRsiPython"
+    return $null
+  }
+  Rotate-Log $memoRsiOut
+  Rotate-Log $memoRsiErr
+  $serviceDir = Join-Path ([string]$cfg.repoDir) 'services\memo-rsi-service'
+  $prevDir = $env:MEMO_RSI_DATA_DIR
+  $prevPort = $env:MEMO_RSI_PORT
+  $secretNames = @('MEMO_RSI_API_KEY', 'KAIROS_VLM_API_KEY', 'QWEN_API_KEY', 'DASHSCOPE_API_KEY')
+  $previousSecrets = @{}
+  foreach ($name in $secretNames) {
+    $previousSecrets[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    if (-not $previousSecrets[$name]) {
+      $userValue = [Environment]::GetEnvironmentVariable($name, 'User')
+      if ($userValue) { Set-Item -Path "Env:$name" -Value $userValue }
+    }
+  }
+  try {
+    $env:MEMO_RSI_DATA_DIR = (Join-Path $dataDir 'memo-rsi')
+    $env:MEMO_RSI_PORT = [string]$memoRsiPort
+    $process = Start-Process -FilePath $memoRsiPython `
+      -ArgumentList @('-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', [string]$memoRsiPort) `
+      -WorkingDirectory $serviceDir `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput $memoRsiOut `
+      -RedirectStandardError $memoRsiErr `
+      -PassThru
+    Set-Content -LiteralPath $memoRsiPidPath -Value ([string]$process.Id) -Encoding ascii
+    Append-Log "memo-rsi started pid=$($process.Id) port=$memoRsiPort"
+    return $process
+  } finally {
+    if ($null -eq $prevDir) { Remove-Item Env:\MEMO_RSI_DATA_DIR -ErrorAction SilentlyContinue } else { $env:MEMO_RSI_DATA_DIR = $prevDir }
+    if ($null -eq $prevPort) { Remove-Item Env:\MEMO_RSI_PORT -ErrorAction SilentlyContinue } else { $env:MEMO_RSI_PORT = $prevPort }
+    foreach ($name in $secretNames) {
+      if ($null -eq $previousSecrets[$name]) {
+        Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+      } else {
+        Set-Item -Path "Env:$name" -Value $previousSecrets[$name]
+      }
+    }
+  }
+}
+
+function Stop-MemoRsiProcess {
+  $pidValue = Get-MemoRsiPid
+  if ($pidValue -gt 0) { Stop-Tree $pidValue $memoRsiPattern }
+  Remove-Item -LiteralPath $memoRsiPidPath -Force -ErrorAction SilentlyContinue
+}
+
+function Wait-MemoRsiReady([int]$seconds = 20) {
+  for ($i = 0; $i -lt $seconds; $i++) {
+    if (Test-MemoRsiReady) { return $true }
+    Start-Sleep -Seconds 1
+  }
+  return $false
+}
+
 function Wait-Ready([scriptblock]$check, [int]$seconds, $process) {
   for ($i = 0; $i -lt $seconds; $i++) {
     if ($process -and $process.HasExited) { return $false }
@@ -423,7 +519,7 @@ function Start-ServerProcess {
   $arguments = @(
     '--expose-internals',
     [string]$cfg.dshCli,
-    '--profile', 'kairos',
+    '--profile', $profileName,
     '--no-open'
   )
   $workingDirectory = $env:SystemDrive + '\'
@@ -434,6 +530,8 @@ function Start-ServerProcess {
   $previousDataDir = $env:KAIROS_DATA_DIR
   $previousConfigDir = $env:KAIROS_CONFIG_DIR
   $previousStatusPort = $env:KAIROS_STATUS_PORT
+  $previousBridgePort = $env:KAIROS_BRIDGE_PORT
+  $previousEsp32BridgePort = $env:KAIROS_ESP32_BRIDGE_PORT
   $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_DEVICE_GATEWAY_TOKEN')
   $previousSecrets = @{}
   foreach ($name in $secretNames) {
@@ -452,6 +550,8 @@ function Start-ServerProcess {
     $env:KAIROS_DATA_DIR = $dataDir
     $env:KAIROS_CONFIG_DIR = $configDir
     $env:KAIROS_STATUS_PORT = [string]$statusPort
+    $env:KAIROS_BRIDGE_PORT = [string]$cfg.bridgePort
+    $env:KAIROS_ESP32_BRIDGE_PORT = [string]$esp32BridgePort
     if (Test-Path -LiteralPath $gitUsrBin) {
       $env:PATH = $gitUsrBin + ';' + $env:PATH
     }
@@ -483,6 +583,16 @@ function Start-ServerProcess {
       Remove-Item Env:\KAIROS_STATUS_PORT -ErrorAction SilentlyContinue
     } else {
       $env:KAIROS_STATUS_PORT = $previousStatusPort
+    }
+    if ($null -eq $previousBridgePort) {
+      Remove-Item Env:\KAIROS_BRIDGE_PORT -ErrorAction SilentlyContinue
+    } else {
+      $env:KAIROS_BRIDGE_PORT = $previousBridgePort
+    }
+    if ($null -eq $previousEsp32BridgePort) {
+      Remove-Item Env:\KAIROS_ESP32_BRIDGE_PORT -ErrorAction SilentlyContinue
+    } else {
+      $env:KAIROS_ESP32_BRIDGE_PORT = $previousEsp32BridgePort
     }
     foreach ($name in $secretNames) {
       $old = $previousSecrets[$name]
@@ -554,7 +664,7 @@ function Install-Task {
     throw "Task $($cfg.taskName) is running. Stop it before reinstalling."
   }
   $scriptPath = Join-Path $scriptDir 'kairos.ps1'
-  $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action supervise' -f $scriptPath
+  $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action supervise -ConfigPath "{1}"' -f $scriptPath, $configPath
   $action = New-ScheduledTaskAction -Execute ([string]$cfg.powershellExe) -Argument $argument -WorkingDirectory ([string]$cfg.repoDir)
   $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
   $settings = New-ScheduledTaskSettingsSet `
@@ -675,6 +785,7 @@ function Stop-Kairos {
   }
   Stop-VoiceGatewayProcess
   Stop-Esp32BridgeProcess
+  Stop-MemoRsiProcess
   Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
   Write-State -Status 'stopped' -ServerPid 0 -BridgePid 0 -LastError $null -SupervisorPid 0
   Write-Host "Kairos stopped."
@@ -698,7 +809,7 @@ function Get-KairosStatus {
     $supervisorState = 'orphaned'
   }
   return [ordered]@{
-    profile = 'kairos'
+    profile = $profileName
     supervisor = [ordered]@{
       status = $supervisorState
       pid = [int]$state.supervisorPid
@@ -710,6 +821,7 @@ function Get-KairosStatus {
       feishu = @{ enabled = $true; ready = (Test-BridgeReady); alive = $bridgeAlive; pid = $bridgePid; port = [int]$cfg.bridgePort }
       voice = @{ enabled = $voiceGatewayEnabled; ready = (Test-VoiceGatewayReady); alive = (Test-ExpectedProcess $voicePid $voiceGatewayPattern); pid = $voicePid; port = $voiceGatewayPort }
       esp32 = @{ enabled = $esp32BridgeEnabled; ready = (Test-Esp32BridgeReady); alive = (Test-ExpectedProcess $esp32Pid $esp32BridgePattern); pid = $esp32Pid; port = $esp32BridgePort }
+      memoRsi = @{ enabled = $memoRsiEnabled; ready = (Test-MemoRsiReady); alive = (Test-ExpectedProcess (Get-MemoRsiPid) $memoRsiPattern); pid = (Get-MemoRsiPid); port = $memoRsiPort }
     }
     canStart = [bool]($task -and -not $managed -and -not $serverReady)
     canStop = [bool]$managed
@@ -722,7 +834,7 @@ function Show-Status {
   $state = Read-State
   $services = $status.services
   Write-Host "Kairos status"
-  Write-Host "  profile:       kairos (independent)"
+  Write-Host "  profile:       $profileName (independent)"
   Write-Host "  dataDir:       $dataDir"
   Write-Host "  configDir:     $configDir"
   Write-Host "  stateDir:      $stateDir"
@@ -813,7 +925,7 @@ function Start-StatusUi {
   if (-not $task) {
     if (Test-TcpPort $statusPort) { throw "Status UI port $statusPort is already in use." }
     $scriptPath = Join-Path $scriptDir 'kairos.ps1'
-    $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action status-serve' -f $scriptPath
+    $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action status-serve -ConfigPath "{1}"' -f $scriptPath, $configPath
     $action = New-ScheduledTaskAction -Execute ([string]$cfg.powershellExe) -Argument $argument -WorkingDirectory $scriptDir
     $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet `
@@ -847,7 +959,7 @@ function Invoke-StatusUi {
   $outPath = Join-Path $logDir 'status-ui.out.log'
   $errPath = Join-Path $logDir 'status-ui.err.log'
   $process = Start-Process -FilePath ([string]$cfg.nodeExe) `
-    -ArgumentList @('"{0}"' -f $statusEntry) `
+    -ArgumentList @(('"{0}"' -f $statusEntry), ('"{0}"' -f $configPath)) `
     -WorkingDirectory $scriptDir -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $outPath -RedirectStandardError $errPath -Wait
   exit $process.ExitCode
@@ -898,6 +1010,10 @@ function Invoke-Supervisor {
     if (Test-Path -LiteralPath $upstreamLockPath) {
       Append-Log "removing stale upstream lock $upstreamLockPath"
       Remove-Item -LiteralPath $upstreamLockPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $memoRsiProc = Start-MemoRsiProcess
+    if ($memoRsiProc -and -not (Wait-MemoRsiReady 20)) {
+      Append-Log "memo-rsi sidecar did not become ready within 20s"
     }
     $server = Start-ServerProcess
     Write-State -Status 'starting' -ServerPid $server.Id -SupervisorPid $PID
@@ -968,6 +1084,7 @@ function Invoke-Supervisor {
     $finalStatus = 'error'
     Append-Log "error: $lastError"
   } finally {
+    Stop-MemoRsiProcess
     Stop-Esp32BridgeProcess
     Stop-VoiceGatewayProcess
     if ($bridge) { Stop-Tree $bridge.Id $bridgePattern }

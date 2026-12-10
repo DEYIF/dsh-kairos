@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kairos × MemoProAgent × RSI · 活体架构视图</title>
+  <link rel="stylesheet" href="/architecture/style.css">
+  <script type="module" src="/architecture/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-link" href="/">← 返回 Status</a>
+      <div>
+        <h1>Kairos × MemoProAgent × RSI · 活体架构视图</h1>
+        <p id="meta-strip" class="meta-strip">正在扫描真实代码与运行状态…</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <div class="depth-tabs" role="tablist" aria-label="架构展示深度">
+        <button type="button" class="depth-btn" data-level="L1">L1 宏观全景</button>
+        <button type="button" class="depth-btn" data-level="L2">L2 子系统拆解</button>
+        <button type="button" class="depth-btn" data-level="L3">L3 机制深潜</button>
+      </div>
+      <div class="util-actions">
+        <button id="toggle-live" type="button" class="util-btn">实时轮询: 开 (5s)</button>
+        <button id="refresh-now" type="button" class="util-btn">立即刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <nav id="subtabs" class="subtabs" hidden aria-label="机制深潜专题">
+    <button type="button" class="subtab-btn" data-subtab="funnel">视觉 Gate 四层漏斗</button>
+    <button type="button" class="subtab-btn" data-subtab="rsi">RSI 双回路与改动生效方式</button>
+    <button type="button" class="subtab-btn" data-subtab="trace">真实 Trace 时光机回放</button>
+  </nav>
+
+  <p id="banner-error" class="banner-error" hidden role="alert"></p>
+
+  <main class="workspace">
+    <section id="stage" class="stage" aria-live="polite"></section>
+    <aside id="inspector" class="inspector" aria-label="模块详情与实时数据"></aside>
+  </main>
+</body>
+</html>

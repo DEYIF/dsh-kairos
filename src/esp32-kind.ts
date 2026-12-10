@@ -3,8 +3,20 @@ import type { ChannelLink, OutboundMessage, SourceChannel, SourceKindLike } from
 
 export const ESP32_KIND = 'kairos-esp32'
 export const ESP32_HEALTH = 'kairos-esp32'
-/** Local command endpoint used by Kairos. */
+/** Default local command endpoint used by Kairos. */
 export const ESP32_SEND_URL = 'http://127.0.0.1:8790/say'
+
+/** Resolves the active ESP32 gateway /say endpoint from address metadata or process env before falling back to 8790. */
+export function resolveEsp32SendUrl(addressBridgeUrl?: string): string {
+  if (typeof addressBridgeUrl === 'string' && addressBridgeUrl.trim() !== '') {
+    return addressBridgeUrl.trim()
+  }
+  const envUrl = process.env.KAIROS_ESP32_BRIDGE_URL?.trim()
+  if (envUrl) return envUrl
+  const envPort = process.env.KAIROS_ESP32_BRIDGE_PORT?.trim()
+  if (envPort) return `http://127.0.0.1:${envPort}/say`
+  return ESP32_SEND_URL
+}
 
 const esp32Schema = z.object({
   bridgeUrl: z.string().url().default(ESP32_SEND_URL).describe('ESP32 bridge 的 /say 地址'),
@@ -80,16 +92,12 @@ export interface Esp32Sense {
   error?: string
 }
 
-function bridgeEndpoint(path: string, bridgeUrl = ESP32_SEND_URL): string {
-  return bridgeUrl.replace(/\/say$/, path)
+function bridgeEndpoint(path: string, bridgeUrl?: string): string {
+  return resolveEsp32SendUrl(bridgeUrl).replace(/\/say$/, path)
 }
 
 function bridgeHeaders(token: string | undefined): Record<string, string> {
   return { 'content-type': 'application/json', ...(token === undefined ? {} : { 'x-kairos-token': token }) }
-}
-
-function observationAdminHeaders(token: string | undefined): Record<string, string> {
-  return { 'content-type': 'application/json', ...(token === undefined ? {} : { authorization: 'Bearer ' + token }) }
 }
 
 export async function readEsp32Health(options: BridgeOptions & { signal?: AbortSignal } = {}): Promise<Esp32Health> {
@@ -104,32 +112,6 @@ export async function readEsp32Health(options: BridgeOptions & { signal?: AbortS
     throw new Error('ESP32 gateway health payload is missing device state')
   }
   return body as Esp32Health
-}
-
-export async function capturePersonEnrollment(
-  input: { deviceId: string; modality: 'voice' | 'face'; displayName: string },
-  options: BridgeOptions,
-  signal: AbortSignal,
-): Promise<Buffer> {
-  const url = new URL(bridgeEndpoint('/person-enrollment', options.bridgeUrl))
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !options.token) throw new Error('Local enrollment gateway unavailable')
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: observationAdminHeaders(options.token),
-    body: JSON.stringify(input),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
-  })
-  if (!response.ok) {
-    await response.body?.cancel()
-    throw new Error('Board enrollment capture failed')
-  }
-  const result = await response.json() as { status?: string; sample?: { contentType?: string; base64?: string } }
-  const sample = result.sample
-  if (result.status !== 'ok' || sample?.contentType !== (input.modality === 'voice' ? 'audio/wav' : 'image/jpeg')
-    || typeof sample.base64 !== 'string' || sample.base64.length === 0 || sample.base64.length > 6 * 1024 * 1024) {
-    throw new Error('Board returned an invalid enrollment sample')
-  }
-  return Buffer.from(sample.base64, 'base64')
 }
 
 /** Wait for the device's playback result, including an intentional interruption. */
@@ -209,33 +191,11 @@ export async function snapshotOnEsp32(
   }
 }
 
-export async function discardObservationCapture(sessionId: string, options: BridgeOptions = {}): Promise<void> {
-  const response = await fetch(bridgeEndpoint('/observation/capture/delete', options.bridgeUrl), {
-    method: 'POST',
-    headers: observationAdminHeaders(options.token),
-    body: JSON.stringify({ sessionId }),
-    signal: AbortSignal.timeout(3_000),
-  })
-  await response.body?.cancel()
-  if (!response.ok && response.status !== 404) throw new Error('ESP32 observation capture cleanup failed')
-}
-
-export async function revokeObservationPlayback(id: string, options: BridgeOptions = {}): Promise<void> {
-  const response = await fetch(bridgeEndpoint('/observation/playback/revoke', options.bridgeUrl), {
-    method: 'POST',
-    headers: observationAdminHeaders(options.token),
-    body: JSON.stringify({ id }),
-    signal: AbortSignal.timeout(3_000),
-  })
-  await response.body?.cancel()
-  if (!response.ok) throw new Error('ESP32 observation playback revocation was not confirmed')
-}
-
 /** Ask the bridge to trigger the device's one-shot listen button and save WAV. */
 export async function listenOnEsp32(
   options: { bridgeUrl?: string; token?: string } = {},
 ): Promise<Esp32Listen | 'gone'> {
-  const base = options.bridgeUrl ?? ESP32_SEND_URL
+  const base = resolveEsp32SendUrl(options.bridgeUrl)
   const url = base.replace(/\/say$/, '/listen')
   const response = await fetch(url, {
     method: 'POST',
@@ -343,22 +303,30 @@ const channel: SourceChannel<Esp32Config> = {
     const address = message.channel.address
     const device = address.device
     const bridgeUrl = address.bridgeUrl
-    return sayOnEsp32(
-      {
-        id: message.id,
-        text: message.text,
-        ...(device === undefined ? {} : { device }),
-        ...(address.turnId === undefined ? {} : { turnId: address.turnId }),
-        ...(address.expiresAt === undefined ? {} : { expiresAt: address.expiresAt }),
-        ...(address.requireAutonomous === 'true' ? { requireAutonomous: true } : {}),
-      },
-      {
-        ...(bridgeUrl === undefined ? {} : { bridgeUrl }),
-        ...(address.token !== undefined ? { token: address.token }
-          : address.requireAutonomous === 'true' && process.env.KAIROS_DEVICE_GATEWAY_TOKEN !== undefined
-            ? { token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN } : {}),
-      },
-    )
+    const sayInput: Esp32Say = {
+      id: message.id,
+      text: message.text,
+      ...(device === undefined ? {} : { device }),
+      ...(address.turnId === undefined ? {} : { turnId: address.turnId }),
+      ...(address.expiresAt === undefined ? {} : { expiresAt: address.expiresAt }),
+      ...(address.requireAutonomous === 'true' ? { requireAutonomous: true } : {}),
+    }
+    const bridgeOpts: BridgeOptions = {
+      ...(bridgeUrl === undefined ? {} : { bridgeUrl }),
+      ...(address.token !== undefined ? { token: address.token }
+        : address.requireAutonomous === 'true' && process.env.KAIROS_DEVICE_GATEWAY_TOKEN !== undefined
+          ? { token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN } : {}),
+    }
+    const result = await playOnEsp32(sayInput, bridgeOpts)
+    if (result.status === 'played') return 'sent'
+    const notExpired = sayInput.expiresAt === undefined || Date.parse(sayInput.expiresAt) > Date.now()
+    if (result.status === 'stale' && sayInput.turnId !== undefined && sayInput.requireAutonomous !== true && notExpired) {
+      return sayOnEsp32({ ...sayInput, id: `${sayInput.id}:fallback`, turnId: undefined }, bridgeOpts)
+    }
+    if (result.retryable !== false && (result.status === 'failed' || (result.status === 'offline' && sayInput.turnId === undefined))) {
+      throw new Error(`ESP32 playback ${result.status}${result.detail === undefined ? '' : `: ${result.detail}`}`)
+    }
+    return 'gone'
   },
   link(): ChannelLink {
     return { url: '', label: { zh: 'ESP32 音箱', en: 'ESP32 speaker' } }

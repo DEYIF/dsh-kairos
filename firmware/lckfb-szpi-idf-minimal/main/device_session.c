@@ -31,10 +31,11 @@
 #define CHUNK 320
 #define HEADER 5
 #define PREROLL (RATE / 4)
-#define PLAYBACK_NEAR_END_RMS 150
-#define IDLE_NEAR_END_RMS 105
+#define PLAYBACK_NEAR_END_RMS 650
+#define IDLE_NEAR_END_RMS 180
 #define SPEECH_CONTINUATION_RMS 60
-#define PLAYBACK_VOICE_MS 96
+#define PLAYBACK_VOICE_MS 260
+#define PLAYBACK_AEC_WARMUP_MS 500
 #define MAX_SENSE_SECONDS 8
 #define MAX_SENSE_FRAMES 6
 #define ENROLLMENT_PROMPT_MS 26000
@@ -606,6 +607,14 @@ static void capture_task(void *arg)
         previous_active = true;
         uint32_t speech = atomic_load(&speaking);
         uint32_t play = atomic_load(&playing);
+        if (play && !speech) {
+            uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            bool in_playback_warmup = atomic_load(&playback_audio_id) != play ||
+                                      (uint32_t)(now_ms - atomic_load(&playback_audio_started_ms)) < PLAYBACK_AEC_WARMUP_MS;
+            if (in_playback_warmup) {
+                voiced = false;
+            }
+        }
         unsigned floor_rms = speech ? SPEECH_CONTINUATION_RMS : play ? PLAYBACK_NEAR_END_RMS : IDLE_NEAR_END_RMS;
         uint32_t mean_square = voiced ? speech_mean_square(pcm, samples) : 0;
         voiced = voiced && mean_square >= floor_rms * floor_rms;

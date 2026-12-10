@@ -1,6 +1,6 @@
 import type { KeyValueState } from './data.ts'
 import type { FactChannel } from './facts.ts'
-import { INBOX_KIND, INBOX_SEND_URL } from './inbox-kind.ts'
+import { INBOX_KIND, resolveInboxSendUrl } from './inbox-kind.ts'
 
 export interface FeishuMessageSource {
   chatId: string
@@ -19,7 +19,7 @@ const relayPrefix = 'kairos-inbox:relay:'
 const relayMessagePrefix = 'dsh-superagent:kairos-inbox:'
 
 export function feishuChannel(chatId: string): FactChannel {
-  return { source: INBOX_KIND, thread: chatId, address: { chatId, bridgeUrl: INBOX_SEND_URL } }
+  return { source: INBOX_KIND, thread: chatId, address: { chatId, bridgeUrl: resolveInboxSendUrl() } }
 }
 
 export function rememberInboxRelay(
