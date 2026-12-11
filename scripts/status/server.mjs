@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { buildArchitectureSnapshot } from './architecture/introspect.mjs'
+import { buildMemoryGraph } from './architecture/graph.mjs'
 
 const execute = promisify(execFile)
 const host = '127.0.0.1'
@@ -16,6 +17,7 @@ const staticFiles = {
   '/style.css': ['style.css', 'text/css'],
   '/architecture': ['architecture/index.html', 'text/html'],
   '/architecture/app.js': ['architecture/app.js', 'text/javascript'],
+  '/architecture/graph-canvas.js': ['architecture/graph-canvas.js', 'text/javascript'],
   '/architecture/style.css': ['architecture/style.css', 'text/css'],
 }
 const publicErrors = {
@@ -29,7 +31,7 @@ function json(response, code, body) {
   response.end(JSON.stringify(body))
 }
 
-export function createStatusServer({ supervisorPort, runSupervisor, readArchitecture }) {
+export function createStatusServer({ supervisorPort, runSupervisor, readArchitecture, readArchitectureGraph }) {
   const profileOrigin = `http://${host}:${supervisorPort}`
   const profileLocalhostOrigin = `http://localhost:${supervisorPort}`
   const csrfToken = randomBytes(32).toString('hex')
@@ -119,6 +121,15 @@ export function createStatusServer({ supervisorPort, runSupervisor, readArchitec
       json(response, 200, snapshot)
       return
     }
+    if (method === 'GET' && url === '/api/architecture/graph') {
+      if (typeof readArchitectureGraph !== 'function') {
+        json(response, 503, { error: '记忆图谱数据源未配置。' })
+        return
+      }
+      const graph = await readArchitectureGraph()
+      json(response, 200, graph)
+      return
+    }
     if (method === 'POST' && ['/api/start', '/api/stop', '/api/open-kairos'].includes(url)) {
       const supplied = Buffer.from(request.headers[csrfHeader] ?? '')
       if (!trustedOrigin || supplied.length !== csrfBytes.length || !timingSafeEqual(supplied, csrfBytes)) {
@@ -171,6 +182,7 @@ async function main() {
     supervisorPort: config.serverPort,
     runSupervisor,
     readArchitecture: () => buildArchitectureSnapshot(config),
+    readArchitectureGraph: () => buildMemoryGraph(config),
   })
   server.on('error', error => { console.error(`Kairos status UI failed: ${error.code ?? 'listen failure'}`); process.exitCode = 1 })
   server.listen(statusPort, host, () => console.log(`Kairos status UI listening on http://${host}:${statusPort}/`))

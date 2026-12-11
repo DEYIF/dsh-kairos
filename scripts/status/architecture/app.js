@@ -1,3 +1,5 @@
+import { createMemoryGraphCanvas } from './graph-canvas.js'
+
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 const state = {
@@ -12,7 +14,20 @@ const state = {
   autoLive: true,
   replayPlaying: false,
   data: null,
+  graphData: null,
+  graphKey: '',
+  graphLoading: false,
+  graphError: '',
+  graphMode: 'pointcloud',
+  graphTraceId: '',
+  graphSelected: null,
+  graphSearch: '',
+  graphFilters: { showEntities: true, showPassages: true, showSemantic: true, showEdges: true },
 }
+
+let activeGraphController = null
+let activeGraphHostKey = ''
+let graphTraceSelectEl = null
 
 const stageEl = document.getElementById('stage')
 const inspectorEl = document.getElementById('inspector')
@@ -708,6 +723,9 @@ function renderL3Memory() {
           el('li', {}, el('span', { className: 'kv-key' }, f.name), el('span', { className: 'kv-val' }, `${f.lines} 行`)),
         )),
       ),
+      el('div', { className: 'insp-actions' },
+        el('button', { type: 'button', className: 'jump-btn', onClick: () => { state.subtab = 'graph'; render() } }, '🕸 打开真实检索图谱与语义点云'),
+      ),
     )
   } else if (sel.id === 3) {
     const evList = sample.events || []
@@ -768,6 +786,315 @@ function renderL3Memory() {
       ),
     )
   }
+}
+
+/* ---------------- L3B-Graph: 真实记忆图谱与语义点云 (PCA + Force + Trace Overlay) ---------------- */
+
+function destroyActiveGraph() {
+  if (activeGraphController) {
+    activeGraphController.destroy()
+    activeGraphController = null
+  }
+  activeGraphHostKey = ''
+  graphTraceSelectEl = null
+}
+
+function currentGraphCacheKey() {
+  const m = state.data?.live?.memoRsi || {}
+  const g = state.data?.live?.memoryGraph || {}
+  return `${m.memoryIndexVersion ?? g.indexVersion ?? 0}:${m.activeSourceCount ?? 0}:${m.revokedCount ?? 0}:${m.hotBufferCount ?? g.hotCount ?? 0}`
+}
+
+async function ensureGraphLoaded(force = false) {
+  const key = currentGraphCacheKey()
+  if (!force && state.graphData && state.graphKey === key) return
+  if (state.graphLoading) return
+  state.graphLoading = true
+  state.graphError = ''
+  try {
+    const res = await fetch('/api/architecture/graph', { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+    const body = await res.json()
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    state.graphData = body
+    state.graphKey = key
+    if (state.level === 'L3' && state.subtab === 'graph') {
+      if (activeGraphController) {
+        activeGraphController.setData(body)
+        syncGraphOverlayAndInspector()
+      } else {
+        render()
+      }
+    }
+  } catch (err) {
+    state.graphError = `加载图谱数据失败：${err instanceof Error ? err.message : String(err)}`
+    if (state.level === 'L3' && state.subtab === 'graph') render()
+  } finally {
+    state.graphLoading = false
+  }
+}
+
+function populateGraphTraceOptions(selectEl) {
+  if (!selectEl) return
+  const traces = state.data?.traces || []
+  const withEv = traces.filter(t => (t.retrievedEvidence?.length ?? 0) > 0)
+  const withoutEv = traces.filter(t => (t.retrievedEvidence?.length ?? 0) === 0)
+  const ordered = [...withEv, ...withoutEv]
+  clear(selectEl)
+  selectEl.append(el('option', { value: '', selected: !state.graphTraceId }, '全局记忆视图（未叠加 Trace 检索高亮）'))
+  for (const t of ordered) {
+    const evN = t.retrievedEvidence?.length ?? 0
+    const tag = t.decision === 'CANDIDATE' ? '★ 介入' : '○ 静默'
+    const label = `${tag} | 命中 ${evN} | ${modalityLabel(t.modality)} | ${fmtTime(t.occurredAt)} | ${(t.observationText || '').slice(0, 22)}`
+    selectEl.append(el('option', { value: t.traceId, selected: state.graphTraceId === t.traceId }, label))
+  }
+}
+
+function activeGraphTrace() {
+  if (!state.graphTraceId) return null
+  return (state.data?.traces || []).find(t => t.traceId === state.graphTraceId) || null
+}
+
+function renderGraphInspector() {
+  clear(inspectorEl)
+  const g = state.graphData
+  const sel = state.graphSelected
+  const trace = activeGraphTrace()
+
+  if (sel?.node) {
+    const node = sel.node
+    const kindLabel = ({
+      entity: '实体节点 (Entity)',
+      semantic: '语义偏好三元组',
+      hot: '热缓冲记忆 (Hot Buffer)',
+      passage: `冷图谱情景记忆 (${modalityLabel(node.modality)})`,
+    })[node.kind] || node.kind
+
+    inspectorEl.append(
+      el('div', { className: 'funnel-row' },
+        el('h2', { className: 'insp-title' }, node.label),
+        pill(kindLabel, node.kind === 'entity' ? 'brand' : node.kind === 'hot' ? 'warn' : 'accent'),
+      ),
+      el('p', { className: 'insp-desc' }, node.fullText || node.label),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '节点元数据'),
+        el('ul', { className: 'kv-list' },
+          node.sourceId ? el('li', {}, el('span', { className: 'kv-key' }, 'Source ID'), el('span', { className: 'kv-val' }, node.sourceId)) : null,
+          node.occurredAt ? el('li', {}, el('span', { className: 'kv-key' }, '发生时间'), el('span', { className: 'kv-val' }, fmtTime(node.occurredAt))) : null,
+          el('li', {}, el('span', { className: 'kv-key' }, '图谱连接度'), el('span', { className: 'kv-val' }, `${node.degree ?? 0} 条边`)),
+          typeof sel.traceScore === 'number' ? el('li', {}, el('span', { className: 'kv-key' }, '本次 Trace 检索得分'), el('span', { className: 'kv-val' }, sel.traceScore.toFixed(4))) : null,
+        ),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `一跳关联边与邻居（${sel.neighbors.length} 条，点击可跳转）`),
+        sel.neighbors.length
+          ? sel.neighbors.slice(0, 12).map(item => el('button', {
+              type: 'button',
+              className: 'module-btn',
+              onClick: () => activeGraphController?.selectNodeById(item.neighbor.id, true),
+            },
+            el('div', { className: 'module-top' },
+              el('span', {}, item.neighbor.label),
+              pill(item.edge.relation || item.edge.kind, item.edge.kind === 'semantic' ? 'accent' : 'brand'),
+            ),
+            el('div', { className: 'module-desc' }, item.neighbor.fullText.slice(0, 72))))
+          : el('p', { className: 'insp-desc' }, '当前视角下无关联边。'),
+      ),
+      el('div', { className: 'insp-actions' },
+        el('button', { type: 'button', onClick: () => { state.graphSelected = null; activeGraphController?.selectNodeById('', false); renderGraphInspector() } }, '取消节点选中'),
+      ),
+    )
+    return
+  }
+
+  const stats = g?.stats || {}
+  const counts = stats.countsByKind || {}
+  inspectorEl.append(
+    el('h2', { className: 'insp-title' }, state.graphMode === 'pointcloud' ? '✨ 语义点云空间 (2D PCA)' : '🕸 检索知识图谱 (PPR 拓扑)'),
+    el('p', { className: 'insp-desc' }, state.graphMode === 'pointcloud'
+      ? '直接读取活跃索引的真实 Embedding 矩阵投影到二维主成分：语义相近的记忆与实体自动聚簇；点击任意点查看原文与关联三元组。'
+      : '还原 MemoProAgent 进行 Personalized PageRank 多跳扩散时使用的真实情景/语义图谱；实线为情景边，虚线为长期语义偏好。'),
+    el('div', { className: 'insp-section' },
+      el('h3', {}, `图谱规模统计 (Index v${g?.indexVersion ?? 0})`),
+      el('ul', { className: 'kv-list' },
+        el('li', {}, el('span', { className: 'kv-key' }, '总节点 / 总边'), el('span', { className: 'kv-val' }, `${stats.displayedNodes ?? 0} 节点 · ${stats.displayedEdges ?? 0} 边`)),
+        el('li', {}, el('span', { className: 'kv-key' }, '节点构成'), el('span', { className: 'kv-val' }, `实体 ${counts.entity ?? 0} · 记忆 ${counts.passage ?? 0} · 语义 ${counts.semantic ?? 0} · Hot ${counts.hot ?? 0}`)),
+        g?.embeddingSignature ? el('li', {}, el('span', { className: 'kv-key' }, '向量模型'), el('span', { className: 'kv-val' }, g.embeddingSignature)) : null,
+      ),
+    ),
+  )
+
+  if (trace) {
+    const evs = trace.retrievedEvidence || []
+    inspectorEl.append(
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `Trace 高亮叠加：${trace.decision}（命中 ${evs.length} 条）`),
+        el('p', { className: 'insp-desc' }, `现场观察：${trace.observationText || '(无)'}`),
+        evs.length
+          ? evs.map(ev => el('button', {
+              type: 'button',
+              className: 'module-btn',
+              onClick: () => activeGraphController?.selectNodeById(`p:${ev.sourceId}`, true),
+            },
+            el('div', { className: 'module-top' },
+              el('span', {}, ev.sourceId),
+              pill(`score=${Number(ev.score ?? 0).toFixed(3)}`, 'accent'),
+            ),
+            el('div', { className: 'module-desc' }, ev.text)))
+          : el('p', { className: 'insp-desc' }, '本次 Trace 未召回冷/热长期证据。'),
+      ),
+    )
+  }
+}
+
+function syncGraphOverlayAndInspector() {
+  if (!activeGraphController) return
+  activeGraphController.setFilters({ ...state.graphFilters, search: state.graphSearch })
+  activeGraphController.setTraceOverlay(activeGraphTrace())
+  populateGraphTraceOptions(graphTraceSelectEl)
+  renderGraphInspector()
+}
+
+function renderL3Graph() {
+  const header = el('div', { className: 'stage-header' },
+    el('h2', { className: 'stage-title' }, 'L3 · 真实记忆图谱与 2D 语义点云'),
+    el('p', { className: 'stage-subtitle' }, '滚轮缩放 · 拖拽平移 · 点击节点看详情 · 选 Trace 高亮真实检索命中路径。'),
+  )
+
+  if (!state.graphData && !state.graphError) {
+    stageEl.append(header, el('p', { className: 'insp-desc' }, '正在加载并计算记忆向量 2D PCA 投影…'))
+    clear(inspectorEl)
+    inspectorEl.append(el('h2', { className: 'insp-title' }, '图谱加载中'), el('p', { className: 'insp-desc' }, '仅在状态进程离线读取本地索引文件，零 API 开销。'))
+    void ensureGraphLoaded(false)
+    return
+  }
+
+  if (state.graphError) {
+    stageEl.append(header, el('p', { className: 'banner-error' }, state.graphError))
+    clear(inspectorEl)
+    return
+  }
+
+  if (!state.graphData?.ready || (state.graphData.nodes?.length ?? 0) === 0) {
+    stageEl.append(header, el('p', { className: 'insp-desc' }, '当前尚未生成冷图谱索引（ledger.json 为空或尚未写入记忆）。'))
+    clear(inspectorEl)
+    inspectorEl.append(el('h2', { className: 'insp-title' }, '暂无记忆图谱'), el('p', { className: 'insp-desc' }, '在飞书或 ESP32 对话写入几条记忆后即可在此查看点云与图谱。'))
+    return
+  }
+
+  const hostKey = `graph:${state.graphKey}`
+  if (activeGraphController && activeGraphHostKey === hostKey && document.getElementById('memory-graph-canvas')) {
+    populateGraphTraceOptions(graphTraceSelectEl)
+    renderGraphInspector()
+    void ensureGraphLoaded(false)
+    return
+  }
+
+  destroyActiveGraph()
+  activeGraphHostKey = hostKey
+
+  const selectTrace = el('select', {
+    className: 'trace-select',
+    onChange: ev => {
+      state.graphTraceId = ev.target.value
+      activeGraphController?.setTraceOverlay(activeGraphTrace())
+      renderGraphInspector()
+    },
+  })
+  graphTraceSelectEl = selectTrace
+  populateGraphTraceOptions(selectTrace)
+
+  const filterBtn = (key, label) => {
+    const btn = el('button', {
+      type: 'button',
+      className: `filter-chip${state.graphFilters[key] ? ' active' : ''}`,
+      onClick: () => {
+        state.graphFilters[key] = !state.graphFilters[key]
+        btn.classList.toggle('active', state.graphFilters[key])
+        activeGraphController?.setFilters({ ...state.graphFilters, search: state.graphSearch })
+      },
+    }, label)
+    return btn
+  }
+
+  const pointBtn = el('button', {
+    type: 'button',
+    className: `subtab-btn${state.graphMode === 'pointcloud' ? ' active' : ''}`,
+    onClick: () => {
+      state.graphMode = 'pointcloud'
+      pointBtn.classList.add('active')
+      topoBtn.classList.remove('active')
+      activeGraphController?.setMode('pointcloud')
+      renderGraphInspector()
+    },
+  }, '✨ 语义点云 (PCA)')
+
+  const topoBtn = el('button', {
+    type: 'button',
+    className: `subtab-btn${state.graphMode === 'topology' ? ' active' : ''}`,
+    onClick: () => {
+      state.graphMode = 'topology'
+      topoBtn.classList.add('active')
+      pointBtn.classList.remove('active')
+      activeGraphController?.setMode('topology')
+      renderGraphInspector()
+    },
+  }, '🕸 检索拓扑 (PPR)')
+
+  const searchInput = el('input', {
+    type: 'search',
+    className: 'graph-search',
+    placeholder: '搜索实体或记忆内容…',
+    value: state.graphSearch,
+    onInput: ev => {
+      state.graphSearch = ev.target.value
+      activeGraphController?.setFilters({ ...state.graphFilters, search: state.graphSearch })
+    },
+  })
+
+  const toolbar = el('div', { className: 'graph-toolbar' },
+    el('div', { className: 'graph-controls-row' },
+      pointBtn,
+      topoBtn,
+      selectTrace,
+    ),
+    el('div', { className: 'graph-controls-row' },
+      filterBtn('showEntities', '实体'),
+      filterBtn('showPassages', '记忆原文'),
+      filterBtn('showSemantic', '语义偏好'),
+      filterBtn('showEdges', '连线'),
+      searchInput,
+      el('button', { type: 'button', onClick: () => activeGraphController?.focusHighlights() }, '聚焦高亮'),
+      el('button', { type: 'button', onClick: () => activeGraphController?.resetView() }, '重置视角'),
+    ),
+  )
+
+  const canvas = el('canvas', { id: 'memory-graph-canvas', className: 'graph-canvas' })
+  const legend = el('div', { className: 'graph-legend' },
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-entity' }), '实体 (Entity)'),
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-feishu' }), '飞书记忆'),
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-voice' }), '语音记忆'),
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-vision' }), '视觉观察'),
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-semantic' }), '语义偏好'),
+    el('span', { className: 'legend-item' }, el('span', { className: 'legend-swatch swatch-hot' }), 'Hot 热缓冲 / 命中高亮'),
+  )
+
+  stageEl.append(
+    header,
+    toolbar,
+    el('div', { className: 'graph-canvas-wrap' }, canvas),
+    legend,
+  )
+
+  activeGraphController = createMemoryGraphCanvas(canvas, {
+    mode: state.graphMode,
+    onSelectNode: (node, neighbors, traceScore) => {
+      state.graphSelected = node ? { node, neighbors, traceScore } : null
+      renderGraphInspector()
+    },
+  })
+  activeGraphController.setData(state.graphData)
+  syncGraphOverlayAndInspector()
+  void ensureGraphLoaded(false)
 }
 
 /* ---------------- L3C: RSI 双回路与改动生效方式 ---------------- */
@@ -997,6 +1324,13 @@ function renderL3Trace() {
           ))
         : el('p', { className: 'insp-desc' }, '本条观察无召回证据。'),
     ),
+    el('div', { className: 'insp-actions' },
+      el('button', {
+        type: 'button',
+        className: 'jump-btn',
+        onClick: () => { state.subtab = 'graph'; state.graphTraceId = trace.traceId; state.graphSelected = null; render() },
+      }, '🔍 在记忆图谱中高亮本次检索命中'),
+    ),
   )
 }
 
@@ -1041,15 +1375,23 @@ function renderInspectorNode(node) {
 
 function render() {
   renderHeader()
-  clear(stageEl)
   if (!state.data) {
+    destroyActiveGraph()
+    clear(stageEl)
     stageEl.append(el('p', { className: 'insp-desc' }, '正在加载架构自省快照…'))
     return
   }
+  if (state.level === 'L3' && state.subtab === 'graph' && activeGraphController && document.getElementById('memory-graph-canvas')) {
+    renderL3Graph()
+    return
+  }
+  destroyActiveGraph()
+  clear(stageEl)
   if (state.level === 'L1') renderL1()
   else if (state.level === 'L2') renderL2()
   else if (state.subtab === 'funnel') renderL3Funnel()
   else if (state.subtab === 'memory') renderL3Memory()
+  else if (state.subtab === 'graph') renderL3Graph()
   else if (state.subtab === 'rsi') renderL3Rsi()
   else renderL3Trace()
 }
@@ -1083,7 +1425,7 @@ for (const btn of document.querySelectorAll('.subtab-btn')) {
   })
 }
 toggleLiveBtn.addEventListener('click', () => { state.autoLive = !state.autoLive; renderHeader() })
-refreshBtn.addEventListener('click', () => { void fetchSnapshot() })
+refreshBtn.addEventListener('click', () => { void fetchSnapshot(); if (state.level === 'L3' && state.subtab === 'graph') void ensureGraphLoaded(true) })
 
 setInterval(() => {
   if (state.autoLive) void fetchSnapshot()

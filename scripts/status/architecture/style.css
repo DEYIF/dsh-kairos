@@ -476,3 +476,82 @@ svg.arch-svg {
   color: var(--muted);
   margin-top: 5px;
 }
+
+/* L3 Memory Graph & Semantic Point Cloud */
+.graph-toolbar {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.graph-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.graph-search {
+  min-width: 150px;
+  flex: 1;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
+.filter-chip {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+}
+.filter-chip.active {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border-color: var(--brand);
+}
+.graph-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 500px;
+  min-height: 360px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+@media (max-width: 760px) {
+  .graph-canvas-wrap { height: 390px; }
+}
+.graph-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.swatch-entity { background: light-dark(#18598a, #72b9f0); }
+.swatch-feishu { background: light-dark(#167247, #5cd896); }
+.swatch-voice { background: light-dark(#0e7c86, #5ad2dc); }
+.swatch-vision { background: light-dark(#b85d19, #f39c56); }
+.swatch-semantic { background: light-dark(#7346b5, #b997f5); }
+.swatch-hot { background: light-dark(#b5740a, #f1cf7a); }
+.swatch-hit { background: light-dark(#b5740a, #f1cf7a); box-shadow: 0 0 0 2px light-dark(#6c4a0d, #f1cf7a); }
