@@ -12,18 +12,15 @@ import { fillPrompt, readPrompt } from './prompts.ts'
 
 const SOURCE_LEDGER_PREFIX = 'kairos-memo:source:'
 const DEFAULT_COALESCE_WINDOW_MS = 20_000
+const DEFAULT_POST_INTERVENTION_MIN_MS = 3_000
+const DEFAULT_POST_INTERVENTION_WINDOW_MS = 90_000
+const SCENE_TRAJECTORY_TTL_MS = 30 * 60_000
+const SCENE_TRAJECTORY_MAX = 4
 
-export interface SourceLedgerEntry {
-  sourceId: string
-  revision: string
-  modality: SourceModality
-  occurredAt: string
-  actor?: string
-  conversationId?: string
-  text: string
-  revoked?: boolean
-  revokedAt?: string
-  syncedToSidecar?: boolean
+export interface LiveDeviceContext {
+  connected: boolean
+  autonomous: boolean
+  foregroundBusy?: boolean
 }
 
 export interface ProactiveBridgeDeps {
@@ -37,6 +34,22 @@ export interface ProactiveBridgeDeps {
   timeZone?: string
   configDir?: string
   coalesceWindowMs?: number
+  postInterventionWindowMs?: number
+  now?: () => number
+  getDeviceContext?: (signal?: AbortSignal) => Promise<LiveDeviceContext | undefined>
+}
+
+export interface SourceLedgerEntry {
+  sourceId: string
+  revision: string
+  modality: SourceModality
+  occurredAt: string
+  actor?: string
+  conversationId?: string
+  text: string
+  revoked?: boolean
+  revokedAt?: string
+  syncedToSidecar?: boolean
 }
 
 function summarizeActiveCommitments(events: EventStore, facts: FactStore): string {
@@ -145,13 +158,65 @@ export function buildCandidateRouterPrompt(
   })
 }
 
+export function buildCandidateRouterPromptWithContext(
+  obs: ObserveInput,
+  res: ObserveResult,
+  events: EventStore,
+  facts: FactStore,
+  availability?: AvailabilityStore,
+  principal?: Principal,
+  playbookVersion?: number,
+  timeZone?: string,
+  template?: string,
+  liveContext?: string,
+): string {
+  const candidate = res.candidate!
+  const now = new Date()
+  const ownerHint = principal?.feishuUserId
+    ? `owner_feishu_user_id=${principal.feishuUserId}${principal.feishuChatId ? ` (private_chat=${principal.feishuChatId})` : ''}`
+    : 'owner 私聊优先使用已配置飞书账号'
+  const evidenceText = res.retrievedEvidence
+    .filter(e => candidate.evidenceIds.includes(e.sourceId))
+    .map(e => `- [${e.sourceId}] (${e.occurredAt ? formatLocalTime(e.occurredAt, timeZone) : '未知时间'}, ${e.actor ?? '未知'}): ${e.text}`)
+    .join('\n')
+  const baseAvailability = availability?.render(now) || '当前空闲'
+  const fullAvailability = liveContext ? `${baseAvailability}\n${liveContext}` : baseAvailability
+
+  return fillPrompt(template?.trim() || DEFAULT_PROACTIVE_ROUTER_TEMPLATE, {
+    traceId: res.traceId,
+    playbookVersion: String(playbookVersion ?? res.playbookVersion),
+    memoryIndexVersion: String(res.memoryIndexVersion),
+    modality: obs.modality,
+    localTime: formatLocalTime(obs.occurredAt, timeZone),
+    observationId: obs.observationId,
+    observationText: obs.text,
+    intent: candidate.intent,
+    suggestedAction: candidate.suggestedAction,
+    urgency: candidate.urgency,
+    summary: candidate.summary,
+    rationale: candidate.rationale,
+    evidenceText: evidenceText || '(无)',
+    commitments: summarizeActiveCommitments(events, facts),
+    availability: fullAvailability,
+    ownerHint,
+  })
+}
+
 export class ProactiveBridge {
   private activePlaybook: PlaybookSnapshot | undefined
   private activeEntities: string[] = []
   private entitiesFetchedAt = 0
   private entitiesDirty = true
   private readonly recentCoalesce = new Map<string, number>()
-  private readonly recentProactiveTraces: Array<{ traceId: string; modality: string; at: number; outboxIds: string[] }> = []
+  private readonly recentProactiveTraces: Array<{
+    traceId: string
+    modality: string
+    at: number
+    outboxIds: string[]
+    summary: string
+    postObsRecorded?: boolean
+  }> = []
+  private readonly recentSceneTransitions: Array<{ at: string; atMs: number; modality: string; summary: string }> = []
   private readonly disposers: Array<() => void> = []
 
   constructor(private readonly deps: ProactiveBridgeDeps) {}
@@ -380,8 +445,69 @@ export class ProactiveBridge {
     return false
   }
 
+  private nowMs(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private recordAmbientContext(obs: ObserveInput, nowMs: number, signal?: AbortSignal): void {
+    if (obs.modality !== 'vision' && obs.modality !== 'audio_cue') return
+    const windowMs = this.deps.postInterventionWindowMs ?? DEFAULT_POST_INTERVENTION_WINDOW_MS
+    for (let i = this.recentProactiveTraces.length - 1; i >= 0; i--) {
+      const entry = this.recentProactiveTraces[i]!
+      const elapsedMs = nowMs - entry.at
+      if (!entry.postObsRecorded && elapsedMs >= DEFAULT_POST_INTERVENTION_MIN_MS && elapsedMs <= windowMs) {
+        entry.postObsRecorded = true
+        void this.deps.client.recordTraceReaction(entry.traceId, {
+          kind: 'post_intervention_observation',
+          polarity: 'neutral',
+          text: `介入后 ${Math.round(elapsedMs / 1000)}s 现场变化：${obs.text.slice(0, 160)}`,
+          at: obs.occurredAt,
+        }, signal).catch(() => undefined)
+        break
+      }
+    }
+    while (this.recentSceneTransitions.length > 0 && nowMs - this.recentSceneTransitions[0]!.atMs > SCENE_TRAJECTORY_TTL_MS) {
+      this.recentSceneTransitions.shift()
+    }
+    this.recentSceneTransitions.push({
+      at: obs.occurredAt,
+      atMs: nowMs,
+      modality: obs.modality,
+      summary: obs.text.slice(0, 140),
+    })
+    if (this.recentSceneTransitions.length > SCENE_TRAJECTORY_MAX) {
+      this.recentSceneTransitions.shift()
+    }
+  }
+
+  private async buildLiveContext(obs: ObserveInput, nowMs: number, signal?: AbortSignal): Promise<string | undefined> {
+    const lines: string[] = []
+    const device = await this.deps.getDeviceContext?.(signal).catch(() => undefined)
+    if (device !== undefined) {
+      if (!device.connected) {
+        lines.push('设备状态：ESP32 离线（请改发飞书私聊）')
+      } else if (device.foregroundBusy) {
+        lines.push('设备状态：ESP32 语音前台忙碌（请勿语音打断，优先静默延后或改发飞书私聊）')
+      } else {
+        lines.push(`设备状态：ESP32 在线空闲（自主模式${device.autonomous ? '已开启' : '待机'}）`)
+      }
+    }
+    const prior = this.recentSceneTransitions
+      .filter(t => nowMs - t.atMs <= SCENE_TRAJECTORY_TTL_MS && !(t.at === obs.occurredAt && t.summary === obs.text.slice(0, 140)))
+      .slice(-3)
+    if (prior.length > 0) {
+      lines.push('近期物理状态轨迹（30分钟内）：')
+      for (const item of prior) {
+        lines.push(`- ${formatLocalTime(item.at, this.deps.timeZone)} [${item.modality}]: ${item.summary}`)
+      }
+    }
+    return lines.length > 0 ? lines.join('\n') : undefined
+  }
+
   async observeAndRoute(obs: ObserveInput, signal?: AbortSignal): Promise<ObserveResult | undefined> {
     if (!this.deps.client.enabled) return undefined
+    const nowMs = this.nowMs()
+    this.recordAmbientContext(obs, nowMs, signal)
     await this.syncPendingSources(signal).catch(() => undefined)
     let result: ObserveResult
     try {
@@ -394,7 +520,7 @@ export class ProactiveBridge {
     }
 
     const coalesceKey = `${result.candidate.suggestedAction}:${result.candidate.evidenceIds.slice().sort().join(',')}`
-    if (this.shouldCoalesce(coalesceKey, Date.now())) {
+    if (this.shouldCoalesce(coalesceKey, nowMs)) {
       await this.deps.client.recordTraceDecision(result.traceId, {
         outcome: 'silenced',
         playbookVersionAtRouter: this.activePlaybook?.version ?? result.playbookVersion,
@@ -403,8 +529,11 @@ export class ProactiveBridge {
       return result
     }
 
-    const routerTemplate = await readPrompt(this.deps.configDir, 'proactive-router')
-    const prompt = buildCandidateRouterPrompt(
+    const [routerTemplate, liveContext] = await Promise.all([
+      readPrompt(this.deps.configDir, 'proactive-router'),
+      this.buildLiveContext(obs, nowMs, signal),
+    ])
+    const prompt = buildCandidateRouterPromptWithContext(
       obs,
       result,
       this.deps.events,
@@ -414,6 +543,7 @@ export class ProactiveBridge {
       this.activePlaybook?.version ?? result.playbookVersion,
       this.deps.timeZone,
       routerTemplate,
+      liveContext,
     )
     const requestId = `kairos-proactive:${result.traceId}`
     await this.deps.host.sessions.prompt(this.deps.host.masterId, requestId, prompt, 'queue')
@@ -422,8 +552,9 @@ export class ProactiveBridge {
     this.recentProactiveTraces.push({
       traceId: result.traceId,
       modality: obs.modality,
-      at: Date.now(),
+      at: nowMs,
       outboxIds: [outboxId],
+      summary: result.candidate.summary,
     })
     if (this.recentProactiveTraces.length > 50) this.recentProactiveTraces.shift()
 

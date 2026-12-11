@@ -128,7 +128,9 @@ describe('Kairos status monitor', () => {
       const html = await fetch(monitor + '/architecture')
       expect(html.status).toBe(200)
       expect(html.headers.get('content-security-policy')).toContain("default-src 'self'")
-      expect(await html.text()).toContain('Kairos × MemoProAgent × RSI')
+      const htmlText = await html.text()
+      expect(htmlText).toContain('Kairos × MemoProAgent × RSI')
+      expect(htmlText).toContain('记忆与双世界上下文')
 
       expect((await fetch(monitor + '/architecture/app.js')).status).toBe(200)
       expect((await fetch(monitor + '/architecture/style.css')).status).toBe(200)
@@ -141,7 +143,13 @@ describe('Kairos status monitor', () => {
           python: { files: Array<{ name: string }>; routes: string[] }
           firmware: { constants: Record<string, unknown> }
         }
-        live: { memoRsi: { online: boolean }; esp32: { online: boolean } }
+        live: {
+          memoRsi: { online: boolean }
+          esp32: { online: boolean }
+          stateCounts: { events: number; units: number; facts: number; observations: number; observationDirs: number }
+          memoryGraph: { indexVersion: number; hotCount: number; coldCount: number }
+          operationalSample: { events: unknown[]; facts: unknown[]; observations: unknown[] }
+        }
       }
       expect(body.code.typescript.files.some(f => f.name === 'src/ambient-observer.ts')).toBe(true)
       expect(body.code.typescript.tools).toContain('kairos_feedback_record')
@@ -151,6 +159,9 @@ describe('Kairos status monitor', () => {
       expect(body.code.firmware.constants.PLAYBACK_AEC_WARMUP_MS).toBe(500)
       expect(body.live.memoRsi.online).toBe(false)
       expect(body.live.esp32.online).toBe(false)
+      expect(body.live.stateCounts.units).toBe(0)
+      expect(body.live.memoryGraph.indexVersion).toBe(0)
+      expect(body.live.operationalSample.events).toEqual([])
       expect(JSON.stringify(body)).not.toContain('KAIROS_WIFI_PASSWORD')
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))

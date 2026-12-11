@@ -156,6 +156,7 @@ test('gates autonomous snapshots and cancels a capture on board OFF or host abor
     await mode(false)
     expect(await canceled.promise).toBe(withdrawnId)
     expect(await withdrawn).toMatchObject({ status: 409, data: { status: 'disabled', retryable: false } })
+    expect(await readdir(dir)).not.toContain('observations')
     expect(await readdir(dir)).not.toContain('perceptions')
 
     requested = Promise.withResolvers<number>()
@@ -168,6 +169,7 @@ test('gates autonomous snapshots and cancels a capture on board OFF or host abor
     controller.abort()
     await aborted
     expect(await canceled.promise).toBe(abortedId)
+    expect(await readdir(dir)).not.toContain('observations')
     expect(await readdir(dir)).not.toContain('perceptions')
 
     requested = Promise.withResolvers<number>()

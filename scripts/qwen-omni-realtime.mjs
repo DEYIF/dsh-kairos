@@ -86,9 +86,23 @@ export function createOmniRealtimeClient({
   let activeResponse
   let pendingAudioChunks = []
   let speechActive = false
+  let hasSentAudioInTurn = false
+  let pendingImageBase64
 
   function trace(event, data = {}) {
     onTrace?.(event, data)
+  }
+
+  function flushPendingImage() {
+    if (!pendingImageBase64 || !speechActive || !hasSentAudioInTurn || !ready || socket?.readyState !== WebSocket.OPEN) return
+    const image = pendingImageBase64
+    pendingImageBase64 = undefined
+    try {
+      sendJson('input_image_buffer.append', { image })
+      trace('omni.image.attached', { bytes: Math.floor(image.length * 3 / 4) })
+    } catch {
+      // ignore non-critical frame attach errors
+    }
   }
 
   function armIdleTimer() {
@@ -341,10 +355,12 @@ export function createOmniRealtimeClient({
           for (const chunk of queued) {
             try {
               sendJson('input_audio_buffer.append', { audio: chunk.toString('base64') })
+              hasSentAudioInTurn = true
             } catch {
               break
             }
           }
+          flushPendingImage()
         }
         trace('omni.connected', { voice })
         resolve()
@@ -422,6 +438,8 @@ export function createOmniRealtimeClient({
 
     beginSpeech() {
       speechActive = true
+      hasSentAudioInTurn = false
+      pendingImageBase64 = undefined
       pendingAudioChunks = []
       cancelActiveResponse('barge_in')
       if (ready && socket?.readyState === WebSocket.OPEN) {
@@ -436,12 +454,20 @@ export function createOmniRealtimeClient({
       }
     },
 
+    attachImage(jpegBuffer) {
+      if (!speechActive || !Buffer.isBuffer(jpegBuffer) || jpegBuffer.length === 0 || jpegBuffer.length > 190_000) return
+      pendingImageBase64 = jpegBuffer.toString('base64')
+      flushPendingImage()
+    },
+
     appendAudio(pcm16k) {
       if (!speechActive || !Buffer.isBuffer(pcm16k) || pcm16k.length === 0) return
       if (ready && socket?.readyState === WebSocket.OPEN) {
         armIdleTimer()
         try {
           sendJson('input_audio_buffer.append', { audio: pcm16k.toString('base64') })
+          hasSentAudioInTurn = true
+          flushPendingImage()
         } catch {
           // ignore; fallback WAV handles offline turn
         }
@@ -454,6 +480,8 @@ export function createOmniRealtimeClient({
 
     cancelSpeech() {
       speechActive = false
+      hasSentAudioInTurn = false
+      pendingImageBase64 = undefined
       pendingAudioChunks = []
       if (ready && socket?.readyState === WebSocket.OPEN) {
         try {
@@ -466,7 +494,10 @@ export function createOmniRealtimeClient({
 
     async commitSpeech(signal) {
       await ensureConnected()
+      flushPendingImage()
       speechActive = false
+      hasSentAudioInTurn = false
+      pendingImageBase64 = undefined
       cancelActiveResponse('superseded')
       const resp = createResponseHandle(true, signal)
       activeResponse = resp
@@ -517,6 +548,8 @@ export function createOmniRealtimeClient({
     close() {
       closed = true
       speechActive = false
+      hasSentAudioInTurn = false
+      pendingImageBase64 = undefined
       pendingAudioChunks = []
       disconnect('closed')
     },

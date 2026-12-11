@@ -325,8 +325,46 @@ function trimTrace(trace) {
   }
 }
 
+async function countObservationDirs(dataDir) {
+  try {
+    const entries = await readdir(join(dataDir, 'observations'), { withFileTypes: true })
+    return entries.filter(
+      entry => entry.isDirectory() && (entry.name.startsWith('ambient-') || entry.name.startsWith('sense-')),
+    ).length
+  } catch {
+    return 0
+  }
+}
+
+function emptyLocalData() {
+  return {
+    traces: [],
+    stateCounts: {
+      events: 0,
+      activeEvents: 0,
+      units: 0,
+      facts: 0,
+      waitingFacts: 0,
+      observations: 0,
+      observationDirs: 0,
+    },
+    operationalSample: { events: [], facts: [], observations: [] },
+    memoryGraph: {
+      indexVersion: 0,
+      hotCount: 0,
+      coldCount: 0,
+      revokedCount: 0,
+      cacheCount: 0,
+      modalityCounts: {},
+      manifestCounts: { events: 0, triples: 0, entities: 0, semantic: 0, passages: 0 },
+      embeddingSignature: '',
+    },
+  }
+}
+
 async function readLocalData(dataDir) {
-  if (!dataDir) return { traces: [], stateCounts: { events: 0, facts: 0, observations: 0 } }
+  if (!dataDir) return emptyLocalData()
+  const base = emptyLocalData()
   const tracesJson = await readJsonSafe(join(dataDir, 'memo-rsi', 'traces', 'traces.json'))
   const traces = []
   if (tracesJson && Array.isArray(tracesJson.order) && tracesJson.traces) {
@@ -336,17 +374,114 @@ async function readLocalData(dataDir) {
     }
   }
 
-  const stateJson = await readJsonSafe(join(dataDir, 'state.json'))
-  const stateCounts = { events: 0, facts: 0, observations: 0 }
+  const [stateJson, observationDirs, ledgerJson] = await Promise.all([
+    readJsonSafe(join(dataDir, 'state.json')),
+    countObservationDirs(dataDir),
+    readJsonSafe(join(dataDir, 'memo-rsi', 'memory', 'ledger.json')),
+  ])
+
+  const stateCounts = { ...base.stateCounts, observationDirs }
+  const eventSamples = []
+  const factSamples = []
+  const obsSamples = []
   if (stateJson && typeof stateJson === 'object') {
-    for (const key of Object.keys(stateJson)) {
-      if (key.startsWith('kairos-memory:event:')) stateCounts.events += 1
-      else if (key.startsWith('kairos-memory:fact:')) stateCounts.facts += 1
-      else if (key.startsWith('kairos-memory:observation:')) stateCounts.observations += 1
+    for (const [key, val] of Object.entries(stateJson)) {
+      if (!val || typeof val !== 'object') continue
+      if (key.startsWith('kairos-memory:event:')) {
+        stateCounts.events += 1
+        if (val.status === 'active') stateCounts.activeEvents += 1
+        eventSamples.push({
+          id: String(val.id || key.slice('kairos-memory:event:'.length)),
+          eventKey: String(val.eventKey || ''),
+          title: String(val.title || '').slice(0, 80),
+          status: String(val.status || 'active'),
+          time: typeof val.time === 'string' ? val.time : undefined,
+          revision: Number(val.revision ?? 1),
+          factsCount: Array.isArray(val.facts) ? val.facts.length : 0,
+          cuesCount: Array.isArray(val.cues) ? val.cues.length : 0,
+          sortAt: String(val.updatedAt || val.createdAt || ''),
+        })
+      } else if (key.startsWith('kairos-memory:unit:')) {
+        stateCounts.units += 1
+      } else if (key.startsWith('kairos-memory:fact:')) {
+        stateCounts.facts += 1
+        if (val.status === 'waiting' || val.status === 'due') stateCounts.waitingFacts += 1
+        factSamples.push({
+          id: String(val.id || key.slice('kairos-memory:fact:'.length)),
+          subject: String(val.subject || '').slice(0, 80),
+          status: String(val.status || 'stored'),
+          delivery: String(val.delivery || 'notify'),
+          dueAt: typeof val.dueAt === 'string' ? val.dueAt : undefined,
+          interruptionPolicy: typeof val.interruptionPolicy === 'string' ? val.interruptionPolicy : 'direct',
+          sortAt: String(val.updatedAt || val.createdAt || ''),
+        })
+      } else if (key.startsWith('kairos-memory:observation:')) {
+        stateCounts.observations += 1
+        obsSamples.push({
+          id: String(val.id || key.slice('kairos-memory:observation:'.length)),
+          modality: String(val.modality || 'unknown'),
+          trigger: typeof val.trigger === 'string' ? val.trigger : undefined,
+          capturedAt: typeof val.capturedAt === 'string' ? val.capturedAt : (typeof val.createdAt === 'string' ? val.createdAt : undefined),
+          summary: String(val.summary || val.transcript || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+          sortAt: String(val.createdAt || val.capturedAt || ''),
+        })
+      }
     }
   }
 
-  return { traces, stateCounts }
+  const byNewest = (a, b) => b.sortAt.localeCompare(a.sortAt)
+  const stripSort = ({ sortAt: _sortAt, ...rest }) => rest
+  const operationalSample = {
+    events: eventSamples.sort(byNewest).slice(0, 5).map(stripSort),
+    facts: factSamples
+      .sort((a, b) => {
+        const rank = s => (s === 'due' ? 0 : s === 'waiting' ? 1 : s === 'stored' ? 2 : 3)
+        return rank(a.status) - rank(b.status) || byNewest(a, b)
+      })
+      .slice(0, 5)
+      .map(stripSort),
+    observations: obsSamples.sort(byNewest).slice(0, 5).map(stripSort),
+  }
+
+  const memoryGraph = { ...base.memoryGraph }
+  if (ledgerJson && typeof ledgerJson === 'object') {
+    const revoked = ledgerJson.revoked && typeof ledgerJson.revoked === 'object' ? ledgerJson.revoked : {}
+    const sources = ledgerJson.sources && typeof ledgerJson.sources === 'object' ? ledgerJson.sources : {}
+    const cache = ledgerJson.cache && typeof ledgerJson.cache === 'object' ? ledgerJson.cache : {}
+    const modalityCounts = {}
+    for (const [sid, src] of Object.entries(sources)) {
+      if (sid in revoked || !src || typeof src !== 'object') continue
+      const mod = String(src.modality || 'unknown')
+      modalityCounts[mod] = (modalityCounts[mod] || 0) + 1
+    }
+    memoryGraph.indexVersion = Number(ledgerJson.indexVersion ?? 0)
+    memoryGraph.hotCount = Array.isArray(ledgerJson.hotIds) ? ledgerJson.hotIds.length : 0
+    memoryGraph.coldCount = Array.isArray(ledgerJson.coldSourceIds) ? ledgerJson.coldSourceIds.length : 0
+    memoryGraph.revokedCount = Object.keys(revoked).length
+    memoryGraph.cacheCount = Object.keys(cache).length
+    memoryGraph.modalityCounts = modalityCounts
+
+    const activeRel = typeof ledgerJson.activeIndexDir === 'string' ? ledgerJson.activeIndexDir : ''
+    if (activeRel && !activeRel.includes('..')) {
+      const idxBase = join(dataDir, 'memo-rsi', 'memory', 'indexes', activeRel)
+      const manifest = (await readJsonSafe(join(idxBase, 'kairos_owner.manifest.json')))
+        ?? (await readJsonSafe(join(idxBase, 'kairos_owner', 'manifest.json')))
+        ?? (await readJsonSafe(join(idxBase, 'manifest.json')))
+      if (manifest && typeof manifest === 'object') {
+        const c = manifest.counts && typeof manifest.counts === 'object' ? manifest.counts : {}
+        memoryGraph.manifestCounts = {
+          events: Number(c.events ?? 0),
+          triples: Number(c.triples ?? 0),
+          entities: Number(c.entities ?? 0),
+          semantic: Number(c.semantic ?? 0),
+          passages: Number(c.passages ?? 0),
+        }
+        memoryGraph.embeddingSignature = typeof manifest.embedding_signature === 'string' ? manifest.embedding_signature : ''
+      }
+    }
+  }
+
+  return { traces, stateCounts, operationalSample, memoryGraph }
 }
 
 /**
@@ -408,17 +543,22 @@ export async function buildArchitectureSnapshot(config = {}) {
         audio: Boolean(espData?.audio),
         camera: Boolean(espData?.camera),
         opus: Boolean(espData?.opus),
+        omniRealtime: Boolean(espData?.omniRealtime),
+        foregroundBusy: Boolean(espData?.foregroundBusy),
       },
       memoRsi: {
         online: Boolean(memoData?.healthy),
-        memoryIndexVersion: memoData?.memoryIndexVersion ?? 0,
-        activeSourceCount: memoData?.activeSourceCount ?? 0,
-        revokedCount: memoData?.revokedCount ?? 0,
+        memoryIndexVersion: memoData?.memoryIndexVersion ?? localData.memoryGraph.indexVersion,
+        activeSourceCount: memoData?.activeSourceCount ?? (localData.memoryGraph.hotCount + localData.memoryGraph.coldCount),
+        hotBufferCount: memoData?.hotBufferCount ?? localData.memoryGraph.hotCount,
+        revokedCount: memoData?.revokedCount ?? localData.memoryGraph.revokedCount,
         activeEntities: Array.isArray(memoData?.activeEntities) ? memoData.activeEntities : [],
         activeMemories: Array.isArray(memoData?.activeMemories) ? memoData.activeMemories.slice(0, 20) : [],
         playbook: memoData?.playbook ?? { version: 0, parentVersion: null, rules: [], rendered: {} },
       },
       stateCounts: localData.stateCounts,
+      memoryGraph: localData.memoryGraph,
+      operationalSample: localData.operationalSample,
     },
     traces,
   }

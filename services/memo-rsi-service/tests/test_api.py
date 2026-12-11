@@ -93,6 +93,20 @@ def test_end_to_end_http_api(tmp_path: Path) -> None:
     assert "钥匙" in memories[0]["entities"]
     assert "ou_lead" not in memories[0]["entities"]
 
+    # Record implicit post-intervention observation and ensure slow reflection accepts it cleanly
+    react = client.post(
+        f"/traces/{trace_id}/reaction",
+        json={
+            "kind": "post_intervention_observation",
+            "polarity": "neutral",
+            "text": "介入后 12s 现场变化：用户已拿起备用钥匙准备出门",
+        },
+    )
+    assert react.status_code == 200
+    refl = client.post("/rsi/reflect")
+    assert refl.status_code == 200
+    assert "介入后现场" in str(refl.json()["diagnosedPatterns"])
+
     rev = client.post("/sources/revoke", json={"sourceId": "feishu:om_100", "reason": "test revoke"})
     assert rev.status_code == 200
     assert client.get("/overview").json()["activeMemories"] == []

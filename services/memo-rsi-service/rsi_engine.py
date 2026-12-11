@@ -280,13 +280,17 @@ class RSIEngine:
             }
 
         neg_traces = [t for t in unreflected if any(r.get("polarity") == "negative" for r in t.reactions)]
+        post_obs = [t for t in unreflected if any(r.get("kind") == "post_intervention_observation" for r in t.reactions)]
         if not neg_traces:
             self.trace_store.mark_reflected([t.traceId for t in unreflected])
+            patterns_ok = [
+                f"观察到 {len(post_obs)} 条介入后现场行为变化记录且无负向打断，当前主动策略表现稳定。"
+            ] if post_obs else ["Only positive/neutral reactions observed; keeping current policy."]
             return {
                 "promoted": False,
                 "fromVersion": snap.version,
                 "toVersion": snap.version,
-                "diagnosedPatterns": ["Only positive/neutral reactions observed; keeping current policy."],
+                "diagnosedPatterns": patterns_ok,
                 "candidateScores": [],
                 "reason": "No negative patterns requiring adjustment",
             }
@@ -302,11 +306,15 @@ class RSIEngine:
             patterns.append(f"检测到 {len(ignored)} 次主动通知被忽略（ignored）；建议收紧触发时机并降频。")
         if explicit:
             patterns.append(f"检测到 {len(explicit)} 条待整理的单次负向反馈轨迹。")
+        if post_obs:
+            patterns.append(f"同时参考了 {len(post_obs)} 条介入后现场视觉变化轨迹，用于区分有效提醒与过度打扰。")
 
         diagnosis = "\n".join(patterns)
+        seen_tids = {t.traceId for t in neg_traces[-8:]}
+        summary_traces = list(neg_traces[-8:]) + [t for t in post_obs[-4:] if t.traceId not in seen_tids]
         trace_summary = "\n".join(
             f"- {t.traceId} ({t.modality}): obs={t.observationText[:80]} reactions={t.reactions}"
-            for t in neg_traces[-8:]
+            for t in summary_traces
         )
 
         try:

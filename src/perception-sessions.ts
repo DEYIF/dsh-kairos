@@ -13,7 +13,7 @@ export interface PerceptionAudio {
 
 /**
  * One bounded sensing window: five camera frames and one short audio clip.
- * Raw media lives under data/perceptions/<id>; this record is the text-only index.
+ * Raw media lives under data/observations/<id>; this record is the text-only index.
  */
 export interface PerceptionSession {
   id: string

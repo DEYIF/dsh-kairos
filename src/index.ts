@@ -122,6 +122,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     asrModel: options.asrModel,
     configDir,
   })
+  const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
   const memoRsiClient = new MemoRsiClient(options.memoRsiUrl)
   const bridge = new ProactiveBridge({
     host,
@@ -133,6 +134,10 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     principal,
     timeZone: options.timeZone,
     configDir,
+    getDeviceContext: async signal => {
+      const bridgeUrl = esp32Config()?.bridgeUrl
+      return readEsp32Health(bridgeUrl === undefined ? { signal } : { bridgeUrl, signal })
+    },
   })
   if (memoRsiClient.enabled) {
     ctx.effect(() => bridge.install(), 'dsh-kairos: Memo-RSI proactive bridge & calibration')
@@ -143,7 +148,6 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     onUtterance: memoRsiClient.enabled ? async obs => { await bridge.ingestUtterance(obs, false) } : undefined,
     notify: message => esp32.notify(message),
   })
-  const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
   const bridgeOptions = () => {
     const bridgeUrl = esp32Config()?.bridgeUrl
     const token = process.env.KAIROS_DEVICE_GATEWAY_TOKEN

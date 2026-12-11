@@ -131,7 +131,7 @@ export interface TraceDecisionInput {
 }
 
 export interface TraceReactionInput {
-  kind: 'explicit_feedback' | 'barge_in' | 'ignored' | 'acknowledged' | 'material_used'
+  kind: 'explicit_feedback' | 'barge_in' | 'ignored' | 'acknowledged' | 'material_used' | 'post_intervention_observation'
   polarity: 'positive' | 'negative' | 'neutral'
   text?: string
   at?: string

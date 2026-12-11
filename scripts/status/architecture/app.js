@@ -5,6 +5,7 @@ const state = {
   subtab: 'funnel',
   selectedId: 'pillar-kairos',
   funnelTier: 1,
+  memoryLayer: 1,
   rsiPart: 'fast',
   traceId: '',
   traceStep: 0,
@@ -131,10 +132,10 @@ function getL1Nodes() {
       sub: `WSS :${ports.esp32Gateway} / 网关 :${ports.esp32Bridge}`,
       badge: live.esp32?.connected ? (live.esp32.autonomous ? '在线·ON' : '在线·待机') : '离线',
       tone: live.esp32?.connected ? 'ok' : 'warn',
-      summary: '全双工拾音 (ESP-SR AEC)、语音播报、定时/按需拍照与 BOOT 状态切换。',
+      summary: '全双工实时音视频前台 (Omni Realtime) + 1Hz 抓拍、硬件 AEC 防自打断与按需 Sense 采集。',
       details: [
         ['设备 ID', live.esp32?.deviceId || '未连接'],
-        ['采集配置', `每 ${prof.ambientIntervalSeconds ?? 8}s 抓拍 / Opus=${live.esp32?.opus ? '开' : '关'}`],
+        ['采集与语音', `每 ${prof.ambientIntervalSeconds ?? 1}s 抓拍 / Opus=${live.esp32?.opus ? '开' : '关'} / Omni=${live.esp32?.omniRealtime ? '开' : '关'}`],
         ['网关端口', `WSS :${ports.esp32Gateway} -> HTTP :${ports.esp32Bridge}`],
       ],
       files: findFiles(['device_session.c', 'device_hw.c', 'esp32-kind.ts', 'device-api.ts']),
@@ -315,11 +316,11 @@ function getL2Modules() {
         {
           id: 'mod-observer',
           title: 'AmbientObserver + Perception',
-          badge: prof.ambientEnabled ? `每 ${prof.ambientIntervalSeconds ?? 8}s` : '已停用',
+          badge: prof.ambientEnabled ? `每 ${prof.ambientIntervalSeconds ?? 1}s` : '已停用',
           tone: 'brand',
-          desc: `字节差分 delta < ${ts.frameDeltaThreshold ?? 0.04} 直接丢弃静止帧；变化帧携带动态 focusHint 调 VLM。`,
+          desc: `32×24 灰度像素差分 (delta < ${ts.frameDeltaThreshold ?? 0.04}) 过滤静止帧；动作稳定后打包前后双帧，携带动态 focusHint 调 VLM。`,
           details: [
-            ['帧差阈值', `delta < ${ts.frameDeltaThreshold ?? 0.04}`],
+            ['像素差分阈值', `delta < ${ts.frameDeltaThreshold ?? 0.04} (32×24 灰度块)`],
             ['VLM / ASR', `${prof.vlmModel || '-'} / ${prof.asrModel || '-'}`],
             ['当前动态关注实体', (live.memoRsi?.activeEntities || []).slice(0, 6).join('、') || '无'],
           ],
@@ -361,6 +362,7 @@ function getL2Modules() {
           extraChips: py.routes || [],
           extraLabel: '自动扫描到的 FastAPI 路由',
           files: findFiles(['memory_engine.py', 'app.py', 'audio_cue.py']),
+          jump: { label: 'L3 · 查看记忆与双世界上下文建模', level: 'L3', subtab: 'memory' },
         },
         {
           id: 'mod-rsi-engine',
@@ -450,24 +452,24 @@ function renderL3Funnel() {
     {
       tier: 1,
       cls: 'funnel-tier-1',
-      title: `第 1 层：低成本抓拍与空白帧过滤（每 ${prof.ambientIntervalSeconds ?? 8}s）`,
+      title: `第 1 层：1Hz 零落盘抓拍与空白/忙线过滤（每 ${prof.ambientIntervalSeconds ?? 1}s）`,
       badge: '0 次大模型调用',
       tone: 'ok',
-      desc: '向 ESP32 网关请求一帧 QVGA JPEG，若设备离线、正忙或为纯黑空白帧 (likelyBlank) 直接跳过。',
-      codeRef: 'src/ambient-observer.ts · AmbientObserver.tick()',
-      dropCond: 'offline / likelyBlank -> skipped_offline / skipped_blank',
-      passCond: '有效画面 JPEG 进入第 2 层',
+      desc: '向 ESP32 网关请求内存级单帧（不落盘）；语音前台忙碌、离线或为空白帧直接跳过。',
+      codeRef: 'src/ambient-observer.ts · AmbientObserver.tickInMemory()',
+      dropCond: 'foregroundBusy / offline / bytes < 1800 -> skipped',
+      passCond: '有效画面缓冲进入第 2 层',
     },
     {
       tier: 2,
       cls: 'funnel-tier-2',
-      title: `第 2 层：本地字节级差分去重 (frameDeltaScore < ${delta})`,
+      title: `第 2 层：32×24 像素灰度差分 + 动作稳定防抖 (delta < ${delta})`,
       badge: '0 次大模型调用',
       tone: 'ok',
-      desc: `均匀采样 64 个字节并计算字节长度变化率。静止场景（delta < ${delta}）直接拦截，彻底省掉多余 VLM 开销。`,
-      codeRef: 'src/ambient-observer.ts · frameDeltaScore()',
-      dropCond: `delta < ${delta} -> skipped_static（不调 VLM）`,
-      passCond: `delta >= ${delta} 触发第 3 层视觉理解`,
+      desc: `解码 JPEG 为 32×24 灰度亮度网格并计算 MAD 与变化块占比（delta < ${delta} 直接拦截），检测到动作后等画面稳定再打包变化前后双帧（5s 冷却）。`,
+      codeRef: 'src/ambient-observer.ts · decodeLumaGrid() / frameDeltaScore()',
+      dropCond: `delta < ${delta} -> skipped_static / tracking_motion（不调 VLM）`,
+      passCond: `动作稳定后落盘 before+after 双帧至 observations/ 送第 3 层`,
     },
     {
       tier: 3,
@@ -494,7 +496,7 @@ function renderL3Funnel() {
   ]
 
   const header = el('div', { className: 'stage-header' },
-    el('h2', { className: 'stage-title' }, 'L3 · 视觉 Gate 四层漏斗：为什么不会“每 8 秒烧一次模型”'),
+    el('h2', { className: 'stage-title' }, 'L3 · 视觉 Gate 四层漏斗：为什么高频采样也不会“疯狂烧模型”'),
     el('p', { className: 'stage-subtitle' }, '点击任意漏斗层查看拦截条件、源码定位和当前线上活跃聚焦实体。'),
   )
 
@@ -542,7 +544,233 @@ function renderL3Funnel() {
   )
 }
 
-/* ---------------- L3B: RSI 双回路与改动生效方式 ---------------- */
+/* ---------------- L3B-Memory: 记忆建模与双世界用户上下文 ---------------- */
+
+function renderL3Memory() {
+  const d = state.data
+  const live = d.live || {}
+  const counts = live.stateCounts || {}
+  const graph = live.memoryGraph || {}
+  const manifest = graph.manifestCounts || {}
+  const memoRsi = live.memoRsi || {}
+  const sample = live.operationalSample || {}
+  const esp = live.esp32 || {}
+  const pb = memoRsi.playbook || { version: 0, rules: [] }
+  const entities = memoRsi.activeEntities || []
+  const memories = memoRsi.activeMemories || []
+  const activeRules = (pb.rules || []).filter(r => r.status === 'active')
+  const modCounts = graph.modalityCounts || {}
+
+  const header = el('div', { className: 'stage-header' },
+    el('h2', { className: 'stage-title' }, 'L3 · 记忆建模与双世界用户上下文（物理世界 × 数字世界）'),
+    el('p', { className: 'stage-subtitle' }, '展示 ESP32 端侧感知与飞书会话如何分层沉淀为“证据 → 联想图谱 → 确定性状态机 → 瞬时三维上下文”。'),
+  )
+
+  const worldBanner = el('div', { className: 'dual-world-grid' },
+    el('div', { className: 'world-card' },
+      el('div', { className: 'world-card-head' },
+        el('span', {}, '📷 物理世界入口（ESP32-S3）'),
+        pill(esp.connected ? (esp.autonomous ? '感知 ON' : '在线待机') : '离线', esp.connected ? 'ok' : 'warn'),
+      ),
+      el('p', { className: 'world-card-desc' }, '1Hz 像素变化跃迁 (vision)、全双工实时语音转写 (voice)、按需多模态 Sense。仅在需要留证时落盘 JPEG/WAV，其余保持零落盘。'),
+    ),
+    el('div', { className: 'world-card' },
+      el('div', { className: 'world-card-head' },
+        el('span', {}, '💬 数字世界入口（Feishu Bridge）'),
+        pill(live.feishuBridge?.online ? '在线' : '离线', live.feishuBridge?.online ? 'ok' : 'warn'),
+      ),
+      el('p', { className: 'world-card-desc' }, '飞书群聊/私聊消息经 Inbox 批处理进入系统，携带 chatId / messageId / sender / capturedAt，与物理观察共用同一套长期记忆引擎。'),
+    ),
+  )
+
+  const layers = [
+    {
+      id: 1,
+      title: '第 1 层 · 多源原始证据层（二进制留硬盘 · 纯文本进上下文）',
+      badge: `Obs ${counts.observations ?? 0} 条 · 目录 ${counts.observationDirs ?? 0} 组`,
+      tone: 'brand',
+      storage: 'data/observations/(ambient-*|sense-*) + data/voice/ + state.json',
+      desc: '统一将视觉、语音、飞书原件映射为轻量级纯文本 Observation 指针，不把原始图片直接塞入长期上下文。超过 200 组自动滚动淘汰最旧媒体目录。',
+    },
+    {
+      id: 2,
+      title: '第 2 层 · 长时联想记忆图谱（MemoProAgent 热冷双层 + PPR）',
+      badge: `Index v${memoRsi.memoryIndexVersion ?? 0} · Hot ${memoRsi.hotBufferCount ?? graph.hotCount ?? 0} / Cold ${graph.coldCount ?? 0}`,
+      tone: 'accent',
+      storage: 'memo-rsi/memory/ledger.json + indexes/index-vN/ (*.json + *.npy)',
+      desc: '每条历史被抽取为「客观摘要 rewrite + 实体 + 情景三元组 + 语义三元组」。新记忆进 Hot Buffer 立即可检，后台原子构建 Cold 图谱；检索融合冷图谱 PPR 多跳扩散 + Passage 向量 + 热向量，瞬间把今天的物理画面连上几周前的飞书讨论。',
+    },
+    {
+      id: 3,
+      title: '第 3 层 · 确定性承诺状态机（DSH Kairos 聚合根）',
+      badge: `Events ${counts.events ?? 0} · Units ${counts.units ?? 0} · Facts ${counts.facts ?? 0}`,
+      tone: 'ok',
+      storage: 'data/state.json + orchestrator.sqlite (Outbox)',
+      desc: '概率图谱负责“联想到”，确定性状态机负责“绝不漏做/改期即冻结”。EventMemory (eventKey/cues/links/revision) → ProactiveUnit (active/stale/cancelled) → Fact (notify/ticket, dueAt, interruptionPolicy, audience)。',
+    },
+    {
+      id: 4,
+      title: '第 4 层 · 推理瞬时三维工作上下文（System 1 × System 2 + Playbook）',
+      badge: `Playbook v${pb.version ?? 0} · 实体 ${entities.length} 个`,
+      tone: 'brand',
+      storage: 'memo-rsi/playbooks/ + DSH calibration 钩子 + 运行时内存态',
+      desc: '不在主对话里堆砌聊天记录，而在每次推理那一毫秒按角色拼装所需上下文，并由 activeEntities + Playbook[gate] 反向聚焦 VLM 注意力。',
+      extra: el('div', { className: 'context-split' },
+        el('div', { className: 'context-card' },
+          el('strong', {}, 'System 1 · Omni 实时语音前台'),
+          el('div', { className: 'context-card-sub' }, 'voice-front.md + Playbook[action] + 最近 8 条记忆摘要 + 开口瞬间缓存 1 帧画面'),
+        ),
+        el('div', { className: 'context-card' },
+          el('strong', {}, 'System 2 · DSH Router 主动仲裁'),
+          el('div', { className: 'context-card-sub' }, '当前观察 + 30 分钟物理状态轨迹 + ESP32 实时忙闲 + 图谱召回证据 + 活跃 Event/Fact + Playbook'),
+        ),
+      ),
+    },
+  ]
+
+  const stack = el('div', { className: 'memory-stack' })
+  layers.forEach((layer, idx) => {
+    if (idx > 0) stack.append(el('div', { className: 'funnel-arrow' }, '↓ 结构化流转 / 按需拼装 ↓'))
+    stack.append(el('button', {
+      type: 'button',
+      className: `memory-layer${state.memoryLayer === layer.id ? ' selected' : ''}`,
+      onClick: () => { state.memoryLayer = layer.id; render() },
+    },
+    el('div', { className: 'funnel-row' },
+      el('span', { className: 'funnel-name' }, layer.title),
+      pill(layer.badge, layer.tone),
+    ),
+    el('p', { className: 'funnel-desc' }, layer.desc),
+    el('div', { className: 'mini-meta' }, `存储位置：${layer.storage}`),
+    layer.extra || null))
+  })
+
+  stageEl.append(header, worldBanner, stack)
+
+  const sel = layers.find(l => l.id === state.memoryLayer) || layers[0]
+  clear(inspectorEl)
+  inspectorEl.append(
+    el('h2', { className: 'insp-title' }, sel.title),
+    el('p', { className: 'insp-desc' }, sel.desc),
+  )
+
+  if (sel.id === 1) {
+    const obsList = sample.observations || []
+    inspectorEl.append(
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '物理与数字证据落地统计'),
+        el('ul', { className: 'kv-list' },
+          el('li', {}, el('span', { className: 'kv-key' }, '视觉/Sense 媒体目录'), el('span', { className: 'kv-val' }, `${counts.observationDirs ?? 0} 组 (上限 200 自动淘汰)`)),
+          el('li', {}, el('span', { className: 'kv-key' }, '结构化 Observation 索引'), el('span', { className: 'kv-val' }, `${counts.observations ?? 0} 条`)),
+          el('li', {}, el('span', { className: 'kv-key' }, '统一目录约定'), el('span', { className: 'kv-val' }, 'data/observations/(ambient-* | sense-*)')),
+        ),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `最近写入的结构化观察（${obsList.length} 条）`),
+        obsList.length
+          ? obsList.map(o => el('div', { className: 'evidence-card' },
+              el('div', {}, el('strong', {}, `${o.modality}${o.trigger ? ` · ${o.trigger}` : ''}`), ` · ${fmtTime(o.capturedAt)}`),
+              el('div', {}, o.summary || '(无摘要)'),
+            ))
+          : el('p', { className: 'insp-desc' }, '暂无 Observation 记录。'),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '对应源码文件'),
+        el('ul', { className: 'kv-list' }, findFiles(['ambient-observer.ts', 'observations.ts', 'sense-service.ts', 'inbox.ts']).map(f =>
+          el('li', {}, el('span', { className: 'kv-key' }, f.name), el('span', { className: 'kv-val' }, `${f.lines} 行`)),
+        )),
+      ),
+    )
+  } else if (sel.id === 2) {
+    const modSummary = Object.entries(modCounts).map(([k, v]) => `${modalityLabel(k)} ${v}`).join(' · ') || '暂无'
+    inspectorEl.append(
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `MemoProAgent 图谱实时规模 (Index v${memoRsi.memoryIndexVersion ?? 0})`),
+        el('ul', { className: 'kv-list' },
+          el('li', {}, el('span', { className: 'kv-key' }, '来源模态分布'), el('span', { className: 'kv-val' }, modSummary)),
+          el('li', {}, el('span', { className: 'kv-key' }, '热缓冲 / 冷图谱'), el('span', { className: 'kv-val' }, `Hot ${memoRsi.hotBufferCount ?? graph.hotCount ?? 0} / Cold ${graph.coldCount ?? 0}`)),
+          el('li', {}, el('span', { className: 'kv-key' }, '抽取缓存 / 即时墓碑'), el('span', { className: 'kv-val' }, `Cache ${graph.cacheCount ?? 0} / Revoked ${memoRsi.revokedCount ?? graph.revokedCount ?? 0}`)),
+          el('li', {}, el('span', { className: 'kv-key' }, '冷图谱元素 (Manifest)'), el('span', { className: 'kv-val' }, `节点 ${manifest.entities ?? 0} · 情景边 ${manifest.triples ?? 0} · 语义 ${manifest.semantic ?? 0}`)),
+        ),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `近期长时记忆摘要（展示前 ${Math.min(6, memories.length)} 条）`),
+        memories.length
+          ? memories.slice(0, 6).map(m => el('div', { className: 'evidence-card' },
+              el('div', {}, el('strong', {}, `${modalityLabel(m.modality)} · ${m.actor || '系统'}`), ` · ${fmtTime(m.occurredAt)} · ${m.indexed ? 'Cold' : 'Hot'}`),
+              el('div', {}, m.rewrite || m.text),
+            ))
+          : el('p', { className: 'insp-desc' }, 'Sidecar 离线或当前无活跃记忆。'),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '对应源码与提示词'),
+        el('ul', { className: 'kv-list' }, findFiles(['memory_engine.py', 'app.py']).map(f =>
+          el('li', {}, el('span', { className: 'kv-key' }, f.name), el('span', { className: 'kv-val' }, `${f.lines} 行`)),
+        )),
+      ),
+    )
+  } else if (sel.id === 3) {
+    const evList = sample.events || []
+    const factList = sample.facts || []
+    inspectorEl.append(
+      el('div', { className: 'insp-section' },
+        el('h3', {}, 'Kairos 确定性状态机规模'),
+        el('ul', { className: 'kv-list' },
+          el('li', {}, el('span', { className: 'kv-key' }, 'EventMemory (事件根)'), el('span', { className: 'kv-val' }, `${counts.events ?? 0} 个 (活跃 ${counts.activeEvents ?? 0})`)),
+          el('li', {}, el('span', { className: 'kv-key' }, 'ProactiveUnit (重审边界)'), el('span', { className: 'kv-val' }, `${counts.units ?? 0} 个`)),
+          el('li', {}, el('span', { className: 'kv-key' }, 'Fact (定时/工单动作)'), el('span', { className: 'kv-val' }, `${counts.facts ?? 0} 条 (待到期 ${counts.waitingFacts ?? 0})`)),
+        ),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `近期 EventMemory（${evList.length} 条）`),
+        evList.length
+          ? evList.map(ev => el('div', { className: 'evidence-card' },
+              el('div', {}, el('strong', {}, ev.title || ev.eventKey), ` · ${ev.status} (rev ${ev.revision})`),
+              el('div', {}, `${ev.time ? `时间 ${fmtTime(ev.time)} · ` : ''}facts=${ev.factsCount} · cues=${ev.cuesCount}`),
+            ))
+          : el('p', { className: 'insp-desc' }, '暂无 EventMemory 记录。'),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `近期 Fact 执行单（${factList.length} 条）`),
+        factList.length
+          ? factList.map(f => el('div', { className: 'evidence-card' },
+              el('div', {}, el('strong', {}, f.subject), ` · ${f.status} (${f.delivery}/${f.interruptionPolicy})`),
+              f.dueAt ? el('div', {}, `到期时间：${fmtTime(f.dueAt)}`) : null,
+            ))
+          : el('p', { className: 'insp-desc' }, '暂无 Fact 记录。'),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '对应源码文件'),
+        el('ul', { className: 'kv-list' }, findFiles(['events.ts', 'units.ts', 'facts.ts', 'memory.ts']).map(f =>
+          el('li', {}, el('span', { className: 'kv-key' }, f.name), el('span', { className: 'kv-val' }, `${f.lines} 行`)),
+        )),
+      ),
+    )
+  } else {
+    inspectorEl.append(
+      el('div', { className: 'insp-section' },
+        el('h3', {}, '推理瞬间上下文拼装状态'),
+        el('ul', { className: 'kv-list' },
+          el('li', {}, el('span', { className: 'kv-key' }, 'System 1 实时前台'), el('span', { className: 'kv-val' }, `Omni=${esp.omniRealtime ? '开' : '关'} · 前台快照 ${Math.min(8, memories.length)} 条 + 缓存画面`)),
+          el('li', {}, el('span', { className: 'kv-key' }, 'ESP32 实时忙闲'), el('span', { className: 'kv-val' }, esp.foregroundBusy ? '语音忙碌（禁止打断）' : esp.connected ? '在线空闲' : '离线')),
+          el('li', {}, el('span', { className: 'kv-key' }, 'System 2 策略版本'), el('span', { className: 'kv-val' }, `Playbook v${pb.version ?? 0} (${activeRules.length} 条生效规则)`)),
+        ),
+      ),
+      el('div', { className: 'insp-section' },
+        el('h3', {}, `Top-Down 反向聚焦实体（${entities.length} 个）`),
+        entities.length
+          ? el('div', { className: 'chip-wrap' }, entities.map(e => el('span', { className: 'code-chip' }, e)))
+          : el('p', { className: 'insp-desc' }, '暂无活跃实体，VLM 保持纯中性关注。'),
+      ),
+      el('div', { className: 'insp-actions' },
+        el('button', { type: 'button', className: 'jump-btn', onClick: () => { state.subtab = 'rsi'; render() } }, '查看 Playbook 如何动态注入'),
+        el('button', { type: 'button', className: 'jump-btn', onClick: () => { state.subtab = 'trace'; render() } }, '回放真实 Trace 上下文命中'),
+      ),
+    )
+  }
+}
+
+/* ---------------- L3C: RSI 双回路与改动生效方式 ---------------- */
 
 function renderL3Rsi() {
   const pb = state.data?.live?.memoRsi?.playbook || { version: 0, rules: [] }
@@ -821,6 +1049,7 @@ function render() {
   if (state.level === 'L1') renderL1()
   else if (state.level === 'L2') renderL2()
   else if (state.subtab === 'funnel') renderL3Funnel()
+  else if (state.subtab === 'memory') renderL3Memory()
   else if (state.subtab === 'rsi') renderL3Rsi()
   else renderL3Trace()
 }

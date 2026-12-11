@@ -82,7 +82,7 @@ class TraceDecisionRequest(BaseModel):
 
 
 class TraceReactionRequest(BaseModel):
-    kind: Literal["explicit_feedback", "barge_in", "ignored", "acknowledged", "material_used"]
+    kind: Literal["explicit_feedback", "barge_in", "ignored", "acknowledged", "material_used", "post_intervention_observation"]
     polarity: Literal["positive", "negative", "neutral"]
     text: str | None = None
     at: str | None = None

@@ -86,4 +86,55 @@ describe('Qwen Omni Realtime client & resampler', () => {
       await new Promise<void>(resolve => wss.close(() => resolve()))
     }
   })
+
+  it('queues attachImage until after the first input_audio_buffer.append and sends it before commit', async () => {
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await once(wss, 'listening')
+    const { port } = wss.address() as { port: number }
+    const received: Array<{ type: string; image?: string }> = []
+
+    wss.on('connection', socket => {
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_img' } }))
+      socket.on('message', raw => {
+        const msg = JSON.parse(raw.toString()) as { type: string; image?: string; session?: Record<string, unknown> }
+        received.push({ type: msg.type, ...(msg.image !== undefined ? { image: msg.image } : {}) })
+        if (msg.type === 'session.update') {
+          socket.send(JSON.stringify({ type: 'session.updated', session: msg.session ?? {} }))
+        }
+        if (msg.type === 'response.create') {
+          socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: '这是什么' }))
+          socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', delta: '这是一只白色耳机。' }))
+          socket.send(JSON.stringify({ type: 'response.audio.delta', delta: Buffer.alloc(4800, 1).toString('base64') }))
+          socket.send(JSON.stringify({ type: 'response.done', response: { status: 'completed' } }))
+        }
+      })
+    })
+
+    const client = createOmniRealtimeClient({
+      url: `ws://127.0.0.1:${port}`,
+      apiKey: 'test-key',
+      voice: 'Tina',
+    })
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9])
+
+    try {
+      client.beginSpeech()
+      client.attachImage(fakeJpeg)
+      client.appendAudio(Buffer.alloc(640))
+      const turn = await client.commitSpeech()
+      for await (const _ of turn.audioStream) { /* drain */ }
+      expect(await turn.frontReplyPromise).toBe('这是一只白色耳机。')
+
+      const audioIdx = received.findIndex(m => m.type === 'input_audio_buffer.append')
+      const imgIdx = received.findIndex(m => m.type === 'input_image_buffer.append')
+      const commitIdx = received.findIndex(m => m.type === 'input_audio_buffer.commit')
+      expect(audioIdx).toBeGreaterThan(-1)
+      expect(imgIdx).toBeGreaterThan(audioIdx)
+      expect(commitIdx).toBeGreaterThan(imgIdx)
+      expect(received[imgIdx]?.image).toBe(fakeJpeg.toString('base64'))
+    } finally {
+      client.close()
+      await new Promise<void>(resolve => wss.close(() => resolve()))
+    }
+  })
 })

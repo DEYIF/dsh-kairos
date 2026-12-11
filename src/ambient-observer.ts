@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { decode as decodeJpeg } from 'jpeg-js'
 import type { Esp32Health, Esp32MemoryFrame, Esp32Snapshot } from './esp32-kind.ts'
 import type { ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
@@ -12,6 +13,76 @@ const MIN_VALID_JPEG_BYTES = 1_800
 const DEFAULT_COOLDOWN_MS = 5_000
 const DEFAULT_SETTLE_FRAMES = 1
 const DEFAULT_MAX_SETTLE_MS = 1_800
+const DEFAULT_MAX_OBSERVATION_DIRS = 200
+const GRID_W = 32
+const GRID_H = 24
+const GRID_CELLS = GRID_W * GRID_H
+const LUMA_CELL_DIFF_THRESHOLD = 22
+const lumaGridCache = new WeakMap<Buffer, Uint8Array>()
+
+function decodeLumaGrid(buf: Buffer): Uint8Array | undefined {
+  const cached = lumaGridCache.get(buf)
+  if (cached !== undefined) return cached
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return undefined
+  let decoded: { width: number; height: number; data: Uint8Array }
+  try {
+    decoded = decodeJpeg(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true })
+  } catch {
+    return undefined
+  }
+  const { width, height, data } = decoded
+  if (width <= 0 || height <= 0 || data.length < width * height * 4) return undefined
+  const grid = new Uint8Array(GRID_CELLS)
+  for (let gy = 0; gy < GRID_H; gy++) {
+    const y0 = Math.floor((gy * height) / GRID_H)
+    const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * height) / GRID_H))
+    for (let gx = 0; gx < GRID_W; gx++) {
+      const x0 = Math.floor((gx * width) / GRID_W)
+      const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * width) / GRID_W))
+      let sum = 0
+      let count = 0
+      for (let y = y0; y < y1; y++) {
+        const rowOffset = y * width * 4
+        for (let x = x0; x < x1; x++) {
+          const idx = rowOffset + x * 4
+          sum += 0.299 * data[idx]! + 0.587 * data[idx + 1]! + 0.114 * data[idx + 2]!
+          count++
+        }
+      }
+      grid[gy * GRID_W + gx] = count > 0 ? Math.round(sum / count) : 0
+    }
+  }
+  lumaGridCache.set(buf, grid)
+  return grid
+}
+
+export async function pruneObservationsDir(
+  observationsDir: string,
+  maxEntries = DEFAULT_MAX_OBSERVATION_DIRS,
+): Promise<void> {
+  if (maxEntries <= 0) return
+  try {
+    const entries = await readdir(observationsDir, { withFileTypes: true })
+    const targets = entries.filter(
+      entry => entry.isDirectory() && (entry.name.startsWith('ambient-') || entry.name.startsWith('sense-')),
+    )
+    if (targets.length <= maxEntries) return
+    const withMtime = await Promise.all(
+      targets.map(async entry => {
+        const fullPath = join(observationsDir, entry.name)
+        const info = await stat(fullPath).catch(() => undefined)
+        return { fullPath, mtimeMs: info?.mtimeMs ?? 0 }
+      }),
+    )
+    withMtime.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    const removeCount = withMtime.length - maxEntries
+    await Promise.all(
+      withMtime.slice(0, removeCount).map(item => rm(item.fullPath, { recursive: true, force: true }).catch(() => undefined)),
+    )
+  } catch {
+    // Non-critical retention pruning
+  }
+}
 
 export interface AmbientObserverDeps {
   bridge: ProactiveBridge
@@ -42,11 +113,27 @@ export type AmbientTickOutcome =
   | 'no_vlm'
 
 /**
- * Cheap byte-level delta heuristic (samples 64 evenly-spaced bytes across the JPEG payload + byte length ratio).
- * Avoids decoding/calling VLM on static scenes while catching meaningful visual changes.
+ * L2 visual change detector: decodes JPEG frames to a cached 32x24 luminance grid and computes
+ * normalized MAD + changed-cell ratio so static sensor/Huffman noise does not trigger VLM calls.
+ * Falls back to raw byte sampling only for non-JPEG synthetic buffers.
  */
 export function frameDeltaScore(prev: Buffer | undefined, next: Buffer): number {
   if (prev === undefined || prev.length === 0 || next.length === 0) return 1.0
+  if (prev === next || prev.equals(next)) return 0
+  const gridA = decodeLumaGrid(prev)
+  const gridB = decodeLumaGrid(next)
+  if (gridA !== undefined && gridB !== undefined) {
+    let sum = 0
+    let changedCells = 0
+    for (let i = 0; i < GRID_CELLS; i++) {
+      const d = Math.abs(gridA[i]! - gridB[i]!)
+      sum += d
+      if (d >= LUMA_CELL_DIFF_THRESHOLD) changedCells++
+    }
+    const mad = sum / (GRID_CELLS * 255)
+    const changedRatio = changedCells / GRID_CELLS
+    return Math.min(1.0, Math.max(mad, changedRatio * 0.5))
+  }
   const lenRatio = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length)
   if (lenRatio >= 0.08) return Math.min(1.0, lenRatio * 2.5)
   const samples = 64
@@ -94,6 +181,9 @@ export class AmbientObserver {
       writeFile(beforePath, before.bytes),
       writeFile(afterPath, after.bytes),
     ])
+    if (this.deps.dataDir) {
+      void pruneObservationsDir(join(this.deps.dataDir, 'observations'))
+    }
     return { beforePath, afterPath }
   }
 

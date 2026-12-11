@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
@@ -30,6 +30,7 @@ const ENROLLMENT_VOICE_SECONDS = 4
 const ENROLLMENT_TIMEOUT_MS = 35_000
 const SPEECH_WINDOW_MS = 2500
 const FOREGROUND_TURN_MS = 75_000
+const LATEST_FRAME_MAX_AGE_MS = 10_000
 const INTERRUPTION_RECEIPT_MS = 1000
 const DEFAULT_UTTERANCE_URL = 'http://127.0.0.1:3083/kairos/api/esp32/utterance'
 const LOG_PREFIX = '[esp32-device-gateway]'
@@ -39,6 +40,31 @@ class GatewayError extends Error {
   constructor(message, status = 502, result = 'failed', retryable = true) {
     super(message)
     Object.assign(this, { status, result, retryable })
+  }
+}
+
+async function pruneObservationsDir(observationsDir, maxEntries = 200) {
+  if (maxEntries <= 0) return
+  try {
+    const entries = await readdir(observationsDir, { withFileTypes: true })
+    const targets = entries.filter(
+      entry => entry.isDirectory() && (entry.name.startsWith('ambient-') || entry.name.startsWith('sense-')),
+    )
+    if (targets.length <= maxEntries) return
+    const withMtime = await Promise.all(
+      targets.map(async entry => {
+        const fullPath = join(observationsDir, entry.name)
+        const info = await stat(fullPath).catch(() => undefined)
+        return { fullPath, mtimeMs: info?.mtimeMs ?? 0 }
+      }),
+    )
+    withMtime.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    const removeCount = withMtime.length - maxEntries
+    await Promise.all(
+      withMtime.slice(0, removeCount).map(item => rm(item.fullPath, { recursive: true, force: true }).catch(() => undefined)),
+    )
+  } catch {
+    // Non-critical retention pruning
   }
 }
 
@@ -514,6 +540,10 @@ export async function createDeviceGateway({
       }
       trace('speech.start', { deviceId: session.deviceId, turnId: session.turnId, override })
       omniClient?.beginSpeech()
+      const cachedFrame = session.latestFrame
+      if (cachedFrame && (Date.now() - cachedFrame.receivedAtMs) <= LATEST_FRAME_MAX_AGE_MS) {
+        omniClient?.attachImage(cachedFrame.bytes)
+      }
       return
     }
     if (message.type === 'speech.end' || message.type === 'speech.cancel') {
@@ -825,6 +855,7 @@ export async function createDeviceGateway({
       throw new GatewayError(result.error ?? 'ESP32 returned no frame', 502, 'failed', true)
     }
     const frame = entry.frames[0]
+    session.latestFrame = { bytes: frame.bytes, capturedAt: frame.capturedAt, receivedAtMs: Date.now() }
     return {
       ok: true,
       deviceId: session.deviceId,
@@ -961,7 +992,7 @@ export async function createDeviceGateway({
     if (requireAutonomous && result.status !== 'ok') {
       throw new GatewayError(result.error ?? 'ESP32 did not complete capture', 409, 'interrupted', false)
     }
-    const dir = join(requireAutonomous ? observationFrames : join(dataDir, 'perceptions'), sessionId)
+    const dir = join(requireAutonomous ? observationFrames : join(dataDir, 'observations'), sessionId)
     await mkdir(dir, { recursive: true })
     let frames
     let audio
@@ -971,11 +1002,18 @@ export async function createDeviceGateway({
         await writeFile(path, bytes)
         return { path, bytes: bytes.length, capturedAt, contentType: 'image/jpeg' }
       }))
+      if (entry.frames.length > 0) {
+        const latest = entry.frames.at(-1)
+        session.latestFrame = { bytes: latest.bytes, capturedAt: latest.capturedAt, receivedAtMs: Date.now() }
+      }
       audio = entry.invalidAudio || !entry.audio.bytes ? null : await writeRecording(dir, 'audio.wav', entry.audio)
       assertCurrent()
     } catch (error) {
       await rm(dir, { recursive: true, force: true })
       throw error
+    }
+    if (!requireAutonomous) {
+      void pruneObservationsDir(join(dataDir, 'observations'))
     }
     const endedAt = new Date().toISOString()
     const complete = result.status === 'ok' && !entry.invalidFrame && frames.length === frameLimit
