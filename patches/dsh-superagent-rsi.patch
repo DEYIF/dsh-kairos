@@ -1,0 +1,596 @@
+diff --git a/src/app/outbox.ts b/src/app/outbox.ts
+index a5f64b5..4310eb3 100644
+--- a/src/app/outbox.ts
++++ b/src/app/outbox.ts
+@@ -12,6 +12,7 @@ export interface OutboxHost {
+   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
+   readonly commands: Commands
+   paused(): boolean
++  onSettled?(event: { messageId: string; source: string; thread: string; status: string; ticketId?: string }): void
+ }
+ 
+ /**
+@@ -32,21 +33,61 @@ export class Outbox implements OutboxPort {
+   }
+   status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }
+   withdraw(id: string): void {
+-    const { store, effects } = this.host
+-    store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
++    const { store, effects, onSettled } = this.host
++    const existing = store.receipts.get(id)
++    let withdrew = false
++    store.atomic(() => {
++      if (store.receipts.withdraw(id)) {
++        effects.cancel('reply', id)
++        withdrew = true
++      }
++    })
++    if (withdrew && existing) {
++      try {
++        onSettled?.({
++          messageId: id,
++          source: existing.channel.source,
++          thread: existing.channel.thread,
++          status: 'withdrawn',
++          ...(existing.ticketId ? { ticketId: existing.ticketId } : {}),
++        })
++      } catch {}
++    }
+   }
+   sent(): Promise<void> { return this.host.effects.idle('reply') }
+   private async deliver(id: string): Promise<void> {
+-    const { store, sources, commands } = this.host
++    const { store, sources, commands, onSettled } = this.host
+     const receipt = store.receipts.get(id)
+     if (receipt?.status !== 'pending') return
+     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
+     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
+     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
+-    if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
++    if (!sources.channelAllowed(receipt.channel)) {
++      store.receipts.settle(receipt, 'channelIgnored')
++      try {
++        onSettled?.({
++          messageId: id,
++          source: receipt.channel.source,
++          thread: receipt.channel.thread,
++          status: 'channelIgnored',
++          ...(receipt.ticketId ? { ticketId: receipt.ticketId } : {}),
++        })
++      } catch {}
++      return
++    }
+     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
+     const result = await sources.send(receipt, commands)
+     if (result === 'waiting') throw new Later('The Source is not installed')
+-    store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
++    const status = result === 'gone' ? 'channelGone' : 'sent'
++    store.receipts.settle(receipt, status)
++    try {
++      onSettled?.({
++        messageId: id,
++        source: receipt.channel.source,
++        thread: receipt.channel.thread,
++        status,
++        ...(receipt.ticketId ? { ticketId: receipt.ticketId } : {}),
++      })
++    } catch {}
+   }
+ }
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52..0f666ed 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -28,7 +28,7 @@ import { Store } from './store.ts'
+ import { evalsHealth } from './views/overview.ts'
+ import { TextCache } from './cache.ts'
+ import { Effects } from './effects.ts'
+-import { Prompts } from './prompts.ts'
++import { Prompts, savePrompts } from './prompts.ts'
+ import { registerHttp, type HttpHost } from './http.ts'
+ import type { LinkTarget } from './views/records.ts'
+ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+@@ -39,7 +39,7 @@ import { Outbox } from './outbox.ts'
+ import { Passes } from './passes.ts'
+ import { Setup } from './setup.ts'
+ import { feishuSettings } from '../sources/feishu.ts'
+-import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
++import { health, type CalibrationProvider, type CalibrationSection, type HarnessTelemetryEvent, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
+ import { Sessions } from './sessions.ts'
+ import { Settings } from './settings.ts'
+ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
+@@ -77,6 +77,8 @@ export class Runtime extends Service implements SourceHost {
+   private readonly sourceLinks = new TextCache(200_000)
+   private readonly stopped = new AbortController()
+   private readonly disposers: (() => void)[] = []
++  private readonly calibrationProviders = new Set<CalibrationProvider>()
++  private readonly telemetryListeners = new Set<(event: HarnessTelemetryEvent) => void>()
+   private releaseLock?: () => Promise<void>
+   private closingFlag = false
+   private stopping?: Promise<void>
+@@ -121,7 +123,9 @@ export class Runtime extends Service implements SourceHost {
+       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+         lifetime: this.lifetime,
+         closing: () => this.closing(), environment,
+-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
++        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
++        calibrationSections: context => this.collectCalibrations(context),
++        emitTelemetry: event => this.emitTelemetry(event) })
+       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
+       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+@@ -131,11 +135,13 @@ export class Runtime extends Service implements SourceHost {
+       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
++      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
++        onSettled: settled => this.emitTelemetry({ type: 'outbox.settled', ...settled, at: now() }) })
+       const { assessor, executor } = this
+       const policy = () => settingsPolicy(store.settings(), sources)
+       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
++          this.emitTelemetry({ type: 'engine.event', event, at: now() })
+           // Notify the main Session only about domain events it did not initiate itself.
+           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
+           if (notice) sessions.notify(...notice)
+@@ -170,6 +176,64 @@ export class Runtime extends Service implements SourceHost {
+       throw error
+     }
+   }
++  /** Dynamic per-request calibration sections injected into Router/Worker system prompts across sessions. */
++  readonly calibration: NonNullable<SourceHost['calibration']> = {
++    register: provider => {
++      this.calibrationProviders.add(provider)
++      return () => { this.calibrationProviders.delete(provider) }
++    },
++    notifyChanged: (version, summary) => { this.sessions.notifyCalibration(version, summary) },
++  }
++  /** Non-blocking stream of harness turn, outbox settlement, and engine events for online RSI. */
++  readonly telemetry: NonNullable<SourceHost['telemetry']> = {
++    subscribe: listener => {
++      this.telemetryListeners.add(listener)
++      return () => { this.telemetryListeners.delete(listener) }
++    },
++  }
++  /** Read and propose versioned updates to the orchestrator's prompt configuration. */
++  readonly harnessPrompts: NonNullable<SourceHost['harnessPrompts']> = {
++    current: () => this.prompts.current(),
++    proposePolicyUpdate: async patch => {
++      const current = this.prompts.current()
++      const baseRevision = patch.baseRevision ?? current.revision
++      const next = {
++        ...current.config,
++        ...(patch.communication !== undefined ? { communication: patch.communication } : {}),
++        ...(patch.scope !== undefined ? { scope: patch.scope } : {}),
++        ...(patch.delivery !== undefined ? { delivery: patch.delivery } : {}),
++        ...(patch.skills !== undefined ? { skills: { ...current.config.skills, ...patch.skills } } : {}),
++      }
++      const saved = await savePrompts(
++        { store: this.store, prompts: this.prompts, sessions: this.sessions },
++        next,
++        baseRevision,
++        'tool',
++      )
++      return { applied: true, revision: saved.revision, effect: saved.effect }
++    },
++  }
++  private collectCalibrations(context: { sessionId: string; role: 'orchestrator' | 'worker'; ticketId?: string }): CalibrationSection[] {
++    const sections: CalibrationSection[] = []
++    for (const provider of this.calibrationProviders) {
++      try {
++        const section = provider(context)
++        if (section) sections.push(section)
++      } catch (error) {
++        this.ctx.logger.warn('dsh-superagent calibration provider failed: %s', String(error))
++      }
++    }
++    return sections
++  }
++  private emitTelemetry(event: HarnessTelemetryEvent): void {
++    for (const listener of [...this.telemetryListeners]) {
++      try {
++        listener(event)
++      } catch (error) {
++        this.ctx.logger.warn('dsh-superagent telemetry listener failed: %s', String(error))
++      }
++    }
++  }
+   get health(): Readonly<Record<string, Health>> { return this.board.all }
+   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
+   get lifetime(): AbortSignal { return this.stopped.signal }
+diff --git a/src/app/sessions.ts b/src/app/sessions.ts
+index 1a22388..379ca96 100644
+--- a/src/app/sessions.ts
++++ b/src/app/sessions.ts
+@@ -17,6 +17,7 @@ import { initializeRoleModel } from './role-models.ts'
+ import { bundledSkills } from './skill-files.ts'
+ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+ import type { Store } from './store.ts'
++import type { CalibrationSection, HarnessTelemetryEvent } from '../sources/host.ts'
+ import { KV } from '../kv.ts'
+ import type { RegisterTool, Tool } from './tools/tool.ts'
+ 
+@@ -36,6 +37,10 @@ export interface SessionsHost {
+   environment(ticket: Ticket): Variable[]
+   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
+   tools(agent: Agent, ticket?: Ticket): Tool[]
++  /** Dynamic calibration sections appended to the session's system prompt on every request. */
++  calibrationSections?(context: { sessionId: string; role: 'orchestrator' | 'worker'; ticketId?: string }): CalibrationSection[]
++  /** Optional non-blocking telemetry sink for session events. */
++  emitTelemetry?(event: HarnessTelemetryEvent): void
+ }
+ 
+ /**
+@@ -76,7 +81,7 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
+  */
+ function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
+   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
+-  if (name === 'bash') {
++  if (name === 'bash' || name === 'pwsh') {
+     const sleeps = typeof args.command === 'string' && SLEEP.test(args.command)
+     if (sleeps || typeof args.timeoutMs === 'number' && args.timeoutMs > 30_000) return NO_WAIT
+     if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
+@@ -94,6 +99,7 @@ export class Sessions {
+   private readonly agentDelivery: AgentDelivery
+   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
+   private readonly bindings = new Map<Agent, SessionBinding>()
++  private readonly sessionCalibrations = new Map<string, Record<string, string>>()
+   private readonly retryHealth = new RetryHealth()
+   private readonly ctx: Context
+   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
+@@ -109,6 +115,7 @@ export class Sessions {
+     const ctx = this.ctx
+     ctx.on('agent/disposed', ({ agent }) => {
+       this.release(agent)
++      this.sessionCalibrations.delete(agent.id)
+       this.retryHealth.clear(agent.id); this.updateModelHealth()
+     })
+     ctx.on('session/event', (session, event) => {
+@@ -117,6 +124,15 @@ export class Sessions {
+       if (!agent || !binding || binding.subagent) return
+       this.retryHealth.observe(agent.id, event)
+       this.updateModelHealth()
++      const role = agent.id === this.host.masterId ? 'orchestrator' : 'worker'
++      this.host.emitTelemetry?.({
++        type: 'session.turn',
++        sessionId: agent.id,
++        role,
++        calibrationVersions: this.sessionCalibrations.get(agent.id) ?? {},
++        event,
++        at: new Date().toISOString(),
++      })
+     })
+     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
+@@ -171,6 +187,10 @@ export class Sessions {
+   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
+   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
++  /** Notifies the main Session that an external personal calibration version became active. */
++  notifyCalibration(version: string, summary: string): void {
++    this.notify('calibration', { version, summary }, `Personal calibration updated to ${version}`)
++  }
+   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
+   async delivery(name: string): Promise<'injected' | 'pending'> {
+     await this.host.effects.idle('notice')
+@@ -244,8 +264,26 @@ export class Sessions {
+     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
+       const version = this.promptFor(agent, context.signal !== undefined)
+       const current = ticket && host.store.tickets.get(ticket.id)
+-      const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
++      const role = master ? 'orchestrator' : 'worker'
++      const composed = host.prompts.compose(version.config, role, current ? host.environment(current) : undefined)
++      const sections = host.calibrationSections?.({
++        sessionId: agent.id,
++        role,
++        ...(ticket ? { ticketId: ticket.id } : {}),
++      }) ?? []
++      const versions: Record<string, string> = {}
++      const calibrationBlocks: string[] = []
++      for (const section of sections) {
++        if (section.roles && !section.roles.includes(role)) continue
++        versions[section.id] = section.version
++        if (section.text.trim()) {
++          const ver = section.version.startsWith('v') ? section.version : `v${section.version}`
++          calibrationBlocks.push(`## Personal Calibration [${section.id} ${ver}]\n${section.text.trim()}`)
++        }
++      }
++      this.sessionCalibrations.set(agent.id, versions)
++      const base = `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
++      return calibrationBlocks.length ? `${base}\n\n${calibrationBlocks.join('\n\n')}` : base
+     }, ...(master ? { complete: true } : {}) }))
+     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
+     const skillScope = agent.ctx.inject(['skills'], scope => {
+@@ -260,7 +298,12 @@ export class Sessions {
+     const register = this.registerTool(agent, binding)
+     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+     if (master) {
+-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
++      const parent = scopeParentOf(agent)
++      const masterTools = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
++      const allow = typeof agent.ctx.tools.get === 'function'
++        ? masterTools.filter(name => agent.ctx.tools.get(name, parent))
++        : masterTools
++      binding.disposers.push(agent.ctx.tools.restrict({ allow }),
+         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+     } else {
+       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
+diff --git a/src/app/setup.ts b/src/app/setup.ts
+index a1d353f..bcd752d 100644
+--- a/src/app/setup.ts
++++ b/src/app/setup.ts
+@@ -76,13 +76,25 @@ export class Setup {
+   private async resolve(settings: Settings): Promise<Deployment> {
+     const { context, machine, lifetime } = this.host
+     const probe = this.probe()
+-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
+-    const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
++    const resolveFeishu = () => resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
+       if (!(error instanceof SetupError)) throw error
+       this.feishuProblem = error.problem
+       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
+       return undefined
+     })
++    if (machine.localMode && !settings.sources.github?.enabled) {
++      const repoValue = settings.sources.github?.config?.repository
++      const repository = typeof repoValue === 'string' && repoValue.trim() ? repoValue.trim() : 'local/kairos'
++      const feishu = await resolveFeishu()
++      return {
++        ...machine,
++        repository,
++        github: { cli: '', login: 'local-agent', noreply: 'local-agent@localhost' },
++        ...(feishu ? { feishu } : {}),
++      }
++    }
++    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
++    const feishu = await resolveFeishu()
+     const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
+     const machineProblem = (error: unknown): never => {
+       if (error instanceof SetupError) throw error
+diff --git a/src/deployment.ts b/src/deployment.ts
+index 76340cb..aa0f6fd 100644
+--- a/src/deployment.ts
++++ b/src/deployment.ts
+@@ -20,6 +20,8 @@ export const Config = s.object({
+     .description('Pages of thread context one assessment may read.').volatile(),
+   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
+     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
++  localMode: s.boolean().default(false)
++    .description('Skip GitHub CLI/repository verification when the GitHub Source is disabled (for local personal-assistant plugins).'),
+ })
+ export type DeploymentConfig = ReturnType<typeof Config>
+ export interface Machine {
+@@ -27,6 +29,7 @@ export interface Machine {
+   promptMaxChars: Volatile<number>
+   admissionContextMaxPages: Volatile<number>
+   admissionContextTimeoutMs: Volatile<number>
++  localMode?: boolean
+ }
+ const MOVED: Record<string, string> = {
+   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
+@@ -38,8 +41,8 @@ const MOVED: Record<string, string> = {
+ export function machineOf(config: DeploymentConfig): Machine {
+   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
+   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
+-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
+-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
++  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, localMode } = config
++  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, ...(localMode ? { localMode: true } : {}) }
+ }
+ 
+ export const GithubAccountsSchema = z.object({
+diff --git a/src/sources/host.ts b/src/sources/host.ts
+index 20f2088..168dcba 100644
+--- a/src/sources/host.ts
++++ b/src/sources/host.ts
+@@ -20,10 +20,68 @@ export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail:
+ export function health(state: Health['state'], code: HealthCode, values: Record<string, string> = {}): Health {
+   return { state, detail: fill(HEALTH_TEXT[code], values), code, ...Object.keys(values).length ? { values } : {} }
+ }
++export interface CalibrationSection {
++  id: string
++  version: string
++  roles?: readonly ('orchestrator' | 'worker')[]
++  text: string
++}
++
++export type CalibrationProvider = (context: {
++  sessionId: string
++  role: 'orchestrator' | 'worker'
++  ticketId?: string
++}) => CalibrationSection | undefined
++
++export type HarnessTelemetryEvent =
++  | {
++    type: 'session.turn'
++    sessionId: string
++    role: 'orchestrator' | 'worker'
++    calibrationVersions: Record<string, string>
++    event: unknown
++    at: string
++  }
++  | {
++    type: 'outbox.settled'
++    messageId: string
++    source: string
++    thread: string
++    status: string
++    ticketId?: string
++    at: string
++  }
++  | {
++    type: 'engine.event'
++    event: unknown
++    at: string
++  }
++
+ export interface SourceHost {
+   readonly sources: SourceRegistry
+   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
+   context(kind: { kind: string; health: readonly string[] }): SourceContext
++  /** Dynamic per-request calibration sections injected into Router/Worker system prompts across sessions. */
++  readonly calibration?: {
++    register(provider: CalibrationProvider): () => void
++    notifyChanged(version: string, summary: string): void
++  }
++  /** Non-blocking stream of harness turn, outbox settlement, and engine events for online RSI. */
++  readonly telemetry?: {
++    subscribe(listener: (event: HarnessTelemetryEvent) => void): () => void
++  }
++  /** Read and propose versioned updates to the orchestrator's prompt configuration. */
++  readonly harnessPrompts?: {
++    current(): unknown
++    proposePolicyUpdate(patch: {
++      reason: string
++      baseRevision?: number
++      communication?: string
++      scope?: string
++      delivery?: string
++      skills?: Record<string, string>
++    }): Promise<{ applied: boolean; revision: number; effect: 'next-request' }>
++  }
+ }
+ /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
+ export interface ThreadDescription { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }
+diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
+index 70ace2e..23e93e6 100644
+--- a/tests/fixtures/host.ts
++++ b/tests/fixtures/host.ts
+@@ -164,6 +164,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
+   /** Each Session's next step, which takes the messages that wait for one. */
+   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
+   const tools = new Map<string, Map<string, RegisteredTool>>()
++  const systemPrompts = new Map<string, Array<{ name: string; complete?: boolean; text: (context: { signal?: AbortSignal }) => string }>>()
+   const deliveries = vi.fn<(request: Delivery) => void>()
+   let http!: HttpHandler
+   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
+@@ -176,7 +177,15 @@ export async function startRuntime(seed?: (store: Store) => void) {
+       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
+       agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+       agentCtx.reflect.provide('skills', { register: () => () => {} })
+-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
++      const sessionSections: Array<{ name: string; complete?: boolean; text: (context: { signal?: AbortSignal }) => string }> = []
++      systemPrompts.set(sessionId, sessionSections)
++      agentCtx.reflect.provide('systemPrompt', { section: (spec: { name: string; complete?: boolean; text: (context: { signal?: AbortSignal }) => string }) => {
++        sessionSections.push(spec)
++        return () => {
++          const idx = sessionSections.indexOf(spec)
++          if (idx >= 0) sessionSections.splice(idx, 1)
++        }
++      } })
+       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
+         // A pending message taken out, as DSH's inbox does by its id.
+         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
+@@ -293,7 +302,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
+   const step = (sessionId: string) => { steps.get(sessionId)!() }
+   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
+   const claim = (sessionId: string) => { claims.get(sessionId)!() }
+-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
++  return { runtime, ctx, directory, agents, tools, systemPrompts, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+     jobs, subagents, step, claim }
+ }
+ export type Host = Awaited<ReturnType<typeof startRuntime>>
+diff --git a/tests/harness-rsi.spec.ts b/tests/harness-rsi.spec.ts
+new file mode 100644
+index 0000000..4fb1297
+--- /dev/null
++++ b/tests/harness-rsi.spec.ts
+@@ -0,0 +1,96 @@
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++import { Config, machineOf } from '../src/deployment.ts'
++import type { HarnessTelemetryEvent } from '../src/sources/host.ts'
++import { feishu, startRuntime, type Host } from './fixtures/host.ts'
++
++let h: Host
++beforeEach(async () => { h = await startRuntime() })
++afterEach(async () => { await h.stop() })
++
++it('injects dynamic personal calibration across sessions and updates immediately on version bump', async () => {
++  let version = 'v1'
++  let rulesText = '- 准备出门时才创建带钥匙提醒。'
++  const dispose = h.runtime.calibration.register(({ role }) => ({
++    id: 'kairos-playbook',
++    version,
++    roles: ['orchestrator'],
++    text: role === 'orchestrator' ? rulesText : '',
++  }))
++
++  const masterSections = h.systemPrompts.get(h.runtime.masterId)!
++  const policySection = masterSections.find(section => section.name === 'dsh-superagent-policy')!
++  expect(policySection.complete).toBe(true)
++
++  const prompt1 = policySection.text({ signal: new AbortController().signal })
++  expect(prompt1).toContain('## Personal Calibration [kairos-playbook v1]')
++  expect(prompt1).toContain('准备出门时才创建带钥匙提醒')
++
++  // Simulate a version bump from online feedback and a brand-new session/agent being decorated.
++  version = 'v2'
++  rulesText = '- 准备出门时才创建带钥匙提醒。\n- 此类提醒只发飞书私聊，不播 ESP32。'
++  const prompt2 = policySection.text({ signal: new AbortController().signal })
++  expect(prompt2).toContain('## Personal Calibration [kairos-playbook v2]')
++  expect(prompt2).toContain('只发飞书私聊')
++
++  // Simulate a fresh worker session (worker does not receive orchestrator-only calibration).
++  const { sessionId } = await h.acceptedTicket(feishu('10', '修复测试回归'))
++  const workerSections = h.systemPrompts.get(sessionId)!
++  const workerPolicy = workerSections.find(section => section.name === 'dsh-superagent-policy')!
++  const workerPrompt = workerPolicy.text({ signal: new AbortController().signal })
++  expect(workerPrompt).not.toContain('kairos-playbook')
++
++  dispose()
++  const prompt3 = policySection.text({ signal: new AbortController().signal })
++  expect(prompt3).not.toContain('kairos-playbook')
++})
++
++it('streams session.turn with calibrationVersions, outbox.settled, and engine.event telemetry', async () => {
++  const events: HarnessTelemetryEvent[] = []
++  const unsub = h.runtime.telemetry.subscribe(event => { events.push(event) })
++  const disposeCal = h.runtime.calibration.register(() => ({
++    id: 'kairos-playbook',
++    version: 'v7',
++    roles: ['orchestrator'],
++    text: '只在合适时机介入。',
++  }))
++
++  // Evaluate master prompt section once so sessionCalibrations records v7.
++  const policySection = h.systemPrompts.get(h.runtime.masterId)!.find(section => section.name === 'dsh-superagent-policy')!
++  policySection.text({ signal: new AbortController().signal })
++
++  // Trigger a session turn event on the master session.
++  const master = h.agents.get(h.runtime.masterId)! as unknown as { session: unknown }
++  h.ctx.emit('session/event', master.session as never, { type: 'turn/end' } as never)
++  expect(events.some(event =>
++    event.type === 'session.turn'
++    && event.sessionId === h.runtime.masterId
++    && event.calibrationVersions['kairos-playbook'] === 'v7')).toBe(true)
++
++  // Trigger an outbox settlement.
++  h.runtime.outbox.send({ id: 'tel-msg-1', channel: feishu('20', '测试').channel!, text: '通知测试', kind: 'notice' })
++  await h.runtime.sendReplies()
++  expect(events.some(event =>
++    event.type === 'outbox.settled'
++    && event.messageId === 'tel-msg-1'
++    && event.status === 'sent')).toBe(true)
++
++  // Propose a policy update through harnessPrompts.
++  const updated = await h.runtime.harnessPrompts.proposePolicyUpdate({
++    reason: 'slow-loop calibration',
++    communication: '保持简短、直奔重点。',
++  })
++  expect(updated).toMatchObject({ applied: true, revision: 1, effect: 'next-request' })
++  expect(policySection.text({ signal: new AbortController().signal })).toContain('保持简短、直奔重点。')
++
++  unsub()
++  disposeCal()
++  vi.clearAllMocks()
++})
++
++it('preserves opt-in localMode flag on machineOf and defaults it off', () => {
++  const defaulted = machineOf(Config({ stateDir: '/tmp/dsh-default' }))
++  expect(defaulted.localMode).toBeUndefined()
++
++  const enabled = machineOf(Config({ stateDir: '/tmp/dsh-local', localMode: true }))
++  expect(enabled.localMode).toBe(true)
++})

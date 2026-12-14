@@ -1,0 +1,253 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title desc">
+  <title id="title">Kairos x MemoProAgent x RSI Architecture</title>
+  <desc id="desc">5-pillar living proactive agent architecture: ESP32-S3 edge hardware and optional Feishu inbox feed dsh-kairos (1Hz vision funnel, structured memory, bridge), which connects to MemoProAgent x Dual-Loop RSI sidecar and DSH SuperAgent Harness, observed via Live Status and Memory Point-Cloud UI.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F6F8FC"/>
+      <stop offset="100%" stop-color="#EEF3F9"/>
+    </linearGradient>
+    <linearGradient id="darkCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="tealCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+    </marker>
+    <filter id="shadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0F172A" flood-opacity="0.07"/>
+    </filter>
+    <style>
+      .font { font-family: "Inter", "Segoe UI", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+      .mono { font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace; }
+      .ink { fill: #0F172A; }
+      .muted { fill: #475569; }
+      .subtle { fill: #64748B; }
+      .white { fill: #FFFFFF; }
+      .card { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.5; }
+      .sub-blue { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1.25; }
+      .sub-teal { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1.25; }
+      .sub-amber { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1.25; }
+      .sub-slate { fill: #F8FAFC; stroke: #E2E8F0; stroke-width: 1.25; }
+      .pill { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.2; }
+      .edge-slate { stroke: #64748B; stroke-width: 2.4; fill: none; }
+      .edge-blue { stroke: #2563EB; stroke-width: 2.6; fill: none; }
+      .edge-teal { stroke: #0D9488; stroke-width: 2.6; fill: none; }
+      .edge-amber { stroke: #D97706; stroke-width: 2.4; stroke-dasharray: 7 5; fill: none; }
+      .h1 { font-size: 40px; font-weight: 800; letter-spacing: -0.5px; }
+      .h2 { font-size: 22px; font-weight: 700; }
+      .h3 { font-size: 17px; font-weight: 700; }
+      .body { font-size: 14px; font-weight: 400; }
+      .small { font-size: 12.5px; font-weight: 500; }
+      .tag { font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }
+    </style>
+  </defs>
+
+  <rect width="1920" height="1080" fill="url(#bgGrad)"/>
+
+  <!-- Header -->
+  <text x="56" y="72" class="font ink h1">Kairos &#215; MemoProAgent &#215; RSI</text>
+  <text x="56" y="106" class="font muted" font-size="18">5-Pillar Living Proactive Agent Architecture (v1.0.0 &#183; DeepSeek Harness Host Plugin)</text>
+
+  <rect x="1310" y="44" width="166" height="38" rx="19" class="pill"/>
+  <circle cx="1332" cy="63" r="5" fill="#2563EB"/>
+  <text x="1346" y="68" class="font ink small">5-Pillar Runtime</text>
+
+  <rect x="1490" y="44" width="176" height="38" rx="19" class="pill"/>
+  <circle cx="1512" cy="63" r="5" fill="#0D9488"/>
+  <text x="1526" y="68" class="font ink small">Dual-Loop RSI</text>
+
+  <rect x="1680" y="44" width="184" height="38" rx="19" class="pill"/>
+  <circle cx="1702" cy="63" r="5" fill="#D97706"/>
+  <text x="1716" y="68" class="font ink small">Live Introspection</text>
+
+  <!-- ==================== COLUMN 1: EDGE & INGRESS ==================== -->
+  <!-- Pillar 1: ESP32-S3 -->
+  <rect x="56" y="142" width="420" height="370" rx="20" class="card" filter="url(#shadow)"/>
+  <rect x="80" y="166" width="96" height="24" rx="12" fill="#DBEAFE"/>
+  <text x="93" y="182" class="font tag" fill="#1D4ED8">PILLAR 1</text>
+  <text x="188" y="184" class="mono subtle small">WSS :8791 &#8594; HTTP :8790</text>
+  <text x="80" y="220" class="font ink h2">ESP32-S3 Edge Hardware</text>
+  <text x="80" y="244" class="font muted body">Optional multimodal endpoint over hotspot WSS</text>
+
+  <rect x="80" y="266" width="372" height="72" rx="12" class="sub-blue"/>
+  <text x="98" y="294" class="font ink h3">Qwen Omni Full-Duplex Voice</text>
+  <text x="98" y="318" class="font muted body">Opus 20ms frames &#183; Hardware AEC barge-in &#183; SAPI / Qwen TTS</text>
+
+  <rect x="80" y="350" width="372" height="72" rx="12" class="sub-slate"/>
+  <text x="98" y="378" class="font ink h3">1Hz Capture &amp; On-Demand Sense</text>
+  <text x="98" y="402" class="font muted body">GC0308 frames + ES7210 audio &#183; GPIO0 OFF/ON toggle</text>
+
+  <rect x="80" y="434" width="372" height="54" rx="12" class="sub-slate"/>
+  <text x="98" y="466" class="mono muted small">scripts/esp32-device-gateway.mjs &#183; qwen-omni-realtime.mjs</text>
+
+  <!-- Pillar 2: Feishu / Inbox -->
+  <rect x="56" y="538" width="420" height="322" rx="20" class="card" filter="url(#shadow)"/>
+  <rect x="80" y="562" width="96" height="24" rx="12" fill="#DBEAFE"/>
+  <text x="93" y="578" class="font tag" fill="#1D4ED8">PILLAR 2</text>
+  <text x="188" y="580" class="mono subtle small">Bridge HTTP :8788 (Optional)</text>
+  <text x="80" y="616" class="font ink h2">Feishu &amp; Local Inbox</text>
+  <text x="80" y="640" class="font muted body">Standalone works without bots; Feishu optional</text>
+
+  <rect x="80" y="662" width="372" height="72" rx="12" class="sub-blue"/>
+  <text x="98" y="690" class="font ink h3">Message &amp; Context Ingestion</text>
+  <text x="98" y="714" class="font muted body">Source timestamps &#183; Deduplicated origin threads</text>
+
+  <rect x="80" y="746" width="372" height="90" rx="12" class="sub-slate"/>
+  <text x="98" y="774" class="font ink h3">Privacy &amp; Audience Guard</text>
+  <text x="98" y="798" class="font muted body">Reports default to owner_private DM; group needs approval</text>
+  <text x="98" y="820" class="mono subtle small">scripts/feishu-bridge.mjs &#183; src/audience.ts</text>
+
+  <!-- ==================== COLUMN 2: PILLAR 3 DSH-KAIROS ==================== -->
+  <rect x="568" y="142" width="584" height="718" rx="20" class="card" filter="url(#shadow)"/>
+  <rect x="596" y="166" width="96" height="24" rx="12" fill="#E0E7FF"/>
+  <text x="609" y="182" class="font tag" fill="#3730A3">PILLAR 3</text>
+  <text x="704" y="184" class="mono subtle small">DSH Host Plugin (src/index.ts &#183; client.js)</text>
+  <text x="596" y="220" class="font ink h2">dsh-kairos Perception, Memory &amp; Bridge</text>
+  <text x="596" y="244" class="font muted body">Filters multimodal streams, enforces memory invariants, bridges DSH &amp; Memo-RSI</text>
+
+  <!-- Box 3.1: 4-Layer 1Hz Vision Funnel -->
+  <rect x="596" y="268" width="528" height="154" rx="14" class="sub-teal"/>
+  <text x="618" y="298" class="font ink h3">1. Four-Layer 1Hz Vision &amp; Audio Funnel</text>
+  <text x="618" y="322" class="font muted body">L1 Frame Delta Gate &#8594; L2 VLM Captioning &#8594; L3 Entity Focus &#8594; L4 Intervention Gate</text>
+  <rect x="618" y="340" width="234" height="62" rx="10" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="632" y="366" class="font ink small">AmbientObserver (1Hz)</text>
+  <text x="632" y="388" class="mono subtle small">src/ambient-observer.ts</text>
+  <rect x="866" y="340" width="236" height="62" rx="10" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="880" y="366" class="font ink small">On-Demand Sense &amp; Perception</text>
+  <text x="880" y="388" class="mono subtle small">src/sense-service.ts</text>
+
+  <!-- Box 3.2: Structured Proactive Memory -->
+  <rect x="596" y="438" width="528" height="196" rx="14" class="sub-blue"/>
+  <text x="618" y="468" class="font ink h3">2. Structured Proactive Memory &amp; Scheduler</text>
+  <text x="618" y="492" class="font muted body">Event (Memory Root) &#8594; ProactiveUnit (Stale/Review) &#8594; Fact (notify | ticket)</text>
+  <rect x="618" y="512" width="156" height="60" rx="10" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="632" y="538" class="font ink small">Time &amp; TZ Engine</text>
+  <text x="632" y="558" class="mono subtle small">src/time.ts</text>
+  <rect x="786" y="512" width="156" height="60" rx="10" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="800" y="538" class="font ink small">Busy Window Defer</text>
+  <text x="800" y="558" class="mono subtle small">src/availability.ts</text>
+  <rect x="954" y="512" width="148" height="60" rx="10" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="968" y="538" class="font ink small">Delivery &amp; Reports</text>
+  <text x="968" y="558" class="mono subtle small">src/delivery.ts</text>
+  <text x="618" y="612" class="mono subtle small">watchMemory &#183; watchUnits &#183; kairos_* Router tools &#183; Direct / Sense / Plan</text>
+
+  <!-- Box 3.3: Proactive Bridge & Anti-Double-Speak -->
+  <rect x="596" y="650" width="528" height="182" rx="14" class="sub-slate"/>
+  <text x="618" y="680" class="font ink h3">3. Cross-Process ProactiveBridge &amp; Feedback</text>
+  <text x="618" y="704" class="font muted body">Coordinates CANDIDATE wakeups, calibration sync, and anti-double-speaking</text>
+  <rect x="618" y="724" width="234" height="58" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="632" y="749" class="font ink small">ProactiveBridge &amp; Client</text>
+  <text x="632" y="769" class="mono subtle small">proactive-bridge.ts &#183; memo-rsi-client.ts</text>
+  <rect x="866" y="724" width="236" height="58" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="880" y="749" class="font ink small">RSI Tools &amp; Panel API</text>
+  <text x="880" y="769" class="mono subtle small">rsi-tools.ts &#183; rsi-panel-api.ts</text>
+  <text x="618" y="814" class="mono subtle small">Hot-reloaded prompts: config/prompts/*.md</text>
+
+  <!-- ==================== COLUMN 3: PILLAR 4 & PILLAR 5 ==================== -->
+  <!-- Pillar 4: MemoProAgent x Dual-Loop RSI -->
+  <rect x="1244" y="142" width="620" height="332" rx="20" class="card" filter="url(#shadow)"/>
+  <rect x="1272" y="166" width="96" height="24" rx="12" fill="#CCFBF1"/>
+  <text x="1285" y="182" class="font tag" fill="#0F766E">PILLAR 4</text>
+  <text x="1380" y="184" class="mono subtle small">FastAPI Sidecar :8795 (services/memo-rsi-service)</text>
+  <text x="1272" y="220" class="font ink h2">MemoProAgent &#215; Dual-Loop RSI</text>
+  <text x="1272" y="244" class="font muted body">Long-term associative memory &amp; cross-session self-evolution</text>
+
+  <rect x="1272" y="266" width="272" height="122" rx="12" class="sub-teal"/>
+  <text x="1290" y="294" class="font ink h3">MemoProAgent Engine</text>
+  <text x="1290" y="318" class="font muted body">Cold Graph PPR + Hot Buffer</text>
+  <text x="1290" y="340" class="font muted body">Semantic entity &amp; gate recall</text>
+  <text x="1290" y="368" class="mono subtle small">memory_engine.py &#183; replay_gate.py</text>
+
+  <rect x="1564" y="266" width="272" height="122" rx="12" class="sub-amber"/>
+  <text x="1582" y="294" class="font ink h3">Dual-Loop RSI (SCOPE)</text>
+  <text x="1582" y="318" class="font muted body">Fast Loop: instant trace feedback</text>
+  <text x="1582" y="340" class="font muted body">Slow Loop: Playbook + Replay Gate</text>
+  <text x="1582" y="368" class="mono subtle small">rsi_engine.py &#183; playbook.py</text>
+
+  <rect x="1272" y="402" width="564" height="50" rx="10" fill="url(#tealCard)"/>
+  <text x="1292" y="432" class="font white small">Versioned Playbook Slots: gate &#183; agenda &#183; arbitration &#183; action (with rollback)</text>
+
+  <!-- Pillar 5: DSH SuperAgent Harness -->
+  <rect x="1244" y="546" width="620" height="314" rx="20" fill="url(#darkCard)" filter="url(#shadow)"/>
+  <rect x="1272" y="570" width="96" height="24" rx="12" fill="#334155"/>
+  <text x="1285" y="586" class="font tag" fill="#93C5FD">PILLAR 5</text>
+  <text x="1380" y="588" class="mono small" fill="#94A3B8">Server :3083 (dsh-superagent + RSI patch)</text>
+  <text x="1272" y="624" class="font white h2">DSH SuperAgent Harness</text>
+  <text x="1272" y="648" class="font body" fill="#CBD5E1">Session orchestration, worker tickets, calibration injection &amp; Outbox</text>
+
+  <rect x="1272" y="670" width="272" height="106" rx="12" fill="#1E293B" stroke="#334155"/>
+  <text x="1290" y="698" class="font white h3">Router Master &amp; Workers</text>
+  <text x="1290" y="722" class="font body" fill="#CBD5E1">Policy/Eval ticket admission</text>
+  <text x="1290" y="744" class="font body" fill="#CBD5E1">Calibration prompt injection</text>
+
+  <rect x="1564" y="670" width="272" height="106" rx="12" fill="#1E293B" stroke="#334155"/>
+  <text x="1582" y="698" class="font white h3">Outbox &amp; Telemetry Sink</text>
+  <text x="1582" y="722" class="font body" fill="#CBD5E1">Feishu &#183; ESP32 &#183; Duet &#183; Files</text>
+  <text x="1582" y="744" class="font body" fill="#CBD5E1">Outcome feedback to RSI</text>
+
+  <text x="1272" y="820" class="mono small" fill="#94A3B8">patches/dsh-superagent-rsi.patch: calibrationSections &#183; emitTelemetry &#183; localMode &#183; pwsh</text>
+
+  <!-- ==================== DATA FLOW ARROWS ==================== -->
+  <!-- Pillar 1 -> Pillar 3 -->
+  <path d="M 476 328 C 520 328, 520 342, 568 342" class="edge-teal" marker-end="url(#arrowTeal)"/>
+  <rect x="482" y="302" width="82" height="22" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="490" y="317" class="mono small" fill="#0F766E">Audio/1Hz</text>
+
+  <!-- Pillar 2 -> Pillar 3 -->
+  <path d="M 476 700 C 520 700, 520 540, 568 540" class="edge-blue" marker-end="url(#arrowBlue)"/>
+  <rect x="486" y="608" width="74" height="22" rx="6" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="496" y="623" class="mono small" fill="#1D4ED8">Inbox</text>
+
+  <!-- Pillar 3 -> Pillar 4 -->
+  <path d="M 1152 336 C 1196 336, 1196 310, 1244 310" class="edge-teal" marker-end="url(#arrowTeal)"/>
+  <rect x="1156" y="280" width="84" height="22" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="1162" y="295" class="mono small" fill="#0F766E">/observe</text>
+
+  <!-- Pillar 3 -> Pillar 5 -->
+  <path d="M 1152 690 C 1196 690, 1196 706, 1244 706" class="edge-blue" marker-end="url(#arrowBlue)"/>
+  <rect x="1154" y="654" width="88" height="22" rx="6" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="1160" y="669" class="mono small" fill="#1D4ED8">CANDIDATE</text>
+
+  <!-- Pillar 4 <-> Pillar 5 (Calibration & Telemetry) -->
+  <path d="M 1450 474 L 1450 546" class="edge-teal" marker-end="url(#arrowTeal)"/>
+  <rect x="1308" y="498" width="132" height="24" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="1317" y="514" class="mono small" fill="#0F766E">Calibration &#8595;</text>
+
+  <path d="M 1660 546 L 1660 474" class="edge-amber" marker-end="url(#arrowAmber)"/>
+  <rect x="1672" y="498" width="132" height="24" rx="6" fill="#FFFFFF" stroke="#FDE68A"/>
+  <text x="1681" y="514" class="mono small" fill="#B45309">Telemetry &#8593;</text>
+
+  <!-- ==================== BOTTOM BAR: LIVE ARCHITECTURE & POINT CLOUD ==================== -->
+  <rect x="56" y="890" width="1808" height="142" rx="20" class="card" filter="url(#shadow)"/>
+  <rect x="84" y="914" width="190" height="26" rx="13" fill="#FEF3C7"/>
+  <text x="98" y="931" class="font tag" fill="#B45309">LIVE OBSERVABILITY</text>
+  <text x="290" y="932" class="mono muted small">http://127.0.0.1:3084/architecture &#183; scripts/status/architecture/</text>
+
+  <text x="84" y="970" class="font ink h2">Live Architecture Introspection &amp; Memory Point-Cloud Dashboard</text>
+  <text x="84" y="1000" class="font muted body">Scans live code, active models, Playbook versions, and MemoProAgent traces in real time — serving as the living system reference.</text>
+
+  <rect x="1080" y="918" width="170" height="86" rx="12" class="sub-slate"/>
+  <text x="1098" y="950" class="font ink h3">L1 Topology</text>
+  <text x="1098" y="974" class="font muted small">5-Pillar live health</text>
+
+  <rect x="1266" y="918" width="178" height="86" rx="12" class="sub-slate"/>
+  <text x="1284" y="950" class="font ink h3">L2 Subsystems</text>
+  <text x="1284" y="974" class="font muted small">Module &amp; API map</text>
+
+  <rect x="1460" y="918" width="376" height="86" rx="12" class="sub-teal"/>
+  <text x="1478" y="950" class="font ink h3">L3 Deep Dive &amp; Memory Point Cloud</text>
+  <text x="1478" y="974" class="font muted small">Vision Funnel &#183; Point Cloud &#183; Dual-Loop RSI &#183; Trace Replay</text>
+</svg>

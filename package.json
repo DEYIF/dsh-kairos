@@ -1,0 +1,71 @@
+{
+  "name": "dsh-kairos",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Personal proactive AI agent plugin for DeepSeek Harness with MemoProAgent memory, dual-loop RSI self-evolution, full-duplex Qwen Omni voice, and live memory visualization.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DEYIF/dsh-kairos.git"
+  },
+  "homepage": "https://github.com/DEYIF/dsh-kairos#readme",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "lib",
+    "client.js",
+    "scripts",
+    "firmware",
+    "config",
+    "patches",
+    "services",
+    "cordis.patch.yml",
+    "README.md",
+    "README_zh.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "engines": {
+    "node": "^22.19 || >=24",
+    "dsh": ">=0.2.1-alpha.2 <0.3.0"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "pnpm build && pnpm typecheck && pnpm test",
+    "bridge:feishu": "node scripts/feishu-bridge.mjs"
+  },
+  "dependencies": {
+    "@js-temporal/polyfill": "0.5.1",
+    "jpeg-js": "^0.4.4",
+    "opusscript": "0.1.1",
+    "ws": "^8.23.1",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsdown": "0.22.14",
+    "typescript": "6.0.3",
+    "vitest": "4.1.8"
+  }
+}
