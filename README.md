@@ -2,9 +2,33 @@
 
 English | [中文](README_zh.md)
 
-**Turn DeepSeek Harness (DSH) into a personal proactive agent that remembers context, self-evolves across sessions, and perceives the physical environment on demand.**
+**Turn DeepSeek Harness (DSH) into a full-duplex multimodal companion and proactive personal agent — with real-time voice & vision on ESP32-S3, natural Feishu group/DM loops, a customizable living persona, and native DSH Router → Worker orchestration.**
 
-Kairos pairs a DeepSeek Harness host plugin (`dsh-kairos`) with a local Python memory & self-evolution sidecar (`Memo-RSI`), an optional Feishu chat bridge, and an optional ESP32-S3 multimodal edge device. From chat messages, voice conversations, and visual/audio sensing, Kairos structures long-term memory (`Event` → `ProactiveUnit` → `Fact`), schedules reminders and worker deliverables with strict privacy boundaries, and calibrates its proactive policy via dual-loop Recursive Self-Improvement (RSI).
+Kairos bridges a real-time multimodal front-end (**ESP32-S3 + Qwen Omni Realtime**) with a proactive companion engine (**`DuplexRuntime`**) and the **DeepSeek Harness (DSH) SuperAgent**. You talk naturally to one unified Agent on your desk — interrupting anytime, showing objects or worksheets to the camera, delegating deep research or coding tasks to background DSH Workers in ~22 ms without blocking live conversation, and receiving objective post-session summaries in Feishu.
+
+---
+
+## Architecture Overview
+
+![Kairos Duplex x DeepSeek Harness Architecture](docs/architecture-cover.svg)
+
+### End-to-End Flow
+
+```mermaid
+flowchart LR
+  Feishu["Feishu Group / DM<br/>(Natural rules &amp; private summaries)"]
+  ESP32["ESP32-S3 Edge Device<br/>(USB-Serial or TLS WS · Opus + 2FPS JPEG + LCD)"]
+  GW["ESP32 Device Gateway (:8796)<br/>(Qwen Omni Realtime · Barge-in · Foreground Tools)"]
+  RT["Kairos Duplex Runtime (:3194)<br/>(RunControl · RunVision · RunCompanion · HarnessBridge)"]
+  DSH["DSH SuperAgent Host (:3193)<br/>(Explicit Trigger → Router → Ticket → Worker)"]
+
+  Feishu <-->|"feishu-bridge (:8898)"| RT
+  ESP32 <-->|"USB Relay / TLS WS"| GW
+  GW <-->|"/utterance · /harness · /run · /say"| RT
+  RT -->|"kairos-esp32 Trigger (explicit)"| DSH
+  DSH -->|"Worker summary &amp; telemetry"| RT
+  RT -->|"Spoken playback / Owner DM"| GW
+```
 
 ---
 
@@ -12,44 +36,65 @@ Kairos pairs a DeepSeek Harness host plugin (`dsh-kairos`) with a local Python m
 
 | Area | What Kairos Provides |
 | --- | --- |
-| **Proactive Memory & Emergent Services** | Models intentions as `Event` → `ProactiveUnit` → `Fact` (`notify` / `ticket`) and supports C-level autonomous **Emergent Services & Workflow Tool Synthesis** (`src/emergent-services.ts`, `src/workflow.ts`, `services/memo-rsi-service/discovery.py`) from natural conversations and observations. |
-| **MemoProAgent × Dual-Loop RSI** | Local FastAPI sidecar (`services/memo-rsi-service`) combining `Memo-Pro-Agent` (Cold Graph PPR + Hot Buffer retrieval) and `SCOPE` (`scope-optimizer`) for fast/slow-loop prompt & playbook calibration with replay regression gating. |
-| **Full-Duplex Voice, 1Hz Vision & Live MJPEG** | Optional Qwen Omni realtime voice (`scripts/qwen-omni-realtime.mjs`), anti-double-speaking safeguards, `AmbientObserver` (`src/ambient-observer.ts`) 1Hz visual change funnel, and on-demand 10–15fps MJPEG live video streaming (`GET /camera/stream`). |
-| **Time, Availability & Delivery** | Resolves relative, calendar, and event-relative intents (`after_source`, `source_calendar`, `calendar`, `before_event`) in the user's IANA time zone, respects busy windows, and defaults deliverables to `owner_private`. |
-| **Living Architecture & Status Console** | Built-in status console (`http://127.0.0.1:3084/`, configurable via `statusPort`) with service/tunnel health and on-demand ESP32 live video preview, plus interactive live architecture & memory point-cloud UI (`http://127.0.0.1:3084/architecture`). |
-| **Optional Feishu & WAN-Ready ESP32-S3** | Standalone mode works without hardware or chat bots; Feishu (`scripts/feishu-bridge.mjs`) and ESP32-S3 (`scripts/esp32-device-gateway.mjs` + `firmware/lckfb-szpi-idf-minimal/`) enable independently, supporting LAN hotspots or WAN L4 TCP tunnels (e.g. ChmlFrp / `frpc`) with NVS + Captive Portal Wi-Fi provisioning. |
+| **Full-Duplex Voice & Vision** | Bidirectional 24 kbps Opus audio and 2 FPS JPEG streaming between ESP32-S3 and Qwen Omni Realtime (`scripts/esp32-device-gateway.mjs`, `scripts/qwen-omni-realtime.mjs`) with cloud `semantic_vad_ec`, instant barge-in, 900 ms silence window, echo-isolated `/say` playback, and `<tts>` verbatim narrator wrapping. |
+| **Universal Omni → DSH Bridge** | Foreground `ask_harness` tool (`scripts/duplex-tools.mjs`) delegates heavy research, coding, or file tasks to `HarnessBridge` (`src/harness-bridge.ts`) in ~22 ms. It submits an explicit `kairos-esp32` Trigger so **DSH Router** spawns an isolated **Ticket + Worker**, updates the ESP32 LCD (`THINKING...` / `WORKING...`), and speaks the summary aloud once finished. |
+| **Domain-General Proactive Companion** | `DuplexRuntime` (`src/duplex-runtime.ts`) manages agreements, pause/resume timers, visual goal checks (`src/run-vision.ts`), and post-run summaries (`src/run-report.ts`) across any continuous activity (studying, piano, cooking, workouts, writing, etc.). |
+| **Hot-Reloadable Living Persona** | `config/KAIROS_PERSONA.md` (loaded by `src/run-companion.ts` via file `mtime`) defines Kairos's personality and proactive emotional encouragement (stage cheers, clean-streak praise, personal-best congratulations) — edit and save with zero restart. |
+| **Feishu Group & Private DM Loop** | `scripts/feishu-bridge.mjs` listens across Feishu groups with per-chat group nickname resolution (`chat.nickname.get` → `nicknames.json` → `chat.members.get`), turning natural messages into active agreements and delivering private summaries to the requester (or bound device owner for voice-initiated tasks). |
+| **Dual-Transport ESP32-S3 Firmware** | `firmware/lckfb-szpi-idf-minimal/` supports both **USB-Serial Duplex Relay** (`scripts/duplex_usb.py` + `device_usb.c`, zero-Wi-Fi plug-and-play) and **Wi-Fi / LAN / WAN TLS WebSocket** (`wss://<host>:<port>/device`, NVS multi-Wi-Fi, 3s `BOOT` Captive Portal `Kairos-Setup`, and on-demand MJPEG preview). |
+| **Classic Memory, Memo-RSI & Living UI** | Also includes the full classic `Event` → `ProactiveUnit` → `Fact` memory model, `EmergentServices` (`src/emergent-services.ts`), optional `Memo-RSI` Python sidecar (`services/memo-rsi-service/`), and the Living Architecture & Status UI (`scripts/status/`, `:3084/architecture`). |
 
 ---
 
-## Architecture & Living Reference
+## Repository Map
 
-![Kairos x MemoProAgent x RSI 5-Pillar Architecture](docs/architecture-cover.svg)
-
-Rather than maintaining static architecture docs that drift from the codebase, Kairos ships a built-in **Living Architecture & Memory Point-Cloud UI** (`scripts/status/architecture/`) served on `http://127.0.0.1:3084/architecture`:
-
-- **L1 · 5-Pillar Topology**: Live health, ports, and connections across ESP32-S3 Edge, Feishu Inbox, `dsh-kairos` Host Plugin, `MemoProAgent × RSI` Sidecar, and `DSH SuperAgent Harness`.
-- **L2 · Subsystem Boundaries**: Clickable modules showing live TypeScript/Python/firmware source files, registered `kairos_*` tools, and FastAPI routes.
-- **L3 · Deep Dive & Memory Point Cloud**:
-  - 1Hz Vision Sampling & VLM analysis funnel (`AmbientObserver`)
-  - Dual-world memory & context injection
-  - Interactive semantic memory graph & point cloud (`graph-canvas.js`)
-  - Emergent Services & synthesized workflow tools (`emergent-services.ts`, `workflow.ts`, `discovery.py`)
-  - Dual-loop RSI Playbook slots (`gate`, `agenda`, `arbitration`, `action`) & rollback state
-  - Trace Time-Machine replay for end-to-end decision & delivery auditing
+```text
+├── config/
+│   ├── KAIROS_PERSONA.md          # Hot-reloaded persona & emotional companion style
+│   ├── duplex.html                # Kairos Live Duplex Workbench UI (:3194)
+│   ├── kairos-memory-rules.md     # Memory & proactive delivery rules
+│   └── prompts/                   # Voice front-end & tool prompts
+├── firmware/
+│   └── lckfb-szpi-idf-minimal/    # ESP-IDF 5.4.5 firmware (USB duplex, TLS WS, Opus, LCD, Wi-Fi NVS)
+├── scripts/
+│   ├── duplex.ps1                 # Full-Duplex stack launcher (gateway + usb + host + bridge)
+│   ├── duplex_usb.py              # USB-Serial high-speed binary relay for ESP32-S3
+│   ├── esp32-device-gateway.mjs   # Full-duplex gateway, Qwen Omni session, tools & TTS narrator
+│   ├── duplex-tools.mjs           # Foreground tools (ask_harness, control_run, get_weather, inspect_view)
+│   ├── feishu-bridge.mjs          # Feishu group/DM bridge with per-chat nickname resolution
+│   ├── kairos.cmd / kairos.ps1    # Classic Windows Supervisor & setup wizard
+│   ├── esp32-cert-gen.ps1         # Multi-SAN TLS cert & Bearer token generator
+│   ├── chmlfrp-setup.ps1          # Optional L4 TCP tunnel helper for WAN ESP32 access
+│   ├── export-release.ps1         # Clean open-source release exporter
+│   ├── privacy-audit.mjs          # Secret, PII, and local-path leak gate
+│   └── status/                    # Status console & Living Architecture UI (:3084)
+├── src/
+│   ├── index.ts                   # DSH Host plugin entry point
+│   ├── duplex-runtime.ts          # Full-duplex orchestrator (runs, vision, companion, harness bridge)
+│   ├── harness-bridge.ts          # Universal Omni → DSH explicit Trigger / Worker bridge
+│   ├── run-control.ts             # SQLite run lifecycle, timers, pause/resume & voice suppression
+│   ├── run-companion.ts           # Proactive cheers, clean-streak praise & personal-best milestones
+│   ├── run-vision.ts              # Continuous VLM observation & occlusion gap detection
+│   ├── run-planner.ts / report.ts # Intent planner & objective post-run summary generator
+│   ├── esp32-kind.ts              # kairos-esp32 SourceKind (scope + outbox channel)
+│   └── emergent-services.ts       # Classic Event/Unit/Fact memory & emergent workflows
+├── services/
+│   └── memo-rsi-service/          # Optional Python FastAPI Memo-Pro-Agent × SCOPE RSI sidecar
+└── tests/                         # Vitest & Python regression suites
+```
 
 ---
 
-## 5-Minute Quick Start (Windows)
+## Quick Start (Windows)
 
 ### Prerequisites
 
 - **Windows 10/11** with PowerShell 5.1+
 - **Node.js** `^22.19 || >=24` and **pnpm**
-- **Python** `>=3.11` (for `services/memo-rsi-service`)
-- **Git**
-- **DeepSeek Harness (DSH)** `>=0.2.1-alpha.2 <0.3.0`
+- **Python** `>=3.11` (for `duplex_usb.py` and optional `services/memo-rsi-service`)
+- **Git** and **DeepSeek Harness (DSH)** `>=0.2.1-alpha.2 <0.3.0`
 
-### 1. Clone and Run One-Command Setup
+### 1. Clone and Initialize
 
 ```powershell
 git clone https://github.com/DEYIF/dsh-kairos.git
@@ -57,87 +102,89 @@ cd dsh-kairos
 .\scripts\kairos.cmd init
 ```
 
-The interactive `init` wizard (`scripts/setup.ps1`) automatically:
-1. Installs Node.js dependencies and builds the Kairos plugin (`lib/index.js`).
-2. Clones official [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) (pinned commit `8c32a9d`) into `../dsh-superagent-prototype`, applies `patches/dsh-superagent-rsi.patch` (adding cross-session calibration hooks, telemetry sink, `localMode`, and Windows `pwsh` allowlist), builds it, and applies `scripts/windows-portability.mjs`.
-3. Clones `facebookresearch/Memo-Pro-Agent` (pinned commit `8563e58`) into `services/memo-rsi-service/vendor/Memo-Pro-Agent` and sets up the Python virtual environment (`.venv`) from `services/memo-rsi-service/requirements.txt`.
-4. Creates `.env` (from `.env.example`) and `scripts/kairos.config.json` (from `scripts/kairos.config.example.json`) with standalone defaults (`feishuBridgeEnabled: false`, `esp32BridgeEnabled: false`).
-5. Links both local bundles into the `kairos` DSH profile if `dsh` is on `PATH`.
+The `init` wizard (`scripts/setup.ps1`) installs dependencies, builds `lib/index.js`, clones and patches upstream `dsh-superagent-prototype` (into `../dsh-superagent-prototype`), prepares `.env` and `scripts/kairos.config.json`, and links the local DSH profile.
 
 > **Offline / No-API-Key Mode:** Press Enter when prompted for `DASHSCOPE_API_KEY` during `init` to run Memo-RSI with its deterministic in-memory `fake` backend.
 
-### 2. Verify, Install, and Start
+### 2. Run Mode A — Full-Duplex Mode (Recommended for Live Voice, Vision & DSH Delegation)
+
+Ensure `KAIROS_VLM_API_KEY` (or `DASHSCOPE_API_KEY` in `.env`) is set, then start the isolated full-duplex stack:
+
+```powershell
+.\scripts\duplex.ps1 start
+```
+
+`duplex.ps1` automatically:
+1. Starts the **ESP32 Device Gateway** (`:8796`) and, if `<Root>\usb.json` is configured, the **USB-Serial Relay** (`duplex_usb.py`).
+2. Starts the isolated **DSH SuperAgent Host** (`:3193`) and **Kairos Live Workbench** (`:3194`), auto-syncing `kairos-esp32` into DSH policy so voice `ask_harness` tasks spawn real **Router → Ticket → Worker** flows.
+3. Starts the **Feishu Bridge** (`:8898`) when configured.
+4. Prints clickable URLs for both the **DSH Full Web UI** (with access token) and the **Kairos Live Workbench** (`http://127.0.0.1:3194/`).
+
+Check status or stop anytime:
+
+```powershell
+.\scripts\duplex.ps1 status
+.\scripts\duplex.ps1 stop
+```
+
+### 3. Run Mode B — Classic Supervisor Mode (With Optional Memo-RSI & Living Architecture UI)
 
 ```powershell
 .\scripts\kairos.cmd doctor
 .\scripts\kairos.cmd install
 .\scripts\kairos.cmd start
 .\scripts\kairos.cmd status
+.\scripts\kairos.cmd status-ui   # http://127.0.0.1:3084/ and /architecture
 ```
 
-- Open the DSH workbench URL printed by `kairos.cmd status` (or `.\scripts\kairos.cmd profile-url`).
-- Open the live status, architecture, and memory point-cloud dashboard via `.\scripts\kairos.cmd status-ui` (`http://127.0.0.1:3084/` and `http://127.0.0.1:3084/architecture`).
-- Stop services anytime with `.\scripts\kairos.cmd stop`.
+Stop with `.\scripts\kairos.cmd stop`.
 
 ---
 
-## Optional Modules & Operations
+## Customizing Persona & Proactive Encouragement
 
-### 1. Feishu Chat Bridge
-
-1. Install and sign in to `lark-cli` for your Feishu bot.
-2. In `scripts/kairos.config.json`, set `"feishuBridgeEnabled": true`, `"feishuChatId": "<primary_chat_id>"`, and `"feishuAllowedChats": ["<chat_id_1>", ...]`.
-3. In your DSH `kairos` profile `cordis.patch.yml`, set `feishuUserId` (`ou_...`) for `owner_private` delivery routing.
-4. Restart Kairos (`.\scripts\kairos.cmd stop` then `start`).
-
-### 2. ESP32-S3 Multimodal Device (LAN Hotspot or WAN TCP Tunnel)
-
-All ESP32 audio (Opus 24 kbps bidirectional), 1Hz/on-demand JPEG frames, live MJPEG preview, and control messages share a single end-to-end TLS WebSocket (`wss://<host>:<port>/device`) authenticated with a 32-byte Bearer token. All other Kairos services remain bound to `127.0.0.1`.
-
-1. **Choose a connection mode**:
-   - **WAN access from any 2.4 GHz Wi-Fi or phone hotspot (Recommended)**: create a single **L4 TCP tunnel** (e.g., ChmlFrp GUI Launcher or `frpc`) forwarding `<tunnel-domain>:<remote-port>` → `127.0.0.1:<esp32GatewayPort>` (default `8791`). End-to-end TLS terminates on your PC; the relay cannot decrypt audio/video or tokens. To let Kairos Supervisor manage `frpc.exe` automatically, run `.\scripts\chmlfrp-setup.ps1` and configure `esp32TunnelEnabled`, `esp32TunnelExe`, `esp32TunnelArgs`, and `esp32TunnelPublicUrl` in `scripts/kairos.config.json` (leave `esp32TunnelEnabled: false` if you run a GUI launcher).
-   - **Local LAN / Windows 2.4 GHz Mobile Hotspot**: enable Windows Mobile Hotspot (`192.168.137.1`) or use your PC's LAN IP.
-2. **Generate a multi-SAN TLS certificate & Bearer token** under `<dataDir>/device-gateway/`:
-
-   ```powershell
-   # Works for both WAN tunnel domains (e.g. your-node.chmlfrp.net) and LAN IPs (e.g. 192.168.137.1)
-   .\scripts\esp32-cert-gen.ps1 -PublicHost <tunnel-domain-or-lan-ip> -PublicPort <remote-or-gateway-port>
-   ```
-
-   This generates `server.cert.pem` and `server.key.pem` with `subjectAltName` covering `<PublicHost>`, `127.0.0.1`, and `192.168.137.1`, preserves any existing `device.token` (pass `-RotateToken` to rotate), and prints ready-to-paste `KAIROS_DEVICE_GATEWAY_URL` and `KAIROS_DEVICE_GATEWAY_CERT` macros.
-3. **Build and flash firmware (`ESP-IDF 5.4.5`)**: copy `firmware/lckfb-szpi-idf-minimal/main/kairos_secrets.h.example` to `main/kairos_secrets.h`, fill in a default 2.4 GHz Wi-Fi, `KAIROS_DEVICE_GATEWAY_URL`, `device.token`, and `KAIROS_DEVICE_GATEWAY_CERT`, then run:
-
-   ```powershell
-   idf.py -C firmware\lckfb-szpi-idf-minimal -p <COMx> build flash
-   # Optional dual-mic MMR comparison profile: pass -D KAIROS_DUAL_MIC=ON
-   ```
-
-4. **Enable gateway & restart services**: in `scripts/kairos.config.json`, set `"esp32BridgeEnabled": true` and `"esp32GatewayHost": "0.0.0.0"` (serves both local `127.0.0.1` tunnels and LAN hotspots). Restart with `.\scripts\kairos.cmd stop` → `start` (and `status-stop` → `status-start` if updating the Status UI). For always-on Windows server usage, optionally set `"autoStartOnLogon": true` before `kairos.cmd install` and run `powercfg /change standby-timeout-ac 0`.
-5. **Field Wi-Fi switching & live MJPEG preview**:
-   - **Switch Wi-Fi without reflashing**: the board remembers up to 4 Wi-Fi networks in NVS (`kairos_wifi`). If none are reachable—or whenever you **hold `BOOT` (`GPIO0`) for 3 seconds**—it starts the `Kairos-Setup` SoftAP (`http://192.168.4.1`) so your phone can configure any 2.4 GHz Wi-Fi or mobile hotspot. Short-pressing `BOOT` toggles autonomous mode (`OFF` / `ON`).
-   - **Live 10–15fps MJPEG preview**: open `http://127.0.0.1:<statusPort>/` and click **开启实时预览** (or fetch `GET http://127.0.0.1:<esp32BridgePort>/camera/stream?fps=12&quality=60`). Streaming is on-demand and stops automatically when the last viewer disconnects.
-
-### 3. Snapshots & Rollback
-
-```powershell
-.\scripts\kairos.cmd archive before-upgrade
-.\scripts\kairos.cmd verify-archive "<snapshot-directory>"
-.\scripts\kairos.cmd restore "<snapshot-directory>"
-```
+Edit [`config/KAIROS_PERSONA.md`](config/KAIROS_PERSONA.md) directly to change Kairos's tone, speaking style, or add your own reference encouragement lines for stage cheers, clean-streak praise, and personal-best records. `RunCompanion` monitors the file's modification time and **hot-reloads changes immediately without restarting**.
 
 ---
 
-## Development & Testing
+## Hardware & Channel Setup
+
+### 1. ESP32-S3 Multimodal Device (`firmware/lckfb-szpi-idf-minimal/`)
+
+Two connection modes are supported on the same firmware (`ESP-IDF 5.4.5`):
+
+- **Option A · USB-Serial Duplex Relay (Zero-Wi-Fi, lowest latency)**:
+  Flash the board with `idf.py -C firmware\lckfb-szpi-idf-minimal -p <COMx> build flash`, create `<Root>\usb.json` binding your board's serial port, and run `.\scripts\duplex.ps1 start`. Audio (Opus), video (2 FPS JPEG), and LCD status (`THINKING...` / `WORKING...`) stream directly over USB.
+- **Option B · Wi-Fi / LAN Hotspot / WAN L4 TCP Tunnel (`wss://<host>:<port>/device`)**:
+  1. Generate a multi-SAN TLS certificate and 32-byte Bearer token:
+     ```powershell
+     .\scripts\esp32-cert-gen.ps1 -PublicHost <tunnel-domain-or-lan-ip> -PublicPort <port>
+     ```
+  2. Copy `firmware/lckfb-szpi-idf-minimal/main/kairos_secrets.h.example` to `main/kairos_secrets.h`, paste the generated macros and default 2.4 GHz Wi-Fi, then flash.
+  3. **Field Wi-Fi switching**: the board remembers up to 4 Wi-Fi networks in NVS. Hold `BOOT` (`GPIO0`) for 3 seconds to open the `Kairos-Setup` Captive Portal (`http://192.168.4.1`). Short-press `BOOT` to toggle autonomous mode (`OFF` / `ON`).
+  4. **On-demand MJPEG preview**: open `http://127.0.0.1:3084/` or `GET http://127.0.0.1:<esp32BridgePort>/camera/stream?fps=12&quality=60`.
+
+### 2. Feishu Chat Bridge
+
+1. Install and sign in to `lark-cli` for your Feishu app/bot.
+2. Configure `feishuAllowedChats` in `scripts/kairos.config.json` and bind your owner `feishuUserId` (`ou_...`) in your DSH profile's `cordis.patch.yml`.
+3. Voice-initiated tasks and reports default to private DM to the bound owner; group-initiated requests deliver private summaries back to the group member who asked.
+
+---
+
+## Development, Testing & Release Hygiene
 
 ```powershell
-# TypeScript build, typecheck, and Vitest suite (uses $env:DSH_SUPERAGENT_ROOT, ../dsh-superagent-prototype, or ../dsh-superagent-rsi)
+# TypeScript build, typecheck, and full Vitest suite
+# Resolves @upstream via $env:DSH_SUPERAGENT_ROOT, ../dsh-superagent-prototype, or ../dsh-superagent-rsi
 pnpm check
 
 # Python Memo-RSI service tests
 .\services\memo-rsi-service\.venv\Scripts\python.exe -m pytest services\memo-rsi-service\tests
 
-# Export a clean public tree and run the privacy & leak audit gate
+# Export a clean public tree and run the privacy & secret leak gate
 .\scripts\export-release.ps1 -TargetDir .tmp-release-audit
+node .\scripts\privacy-audit.mjs .tmp-release-audit
 ```
 
 ---
@@ -146,4 +193,4 @@ pnpm check
 
 - **Kairos** is released under the [MIT License](LICENSE).
 - Upstream [`dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) and [`SCOPE`](https://github.com/JarvisPei/SCOPE) (`scope-optimizer`) are MIT-licensed.
-- The optional Memo-RSI memory backend dynamically clones [`facebookresearch/Memo-Pro-Agent`](https://github.com/facebookresearch/Memo-Pro-Agent) during setup, which is licensed under **CC-BY-NC-4.0 (Non-Commercial)**. Review its license terms before commercial use, or set `"memoRsiEnabled": false` in `scripts/kairos.config.json` to run without it.
+- The optional Memo-RSI backend dynamically clones [`facebookresearch/Memo-Pro-Agent`](https://github.com/facebookresearch/Memo-Pro-Agent) during setup, which is licensed under **CC-BY-NC-4.0 (Non-Commercial)**. Review its license terms before commercial use, or set `"memoRsiEnabled": false` in `scripts/kairos.config.json` to run without it.
