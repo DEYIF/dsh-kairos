@@ -1,21 +1,15 @@
 #!/usr/bin/env node
-/**
- * Feishu -> Kairos inbox bridge.
- *
- * It keeps one `lark-cli event consume im.message.receive_v1 --as bot` process alive and writes every human message as
- * JSON under `<inbox>/feishu/`. It does not write the fact store and does not call the model: the inbox Source wakes the
- * Router, and the Router decides what is worth remembering.
- *
- * Usage:
- *   node scripts/feishu-bridge.mjs --inbox C:\Users\me\.dsh\state\kairos\kairos-inbox
- *   KAIROS_INBOX=... LARK_CLI=lark-cli node scripts/feishu-bridge.mjs
- */
+/** Local authenticated Feishu bridge. Group intake requires a selected and allowlisted chat.
+ * Outbound delivery is private and rechecks the live recipient file before each part. */
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { isoTime, writeInboxMessage } from './inbox-file.mjs'
+import { createInterface } from 'node:readline'
+import { safeFile, writeInboxMessage } from './inbox-file.mjs'
+import { digest, enrichMessage, feishuPolicy, normalize } from './feishu-input.mjs'
+import { createDeliveries } from './feishu-delivery.mjs'
 
 function option(name) {
   const index = process.argv.indexOf(name)
@@ -31,122 +25,53 @@ const inbox = resolve(inboxArg)
 const filesRoot = resolve(option('--files-root') ?? process.env.KAIROS_FEISHU_FILES_ROOT ?? join(inbox, '..', 'work'))
 const ATTACHMENT_EXTENSIONS = new Set(['.md', '.txt', '.csv', '.html', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.webp', '.gif'])
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
-const MAX_ATTACHMENTS = 5
 
-const larkCli = process.env.LARK_CLI || 'lark-cli'
-const args = ['event', 'consume', 'im.message.receive_v1', '--as', 'bot']
-const listOption = (value) => (value ?? '').split(',').map(item => item.trim()).filter(Boolean)
-const allowedChats = new Set(listOption(option('--chats') ?? process.env.KAIROS_FEISHU_CHATS))
-const allowedTypes = new Set(listOption(option('--types') ?? process.env.KAIROS_FEISHU_TYPES ?? 'text'))
-const sendPort = Number(option('--send-port') ?? process.env.KAIROS_FEISHU_SEND_PORT ?? 8788)
-const sendToken = option('--send-token') ?? process.env.KAIROS_FEISHU_SEND_TOKEN
-if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65_535) {
-  console.error('无效的 --send-port；需要 1–65535 的整数。')
+
+const env = process.env
+const split = v => (v ?? '').split(',').map(s => s.trim()).filter(Boolean)
+const policy = feishuPolicy(env, new Set(split(option('--chats') ?? env.KAIROS_FEISHU_CHATS)))
+const profiles = ['', ...split(env.KAIROS_FEISHU_NICKNAME_PROFILES)]
+const sendPort = Number(option('--send-port') ?? env.KAIROS_FEISHU_SEND_PORT ?? 8788)
+const token = (env.KAIROS_FEISHU_SEND_TOKEN ?? option('--send-token') ?? '').trim()
+if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65535 || !token) {
+  console.error('[feishu-bridge] 需要合法端口和 KAIROS_FEISHU_SEND_TOKEN。')
   process.exit(2)
 }
-let child
-let stopping = false
-let queue = Promise.resolve()
-let sendServer
-
-function messageText(content) {
-  if (typeof content !== 'string') return ''
-  const raw = content.trim()
-  // Feishu event payloads carry `content` as a JSON string such as {"text":"..."}.
-  if (raw.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed.text === 'string') return parsed.text.trim()
-    } catch {
-      // fall through: some adapters already send plain text
-    }
-  }
-  return raw
+const binary = join(env.APPDATA ?? '', 'npm', 'node_modules', '@larksuite', 'cli', 'bin', 'lark-cli.exe')
+function launch(args, cwd, streaming = false) {
+  // Do not pass message text through cmd.exe, including when the npm shim is on PATH.
+  const executable = env.LARK_CLI_ENTRY ? process.execPath : env.LARK_CLI || (existsSync(binary) ? binary : 'lark-cli')
+  const params = env.LARK_CLI_ENTRY ? [env.LARK_CLI_ENTRY, ...args] : args
+  return spawn(executable, params, { cwd, windowsHide: true, shell: false, timeout: streaming ? 0 : 12_000,
+    stdio: [streaming ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
 }
 
-function normalize(event) {
-  const id = event.message_id || event.id
-  const text = messageText(event.content)
-  if (!id || !text) return undefined
-  if (event.sender_type === 'bot') return undefined
-  const conversation = event.chat_id ?? ''
-  if (allowedChats.size > 0 && !allowedChats.has(conversation)) {
-    console.error(`[feishu-bridge] 跳过未列入 --chats 的会话 ${conversation || '(empty)'}`)
-    return undefined
-  }
-  const messageType = event.message_type ?? 'text'
-  if (!allowedTypes.has(messageType)) {
-    console.error(`[feishu-bridge] 跳过未列入 --types 的消息类型 ${messageType}`)
-    return undefined
-  }
-  return {
-    id,
-    conversation,
-    sender: event.sender_id ?? '',
-    capturedAt: isoTime(event.create_time) ?? null,
-    text,
-    chat_type: event.chat_type,
-    message_type: event.message_type,
-    thread_id: event.thread_id,
-    reply_to: event.reply_to,
-  }
-}
+const REJECTED_API_CODES = new Set([230001, 230002, 230006, 230013, 230027, 230028, 230072, 99991668, 99991672])
 
-function handleLine(line) {
-  let event
-  try {
-    event = JSON.parse(line)
-  } catch {
-    console.error(`[feishu-bridge] 跳过非 JSON 输出：${line.slice(0, 160)}`)
-    return
-  }
-  const message = normalize(event)
-  if (!message) return
-  queue = queue.then(async () => {
-    const { file, created } = await writeInboxMessage(inbox, 'feishu', message)
-    console.log(`[feishu-bridge] ${created ? '写入' : '已存在'} ${message.id} -> ${file}`)
-  }).catch(error => {
-    console.error(`[feishu-bridge] 写入失败：${String(error)}`)
-  })
-}
-
-function larkEntry() {
-  const explicit = process.env.LARK_CLI_ENTRY
-  if (explicit && existsSync(explicit)) return explicit
-  if (process.env.APPDATA) {
-    const candidate = join(process.env.APPDATA, 'npm', 'node_modules', '@larksuite', 'cli', 'scripts', 'run.js')
-    if (existsSync(candidate)) return candidate
-  }
-  return undefined
-}
-
-function runLark(args, cwd) {
-  const entry = larkEntry()
-  return new Promise((resolvePromise, reject) => {
-    const child = entry
-      ? spawn(process.execPath, [entry, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      : spawn(larkCli, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: process.platform === 'win32' })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
-    child.stdout.on('data', chunk => { stdout += chunk })
-    child.stderr.on('data', chunk => { stderr += chunk })
-    child.on('error', reject)
-    child.on('close', code => {
-      if (code !== 0) {
-        reject(new Error(stderr.trim() || `lark-cli exited with ${code}`))
+function cli(args, cwd) {
+  return new Promise((resolveResult, reject) => {
+    const process = launch(args, cwd)
+    let out = ''
+    let err = ''
+    process.stdout.setEncoding('utf8').on('data', chunk => { out += chunk })
+    process.stderr.setEncoding('utf8').on('data', chunk => { err += chunk })
+    process.once('error', () => reject(Object.assign(new Error('CLI unavailable'), { rejected: true })))
+    process.once('close', code => {
+      let result
+      try { result = JSON.parse(out || err) } catch { /* A timeout or incomplete response needs reconciliation. */ }
+      if (!result || code !== 0 || result.ok === false) {
+        const errorCode = Number(result?.error?.code)
+        const rejected = ['validation', 'auth', 'permission'].includes(result?.error?.type)
+          || REJECTED_API_CODES.has(errorCode)
+        if (args[0] === 'im' && args[1] === '+messages-send') {
+          console.error(`[feishu-bridge] 私信发送失败: type=${result?.error?.type ?? 'unknown'} code=${Number.isFinite(errorCode) ? errorCode : 'none'} rejected=${rejected}`)
+        }
+        reject(Object.assign(new Error('CLI failed'), { rejected, code: Number.isFinite(errorCode) ? errorCode : undefined }))
         return
       }
-      resolvePromise(stdout)
+      resolveResult(result)
     })
   })
-}
-
-function messageIdOf(stdout) {
-  let payload
-  try { payload = JSON.parse(stdout) } catch { payload = undefined }
-  return payload?.data?.message_id ?? payload?.message_id ?? payload?.data?.message?.message_id ?? null
 }
 
 /** Windows extended-length paths are valid for fs.stat but not for fs.realpath; normalize before resolving. */
@@ -179,38 +104,7 @@ function attachmentArg(file) {
   if (!info.isFile()) throw new Error(`attachment is not a regular file: ${file}`)
   if (info.size > MAX_ATTACHMENT_BYTES) throw new Error(`attachment is larger than 20 MB: ${file}`)
   if (!ATTACHMENT_EXTENSIONS.has(extname(real).toLowerCase())) throw new Error(`unsupported attachment type: ${file}`)
-  return { cwd: dirname(real), name: basename(real) }
-}
-
-async function sendReply({ chatId, userId, text, id, files = [] }) {
-  const key = createHash('sha1').update(id).digest('hex').slice(0, 40)
-  const target = userId ? ['--user-id', userId] : ['--chat-id', chatId]
-  let messageId = null
-  if (text) {
-    const stdout = await runLark([
-      'im', '+messages-send',
-      ...target,
-      '--text', text,
-      '--as', 'bot',
-      '--idempotency-key', key,
-      '--format', 'json',
-    ])
-    messageId = messageIdOf(stdout)
-  }
-  const sentFiles = []
-  for (const [index, file] of files.entries()) {
-    const attachment = attachmentArg(file)
-    const stdout = await runLark([
-      'im', '+messages-send',
-      ...target,
-      '--file', attachment.name,
-      '--as', 'bot',
-      '--idempotency-key', `${key}-${index}`,
-      '--format', 'json',
-    ], attachment.cwd)
-    sentFiles.push({ messageId: messageIdOf(stdout) })
-  }
-  return { messageId, files: sentFiles }
+  return { cwd: dirname(real), name: basename(real), hash: digest(readFileSync(real)) }
 }
 
 function sendJson(response, code, value) {
@@ -219,98 +113,105 @@ function sendJson(response, code, value) {
   response.end(body)
 }
 
-function startSendServer() {
-  sendServer = createServer(async (request, response) => {
-    const url = new URL(request.url ?? '/', `http://127.0.0.1:${sendPort}`)
-    if (request.method === 'GET' && url.pathname === '/health') {
-      sendJson(response, 200, { ok: true, event: Boolean(child), allowedChats: [...allowedChats], filesRoot })
-      return
-    }
-    if (request.method !== 'POST' || url.pathname !== '/send') {
-      sendJson(response, 404, { ok: false, error: 'not found' })
-      return
-    }
-    if (sendToken && request.headers['x-kairos-token'] !== sendToken) {
-      sendJson(response, 401, { ok: false, error: 'unauthorized' })
-      return
-    }
-    let body = ''
+
+const identity = await cli(['auth', 'status', '--json']).catch(() => undefined)
+if (!identity?.appId || !identity.identities?.bot?.available || (env.KAIROS_FEISHU_APP_ID && identity.appId !== env.KAIROS_FEISHU_APP_ID)) {
+  console.error('[feishu-bridge] 当前应用机器人未配置或与绑定应用不一致。')
+  process.exit(2)
+}
+const appId = identity.appId
+mkdirSync(inbox, { recursive: true })
+const deliveries = createDeliveries({ path: join(inbox, '..', 'feishu-receipts.sqlite'), appId, cli,
+  policy, attachment: attachmentArg, privateUser: env.KAIROS_FEISHU_PRIVATE_USER_ID, privateChat: env.KAIROS_FEISHU_PRIVATE_CHAT_ID })
+let subscriber
+let stopping = false
+let ready = false
+let incoming = Promise.resolve()
+const metrics = { received: 0, nicknames: 0, dropped: 0, failed: 0 }
+async function receive(message) {
+  if (!policy.accepts(message)) return
+  if (existsSync(join(inbox, 'feishu', safeFile(message.id)))) return
+  for (const wait of [0, 500, 2000]) {
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+    if (stopping || !policy.accepts(message)) return
     try {
-      for await (const chunk of request) {
-        body += chunk
-        if (body.length > 64 * 1024) throw new Error('body too large')
+      const data = await enrichMessage({ ...message }, { cli, profiles, nicknamesFile: env.KAIROS_FEISHU_NICKNAMES_FILE })
+      if (!data || !policy.accepts(data)) return
+      if (data.chat_type === 'p2p') {
+        await deliveries.recordInbound(data)
+        return // A direct reply is receipt evidence only. Do not retain private conversation text in the inbox.
       }
-      const payload = JSON.parse(body)
-      const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
-      const userId = typeof payload.userId === 'string' ? payload.userId : ''
-      const text = typeof payload.text === 'string' ? payload.text : ''
-      const id = typeof payload.id === 'string' ? payload.id : ''
-      const files = Array.isArray(payload.files)
-        ? payload.files.filter(item => typeof item === 'string').slice(0, MAX_ATTACHMENTS)
-        : []
-      if ((!chatId && !userId) || !id || (!text && files.length === 0)) {
-        sendJson(response, 400, { ok: false, error: 'chatId or userId, id and at least one of text/files are required' })
-        return
+      if (!policy.accepts(data)) return
+      const { created } = await writeInboxMessage(inbox, 'feishu', data)
+      if (created) {
+        metrics.received++
+        if (data.groupNickname) metrics.nicknames++
       }
-      if (chatId && allowedChats.size > 0 && !allowedChats.has(chatId)) {
-        sendJson(response, 403, { ok: false, error: 'chat is not in --chats' })
-        return
-      }
-      const result = await sendReply({ chatId, userId, text, id, files })
-      console.log(`[feishu-bridge] 发送到 ${userId || chatId}：${result.messageId ?? '(no message_id)'}${files.length === 0 ? '' : `，附件 ${files.length} 个`}`)
-      sendJson(response, 200, { ok: true, ...result })
-    } catch (error) {
-      console.error(`[feishu-bridge] 发送失败：${String(error)}`)
-      sendJson(response, 502, { ok: false, error: String(error) })
-    }
-  })
-  sendServer.on('error', error => {
-    console.error(`[feishu-bridge] 发送端口 ${sendPort} 监听失败：${String(error)}`)
-    process.exitCode = 1
-  })
-  sendServer.listen(sendPort, '127.0.0.1', () => {
-    console.log(`[feishu-bridge] 发送接口 http://127.0.0.1:${sendPort}/send（支持群聊和 ou_ 私聊；允许群会话 ${allowedChats.size > 0 ? [...allowedChats].join(',') : '全部'}；附件根 ${filesRoot}）`)
-  })
+      return
+    } catch { /* Retry a transient detail lookup, without logging sender IDs or content. */ }
+  }
+  metrics.failed++
+  console.error('[feishu-bridge] 消息身份校验或写入失败。')
 }
 
-function start() {
+function subscribe() {
   if (stopping) return
-  // Keep stdin open: `lark-cli event consume` treats stdin EOF as a shutdown signal.
-  child = spawn(larkCli, args, {
-    stdio: ['pipe', 'pipe', 'inherit'],
-    windowsHide: true,
-    shell: process.platform === 'win32',
+  subscriber = launch(['event', 'consume', 'im.message.receive_v1', '--as', 'bot'], undefined, true)
+  subscriber.on('error', () => { ready = false })
+  subscriber.on('spawn', () => { ready = true })
+  subscriber.stderr.on('data', chunk => {
+    if (/drop|error|failed/i.test(String(chunk))) metrics.dropped++
   })
-  console.log(`[feishu-bridge] 启动 ${larkCli} ${args.join(' ')}`)
-  let buffer = ''
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => {
-    buffer += chunk
-    let index
-    while ((index = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, index).trim()
-      buffer = buffer.slice(index + 1)
-      if (line) handleLine(line)
+  createInterface({ input: subscriber.stdout, crlfDelay: Infinity }).on('line', line => {
+    try {
+      const message = normalize(JSON.parse(line), appId)
+      if (message && policy.accepts(message)) incoming = incoming.then(() => receive(message)).catch(() => { metrics.failed++ })
+    } catch { metrics.dropped++ }
+  })
+  subscriber.on('close', () => {
+    ready = false
+    if (!stopping) setTimeout(subscribe, 5000).unref()
+  })
+}
+
+const server = createServer(async (request, response) => {
+  if (request.method === 'GET' && request.url === '/health') {
+    sendJson(response, 200, { ok: true, event: ready, selected: !!policy.selected(), build: env.KAIROS_BUILD_ID ?? 'duplex', ...metrics })
+    return
+  }
+  if (request.method !== 'POST' || !['/send', '/receipt'].includes(request.url)) return sendJson(response, 404, { ok: false })
+  const provided = request.headers['x-kairos-token']
+  if (typeof provided !== 'string' || !timingSafeEqual(Buffer.from(digest(provided)), Buffer.from(digest(token)))) {
+    return sendJson(response, 401, { ok: false })
+  }
+  let payload
+  try {
+    request.setEncoding('utf8')
+    let body = ''
+    for await (const chunk of request) {
+      body += chunk
+      if (body.length > 65536) throw new Error('body too large')
     }
-  })
-  child.on('error', error => {
-    console.error(`[feishu-bridge] 无法启动 lark-cli：${String(error)}`)
-  })
-  child.on('close', code => {
-    if (stopping) return
-    console.error(`[feishu-bridge] lark-cli 退出（code ${code}），5 秒后重连。请确认 bot 已在目标会话、且控制台启用 im.message.receive_v1。`)
-    setTimeout(start, 5_000)
-  })
-}
+    payload = JSON.parse(body)
+    if (typeof payload?.id !== 'string' || !payload.id) throw new Error('invalid id')
+  } catch { return sendJson(response, 400, { ok: false }) }
+  try {
+    const receipt = request.url === '/receipt' ? await deliveries.status(payload.id) : await deliveries.deliver(payload)
+    const code = ({ revoked: 403, invalid: 400, conflict: 409, failed: 503, unknown: 202, partial: 202 })[receipt.status] ?? 200
+    sendJson(response, code, { ok: code === 200, ...receipt })
+  } catch { sendJson(response, 502, { ok: false, status: 'unknown' }) }
+})
+server.once('error', () => { console.error('[feishu-bridge] 端口不可用。'); process.exitCode = 1 })
+server.listen(sendPort, '127.0.0.1', () => {
+  console.log('[feishu-bridge] 已启用白名单私信和单群接收。')
+  subscribe()
+})
 
-function shutdown() {
+function stop() {
   stopping = true
-  child?.kill()
-  sendServer?.close()
-  setTimeout(() => process.exit(0), 200)
+  subscriber?.stdin.end()
+  server.close()
+  setTimeout(() => { subscriber?.kill(); process.exit(0) }, 1500).unref()
 }
-
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
-startSendServer()
-start()
+process.on('SIGINT', stop)
+process.on('SIGTERM', stop)

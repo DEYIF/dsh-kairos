@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { WebSocket } from 'ws'
 
-const DEFAULT_REALTIME_URL = 'wss://maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime'
+const DEFAULT_REALTIME_URL = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime'
 const CONNECT_TIMEOUT_MS = 10_000
 const TURN_TIMEOUT_MS = 35_000
 const DEFAULT_MAX_PCM16K_BYTES = 16_000 * 2 * 90
@@ -58,500 +58,444 @@ export function downsample24kTo16k(pcm24k, carry = { pos: 0, prevSample: 0, hasP
   return out.subarray(0, written * 2)
 }
 
+
+const MAX_PENDING_PCM = 16_000 * 2 * 4
+const ROTATE_MS = 110 * 60_000
+
+function deferred() {
+  const result = Promise.withResolvers()
+  result.promise.catch(() => {})
+  return result
+}
+
 /**
- * Lazy-connecting client for Qwen3.8-Omni-Flash-Realtime over WebSocket.
- * - Disconnects after `idleTimeoutMs` (default 45s) with zero idle cost.
- * - Supports full-duplex streaming input (`beginSpeech` / `appendAudio` / `commitSpeech`)
- *   and single-utterance playback synthesis (`speakText`) using the same voice.
+ * One client per foreground device. A turn owns a transcript, a playback stream,
+ * and potentially several response IDs (function call followed by an answer).
+ * Every socket callback checks the connection it belongs to.
  */
 export function createOmniRealtimeClient({
-  url = DEFAULT_REALTIME_URL,
-  apiKey,
-  voice = 'Tina',
-  idleTimeoutMs = 45_000,
-  connectTimeoutMs = CONNECT_TIMEOUT_MS,
-  turnTimeoutMs = TURN_TIMEOUT_MS,
-  maxBytes = DEFAULT_MAX_PCM16K_BYTES,
-  loadInstructions,
-  onTrace,
+  url = DEFAULT_REALTIME_URL, apiKey, voice = 'Tina',
+  idleTimeoutMs = 45_000, connectTimeoutMs = CONNECT_TIMEOUT_MS, turnTimeoutMs = TURN_TIMEOUT_MS,
+  maxBytes = DEFAULT_MAX_PCM16K_BYTES, loadInstructions, onTrace,
+  vad = 'manual', silenceDurationMs = 900, tools = [], executeTool, onSpeechStart, onSpeechStop, onVoiceTurn, onDisconnect,
 }) {
   if (!apiKey) throw new Error('Omni Realtime API key is missing')
-
-  let socket
-  let connectingPromise
-  let ready = false
+  if (!['manual', 'semantic_vad', 'semantic_vad_ec', 'server_vad'].includes(vad)) throw new Error('Unexpected Omni VAD mode')
+  const automatic = vad !== 'manual'
   let closed = false
-  let lastInstructions = ''
+  let link
+  let nextLink = 0
+  let active
+  let currentInput
   let idleTimer
-  let activeResponse
-  let pendingAudioChunks = []
-  let speechActive = false
-  let hasSentAudioInTurn = false
-  let pendingImageBase64
+  const pendingTranscripts = new Map()
+  const trace = (event, data = {}) => onTrace?.(event, { connectionEpoch: link?.epoch, ...data })
+  const connected = () => Boolean(link?.ready && link.ws.readyState === WebSocket.OPEN)
 
-  function trace(event, data = {}) {
-    onTrace?.(event, data)
-  }
-
-  function flushPendingImage() {
-    if (!pendingImageBase64 || !speechActive || !hasSentAudioInTurn || !ready || socket?.readyState !== WebSocket.OPEN) return
-    const image = pendingImageBase64
-    pendingImageBase64 = undefined
-    try {
-      sendJson('input_image_buffer.append', { image })
-      trace('omni.image.attached', { bytes: Math.floor(image.length * 3 / 4) })
-    } catch {
-      // ignore non-critical frame attach errors
-    }
+  function send(type, fields = {}) {
+    if (!link || link.ws.readyState !== WebSocket.OPEN) throw new Error('Omni socket unavailable')
+    if (link.ws.bufferedAmount > 600_000) throw new Error('Omni socket congested')
+    link.ws.send(JSON.stringify({ event_id: randomUUID(), type, ...fields }))
   }
 
   function armIdleTimer() {
+    if (!idleTimeoutMs || closed || !link) return
     clearTimeout(idleTimer)
-    if (closed || !socket) return
     idleTimer = setTimeout(() => {
-      if (activeResponse || speechActive) {
-        armIdleTimer()
-        return
-      }
+      if (active || currentInput || pendingTranscripts.size) return armIdleTimer()
       trace('omni.idle.sleep', { idleTimeoutMs })
-      disconnect('idle timeout')
+      disconnect('idle')
     }, idleTimeoutMs).unref()
   }
 
-  function disconnect(reason = 'closed') {
+  function settleTranscript(turn, text = '') {
+    if (!turn || turn.transcribed) return
+    turn.transcribed = true
+    clearTimeout(turn.transcriptTimer)
+    if (turn.itemId) pendingTranscripts.delete(turn.itemId)
+    turn.transcript.resolve(text)
+  }
+
+  function finish(turn, status, error) {
+    if (!turn || turn.finished) return
+    turn.finished = true
+    turn.status = status
+    if (turn === active) active = undefined
+    clearTimeout(turn.timer)
+    turn.unlinkAbort?.()
+    turn.controller.abort()
+    if (status === 'completed' || status === 'silent') {
+      turn.front.resolve(turn.text.trim())
+      if (!turn.audioStream.destroyed) turn.audioStream.push(null)
+    } else {
+      turn.front.resolve('')
+      if (!turn.audioStream.destroyed) turn.audioStream.destroy(error)
+    }
+    if (!turn.transcribed) {
+      if (turn.itemId && !error && !closed) {
+        // A superseded answer can still receive a valid, ID-bound final ASR.
+        turn.transcriptTimer = setTimeout(() => settleTranscript(turn), 1600).unref()
+      } else settleTranscript(turn)
+    }
+    armIdleTimer()
+  }
+
+  function cancel(turn, why) {
+    if (!turn || turn !== active) return
+    trace('omni.response.cancel', { reason: why, responseId: turn.responseId })
+    // If the server hasn't assigned IDs yet we cannot distinguish a delayed
+    // commit / response.created from the next one. Reset just this socket.
+    const ambiguous = turn.awaitingCommit || turn.waitingResponse
+    if (turn.responseId && connected()) {
+      try { send('response.cancel') } catch {}
+    }
+    finish(turn, 'cancelled')
+    if (ambiguous && !automatic) disconnect('unmatched response')
+  }
+
+  function disconnect(reason, expected = link) {
+    if (!expected || expected !== link) return
+    trace('omni.disconnected', { reason })
+    const err = new Error('Omni connection ' + reason)
+    link = undefined
     clearTimeout(idleTimer)
-    idleTimer = undefined
-    ready = false
-    const current = socket
-    socket = undefined
-    connectingPromise = undefined
-    if (activeResponse) {
-      activeResponse.fail(new Error(`Omni connection ${reason}`))
-      activeResponse = undefined
-    }
-    if (current) {
-      try {
-        if (current.readyState === WebSocket.OPEN) current.close()
-        else current.terminate()
-      } catch {
-        // ignore close errors
-      }
-    }
+    clearTimeout(expected.timeout)
+    expected.opened.reject(err)
+    if (active) finish(active, 'failed', err)
+    for (const turn of pendingTranscripts.values()) settleTranscript(turn)
+    if (currentInput) currentInput.invalid = true
+    currentInput = undefined
+    if (expected.ws.readyState === WebSocket.OPEN) expected.ws.close()
+    else expected.ws.terminate()
+    if (!closed) onDisconnect?.(reason)
   }
 
-  function sendJson(type, fields = {}) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error('Omni WebSocket is not open')
+  function createTurn(context, signal, itemId, transcript = true) {
+    cancel(active, 'next input')
+    const turn = {
+      context, itemId, transcript: deferred(), front: deferred(), bytes: 0, text: '',
+      pendingCalls: [], calls: new Set(), controller: new AbortController(),
+      status: 'pending', audioStream: new Readable({ read() {} }),
+      cancel: () => cancel(turn, 'cancelled'),
     }
-    socket.send(JSON.stringify({ event_id: randomUUID(), type, ...fields }))
-  }
-
-  function cancelActiveResponse(reason = 'interrupted') {
-    const prev = activeResponse
-    if (!prev) return
-    activeResponse = undefined
-    prev.cancel(reason)
-    if (ready && socket?.readyState === WebSocket.OPEN) {
-      try {
-        sendJson('response.cancel')
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  function attachResponseHandlers(resp) {
-    let responseDone = false
-    let transcriptDone = !resp.expectsInputTranscript
-    const timer = setTimeout(() => {
-      resp.fail(new Error('Omni response timed out'))
+    active = turn
+    turn.transcriptPromise = turn.transcript.promise
+    turn.frontReplyPromise = turn.front.promise
+    turn.audioStream.on('error', () => {})
+    if (itemId) pendingTranscripts.set(itemId, turn)
+    if (!transcript) settleTranscript(turn)
+    turn.timer = setTimeout(() => {
+      if (turn !== active) return
+      finish(turn, 'failed', new Error('Omni response timed out'))
+      disconnect('response timeout')
     }, turnTimeoutMs).unref()
-
-    const cleanup = () => {
-      clearTimeout(timer)
-      if (activeResponse === resp) activeResponse = undefined
-      armIdleTimer()
+    if (signal) {
+      const abort = () => cancel(turn, 'abort')
+      signal.addEventListener('abort', abort, { once: true })
+      turn.unlinkAbort = () => signal.removeEventListener('abort', abort)
+      if (signal.aborted) abort()
     }
-
-    const maybeFinishTranscript = () => {
-      if (transcriptDone && !resp.transcriptSettled) {
-        resp.transcriptSettled = true
-        resp.resolveTranscript(resp.userTranscript)
-      }
-    }
-
-    resp.onEvent = event => {
-      armIdleTimer()
-      switch (event.type) {
-        case 'conversation.item.input_audio_transcription.completed':
-          resp.userTranscript = typeof event.transcript === 'string' ? event.transcript.trim() : ''
-          transcriptDone = true
-          maybeFinishTranscript()
-          break
-        case 'conversation.item.input_audio_transcription.failed':
-          transcriptDone = true
-          maybeFinishTranscript()
-          break
-        case 'response.audio_transcript.delta':
-        case 'response.text.delta':
-          if (typeof event.delta === 'string') resp.frontText += event.delta
-          break
-        case 'response.audio_transcript.done':
-          if (typeof event.transcript === 'string' && event.transcript.trim()) {
-            resp.frontText = event.transcript
-          }
-          break
-        case 'response.audio.delta': {
-          if (typeof event.delta !== 'string' || !event.delta) break
-          const pcm24k = Buffer.from(event.delta, 'base64')
-          const pcm16k = downsample24kTo16k(pcm24k, resp.resampleCarry)
-          if (pcm16k.length === 0) break
-          resp.bytes += pcm16k.length
-          if (resp.bytes > maxBytes) {
-            resp.fail(new Error('Omni response audio exceeded maxBytes'))
-            return
-          }
-          if (!resp.audioStream.destroyed) resp.audioStream.push(pcm16k)
-          break
-        }
-        case 'response.done':
-          responseDone = true
-          transcriptDone = true
-          maybeFinishTranscript()
-          if (!resp.frontSettled) {
-            resp.frontSettled = true
-            resp.resolveFront(resp.frontText.trim())
-          }
-          if (event.response?.status && event.response.status !== 'completed' && event.response.status !== 'cancelled') {
-            resp.fail(new Error(`Omni response ended with status=${event.response.status}`))
-            return
-          }
-          cleanup()
-          if (!resp.audioStream.destroyed) resp.audioStream.push(null)
-          break
-        case 'error': {
-          const msg = event.error?.message || JSON.stringify(event.error || 'Omni error')
-          // Ignore harmless cancellation errors when no response is in flight
-          if (String(msg).toLowerCase().includes('no active response') || responseDone) break
-          resp.fail(new Error(`Omni error: ${msg}`))
-          break
-        }
-      }
-    }
-
-    resp.fail = err => {
-      cleanup()
-      if (!resp.transcriptSettled) {
-        resp.transcriptSettled = true
-        resp.rejectTranscript(err)
-      }
-      if (!resp.frontSettled) {
-        resp.frontSettled = true
-        resp.rejectFront(err)
-      }
-      if (!resp.audioStream.destroyed) resp.audioStream.destroy(err)
-    }
-
-    resp.cancel = () => {
-      cleanup()
-      if (!resp.transcriptSettled) {
-        resp.transcriptSettled = true
-        resp.resolveTranscript(resp.userTranscript)
-      }
-      if (!resp.frontSettled) {
-        resp.frontSettled = true
-        resp.resolveFront(resp.frontText.trim())
-      }
-      if (!resp.audioStream.destroyed) resp.audioStream.destroy()
-    }
+    return turn
   }
 
-  function createResponseHandle(expectsInputTranscript, signal) {
-    let resolveTranscript, rejectTranscript
-    let resolveFront, rejectFront
-    const transcriptPromise = new Promise((res, rej) => { resolveTranscript = res; rejectTranscript = rej })
-    const frontReplyPromise = new Promise((res, rej) => { resolveFront = res; rejectFront = rej })
-    // Prevent unhandled rejection crashes when callers only await audioStream.
-    transcriptPromise.catch(() => {})
-    frontReplyPromise.catch(() => {})
-
-    const audioStream = new Readable({
-      signal,
-      highWaterMark: 16_000 * 2,
-      read() {},
-      destroy(error, cb) {
-        if (error && activeResponse === resp) {
-          cancelActiveResponse(error.message)
-        }
-        cb(error)
-      },
-    })
-    audioStream.on('error', () => {})
-
-    const resp = {
-      expectsInputTranscript,
-      audioStream,
-      transcriptPromise,
-      frontReplyPromise,
-      resolveTranscript,
-      rejectTranscript,
-      resolveFront,
-      rejectFront,
-      transcriptSettled: false,
-      frontSettled: false,
-      userTranscript: '',
-      frontText: '',
-      bytes: 0,
-      resampleCarry: { pos: 0, prevSample: 0, hasPrev: false },
-      onEvent() {},
-      fail() {},
-      cancel() {},
-    }
-    attachResponseHandlers(resp)
-    return resp
+  function requestResponse(turn) {
+    if (active !== turn) return
+    turn.waitingResponse = true
+    send('response.create', { response: { modalities: ['text', 'audio'] } })
   }
 
-  async function ensureConnected() {
-    if (closed) throw new Error('Omni client is closed')
-    const instructions = (await loadInstructions?.().catch(() => '')) || ''
-    if (ready && socket?.readyState === WebSocket.OPEN) {
-      armIdleTimer()
-      if (instructions !== lastInstructions && !speechActive && !activeResponse) {
-        lastInstructions = instructions
-        try {
-          sendJson('session.update', { session: { instructions } })
-        } catch {
-          // ignore non-critical instruction refresh error
+  function collectCall(turn, call) {
+    if (!call.call_id || turn.calls.has(call.call_id)) return
+    if (turn.calls.size >= 5) throw new Error('Omni tool limit exceeded')
+    turn.calls.add(call.call_id)
+    turn.pendingCalls.push(call)
+  }
+
+  async function continueWithTools(turn) {
+    let silent = false
+    for (const call of turn.pendingCalls.splice(0)) {
+      if (active !== turn) return
+      const started = performance.now()
+      let result
+      try {
+        if (!tools.some(tool => tool.function?.name === call.name)) throw new Error('Unknown tool')
+        const args = JSON.parse(call.arguments || '{}')
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid tool arguments')
+        if (call.name === 'stay_quiet') {
+          silent = true
+          result = { ok: true }
+        } else {
+          result = await executeTool(call.name, args, {
+            context: turn.context, transcriptPromise: turn.transcriptPromise,
+            signal: turn.controller.signal, callId: call.call_id,
+          })
         }
+      } catch {
+        result = { ok: false, error: '工具不可用或参数无效，请说明无法完成，不能猜测结果。' }
+      }
+      if (active !== turn) return
+      trace('omni.tool.done', { name: call.name, callId: call.call_id, turnId: turn.context?.turnId,
+        ok: result?.ok === true, elapsedMs: Math.round(performance.now() - started) })
+      send('conversation.item.create', {
+        item: { type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(result) },
+      })
+    }
+    if (silent) finish(turn, 'silent')
+    else requestResponse(turn)
+  }
+
+  function inputCommitted(event) {
+    const itemId = event.item_id
+    if (!itemId || link.items.has(itemId)) return
+    link.items.add(itemId)
+    let turn
+    if (automatic) {
+      const context = link.speaking?.context ?? onSpeechStart?.(event)
+      if (!link.speaking?.stopped) onSpeechStop?.(context)
+      link.speaking = undefined
+      currentInput = { pending: [], bytes: 0 }
+      turn = createTurn(context, undefined, itemId)
+      turn.waitingResponse = true
+      onVoiceTurn?.(turn)
+    } else {
+      turn = active
+      if (!turn?.awaitingCommit) return
+      turn.itemId = itemId
+      pendingTranscripts.set(itemId, turn)
+      turn.awaitingCommit = false
+      requestResponse(turn)
+    }
+    trace('omni.input.committed', { itemId, turnId: turn.context?.turnId })
+  }
+
+  function onEvent(event) {
+    armIdleTimer()
+    if (event.type === 'input_audio_buffer.speech_started' && automatic) {
+      if (link.speaking?.itemId === event.item_id && link.speaking) return
+      cancel(active, 'server speech')
+      link.speaking = { itemId: event.item_id, context: onSpeechStart?.(event) }
+      return
+    }
+    if (event.type === 'input_audio_buffer.speech_stopped' && automatic) {
+      if (link.speaking) {
+        link.speaking.stopped = true
+        onSpeechStop?.(link.speaking.context)
       }
       return
     }
-    if (connectingPromise) return connectingPromise
-
-    connectingPromise = new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-        handshakeTimeout: connectTimeoutMs,
-        perMessageDeflate: false,
-      })
-      socket = ws
-      let settled = false
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        disconnect('connect timeout')
-        reject(new Error('Omni Realtime connection timed out'))
-      }, connectTimeoutMs).unref()
-
-      const finishOk = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        ready = true
-        connectingPromise = undefined
-        armIdleTimer()
-        if (pendingAudioChunks.length > 0) {
-          const queued = pendingAudioChunks.splice(0)
-          for (const chunk of queued) {
-            try {
-              sendJson('input_audio_buffer.append', { audio: chunk.toString('base64') })
-              hasSentAudioInTurn = true
-            } catch {
-              break
-            }
-          }
-          flushPendingImage()
-        }
-        trace('omni.connected', { voice })
-        resolve()
+    if (event.type === 'input_audio_buffer.committed') return inputCommitted(event)
+    if (event.type === 'conversation.item.input_audio_transcription.completed'
+      || event.type === 'conversation.item.input_audio_transcription.failed') {
+      const target = pendingTranscripts.get(event.item_id)
+      if (target) settleTranscript(target, typeof event.transcript === 'string' ? event.transcript.trim() : '')
+      return
+    }
+    if (event.type === 'error') {
+      if (/no active response|no response to cancel/i.test(String(event.error?.message))) return
+      trace('omni.error', { code: String(event.error?.code || 'unknown').slice(0, 80) })
+      return disconnect('provider error')
+    }
+    const turn = active
+    const responseId = event.response_id ?? event.response?.id
+    if (!turn || !responseId) return
+    if (event.type === 'response.created') {
+      if (!turn.waitingResponse || link.responses.has(responseId)) return
+      link.responses.add(responseId)
+      turn.waitingResponse = false
+      turn.responseId = responseId
+      turn.carry = { pos: 0, prevSample: 0, hasPrev: false }
+      trace('omni.response.created', { responseId, itemId: turn.itemId, turnId: turn.context?.turnId })
+      return
+    }
+    if (turn.responseId !== responseId) return
+    switch (event.type) {
+      case 'response.audio_transcript.delta':
+      case 'response.text.delta':
+        if (typeof event.delta === 'string') turn.text += event.delta
+        break
+      case 'response.audio_transcript.done':
+        if (typeof event.transcript === 'string' && event.transcript.trim()) turn.text = event.transcript
+        break
+      case 'response.audio.delta': {
+        if (!event.delta || turn.pendingCalls.length) return
+        const pcm = downsample24kTo16k(Buffer.from(event.delta, 'base64'), turn.carry)
+        if (!pcm.length) return
+        turn.bytes += pcm.length
+        if (turn.bytes > maxBytes) throw new Error('Omni response too long')
+        if (!turn.audioStream.destroyed) turn.audioStream.push(pcm)
+        break
       }
-
-      const finishErr = err => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        disconnect('connect error')
-        reject(err)
+      case 'response.function_call_arguments.done':
+        collectCall(turn, event)
+        break
+      case 'response.done': {
+        turn.responseId = undefined
+        const status = event.response?.status
+        if (status === 'cancelled') return finish(turn, 'cancelled')
+        if (status && status !== 'completed') return finish(turn, 'failed', new Error('Incomplete Omni response'))
+        for (const item of event.response?.output ?? []) {
+          if (item.type === 'function_call') collectCall(turn, item)
+        }
+        if (turn.pendingCalls.length) {
+          void continueWithTools(turn).catch(error => {
+            if (active === turn) finish(turn, 'failed', error)
+          })
+        } else finish(turn, turn.bytes ? 'completed' : 'silent')
+        break
       }
+    }
+  }
 
-      ws.on('open', () => {
-        lastInstructions = instructions
-        try {
-          ws.send(JSON.stringify({
-            event_id: randomUUID(),
-            type: 'session.update',
-            session: {
-              modalities: ['text', 'audio'],
-              voice,
-              input_audio_format: 'pcm16',
-              output_audio_format: 'pcm16',
-              input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
-              ...(instructions ? { instructions } : {}),
-              turn_detection: null,
-            },
-          }))
-        } catch (err) {
-          finishErr(err instanceof Error ? err : new Error(String(err)))
-        }
-      })
+  function flushImage() {
+    const input = currentInput
+    if (!input?.image || !input.sent || !connected()) return
+    send('input_image_buffer.append', { image: input.image.toString('base64') })
+    trace('omni.image.attached', { bytes: input.image.length })
+    input.image = undefined
+  }
 
-      ws.on('message', payload => {
-        let event
-        try {
-          event = JSON.parse(payload.toString('utf8'))
-        } catch {
-          return
-        }
-        if (!settled) {
-          if (event.type === 'session.updated') {
-            finishOk()
-            return
-          }
-          if (event.type === 'error') {
-            finishErr(new Error(event.error?.message || 'Omni session rejected'))
-            return
-          }
-          return
-        }
-        if (activeResponse) {
-          activeResponse.onEvent(event)
-        }
-      })
+  function upload(pcm) {
+    send('input_audio_buffer.append', { audio: pcm.toString('base64') })
+    currentInput.sent = true
+    flushImage()
+  }
 
-      ws.on('error', err => {
-        if (!settled) finishErr(err instanceof Error ? err : new Error(String(err)))
-        else disconnect('socket error')
-      })
-
-      ws.on('close', () => {
-        if (!settled) finishErr(new Error('Omni socket closed before ready'))
-        else if (socket === ws) disconnect('socket closed')
-      })
+  async function configure(owner) {
+    const instructions = (await loadInstructions?.())?.trim()
+    if (link !== owner) return
+    send('session.update', {
+      session: {
+        modalities: ['text', 'audio'], voice,
+        input_audio_format: 'pcm16', output_audio_format: 'pcm16',
+        input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
+        ...(instructions && { instructions }),
+        ...(tools.length && { tools }),
+        turn_detection: automatic ? { type: vad, silence_duration_ms: silenceDurationMs } : null,
+      },
     })
-    return connectingPromise
+  }
+
+  function ensureConnected() {
+    if (closed) return Promise.reject(new Error('Omni client closed'))
+    if (link?.ready && Date.now() - link.startedAt >= ROTATE_MS && !active && !link.speaking && (automatic || !currentInput)) {
+      disconnect('session rotation')
+    }
+    if (link) return link.opened.promise
+    const ws = new WebSocket(url, {
+      headers: { Authorization: 'Bearer ' + apiKey }, handshakeTimeout: connectTimeoutMs, perMessageDeflate: false,
+    })
+    const owner = link = {
+      ws, epoch: ++nextLink, opened: deferred(), startedAt: Date.now(), items: new Set(), responses: new Set(),
+    }
+    owner.timeout = setTimeout(() => disconnect('connect timeout', owner), connectTimeoutMs).unref()
+    ws.on('error', () => disconnect('socket error', owner))
+    ws.on('close', () => disconnect('closed', owner))
+    ws.on('message', payload => {
+      if (link !== owner) return
+      try {
+        const event = JSON.parse(payload.toString('utf8'))
+        if (owner.ready) return onEvent(event)
+        if (event.type === 'session.created') {
+          owner.model = event.session?.model
+          void configure(owner).catch(() => disconnect('configuration failed', owner))
+        } else if (event.type === 'session.updated') {
+          owner.ready = true
+          clearTimeout(owner.timeout)
+          if (currentInput && !currentInput.invalid) {
+            for (const pcm of currentInput.pending.splice(0)) upload(pcm)
+            currentInput.bytes = 0
+          }
+          trace('omni.connected', { model: owner.model, vad, voice })
+          armIdleTimer()
+          owner.opened.resolve()
+        } else if (event.type === 'error') {
+          trace('omni.rejected', { code: String(event.error?.code || 'unknown').slice(0, 80) })
+          disconnect('session rejected', owner)
+        }
+      } catch {
+        disconnect('invalid response', owner)
+      }
+    })
+    return owner.opened.promise
   }
 
   return {
-    get isConnected() {
-      return ready && socket?.readyState === WebSocket.OPEN
-    },
+    get isConnected() { return connected() },
+    get model() { return link?.model },
+    get automatic() { return automatic },
+    get vad() { return vad },
+    get speaking() { return Boolean(link?.speaking) },
+    prewarm: ensureConnected,
+    interrupt() { cancel(active, 'local barge in') },
 
     beginSpeech() {
-      speechActive = true
-      hasSentAudioInTurn = false
-      pendingImageBase64 = undefined
-      pendingAudioChunks = []
-      cancelActiveResponse('barge_in')
-      if (ready && socket?.readyState === WebSocket.OPEN) {
-        armIdleTimer()
-        try {
-          sendJson('input_audio_buffer.clear')
-        } catch {
-          // ignore
-        }
-      } else {
-        void ensureConnected().catch(() => {})
-      }
+      cancel(active, 'next speech')
+      if (automatic) return
+      if (currentInput) disconnect('superseded input')
+      if (link && Date.now() - link.startedAt >= ROTATE_MS) disconnect('session rotation')
+      currentInput = { pending: [], bytes: 0 }
+      void ensureConnected().catch(() => {})
     },
 
-    attachImage(jpegBuffer) {
-      if (!speechActive || !Buffer.isBuffer(jpegBuffer) || jpegBuffer.length === 0 || jpegBuffer.length > 190_000) return
-      pendingImageBase64 = jpegBuffer.toString('base64')
-      flushPendingImage()
+    attachImage(jpeg) {
+      if (!Buffer.isBuffer(jpeg) || !jpeg.length || jpeg.length > 190_000 || closed) return
+      if (automatic) currentInput ??= { pending: [], bytes: 0 }
+      if (!currentInput || currentInput.invalid) return
+      currentInput.image = jpeg
+      try { flushImage() } catch { disconnect('image upload failed') }
     },
 
-    appendAudio(pcm16k) {
-      if (!speechActive || !Buffer.isBuffer(pcm16k) || pcm16k.length === 0) return
-      if (ready && socket?.readyState === WebSocket.OPEN) {
-        armIdleTimer()
-        try {
-          sendJson('input_audio_buffer.append', { audio: pcm16k.toString('base64') })
-          hasSentAudioInTurn = true
-          flushPendingImage()
-        } catch {
-          // ignore; fallback WAV handles offline turn
-        }
-        return
-      }
-      if (pendingAudioChunks.length < 150) {
-        pendingAudioChunks.push(Buffer.from(pcm16k))
+    appendAudio(pcm) {
+      if (!Buffer.isBuffer(pcm) || !pcm.length || closed) return
+      if (automatic) currentInput ??= { pending: [], bytes: 0 }
+      if (!currentInput || currentInput.invalid) return
+      if (connected()) {
+        try { upload(pcm) } catch { disconnect('audio upload failed') }
+      } else if (link && currentInput.bytes + pcm.length <= MAX_PENDING_PCM) {
+        currentInput.pending.push(Buffer.from(pcm))
+        currentInput.bytes += pcm.length
+      } else if (link) {
+        disconnect('audio backlog')
       }
     },
 
     cancelSpeech() {
-      speechActive = false
-      hasSentAudioInTurn = false
-      pendingImageBase64 = undefined
-      pendingAudioChunks = []
-      if (ready && socket?.readyState === WebSocket.OPEN) {
-        try {
-          sendJson('input_audio_buffer.clear')
-        } catch {
-          // ignore
-        }
-      }
+      if (automatic) return
+      // Closing is the only documented way to also discard an uncommitted image.
+      if (currentInput?.sent) disconnect('input discarded')
+      currentInput = undefined
     },
 
-    async commitSpeech(signal) {
+    async commitSpeech(signal, context) {
+      const input = currentInput
+      if (automatic || !input) throw new Error('No manual input pending')
       await ensureConnected()
-      flushPendingImage()
-      speechActive = false
-      hasSentAudioInTurn = false
-      pendingImageBase64 = undefined
-      cancelActiveResponse('superseded')
-      const resp = createResponseHandle(true, signal)
-      activeResponse = resp
-      try {
-        sendJson('input_audio_buffer.commit')
-        sendJson('response.create', { response: { modalities: ['text', 'audio'] } })
-        armIdleTimer()
-      } catch (err) {
-        resp.fail(err instanceof Error ? err : new Error(String(err)))
-        throw err
-      }
-      return {
-        audioStream: resp.audioStream,
-        transcriptPromise: resp.transcriptPromise,
-        frontReplyPromise: resp.frontReplyPromise,
-        cancel: () => cancelActiveResponse('cancelled'),
-      }
+      signal?.throwIfAborted()
+      if (currentInput !== input || input.invalid || !input.sent) throw new Error('Incomplete manual input')
+      flushImage()
+      currentInput = undefined
+      const turn = createTurn(context, signal)
+      turn.awaitingCommit = true
+      try { send('input_audio_buffer.commit') } catch { disconnect('commit failed') }
+      return turn
     },
 
+    // Only used on an isolated, short-lived connection. Never inject notification text into the user session.
     async speakText(text, signal) {
       await ensureConnected()
-      cancelActiveResponse('proactive_speak')
-      const resp = createResponseHandle(false, signal)
-      activeResponse = resp
-      try {
-        sendJson('conversation.item.create', {
-          item: {
-            type: 'message',
-            role: 'user',
-            content: [{
-              type: 'input_text',
-              text: `请直接用自然简短的中文口语播报以下通知内容，不要添加多余寒暄或额外内容：\n${text}`,
-            }],
-          },
-        })
-        sendJson('response.create', { response: { modalities: ['text', 'audio'] } })
-        armIdleTimer()
-      } catch (err) {
-        resp.fail(err instanceof Error ? err : new Error(String(err)))
-        throw err
-      }
-      return {
-        audioStream: resp.audioStream,
-        cancel: () => cancelActiveResponse('cancelled'),
-      }
+      signal?.throwIfAborted()
+      const turn = createTurn(undefined, signal, undefined, false)
+      send('conversation.item.create', {
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+      })
+      requestResponse(turn)
+      return turn
     },
 
     close() {
       closed = true
-      speechActive = false
-      hasSentAudioInTurn = false
-      pendingImageBase64 = undefined
-      pendingAudioChunks = []
-      disconnect('closed')
+      disconnect('client closed')
+      clearTimeout(idleTimer)
     },
   }
 }

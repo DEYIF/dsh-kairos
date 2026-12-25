@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
+import type { EmergentServices } from './emergent-services.ts'
 import type { EventDeleteApiHost } from './event-delete-api.ts'
 import type { MemoRsiClient, PlaybookSnapshot } from './memo-rsi-client.ts'
 import { isLocalPanelRequest } from './panel-access.ts'
@@ -8,6 +9,7 @@ const RSI_OVERVIEW_PATH = '/kairos/api/rsi/overview'
 const RSI_ROLLBACK_PATH = '/kairos/api/rsi/rollback'
 const RSI_REFLECT_PATH = '/kairos/api/rsi/reflect'
 const RSI_REVOKE_MEMORY_PATH = '/kairos/api/rsi/memories/revoke'
+const RSI_SERVICES_PATH = '/kairos/api/rsi/services'
 const MAX_BODY_BYTES = 4096
 
 const rollbackSchema = z.object({
@@ -19,6 +21,18 @@ const revokeMemorySchema = z.object({
   sourceId: z.string().trim().min(1).max(200),
   reason: z.string().trim().min(1).max(300).default('面板手动遗忘'),
 }).strict()
+
+const serviceCommand = z.object({
+  serviceId: z.string().trim().min(1).max(128),
+  kind: z.enum(['stop', 'skip', 'resume', 'adopt', 'crystallize']),
+  actionId: z.string().trim().min(1).max(128).optional(),
+}).strict().refine(c => (c.kind === 'adopt') === (c.actionId !== undefined), '采用反馈需要指定交付记录')
+
+const panelCommand = z.union([
+  serviceCommand,
+  z.object({ kind: z.literal('offer'), offerId: z.string().trim().min(1).max(128), accept: z.boolean() }).strict(),
+  z.object({ kind: z.literal('rate'), actionId: z.string().trim().min(1).max(128), positive: z.boolean() }).strict(),
+])
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
@@ -47,7 +61,45 @@ export function registerRsiPanelApi(
   client: MemoRsiClient,
   onPlaybookUpdated?: (snapshot: PlaybookSnapshot) => void,
   onSourceRevoked?: (sourceId: string) => void,
+  services?: Pick<EmergentServices, 'overview' | 'command' | 'respondToOffer' | 'rateAction'>,
 ): () => void {
+  const disposeServices = services && webServer.register({
+    kind: 'exact',
+    path: RSI_SERVICES_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' })
+      if (!isLocalPanelRequest(req, webServer, { mutation: req.method === 'POST' })) {
+        return json(res, 403, { error: 'Same-origin management request required' })
+      }
+      try {
+        if (req.method === 'POST') {
+          const cmd = panelCommand.parse(await readJsonBody(req))
+          if (cmd.kind === 'offer') {
+            if (!services.respondToOffer(cmd.offerId, cmd.accept)) {
+              return json(res, 409, { error: '建议已处理、已过期或暂时无法执行，请刷新。' })
+            }
+          } else if (cmd.kind === 'rate') {
+            const delivered = services.overview().actions.some(a =>
+              a.actionId === cmd.actionId && a.deliveredAt && !a.cancelled)
+            if (!delivered || !services.rateAction(cmd.actionId, cmd.positive)) {
+              return json(res, 409, { error: '该交付没有有效回执或已收到反馈，请刷新。' })
+            }
+          } else {
+            const { serviceId, kind, actionId } = cmd
+            if (kind === 'adopt' && !services.overview().actions.some(a =>
+              a.actionId === actionId && a.serviceId === serviceId && a.deliveredAt && !a.cancelled)) {
+              return json(res, 409, { error: '该交付记录无有效回执或与服务不匹配' })
+            }
+            services.command(serviceId, kind, actionId)
+          }
+        }
+        return json(res, 200, services.overview())
+      } catch (error) {
+        return json(res, 400, { error: String(error) })
+      }
+    },
+  })
+
   const disposeOverview = webServer.register({
     kind: 'exact',
     path: RSI_OVERVIEW_PATH,
@@ -125,6 +177,7 @@ export function registerRsiPanelApi(
   })
 
   return () => {
+    disposeServices?.()
     disposeOverview()
     disposeRollback()
     disposeReflect()

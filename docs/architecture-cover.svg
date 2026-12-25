@@ -80,15 +80,15 @@
   <text x="93" y="182" class="font tag" fill="#1D4ED8">PILLAR 1</text>
   <text x="188" y="184" class="mono subtle small">WSS :8791 &#8594; HTTP :8790</text>
   <text x="80" y="220" class="font ink h2">ESP32-S3 Edge Hardware</text>
-  <text x="80" y="244" class="font muted body">Optional multimodal endpoint over hotspot WSS</text>
+  <text x="80" y="244" class="font muted body">Optional multimodal endpoint over LAN or WAN TCP-tunneled WSS</text>
 
   <rect x="80" y="266" width="372" height="72" rx="12" class="sub-blue"/>
   <text x="98" y="294" class="font ink h3">Qwen Omni Full-Duplex Voice</text>
   <text x="98" y="318" class="font muted body">Opus 20ms frames &#183; Hardware AEC barge-in &#183; SAPI / Qwen TTS</text>
 
   <rect x="80" y="350" width="372" height="72" rx="12" class="sub-slate"/>
-  <text x="98" y="378" class="font ink h3">1Hz Capture &amp; On-Demand Sense</text>
-  <text x="98" y="402" class="font muted body">GC0308 frames + ES7210 audio &#183; GPIO0 OFF/ON toggle</text>
+  <text x="98" y="378" class="font ink h3">1Hz Capture, Sense &amp; Live MJPEG</text>
+  <text x="98" y="402" class="font muted body">GC0308 JPEG + ES7210 audio &#183; GPIO0 toggle &amp; 3s Wi-Fi portal</text>
 
   <rect x="80" y="434" width="372" height="54" rx="12" class="sub-slate"/>
   <text x="98" y="466" class="mono muted small">scripts/esp32-device-gateway.mjs &#183; qwen-omni-realtime.mjs</text>
@@ -249,5 +249,5 @@
 
   <rect x="1460" y="918" width="376" height="86" rx="12" class="sub-teal"/>
   <text x="1478" y="950" class="font ink h3">L3 Deep Dive &amp; Memory Point Cloud</text>
-  <text x="1478" y="974" class="font muted small">Vision Funnel &#183; Point Cloud &#183; Dual-Loop RSI &#183; Trace Replay</text>
+  <text x="1478" y="974" class="font muted small">Vision Funnel &#183; Point Cloud &#183; Emergent Services &#183; Dual-Loop RSI &#183; Trace</text>
 </svg>

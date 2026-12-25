@@ -15,7 +15,7 @@ export interface Principal {
 
 export class DeliveryAudienceError extends Error {}
 
-function ownerChannel(principal: Principal): FactChannel | undefined {
+export function ownerChannel(principal: Principal): FactChannel | undefined {
   if (principal.feishuUserId !== undefined && principal.feishuUserId !== '') {
     return {
       source: INBOX_KIND,

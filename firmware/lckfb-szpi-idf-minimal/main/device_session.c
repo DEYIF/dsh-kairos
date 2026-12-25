@@ -10,44 +10,88 @@
 
 #include "cJSON.h"
 #include "device_hw.h"
+#include "device_button.h"
 #include "device_opus.h"
 #include "device_voice_gate.h"
+#if KAIROS_USB_SERIAL
+#include "device_usb.h"
+#define DEVICE_FW "duplex-6-usb"
+#define DEVICE_TRANSPORT "\"transport\":\"usb\","
+#else
+#include "device_wifi.h"
+#include "esp_websocket_client.h"
+#include "kairos_secrets.h"
+#define DEVICE_FW "duplex-5"
+#define DEVICE_TRANSPORT ""
+#endif
 #include "driver/gpio.h"
 #include "esp_event.h"
+#include "esp_app_desc.h"
+#include "device_media.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
-#include "esp_websocket_client.h"
-#include "esp_wifi.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-#include "kairos_secrets.h"
 
 #define RATE 16000
 #define CHUNK 320
 #define HEADER 5
-#define PREROLL (RATE / 4)
-#define PLAYBACK_NEAR_END_RMS 650
+#define PREROLL (RATE * 320 / 1000)
+#define PLAYBACK_NEAR_END_RMS 520
 #define IDLE_NEAR_END_RMS 180
 #define SPEECH_CONTINUATION_RMS 60
-#define PLAYBACK_VOICE_MS 260
-#define PLAYBACK_AEC_WARMUP_MS 500
+#define PLAYBACK_VOICE_MS 96
 #define MAX_SENSE_SECONDS 8
 #define MAX_SENSE_FRAMES 6
 #define ENROLLMENT_PROMPT_MS 26000
 #define ENROLLMENT_VOICE_SECONDS 4
 
 static const char *TAG = "kairos-session";
+#if !KAIROS_USB_SERIAL
 static esp_websocket_client_handle_t socket_client;
+#endif
 static char boot_id[17];
+static char build_id[CONFIG_APP_RETRIEVE_LEN_ELF_SHA + 1];
 static atomic_bool autonomous;
+static atomic_bool stopping;
+static TaskHandle_t power_task_handle;
+static TaskHandle_t mode_task_handle;
+static TaskHandle_t play_task_handle;
+static TaskHandle_t capture_task_handle;
+static TaskHandle_t uplink_task_handle;
+static TaskHandle_t button_task_handle;
+static atomic_uint stopped_play, stopped_sense, stopped_speech, stopped_session;
+static atomic_uint stopped_samples, stopped_generation;
 static atomic_bool online;
 static atomic_bool opus_enabled;
 static bool opus_ready;
+static atomic_bool stream_audio;
+static atomic_bool frame_clock;
+static atomic_uint playback_generation;
+static atomic_uint playback_samples;
+static atomic_uint capture_epoch;
+static atomic_uint uplink_overruns, jpeg_sent, jpeg_dropped;
+static atomic_uint audio_encode_errors, audio_send_errors;
+static atomic_uint video_timeouts, video_acks, video_preempted, max_video_send_ms;
+static atomic_uint urgent_writers;
+static atomic_bool video_chunks;
+static atomic_uint video_epoch;
+static portMUX_TYPE video_lock = portMUX_INITIALIZER_UNLOCKED;
+static device_video_window_t video_window;
+
+static void reset_video(void)
+{
+    atomic_fetch_add(&video_epoch, 1);
+    portENTER_CRITICAL(&video_lock);
+    video_window = (device_video_window_t){0};
+    portEXIT_CRITICAL(&video_lock);
+}
+static QueueHandle_t uplink_queue;
 static atomic_uint playing;
 static atomic_uint playback_audio_id;
 static atomic_uint playback_audio_started_ms;
@@ -60,11 +104,22 @@ static atomic_uint enrollment_capture;
 static atomic_uint connection;
 static QueueHandle_t playback_queue;
 static QueueHandle_t sense_queue;
+static atomic_bool video_streaming;
+static atomic_uint video_fps = 2;
+static atomic_uint video_quality = 68;
+static TaskHandle_t video_task_handle;
 
-enum media_type { PLAY_PCM = 1, SENSE_PCM, SENSE_JPEG, SPEECH_PCM, PLAY_OPUS, SPEECH_OPUS };
+enum media_type { PLAY_PCM = 1, SENSE_PCM, SENSE_JPEG, SPEECH_PCM, PLAY_OPUS, SPEECH_OPUS, VIDEO_JPEG,
+                  VIDEO_CLOCK_JPEG, CONTINUOUS_OPUS };
+
+static uint32_t clock_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 struct playback_item {
     uint32_t id;
+    unsigned generation;
     uint32_t total_samples;
     uint16_t length;
     bool opus;
@@ -110,14 +165,57 @@ static void write_header(uint8_t *data, enum media_type type, uint32_t id)
 static bool send_text(const char *json)
 {
     int length = strlen(json);
-    return esp_websocket_client_is_connected(socket_client) &&
-           esp_websocket_client_send_text(socket_client, json, length, pdMS_TO_TICKS(150)) == length;
+    atomic_fetch_add(&urgent_writers, 1);
+#if KAIROS_USB_SERIAL
+    bool sent = device_usb_send(KDU_TEXT, (const uint8_t *)json, length);
+#else
+    bool sent = esp_websocket_client_is_connected(socket_client) &&
+                esp_websocket_client_send_text(socket_client, json, length, pdMS_TO_TICKS(1000)) == length;
+#endif
+    atomic_fetch_sub(&urgent_writers, 1);
+    return sent;
+}
+
+static bool send_bytes_timeout(const uint8_t *bytes, size_t length, uint32_t timeout_ms)
+{
+#if KAIROS_USB_SERIAL
+    (void)timeout_ms;
+    return device_usb_send(KDU_BINARY, bytes, length);
+#else
+    return device_hw_display_ready() && atomic_load(&online) && atomic_load(&autonomous) &&
+           esp_websocket_client_send_bin(socket_client, (const char *)bytes, length, pdMS_TO_TICKS(timeout_ms)) == (int)length;
+#endif
 }
 
 static bool send_bytes(const uint8_t *bytes, size_t length)
 {
-    return atomic_load(&online) &&
-           esp_websocket_client_send_bin(socket_client, (const char *)bytes, length, pdMS_TO_TICKS(150)) == (int)length;
+    atomic_fetch_add(&urgent_writers, 1);
+    bool sent = send_bytes_timeout(bytes, length, 1200);
+    atomic_fetch_sub(&urgent_writers, 1);
+    if (!sent) atomic_fetch_add(&audio_send_errors, 1);
+    return sent;
+}
+
+static portMUX_TYPE display_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static char custom_display_status[24] = "";
+static uint32_t custom_display_until_ms = 0;
+
+static void set_custom_display_status(const char *text, uint32_t ttl_ms)
+{
+    char clean[sizeof(custom_display_status)] = "";
+    if (text) {
+        size_t out = 0;
+        for (size_t i = 0; text[i] && out + 1 < sizeof(clean); ++i) {
+            unsigned char c = (unsigned char)text[i];
+            if (c >= 0x20 && c <= 0x7e) clean[out++] = (char)c;
+        }
+        clean[out] = '\0';
+    }
+    uint32_t until = clean[0] ? (uint32_t)(esp_timer_get_time() / 1000) + ttl_ms : 0;
+    portENTER_CRITICAL(&display_status_lock);
+    strcpy(custom_display_status, clean);
+    custom_display_until_ms = until;
+    portEXIT_CRITICAL(&display_status_lock);
 }
 
 static bool send_status(const char *type, uint32_t id, const char *status, const char *error)
@@ -163,6 +261,7 @@ static bool send_pcm(enum media_type type, uint32_t id, const int16_t *pcm, size
 struct speech_encoder {
     int16_t samples[CHUNK];
     size_t used;
+    uint32_t stream_seq;
 };
 
 static bool send_speech(struct speech_encoder *encoder, uint32_t id, const int16_t *data, size_t count)
@@ -178,10 +277,15 @@ static bool send_speech(struct speech_encoder *encoder, uint32_t id, const int16
         if (encoder->used == CHUNK) {
             uint8_t packet[HEADER + 1275];
             size_t length = 0;
-            write_header(packet, SPEECH_OPUS, id);
+            if (id) write_header(packet, SPEECH_OPUS, id);
+            else write_header(packet, CONTINUOUS_OPUS, ++encoder->stream_seq);
             esp_err_t err = device_opus_encode(encoder->samples, packet + HEADER, sizeof(packet) - HEADER, &length);
             encoder->used = 0;
-            if (err != ESP_OK || !send_bytes(packet, HEADER + length)) return false;
+            if (err != ESP_OK) {
+                atomic_fetch_add(&audio_encode_errors, 1);
+                return false;
+            }
+            if (!send_bytes(packet, HEADER + length)) return false;
         }
     }
     return true;
@@ -189,7 +293,8 @@ static bool send_speech(struct speech_encoder *encoder, uint32_t id, const int16
 
 static bool live_sense(struct sense_job job)
 {
-    return atomic_load(&online) && atomic_load(&connection) == job.connection &&
+    return device_hw_display_ready() && (atomic_load(&autonomous) || atomic_load(&enrollment_capture) == job.id) &&
+           atomic_load(&online) && atomic_load(&connection) == job.connection &&
            atomic_load(&sense_id) == job.id;
 }
 
@@ -218,19 +323,32 @@ static void log_playback_voice(uint32_t id, const char *event, const device_voic
              gate->frames, (unsigned)sqrtf(gate->peak_mean_square));
 }
 
+static void report_playback(uint32_t id, const char *status, unsigned generation, unsigned samples)
+{
+    char json[230];
+    snprintf(json, sizeof(json),
+             "{\"type\":\"play.done\",\"id\":%lu,\"status\":\"%s\",\"samples\":%u,"
+             "\"generation\":%u,\"clockMs\":%lu}",
+             (unsigned long)id, status, samples, generation, (unsigned long)clock_ms());
+    if (atomic_load(&online)) send_text(json);
+}
+
 static void finish_play(uint32_t id, const char *status, const char *error)
 {
+    unsigned generation = atomic_load(&playback_generation);
+    unsigned samples = atomic_load(&playback_samples);
     if (!atomic_compare_exchange_strong(&playing, &id, 0)) return;
     device_hw_audio_stop();
     ESP_LOGI(TAG, "play %lu %s", (unsigned long)id, status);
-    send_status("play.done", id, status, error);
+    if (error) send_status("play.done", id, status, error);
+    else report_playback(id, status, generation, samples);
 }
 
 static void request_enrollment(uint32_t id, const char *modality)
 {
     bool voice = modality && strcmp(modality, "voice") == 0;
     bool face = modality && strcmp(modality, "face") == 0;
-    if ((!voice && !face) || !device_hw_display_ready() ||
+    if (atomic_load(&autonomous) || (!voice && !face) || !device_hw_display_ready() ||
         (voice && !device_hw_audio_ready()) || (face && !device_hw_camera_ready())) {
         send_status("enroll.confirm", id, "failed", "enrollment unavailable");
         return;
@@ -289,12 +407,59 @@ static void on_command(const uint8_t *bytes, size_t length)
 
     if (type && strcmp(type, "hello.ack") == 0) {
         atomic_store(&opus_enabled, opus_ready && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "opus")));
+        atomic_store(&frame_clock, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "frameClock")));
+        atomic_store(&video_chunks, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "videoChunks")));
+        reset_video();
+        atomic_store(&stream_audio, atomic_load(&opus_enabled) &&
+                     cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "audioStream")));
         atomic_store(&online, true);
         char status[70];
         snprintf(status, sizeof(status), "{\"type\":\"state\",\"autonomous\":%s}",
                  atomic_load(&autonomous) ? "true" : "false");
         send_text(status);
-        ESP_LOGI(TAG, "gateway ready");
+        ESP_LOGI(TAG, "gateway ready stream=%d chunks=%d", atomic_load(&stream_audio), atomic_load(&video_chunks));
+    } else if (type && strcmp(type, "clock.ping") == 0 && atomic_load(&online)) {
+        char pong[525];
+        snprintf(pong, sizeof(pong), "{\"type\":\"clock.pong\",\"id\":%lu,\"clockMs\":%lu,"
+                 "\"dmaLargest\":%u,\"internalFree\":%u,\"wsStackLeft\":%u,"
+                 "\"audioOverruns\":%u,\"framesSent\":%u,\"framesDropped\":%u,"
+                 "\"audioEncodeErrors\":%u,\"audioSendErrors\":%u,\"videoAckTimeouts\":%u,"
+                 "\"videoAcks\":%u,\"videoPreempted\":%u,\"maxVideoSendMs\":%u}",
+                 (unsigned long)id, (unsigned long)clock_ms(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                 atomic_load(&uplink_overruns), atomic_load(&jpeg_sent), atomic_load(&jpeg_dropped),
+                 atomic_load(&audio_encode_errors), atomic_load(&audio_send_errors), atomic_load(&video_timeouts),
+                 atomic_load(&video_acks), atomic_load(&video_preempted), atomic_load(&max_video_send_ms));
+        send_text(pong);
+    } else if (type && strcmp(type, "video.ack") == 0 && atomic_load(&video_chunks)) {
+        portENTER_CRITICAL(&video_lock);
+        bool accepted = device_video_complete(&video_window, id);
+        portEXIT_CRITICAL(&video_lock);
+        if (accepted) atomic_fetch_add(&video_acks, 1);
+    } else if (type && strcmp(type, "video.start") == 0 && atomic_load(&online) && atomic_load(&autonomous)) {
+        const cJSON *fps_item = cJSON_GetObjectItemCaseSensitive(root, "fps");
+        const cJSON *quality_item = cJSON_GetObjectItemCaseSensitive(root, "quality");
+        unsigned fps = cJSON_IsNumber(fps_item) ? (unsigned)fps_item->valueint : 2;
+        unsigned quality = cJSON_IsNumber(quality_item) ? (unsigned)quality_item->valueint : 60;
+        if (fps < 1) fps = 1;
+        if (fps > 2) fps = 2;
+        if (quality < 20) quality = 20;
+        if (quality > 72) quality = 72;
+        atomic_store(&video_fps, fps);
+        atomic_store(&video_quality, quality);
+        atomic_store(&video_streaming, true);
+        if (video_task_handle) xTaskNotifyGive(video_task_handle);
+        ESP_LOGI(TAG, "video stream start fps=%u quality=%u", fps, quality);
+    } else if (type && strcmp(type, "display.status") == 0) {
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "text"));
+        set_custom_display_status(text, 20000);
+    } else if (type && strcmp(type, "video.stop") == 0) {
+        atomic_store(&video_streaming, false);
+        reset_video();
+        if (!atomic_load(&sense_id)) device_hw_camera_sleep();
+        ESP_LOGI(TAG, "video stream stop");
     } else if (type && id && atomic_load(&online)) {
         if (strcmp(type, "enroll.request") == 0) {
             request_enrollment(id, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "modality")));
@@ -308,7 +473,9 @@ static void on_command(const uint8_t *bytes, size_t length)
                 .connection = atomic_load(&connection),
             };
             uint32_t idle = 0;
-            if (current_enrollment().id || !atomic_compare_exchange_strong(&sense_id, &idle, id)) {
+            if (!atomic_load(&autonomous)) {
+                send_status("sense.done", id, "failed", "privacy mode");
+            } else if (current_enrollment().id || !atomic_compare_exchange_strong(&sense_id, &idle, id)) {
                 send_status("sense.done", id, "failed", "sensor busy");
             } else if (xQueueSend(sense_queue, &job, 0) != pdTRUE) {
                 atomic_store(&sense_id, 0);
@@ -316,19 +483,24 @@ static void on_command(const uint8_t *bytes, size_t length)
             }
         } else if (strcmp(type, "play") == 0) {
             uint32_t previous = atomic_load(&playing);
-            if (!device_hw_audio_ready()) send_status("play.done", id, "failed", "speaker unavailable");
+            if (!atomic_load(&autonomous)) send_status("play.done", id, "failed", "privacy mode");
+            else if (!device_hw_audio_ready()) send_status("play.done", id, "failed", "speaker unavailable");
             else if (previous != 0 || current_enrollment().id || atomic_load(&enrollment_capture)) {
                 send_status("play.done", id, "failed", "speaker busy");
             }
             else {
                 xQueueReset(playback_queue);
                 atomic_store(&playback_audio_id, 0);
+                atomic_fetch_add(&playback_generation, 1);
+                atomic_store(&playback_samples, 0);
                 atomic_store(&playing, id);
+                if (!atomic_load(&autonomous)) finish_play(id, "interrupted", NULL);
             }
         } else if (strcmp(type, "play.end") == 0 && atomic_load(&playing) == id) {
             const cJSON *samples = cJSON_GetObjectItemCaseSensitive(root, "samples");
             struct playback_item item = {
                 .id = id,
+                .generation = atomic_load(&playback_generation),
                 .total_samples = cJSON_IsNumber(samples) && samples->valueint > 0 ? samples->valueint : 0,
             };
             if (xQueueSend(playback_queue, &item, 0) != pdTRUE) finish_play(id, "failed", "playback buffer full");
@@ -346,8 +518,8 @@ static void on_media(const uint8_t *bytes, size_t length)
 {
     if (length <= HEADER) return;
     uint32_t id = read_id(bytes);
-    if (id == 0 || id != atomic_load(&playing)) return;
-    struct playback_item item = { .id = id };
+    if (!atomic_load(&autonomous) || id == 0 || id != atomic_load(&playing)) return;
+    struct playback_item item = { .id = id, .generation = atomic_load(&playback_generation) };
     size_t payload_length = length - HEADER;
     if (bytes[0] == PLAY_PCM && !atomic_load(&opus_enabled) &&
         payload_length <= sizeof(item.pcm) && payload_length % sizeof(int16_t) == 0) {
@@ -363,6 +535,23 @@ static void on_media(const uint8_t *bytes, size_t length)
     if (xQueueSend(playback_queue, &item, 0) != pdTRUE) finish_play(id, "failed", "playback buffer full");
 }
 
+static bool send_hello(void)
+{
+    char greeting[550];
+    snprintf(greeting, sizeof(greeting),
+             "{\"type\":\"hello\",\"version\":2,\"deviceId\":\"" KAIROS_DEVICE_ID "\",\"bootId\":\"%s\","
+             "\"firmware\":\"" DEVICE_FW "\"," DEVICE_TRANSPORT "\"build\":\"%s\",\"clockMs\":%lu,\"resetReason\":%d,"
+             "\"privacy\":true,\"audioStream\":%s,\"frameClock\":true,\"videoSocket\":false,\"videoChunks\":true,"
+             "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s,\"personEnrollment\":%s,\"videoStream\":%s}",
+             boot_id, build_id, (unsigned long)clock_ms(), esp_reset_reason(), opus_ready ? "true" : "false",
+             atomic_load(&autonomous) ? "true" : "false", device_hw_camera_ready() ? "true" : "false",
+             device_hw_audio_ready() ? "true" : "false", device_hw_display_ready() ? "true" : "false",
+             opus_ready ? "true" : "false", device_hw_display_ready() ? "true" : "false",
+             device_hw_camera_ready() ? "true" : "false");
+    return send_text(greeting);
+}
+
+#if !KAIROS_USB_SERIAL
 static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *data)
 {
     (void)arg;
@@ -371,16 +560,15 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
     static int message_kind;
     static size_t inbound_length;
     if (event == WEBSOCKET_EVENT_CONNECTED) {
-        char greeting[255];
-        snprintf(greeting, sizeof(greeting),
-                 "{\"type\":\"hello\",\"version\":2,\"deviceId\":\"lckfb-szpi\",\"bootId\":\"%s\","
-                 "\"autonomous\":%s,\"camera\":%s,\"audio\":%s,\"display\":%s,\"opus\":%s,\"personEnrollment\":%s}", boot_id,
-                 atomic_load(&autonomous) ? "true" : "false", device_hw_camera_ready() ? "true" : "false",
-                 device_hw_audio_ready() ? "true" : "false", device_hw_display_ready() ? "true" : "false",
-                 opus_ready ? "true" : "false", device_hw_display_ready() ? "true" : "false");
-        send_text(greeting);
-    } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED) {
+        send_hello();
+    } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED ||
+               event == WEBSOCKET_EVENT_FINISH) {
+        // A local stop can emit FINISH without a preceding disconnect.
         atomic_store(&online, false);
+        atomic_store(&video_streaming, false);
+        reset_video();
+        atomic_fetch_add(&capture_epoch, 1);
+        if (device_hw_camera_active()) device_hw_camera_sleep();
         atomic_fetch_add(&connection, 1);
         atomic_store(&playing, 0);
         device_hw_audio_stop();
@@ -413,33 +601,34 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
     }
 }
 
+#endif
+
 static void play_task(void *arg)
 {
     (void)arg;
     struct playback_item item;
-    uint32_t started_id = 0;
+    unsigned started_generation = 0;
     unsigned started_connection = 0;
     unsigned written_samples = 0;
     while (true) {
         if (xQueueReceive(playback_queue, &item, portMAX_DELAY) != pdTRUE) continue;
-        if (!atomic_load(&online) || atomic_load(&playing) != item.id) continue;
+        if (!atomic_load(&online) || !atomic_load(&autonomous) || atomic_load(&playing) != item.id) continue;
         unsigned session = atomic_load(&connection);
-        bool started = item.id == started_id && started_connection == session;
+        if (item.generation != atomic_load(&playback_generation)) continue;
+        bool started = item.generation == started_generation && started_connection == session;
         if (!item.length) {
             if (started) {
                 // A final block may still be draining through TX DMA.
-                vTaskDelay(pdMS_TO_TICKS(45));
+                vTaskDelay(pdMS_TO_TICKS(45) + 1);
+                if (item.generation != atomic_load(&playback_generation) ||
+                    session != atomic_load(&connection)) continue;
                 if (item.total_samples && written_samples != item.total_samples) {
                     finish_play(item.id, "failed", "playback sample count mismatch");
                 } else if (atomic_compare_exchange_strong(&playing, &item.id, 0)) {
-                    char receipt[146];
                     esp_err_t stopped = device_hw_audio_stop();
                     if (stopped == ESP_OK) {
                         ESP_LOGI(TAG, "play %lu wrote %u samples", (unsigned long)item.id, written_samples);
-                        snprintf(receipt, sizeof(receipt),
-                                 "{\"type\":\"play.done\",\"id\":%lu,\"status\":\"played\",\"samples\":%u}",
-                                 (unsigned long)item.id, written_samples);
-                        send_text(receipt);
+                        report_playback(item.id, "played", item.generation, written_samples);
                     } else {
                         send_status("play.done", item.id, "failed", esp_err_to_name(stopped));
                     }
@@ -480,10 +669,17 @@ static void play_task(void *arg)
             finish_play(item.id, "failed", esp_err_to_name(err));
         } else {
             written_samples += samples;
+            if (item.generation == atomic_load(&playback_generation)) atomic_store(&playback_samples, written_samples);
             if (!started) {
-                started_id = item.id;
+                started_generation = item.generation;
                 started_connection = session;
-                if (atomic_load(&playing) == item.id) send_status("play.started", item.id, NULL, NULL);
+                if (atomic_load(&playing) == item.id) {
+                    char started_json[154];
+                    snprintf(started_json, sizeof(started_json),
+                             "{\"type\":\"play.started\",\"id\":%lu,\"generation\":%u,\"clockMs\":%lu}",
+                             (unsigned long)item.id, item.generation, (unsigned long)atomic_load(&playback_audio_started_ms));
+                    send_text(started_json);
+                }
             }
         }
     }
@@ -506,9 +702,141 @@ static bool send_picture(struct sense_job job)
     write_header(packet, SENSE_JPEG, job.id);
     memcpy(packet + HEADER, jpeg, length);
     free(jpeg);
-    bool sent = send_bytes(packet, HEADER + length);
+    bool sent = live_sense(job) && send_bytes_timeout(packet, HEADER + length, 2000);
     free(packet);
     return sent;
+}
+
+static bool video_requested(void)
+{
+    return device_hw_display_ready() && atomic_load(&video_streaming) && atomic_load(&online) && atomic_load(&autonomous);
+}
+
+static bool video_turn_available(void)
+{
+    uint32_t now = clock_ms();
+    portENTER_CRITICAL(&video_lock);
+    bool expired = device_video_expire(&video_window, now);
+    bool available = !video_window.pending;
+    portEXIT_CRITICAL(&video_lock);
+    if (expired) atomic_fetch_add(&video_timeouts, 1);
+    return available;
+}
+
+static bool video_slot(unsigned epoch, uint32_t stamp)
+{
+    bool active = video_requested() && epoch == atomic_load(&video_epoch) &&
+                  !atomic_load(&sense_id) && !atomic_load(&enrollment_capture);
+    return device_video_can_send(active, clock_ms(), stamp, atomic_load(&urgent_writers),
+                                 uxQueueMessagesWaiting(uplink_queue));
+}
+
+static bool send_video_part(const uint8_t *packet, size_t count)
+{
+    uint32_t before = clock_ms();
+    /* Drop before entering the WS transport, not by making its write timeout
+     * artificially short: an actual socket write timeout aborts the session. */
+    bool sent = send_bytes_timeout(packet, count, 1200);
+    unsigned elapsed = clock_ms() - before;
+    if (elapsed > atomic_load(&max_video_send_ms)) atomic_store(&max_video_send_ms, elapsed);
+    return sent;
+}
+
+static bool send_video(unsigned epoch, uint32_t sequence, uint32_t stamp,
+                       const uint8_t *jpeg, size_t length)
+{
+    if (!jpeg || !length || length > DEVICE_VIDEO_MAX_JPEG) return false;
+    if (!atomic_load(&video_chunks)) {
+        bool timed = atomic_load(&frame_clock);
+        size_t header = timed ? HEADER + 4 : HEADER;
+        uint8_t *packet = heap_caps_malloc(header + length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!packet) return false;
+        write_header(packet, timed ? VIDEO_CLOCK_JPEG : VIDEO_JPEG, sequence);
+        if (timed) device_write_u32(packet + HEADER, stamp);
+        memcpy(packet + header, jpeg, length);
+        bool sent = video_slot(epoch, stamp) && send_video_part(packet, header + length);
+        free(packet);
+        return sent;
+    }
+    uint8_t packet[DEVICE_VIDEO_HEADER + DEVICE_VIDEO_CHUNK];
+    for (size_t offset = 0; offset < length;) {
+        size_t count = device_video_pack(packet, sizeof(packet), sequence, stamp, jpeg, length, offset);
+        if (!count) return false;
+        offset += count - DEVICE_VIDEO_HEADER;
+        /* Give the audio and mode queues a scheduling opportunity between
+         * complete messages. A single current Opus frame isn't a backlog. */
+        if (!video_slot(epoch, stamp)) {
+            vTaskDelay(1);
+            if (!video_slot(epoch, stamp)) {
+                atomic_fetch_add(&video_preempted, 1);
+                return false;
+            }
+        }
+        bool final = offset == length;
+        if (final) {
+            uint32_t now = clock_ms();
+            portENTER_CRITICAL(&video_lock);
+            bool armed = epoch == atomic_load(&video_epoch) && device_video_arm(&video_window, sequence, now);
+            portEXIT_CRITICAL(&video_lock);
+            if (!armed) return false;
+        }
+        if (epoch != atomic_load(&video_epoch) || !send_video_part(packet, count)) {
+            if (final) {
+                portENTER_CRITICAL(&video_lock);
+                device_video_complete(&video_window, sequence);
+                portEXIT_CRITICAL(&video_lock);
+            }
+            return false;
+        }
+        if (!final) vTaskDelay(1);
+    }
+    return true;
+}
+
+static void video_stream_task(void *arg)
+{
+    (void)arg;
+    uint32_t frame_seq = 0;
+    while (true) {
+        unsigned epoch = atomic_load(&video_epoch);
+        if (!video_requested()) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+            continue;
+        }
+        if (!video_turn_available() || !device_hw_camera_ready() ||
+            atomic_load(&sense_id) || atomic_load(&enrollment_capture) ||
+            atomic_load(&urgent_writers) || uxQueueMessagesWaiting(uplink_queue)) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        uint32_t started = clock_ms();
+        unsigned fps = atomic_load(&video_fps);
+        unsigned quality = atomic_load(&video_quality);
+        uint8_t *jpeg = NULL;
+        size_t length = 0;
+        uint32_t stamp = 0;
+        bool delivered = false;
+        esp_err_t result = device_hw_capture_frame((int)quality, &jpeg, &length, &stamp);
+        static uint32_t diagnostic_ms;
+        if (started - diagnostic_ms > 4000) {
+            diagnostic_ms = started;
+            ESP_LOGI(TAG, "camera ret=%d bytes=%u acquire=%lu ms age=%lu ms seq=%lu internal=%u",
+                     result, (unsigned)length, (unsigned long)(clock_ms() - started),
+                     (unsigned long)(stamp ? clock_ms() - stamp : 0), (unsigned long)frame_seq,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (result == ESP_OK && jpeg && length) {
+            frame_seq = device_video_next_sequence(frame_seq);
+            delivered = send_video(epoch, frame_seq, stamp, jpeg, length);
+        }
+        free(jpeg);
+        if (!video_requested() && !atomic_load(&sense_id) && device_hw_camera_active()) device_hw_camera_sleep();
+        if (delivered) atomic_fetch_add(&jpeg_sent, 1);
+        else atomic_fetch_add(&jpeg_dropped, 1);
+        unsigned period = device_frame_interval_ms(fps, (unsigned)length);
+        unsigned elapsed = clock_ms() - started;
+        vTaskDelay(pdMS_TO_TICKS(period > elapsed + 10 ? period - elapsed : 10));
+    }
 }
 
 static void sense_task(void *arg)
@@ -548,180 +876,336 @@ static void sense_task(void *arg)
                              audio ? "camera capture incomplete" : good ? "audio capture incomplete" : "no camera frames or audio");
             clear_enrollment(job.id);
         }
+        if (!video_requested() && device_hw_camera_active()) device_hw_camera_sleep();
+    }
+}
+
+/* The AFE reader owns local interruption. Encoder backpressure, TLS stalls,
+ * captures and the cloud cannot keep the speaker on. */
+struct uplink_block {
+    unsigned epoch;
+    uint32_t at_ms;
+    uint32_t sample_seq;
+    uint32_t speech;
+    uint32_t interrupted;
+    unsigned generation;
+    unsigned written;
+    unsigned samples;
+    bool start, end;
+    int16_t pcm[DEVICE_HW_AUDIO_MAX_SAMPLES];
+};
+
+static void uplink_task(void *arg)
+{
+    (void)arg;
+    struct uplink_block block;
+    struct speech_encoder encoder = {0};
+    int16_t previous[PREROLL];
+    size_t used = 0;
+    unsigned epoch = UINT32_MAX;
+    unsigned socket_epoch = UINT32_MAX;
+    uint32_t queued = 0;
+    while (true) {
+        if (xQueueReceive(uplink_queue, &block, portMAX_DELAY) != pdTRUE) continue;
+        if (epoch != atomic_load(&capture_epoch)) {
+            epoch = atomic_load(&capture_epoch);
+            used = 0;
+            encoder.used = 0;
+            if (queued && atomic_load(&online) && socket_epoch == atomic_load(&connection)) {
+                send_status("speech.cancel", queued, "failed", "capture reset");
+            }
+            if (socket_epoch != atomic_load(&connection)) {
+                socket_epoch = atomic_load(&connection);
+                encoder.stream_seq = 0;
+            }
+            queued = 0;
+            if (opus_ready) device_opus_reset_tx();
+        }
+        if (block.epoch != epoch || !atomic_load(&online) || !atomic_load(&autonomous)) continue;
+        const bool continuous = atomic_load(&stream_audio);
+        bool sent = true;
+        if (block.start) {
+            char json[280];
+            snprintf(json, sizeof(json),
+                     "{\"type\":\"speech.start\",\"id\":%lu,\"clockMs\":%lu,\"sampleSeq\":%lu,"
+                     "\"streamSeq\":%lu,\"preRoll\":%u,\"playbackId\":%lu,\"playbackGeneration\":%u}",
+                     (unsigned long)block.speech, (unsigned long)block.at_ms, (unsigned long)block.sample_seq,
+                     (unsigned long)encoder.stream_seq, (unsigned)used, (unsigned long)block.interrupted, block.generation);
+            sent = send_text(json);
+            if (block.interrupted) report_playback(block.interrupted, "interrupted", block.generation, block.written);
+            queued = block.speech;
+            if (!continuous) {
+                encoder.used = 0;
+                if (atomic_load(&opus_enabled)) device_opus_reset_tx();
+                for (size_t i = 0; sent && i < used; i += DEVICE_HW_AUDIO_MAX_SAMPLES) {
+                    size_t n = used - i;
+                    if (n > DEVICE_HW_AUDIO_MAX_SAMPLES) n = DEVICE_HW_AUDIO_MAX_SAMPLES;
+                    sent = block.epoch == atomic_load(&capture_epoch) &&
+                           send_speech(&encoder, queued, previous + i, n);
+                }
+            }
+            used = 0;
+        }
+        if (block.epoch != atomic_load(&capture_epoch) || !atomic_load(&autonomous)) continue;
+        if (continuous || (block.speech && queued == block.speech)) {
+            sent = sent && send_speech(&encoder, continuous ? 0 : block.speech, block.pcm, block.samples);
+        }
+        if (!block.speech) {
+            size_t drop = used + block.samples > PREROLL ? used + block.samples - PREROLL : 0;
+            if (!continuous && drop) memmove(previous, previous + drop, (used - drop) * sizeof(int16_t));
+            used -= drop;
+            if (!continuous) memcpy(previous + used, block.pcm, block.samples * sizeof(int16_t));
+            used += block.samples;
+        }
+        if (block.end && !continuous && sent && encoder.used) {
+            int16_t padding[CHUNK] = {0};
+            sent = send_speech(&encoder, queued, padding, CHUNK - encoder.used);
+        }
+        if (!sent || (block.end && queued)) {
+            if (queued) {
+                char json[180];
+                snprintf(json, sizeof(json),
+                         "{\"type\":\"speech.end\",\"id\":%lu,\"status\":\"%s\","
+                         "\"clockMs\":%lu,\"sampleSeq\":%lu,\"streamSeq\":%lu}",
+                         (unsigned long)queued, sent ? "ok" : "failed", (unsigned long)block.at_ms,
+                         (unsigned long)(block.sample_seq + block.samples), (unsigned long)encoder.stream_seq);
+                send_text(json);
+            }
+            queued = 0;
+        }
     }
 }
 
 static void capture_task(void *arg)
 {
     (void)arg;
-    int16_t pcm[DEVICE_HW_AUDIO_MAX_SAMPLES];
-    int16_t previous[PREROLL];
-    struct speech_encoder encoder = {0};
-    size_t previous_samples = 0;
-    size_t quiet_samples = 0;
-    size_t turn_samples = 0;
-    device_voice_gate_t voice_gate = {0};
-    uint32_t rejected_playback = 0;
+    struct uplink_block block = {0};
+    size_t quiet_samples = 0, turn_samples = 0;
+    uint32_t sample_seq = 0;
+    uint32_t last_diagnostic = 0, last_playback = 0, last_play_at = 0;
+    device_voice_gate_t gate = {0};
     bool previous_active = false;
     while (true) {
         uint32_t current_sense = atomic_load(&sense_id);
-        bool sensing = current_sense != 0 && atomic_load(&sense_audio_armed) && atomic_load(&sense_samples) > 0;
-        uint32_t capture_play = atomic_load(&playing);
+        bool sensing = current_sense && atomic_load(&sense_audio_armed) && atomic_load(&sense_samples);
         bool registering = current_enrollment().id || atomic_load(&enrollment_capture);
-        bool active = !registering && (atomic_load(&autonomous) || capture_play || atomic_load(&speaking));
-        bool capture = atomic_load(&online) && device_hw_audio_ready() && (sensing || active);
+        bool active = atomic_load(&autonomous) && !registering;
+        bool capture = device_hw_display_ready() && atomic_load(&online) && atomic_load(&autonomous) &&
+                       device_hw_audio_ready() && (sensing || active);
+        if (previous_active && !active) atomic_fetch_add(&capture_epoch, 1);
+        previous_active = active;
         device_hw_audio_capture(capture);
         if (!capture) {
-            previous_samples = 0;
-            previous_active = false;
-            voice_gate = (device_voice_gate_t){0};
-            rejected_playback = 0;
+            gate = (device_voice_gate_t){0};
+            device_hw_audio_duck(false);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        block.epoch = atomic_load(&capture_epoch);
         size_t samples = 0;
         bool voiced = false;
-        esp_err_t result = device_hw_audio_read(pcm, DEVICE_HW_AUDIO_MAX_SAMPLES, &samples, &voiced);
+        esp_err_t result = device_hw_audio_read(block.pcm, DEVICE_HW_AUDIO_MAX_SAMPLES, &samples, &voiced);
         if (result != ESP_OK || !samples) {
-            if (result != ESP_ERR_TIMEOUT && sensing && atomic_load(&sense_id) == current_sense) {
-                atomic_store(&sense_audio_error, 1);
-            }
+            if (result != ESP_ERR_TIMEOUT && sensing) atomic_store(&sense_audio_error, 1);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
+        }
+        block.at_ms = clock_ms();
+        block.samples = samples;
+        block.sample_seq = sample_seq;
+        sample_seq += samples;
+        if (block.epoch != atomic_load(&capture_epoch) || !atomic_load(&online)) continue;
+        if (active && atomic_load(&autonomous) && !current_enrollment().id && !atomic_load(&enrollment_capture)) {
+            uint32_t speech = atomic_load(&speaking);
+            uint32_t play = atomic_load(&playing);
+            unsigned floor_rms = speech ? SPEECH_CONTINUATION_RMS : play ? PLAYBACK_NEAR_END_RMS : IDLE_NEAR_END_RMS;
+            uint32_t mean_square = voiced ? speech_mean_square(block.pcm, samples) : 0;
+            voiced = voiced && mean_square >= floor_rms * floor_rms;
+            bool continuous = atomic_load(&stream_audio);
+            if (play) {
+                last_play_at = block.at_ms;
+                last_playback = play;
+            }
+            if (last_playback && block.at_ms - last_play_at > 200) last_playback = 0;
+            if (!speech && last_playback) {
+                unsigned mic, reference, similarity;
+                device_hw_acoustic_levels(&mic, &reference, &similarity);
+                unsigned residual = (unsigned)sqrtf((float)mean_square);
+                bool local = device_voice_local_interrupt(continuous, residual, mic, reference, similarity);
+                if (block.at_ms - last_diagnostic >= 1000) {
+                    last_diagnostic = block.at_ms;
+                    ESP_LOGI(TAG, "aec play=%lu mic=%u ref=%u corr=%u residual=%u near=%d stream=%d",
+                             (unsigned long)last_playback, mic, reference, similarity, residual, local, continuous);
+                }
+                voiced = voiced && local;
+            }
+            bool confirmed = device_voice_gate_update(&gate, play, voiced && !speech,
+                                                      samples, mean_square, RATE * PLAYBACK_VOICE_MS / 1000);
+            device_hw_audio_duck(device_voice_should_duck(&gate, play, speech));
+            block.start = confirmed;
+            block.interrupted = 0;
+            block.generation = atomic_load(&playback_generation);
+            if (confirmed) {
+                speech = (esp_random() & 0x7fffffffU) | 0x80000000U;
+                atomic_store(&speaking, speech);
+                if (!atomic_load(&autonomous) || block.epoch != atomic_load(&capture_epoch)) {
+                    atomic_store(&speaking, 0);
+                    continue;
+                }
+                turn_samples = quiet_samples = 0;
+                if (play && atomic_compare_exchange_strong(&playing, &play, 0)) {
+                    block.interrupted = play;
+                    block.written = atomic_load(&playback_samples);
+                    device_hw_audio_stop();
+                    log_playback_voice(play, "interrupted by speech", &gate);
+                }
+                gate = (device_voice_gate_t){0};
+            }
+            block.speech = speech;
+            block.end = false;
+            if (speech) {
+                turn_samples += samples;
+                quiet_samples = voiced ? 0 : quiet_samples + samples;
+                if (quiet_samples >= RATE * 2 / 5 || turn_samples >= RATE * 25) {
+                    block.end = atomic_compare_exchange_strong(&speaking, &speech, 0);
+                }
+            }
+            if (xQueueSend(uplink_queue, &block, 0) != pdTRUE) {
+                atomic_fetch_add(&capture_epoch, 1);
+                atomic_store(&speaking, 0);
+                xQueueReset(uplink_queue);
+                atomic_fetch_add(&uplink_overruns, 1);
+                ESP_LOGW(TAG, "audio uplink overrun at sample=%lu", (unsigned long)sample_seq);
+                if (block.interrupted) report_playback(block.interrupted, "interrupted", block.generation, block.written);
+            }
         }
         if (sensing && atomic_load(&sense_id) == current_sense) {
             unsigned remaining = atomic_load(&sense_samples);
             unsigned count = remaining < samples ? remaining : samples;
-            if (count && !send_pcm(SENSE_PCM, current_sense, pcm, count)) atomic_store(&sense_audio_error, 1);
+            if (count && !send_pcm(SENSE_PCM, current_sense, block.pcm, count)) atomic_store(&sense_audio_error, 1);
             if (count && current_sense == atomic_load(&sense_id)) {
                 atomic_compare_exchange_strong(&sense_samples, &remaining, remaining - count);
             }
         }
-        if (!atomic_load(&online) || !active || current_enrollment().id || atomic_load(&enrollment_capture)) {
-            previous_samples = 0;
-            previous_active = false;
-            voice_gate = (device_voice_gate_t){0};
-            continue;
+    }
+}
+
+/* This path must not enter websocket, I2C, codec or display code. */
+static void local_stop(void)
+{
+    atomic_store(&stopping, true);
+    atomic_store(&autonomous, false);
+    device_hw_set_privacy(true);
+    atomic_store(&video_streaming, false);
+    reset_video();
+    atomic_fetch_add(&capture_epoch, 1);
+    atomic_store(&stopped_session, atomic_load(&connection));
+    atomic_store(&stopped_play, atomic_exchange(&playing, 0));
+    atomic_store(&stopped_samples, atomic_load(&playback_samples));
+    atomic_store(&stopped_generation, atomic_fetch_add(&playback_generation, 1));
+    atomic_store(&stopped_speech, atomic_exchange(&speaking, 0));
+    atomic_store(&stopped_sense, atomic_exchange(&sense_id, 0));
+    atomic_store(&sense_audio_armed, false);
+    clear_enrollment(0);
+    xQueueReset(playback_queue);
+    xQueueReset(uplink_queue);
+    xQueueReset(sense_queue);
+    xTaskNotifyGive(power_task_handle);
+    xTaskNotifyGive(mode_task_handle);
+    xTaskNotifyGive(video_task_handle);
+}
+
+static void power_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (atomic_load(&stopping)) {
+            if (device_hw_power_down() == ESP_OK) {
+                atomic_store(&stopping, false);
+                ESP_LOGI(TAG, "GPIO0 OFF capture=0 camera=0 amp=0 at=%lu", (unsigned long)clock_ms());
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
-        if (!previous_active) previous_samples = 0;
-        previous_active = true;
-        uint32_t speech = atomic_load(&speaking);
-        uint32_t play = atomic_load(&playing);
-        if (play && !speech) {
-            uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            bool in_playback_warmup = atomic_load(&playback_audio_id) != play ||
-                                      (uint32_t)(now_ms - atomic_load(&playback_audio_started_ms)) < PLAYBACK_AEC_WARMUP_MS;
-            if (in_playback_warmup) {
-                voiced = false;
-            }
+    }
+}
+
+static void mode_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        uint32_t play = atomic_exchange(&stopped_play, 0);
+        unsigned written = atomic_load(&stopped_samples);
+        unsigned generation = atomic_load(&stopped_generation);
+        uint32_t speech = atomic_exchange(&stopped_speech, 0);
+        uint32_t sense = atomic_exchange(&stopped_sense, 0);
+        unsigned session = atomic_load(&stopped_session);
+        if (!atomic_load(&online)) continue;
+        if (atomic_load(&autonomous) && current_enrollment().id) {
+            confirm_enrollment();
         }
-        unsigned floor_rms = speech ? SPEECH_CONTINUATION_RMS : play ? PLAYBACK_NEAR_END_RMS : IDLE_NEAR_END_RMS;
-        uint32_t mean_square = voiced ? speech_mean_square(pcm, samples) : 0;
-        voiced = voiced && mean_square >= floor_rms * floor_rms;
-        if (play && play == capture_play && !speech && !voiced && voice_gate.playback_id == play &&
-            voice_gate.frames >= 2 && rejected_playback != play) {
-            log_playback_voice(play, "ignored short voice", &voice_gate);
-            rejected_playback = play;
+        while (atomic_load(&online)) {
+            bool enabled = atomic_load(&autonomous);
+            if (send_text(enabled ? "{\"type\":\"state\",\"autonomous\":true}"
+                                  : "{\"type\":\"state\",\"autonomous\":false}")) break;
+            vTaskDelay(pdMS_TO_TICKS(200));
         }
-        bool confirmed = device_voice_gate_update(&voice_gate, play, voiced && !speech && play == capture_play,
-                                                  samples, mean_square, RATE * PLAYBACK_VOICE_MS / 1000);
-        if (confirmed) {
-            if (!atomic_load(&autonomous) && !play) {
-                previous_samples = 0;
-                continue;
-            }
-            speech = (esp_random() & 0x7fffffffU) | 0x80000000U;
-            atomic_store(&speaking, speech);
-            turn_samples = 0;
-            quiet_samples = 0;
-            encoder.used = 0;
-            if (atomic_load(&opus_enabled)) device_opus_reset_tx();
-            bool interrupted = play && atomic_compare_exchange_strong(&playing, &play, 0);
-            if (interrupted) {
-                device_hw_audio_stop();
-                log_playback_voice(play, "interrupted by speech", &voice_gate);
-            }
-            send_status("speech.start", speech, NULL, NULL);
-            if (interrupted) {
-                send_status("play.done", play, "interrupted", NULL);
-            }
-            voice_gate = (device_voice_gate_t){0};
-            for (size_t offset = 0; offset < previous_samples;) {
-                size_t batch = previous_samples - offset;
-                if (batch > DEVICE_HW_AUDIO_MAX_SAMPLES) batch = DEVICE_HW_AUDIO_MAX_SAMPLES;
-                if (!send_speech(&encoder, speech, previous + offset, batch)) break;
-                offset += batch;
-            }
-            previous_samples = 0;
+        if (session != atomic_load(&connection) || !atomic_load(&online)) continue;
+        if (play) report_playback(play, "interrupted", generation, written);
+        if (speech) send_status("speech.cancel", speech, "failed", "disabled locally");
+        if (sense) send_status("sense.done", sense, "failed", "cancelled locally");
+    }
+}
+
+static void start_local_capture(void)
+{
+    if (!device_hw_display_ready()) return;
+#if KAIROS_USB_SERIAL
+    if (!atomic_load(&online) || !device_usb_alive()) return;
+#endif
+    device_hw_set_privacy(false);
+    atomic_fetch_add(&capture_epoch, 1);
+    atomic_store(&autonomous, true);
+    xTaskNotifyGive(mode_task_handle);
+}
+
+static void button_task(void *arg)
+{
+    (void)arg;
+    device_button_t button = {0};
+    while (true) {
+        bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
+        device_button_event_t event = device_button_update(&button, pressed, clock_ms(), atomic_load(&autonomous));
+        bool available = device_hw_display_ready();
+#if KAIROS_USB_SERIAL
+        available = available && device_usb_alive() && atomic_load(&online);
+#endif
+        if (event == BUTTON_STOP || (atomic_load(&autonomous) && !available)) {
+            local_stop();
+        } else if (event == BUTTON_PORTAL) {
+            if (atomic_load(&autonomous)) local_stop();
+#if !KAIROS_USB_SERIAL
+            device_wifi_start_portal();
+#endif
+        } else if (event == BUTTON_START && !atomic_load(&stopping)) {
+#if !KAIROS_USB_SERIAL
+            if (device_wifi_portal_active()) device_wifi_stop_portal();
+            else
+#endif
+                start_local_capture();
         }
-        if (speech && speech == atomic_load(&speaking)) {
-            bool sent = send_speech(&encoder, speech, pcm, samples);
-            turn_samples += samples;
-            quiet_samples = voiced ? 0 : quiet_samples + samples;
-            if (!sent || quiet_samples >= RATE * 3 / 5 || turn_samples >= RATE * 20) {
-                if (atomic_compare_exchange_strong(&speaking, &speech, 0)) {
-                    if (sent && encoder.used) {
-                        int16_t padding[CHUNK] = {0};
-                        sent = send_speech(&encoder, speech, padding, CHUNK - encoder.used);
-                    }
-                    send_status("speech.end", speech, sent ? NULL : "failed", sent ? NULL : "audio transmission failed");
-                }
-            }
-        } else {
-            size_t drop = previous_samples + samples > PREROLL ? previous_samples + samples - PREROLL : 0;
-            if (drop) memmove(previous, previous + drop, (previous_samples - drop) * sizeof(int16_t));
-            previous_samples -= drop;
-            memcpy(previous + previous_samples, pcm, samples * sizeof(int16_t));
-            previous_samples += samples;
-        }
+        vTaskDelay(1);
     }
 }
 
 static void ui_task(void *arg)
 {
     (void)arg;
-    bool raw = gpio_get_level(GPIO_NUM_0) != 0;
-    bool stable = raw;
-    unsigned unchanged = 0;
-    char visible[52] = "";
-    TickType_t tick = xTaskGetTickCount();
+    char visible[64] = "";
+    uint32_t last_diagnostic = clock_ms();
     while (true) {
-        bool sampled = gpio_get_level(GPIO_NUM_0) != 0;
-        if (sampled != raw) {
-            raw = sampled;
-            unchanged = 0;
-        }
-        if (unchanged < 5) unchanged++;
-        if (unchanged == 5 && raw != stable) {
-            stable = raw;
-            if (!stable) {
-                if (confirm_enrollment()) continue;
-                uint32_t enrolling = atomic_load(&enrollment_capture);
-                if (enrolling) {
-                    uint32_t sense = enrolling;
-                    if (atomic_compare_exchange_strong(&sense_id, &sense, 0)) {
-                        atomic_store(&sense_audio_armed, false);
-                        send_status("sense.done", enrolling, "interrupted", "enrollment cancelled locally");
-                    }
-                    clear_enrollment(enrolling);
-                    continue;
-                }
-                bool enabled = !atomic_load(&autonomous);
-                atomic_store(&autonomous, enabled);
-                if (!enabled) {
-                    uint32_t speech = atomic_exchange(&speaking, 0);
-                    if (speech) send_status("speech.end", speech, "failed", "disabled locally");
-                    uint32_t play = atomic_load(&playing);
-                    if (play) finish_play(play, "interrupted", NULL);
-                    uint32_t sense = atomic_exchange(&sense_id, 0);
-                    atomic_store(&sense_audio_armed, false);
-                    if (sense) send_status("sense.done", sense, "failed", "cancelled locally");
-                }
-                ESP_LOGI(TAG, "GPIO0 autonomy %s", enabled ? "ON" : "OFF");
-                if (atomic_load(&online)) send_text(enabled ? "{\"type\":\"state\",\"autonomous\":true}"
-                                                              : "{\"type\":\"state\",\"autonomous\":false}");
-            }
-        }
         char state[sizeof(visible)];
         struct enrollment_prompt prompt = current_enrollment();
         uint32_t now_ms = esp_timer_get_time() / 1000;
@@ -730,15 +1214,41 @@ static void ui_task(void *arg)
             send_status("enroll.confirm", prompt.id, "timeout", "enrollment confirmation expired");
             prompt = (struct enrollment_prompt){0};
         }
-        const char *activity = atomic_load(&playing) ? "PLAYING" : atomic_load(&speaking) ? "LISTENING" :
-                               atomic_load(&sense_id) ? "SENSING" : "IDLE";
+        const char *activity = atomic_load(&stopping) ? "STOPPING" :
+                               !atomic_load(&autonomous) ? "MIC CAM OFF" :
+                               !atomic_load(&online) ? "OFFLINE" :
+                               device_hw_camera_active() ? "MIC / CAMERA" : "MIC ON";
+#if !KAIROS_USB_SERIAL
+        if (device_wifi_portal_active()) {
+            snprintf(state, sizeof(state), "WIFI SETUP\nKAIROS-SETUP\n192.168.4.1");
+        } else
+#endif
         if (prompt.id) {
             snprintf(state, sizeof(state), "KAIROS\n%s ENROLLMENT\nPRESS BOOT", prompt.modality == ENROLLMENT_VOICE ? "VOICE" : "FACE");
+        } else if (!atomic_load(&autonomous)) {
+            snprintf(state, sizeof(state), "KAIROS\n%s\n%s", activity,
+                     atomic_load(&online) ? "STANDBY" : "OFFLINE");
         } else if (atomic_load(&enrollment_capture)) {
             snprintf(state, sizeof(state), "KAIROS\nENROLLING\nBOOT: CANCEL");
         } else {
-            snprintf(state, sizeof(state), "KAIROS\n%s / %s\n%s", atomic_load(&autonomous) ? "ON" : "OFF",
-                     atomic_load(&online) ? "ONLINE" : "OFFLINE", activity);
+            bool is_playing = atomic_load(&playing);
+            bool is_speaking = atomic_load(&speaking);
+            char custom[sizeof(custom_display_status)] = "";
+            if (is_playing || is_speaking) {
+                set_custom_display_status("", 0);
+            } else {
+                portENTER_CRITICAL(&display_status_lock);
+                if (custom_display_status[0] && (int32_t)(custom_display_until_ms - now_ms) > 0) {
+                    strcpy(custom, custom_display_status);
+                } else {
+                    custom_display_status[0] = '\0';
+                    custom_display_until_ms = 0;
+                }
+                portEXIT_CRITICAL(&display_status_lock);
+            }
+            const char *line3 = is_playing ? "PLAYING" : is_speaking ? "LISTENING" :
+                                custom[0] ? custom : atomic_load(&online) ? "ONLINE" : "OFFLINE";
+            snprintf(state, sizeof(state), "KAIROS\n%s\n%s", activity, line3);
         }
         if (device_hw_display_ready() && strcmp(visible, state)) {
             if (device_hw_display(state) == ESP_OK) strcpy(visible, state);
@@ -749,73 +1259,116 @@ static void ui_task(void *arg)
             portEXIT_CRITICAL(&enrollment_lock);
         }
         device_hw_poll_controls();
-        vTaskDelayUntil(&tick, pdMS_TO_TICKS(10));
+        /* Read PSRAM stack watermarks outside the audio, button and WS tasks.
+         * All handles refer to permanent tasks created before this one. */
+        if (now_ms - last_diagnostic >= 15000) {
+            last_diagnostic = now_ms;
+            ESP_LOGI(TAG, "runtime online=%d on=%d internal=%u dma=%u stack button=%u power=%u "
+                     "capture=%u uplink=%u play=%u video=%u errors queue=%u encode=%u send=%u ackTimeout=%u",
+                     atomic_load(&online), atomic_load(&autonomous),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                     (unsigned)uxTaskGetStackHighWaterMark(button_task_handle),
+                     (unsigned)uxTaskGetStackHighWaterMark(power_task_handle),
+                     (unsigned)uxTaskGetStackHighWaterMark(capture_task_handle),
+                     (unsigned)uxTaskGetStackHighWaterMark(uplink_task_handle),
+                     (unsigned)uxTaskGetStackHighWaterMark(play_task_handle),
+                     (unsigned)uxTaskGetStackHighWaterMark(video_task_handle),
+                     atomic_load(&uplink_overruns), atomic_load(&audio_encode_errors),
+                     atomic_load(&audio_send_errors), atomic_load(&video_timeouts));
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
-static void wifi_event(void *arg, esp_event_base_t base, int32_t event, void *data)
+#if KAIROS_USB_SERIAL
+static bool usb_media_enabled(void)
 {
-    (void)arg;
-    if (base == WIFI_EVENT && (event == WIFI_EVENT_STA_START || event == WIFI_EVENT_STA_DISCONNECTED)) {
-        esp_wifi_connect();
-    } else if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *ip = data;
-        ESP_LOGI(TAG, "hotspot " IPSTR ", internal free=%zu largest=%zu", IP2STR(&ip->ip_info.ip),
-                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        if (!esp_websocket_client_is_connected(socket_client)) {
-            esp_err_t result = esp_websocket_client_start(socket_client);
-            if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "gateway start: %s", esp_err_to_name(result));
-            }
+    return device_hw_display_ready() && atomic_load(&online) && atomic_load(&autonomous);
+}
+
+static void on_usb_disconnected(void)
+{
+    atomic_store(&online, false);
+    atomic_fetch_add(&connection, 1);
+    local_stop();
+    ESP_LOGW(TAG, "USB peer disconnected, standby");
+}
+#else
+static void on_wifi_connected(void)
+{
+    ESP_LOGI(TAG, "wifi ready, internal free=%zu largest=%zu",
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!esp_websocket_client_is_connected(socket_client)) {
+        esp_err_t result = esp_websocket_client_start(socket_client);
+        if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "gateway start: %s", esp_err_to_name(result));
         }
     }
 }
 
+static void on_wifi_disconnected(void)
+{
+    atomic_store(&online, false);
+    atomic_store(&video_streaming, false);
+    reset_video();
+    // Stop even during reconnect backoff before the next GOT_IP starts a new task.
+    if (device_hw_camera_active()) device_hw_camera_sleep();
+    if (socket_client) {
+        esp_websocket_client_stop(socket_client);
+    }
+}
+
+#endif
+
 esp_err_t device_session_start(void)
 {
     opus_ready = device_opus_init() == ESP_OK;
+    esp_app_get_elf_sha256(build_id, sizeof(build_id));
+    ESP_LOGI(TAG, DEVICE_FW " build=%s reset=%d QVGA display=%d", build_id, esp_reset_reason(),
+             device_hw_display_ready());
     snprintf(boot_id, sizeof(boot_id), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
     gpio_config_t button = {
         .pin_bit_mask = 1ULL << GPIO_NUM_0, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&button));
     const uint32_t external = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    playback_queue = xQueueCreateWithCaps(24, sizeof(struct playback_item), external);
+    playback_queue = xQueueCreateWithCaps(36, sizeof(struct playback_item), external);
     sense_queue = xQueueCreate(1, sizeof(struct sense_job));
-    if (!playback_queue || !sense_queue) return ESP_ERR_NO_MEM;
+    uplink_queue = xQueueCreateWithCaps(16, sizeof(struct uplink_block), external);
+    if (!playback_queue || !sense_queue || !uplink_queue) return ESP_ERR_NO_MEM;
 
+#if !KAIROS_USB_SERIAL
     const esp_websocket_client_config_t config = {
         .uri = KAIROS_DEVICE_GATEWAY_URL,
         .headers = "Authorization: Bearer " KAIROS_DEVICE_GATEWAY_TOKEN "\r\n",
 #ifdef KAIROS_DEVICE_GATEWAY_CERT
         .cert_pem = KAIROS_DEVICE_GATEWAY_CERT,
 #endif
-        .network_timeout_ms = 2000, .reconnect_timeout_ms = 1500,
+        .network_timeout_ms = 8000, .reconnect_timeout_ms = 3000, .enable_close_reconnect = true,
         .ping_interval_sec = 10, .task_stack = 8192, .buffer_size = 2048,
     };
     socket_client = esp_websocket_client_init(&config);
     if (!socket_client) return ESP_FAIL;
     ESP_ERROR_CHECK(esp_websocket_register_events(socket_client, WEBSOCKET_EVENT_ANY, on_socket, NULL));
-    if (xTaskCreateWithCaps(play_task, "kairos-play", 49152, NULL, 7, NULL, external) != pdPASS ||
-        xTaskCreateWithCaps(capture_task, "kairos-capture", 65536, NULL, 7, NULL, external) != pdPASS ||
+#endif
+    if (xTaskCreateWithCaps(play_task, "kairos-play", 49152, NULL, 7, &play_task_handle, external) != pdPASS ||
+        xTaskCreateWithCaps(capture_task, "kairos-capture", 32768, NULL, 7, &capture_task_handle, external) != pdPASS ||
+        xTaskCreateWithCaps(uplink_task, "kairos-uplink", 65536, NULL, 7, &uplink_task_handle, external) != pdPASS ||
         xTaskCreateWithCaps(sense_task, "kairos-sense", 16384, NULL, 5, NULL, external) != pdPASS ||
+        xTaskCreateWithCaps(video_stream_task, "kairos-video", 24576, NULL, 2, &video_task_handle, external) != pdPASS ||
+        xTaskCreateWithCaps(power_task, "kairos-cut", 8192, NULL, 13, &power_task_handle, external) != pdPASS ||
+        xTaskCreateWithCaps(mode_task, "kairos-mode", 16384, NULL, 5, &mode_task_handle, external) != pdPASS ||
+        xTaskCreatePinnedToCore(button_task, "kairos-button", 3072, NULL, 17, &button_task_handle, 1) != pdPASS ||
         xTaskCreateWithCaps(ui_task, "kairos-ui", 8192, NULL, 3, NULL, external) != pdPASS) return ESP_ERR_NO_MEM;
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    if (!esp_netif_create_default_wifi_sta()) return ESP_ERR_NO_MEM;
-    wifi_init_config_t wifi_init = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&wifi_init));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
-    wifi_config_t wifi = {
-        .sta = { .ssid = KAIROS_WIFI_SSID, .password = KAIROS_WIFI_PASSWORD, .threshold.authmode = WIFI_AUTH_WPA2_PSK },
-    };
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    return ESP_OK;
+#if KAIROS_USB_SERIAL
+    return device_usb_start((device_usb_callbacks_t){
+        .hello = send_hello, .disconnected = on_usb_disconnected,
+        .command = on_command, .media = on_media, .media_enabled = usb_media_enabled,
+    });
+#else
+    return device_wifi_start(on_wifi_connected, on_wifi_disconnected);
+#endif
 }

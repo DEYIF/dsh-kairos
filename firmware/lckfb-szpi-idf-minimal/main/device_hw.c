@@ -94,7 +94,16 @@ static atomic_uint capture_generation;
 static atomic_uint fed_generation;
 static bool audio_ok;
 static bool camera_ok;
-static bool display_ok;
+static atomic_bool camera_active;
+static atomic_bool duck_audio;
+static atomic_bool privacy_block = true;
+static atomic_uint mic_level;
+static atomic_uint reference_level;
+static atomic_uint similarity_percent;
+static atomic_bool monitor_echo;
+static atomic_uint camera_generation;
+static atomic_uint camera_awake_ms;
+static atomic_bool display_ok;
 static bool touch_ok;
 static bool attitude_ok;
 static bool status_visible;
@@ -169,18 +178,35 @@ static esp_err_t expander_write(uint8_t reg, uint8_t value)
 }
 
 /* LCD writes and playback can change separate PCA9557 bits concurrently. */
-static esp_err_t expander_set(uint8_t mask, bool high)
+static esp_err_t expander_apply(uint8_t mask, bool high, bool probe)
 {
     if (xSemaphoreTake(expander_lock, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
+    const bool locked = atomic_load(&privacy_block);
+    if (locked && ((mask == PCA_PA_ENABLE && high) ||
+                   (mask == PCA_CAMERA_POWER_DOWN && !high && !probe))) {
+        xSemaphoreGive(expander_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
     uint8_t next = high ? expander_output | mask : expander_output & ~mask;
+    if (locked || atomic_load(&privacy_block)) {
+        /* The boot-time camera probe is the only exception to PWDN. Never
+         * leave PA enabled, even when the camera failed initialization. */
+        next &= ~PCA_PA_ENABLE;
+        if (!probe) next |= PCA_CAMERA_POWER_DOWN;
+    }
     esp_err_t err = expander_write(PCA_OUTPUT, next);
     if (err == ESP_OK) {
         expander_output = next;
     }
     xSemaphoreGive(expander_lock);
     return err;
+}
+
+static esp_err_t expander_set(uint8_t mask, bool high)
+{
+    return expander_apply(mask, high, false);
 }
 
 static esp_err_t init_control_bus(void)
@@ -316,6 +342,53 @@ static void reorder_dual_mic_samples(int16_t *pcm, size_t samples)
     }
 }
 
+/* Compare raw microphone and physical playback reference, before AEC.
+ * Only levels and peak normalized correlation survive the current DMA block. */
+static void acoustic_levels(const int16_t *x, size_t samples, size_t channels)
+{
+    size_t n = samples / channels;
+    if (n < 96) return;
+    size_t ref = channels - 1;
+    unsigned count = 0;
+    int64_t mic = 0, speaker = 0;
+    for (size_t i = 32; i < n; i += 4) {
+        int32_t a = x[i * channels];
+        int32_t b = x[i * channels + ref];
+        mic += a * a;
+        speaker += b * b;
+        count++;
+    }
+    unsigned level = (unsigned)sqrtf((float)mic / count);
+    unsigned far = (unsigned)sqrtf((float)speaker / count);
+    float best = 0;
+    if (mic && far >= 15) {
+        /* Reference may precede acoustic arrival by several samples. */
+        for (size_t delay = 0; delay <= 32; ++delay) {
+            int64_t cross = 0, ref_energy = 0;
+            for (size_t i = 32; i < n; i += 4) {
+                int32_t a = x[i * channels];
+                int32_t b = x[(i - delay) * channels + ref];
+                cross += a * b;
+                ref_energy += b * b;
+            }
+            if (ref_energy) {
+                float corr2 = ((float)cross * cross) / ((float)mic * ref_energy);
+                if (corr2 > best) best = corr2;
+            }
+        }
+    }
+    atomic_store(&mic_level, level);
+    atomic_store(&reference_level, far);
+    atomic_store(&similarity_percent, (unsigned)(100 * sqrtf(best)));
+}
+
+void device_hw_acoustic_levels(unsigned *mic, unsigned *reference, unsigned *similarity)
+{
+    *mic = atomic_load(&mic_level);
+    *reference = atomic_load(&reference_level);
+    *similarity = atomic_load(&similarity_percent);
+}
+
 static void feed_audio(void *argument)
 {
     unsigned current_generation = 0;
@@ -337,6 +410,10 @@ static void feed_audio(void *argument)
         }
         if (generation == atomic_load(&capture_generation)) {
             if (dual_mic) reorder_dual_mic_samples(capture_buffer, capture_samples);
+            if (atomic_load(&privacy_block)) continue;
+            if (atomic_load(&monitor_echo)) {
+                acoustic_levels(capture_buffer, capture_samples, dual_mic ? 3 : 2);
+            }
             if (afe->feed(afe_data, capture_buffer) >= 0) {
                 atomic_store(&fed_generation, generation);
             }
@@ -351,7 +428,7 @@ static esp_err_t init_audio(void)
     const char *format = dual_mic ? "MMR" : "MR";
     /* ESP-SR 2.0.1's VC profile selects one microphone. Use the SR profile
      * with speech enhancement to exercise both microphones in the test build. */
-    afe_config_t *config = afe_config_init(format, NULL, dual_mic ? AFE_TYPE_SR : AFE_TYPE_VC, AFE_MODE_LOW_COST);
+    afe_config_t *config = afe_config_init(format, NULL, AFE_TYPE_SR, AFE_MODE_LOW_COST);
     if (config == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -359,6 +436,7 @@ static esp_err_t init_audio(void)
     config->vad_init = true;
     config->vad_min_speech_ms = 96;
     config->vad_delay_ms = 0;  /* The device session keeps its own pre-roll. */
+    config->vad_mute_playback = false;
     config->vad_model_name = NULL;  /* ESP-SR's built-in VAD needs no model partition. */
     config->wakenet_init = false;
     config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
@@ -401,12 +479,49 @@ void device_hw_audio_capture(bool enabled)
         return;
     }
     unsigned generation = atomic_load(&capture_generation);
+    enabled = enabled && !atomic_load(&privacy_block);
     if (enabled != (bool)(generation & 1)) {
-        atomic_store(&capture_generation, generation + 1);
+        if (!atomic_compare_exchange_strong(&capture_generation, &generation, generation + 1)) return;
+        if (enabled && atomic_load(&privacy_block)) {
+            unsigned expected = generation + 1;
+            atomic_compare_exchange_strong(&capture_generation, &expected, generation + 2);
+            return;
+        }
         if (enabled) {
             xTaskNotifyGive(audio_feeder);
         }
     }
+}
+
+void device_hw_set_privacy(bool blocked)
+{
+    atomic_store(&privacy_block, blocked);
+    if (blocked) {
+        device_hw_audio_capture(false);
+        atomic_fetch_add(&camera_generation, 1);
+        device_hw_audio_duck(false);
+        atomic_store(&monitor_echo, false);
+        atomic_store(&mic_level, 0);
+        atomic_store(&reference_level, 0);
+        atomic_store(&similarity_percent, 0);
+    }
+}
+
+esp_err_t device_hw_power_down(void)
+{
+    if (!atomic_load(&privacy_block)) return ESP_ERR_INVALID_STATE;
+    /* One PCA9557 transaction revokes both amplifier and camera, independent
+     * of queued DMA, camera compression and websocket locks. */
+    esp_err_t result = expander_set(PCA_CAMERA_POWER_DOWN, true);
+    if (result == ESP_OK) atomic_store(&camera_active, false);
+    if (audio_ok && xSemaphoreTake(audio_output_lock, pdMS_TO_TICKS(80)) == pdTRUE) {
+        playback_enabled = false;
+        playback_stopped_at = esp_timer_get_time();
+        xSemaphoreGive(audio_output_lock);
+    } else if (audio_ok) {
+        result = ESP_ERR_TIMEOUT;
+    }
+    return result;
 }
 
 esp_err_t device_hw_audio_read(int16_t *pcm, size_t capacity_samples,
@@ -442,6 +557,11 @@ esp_err_t device_hw_audio_read(int16_t *pcm, size_t capacity_samples,
     return ESP_OK;
 }
 
+void device_hw_audio_duck(bool enabled)
+{
+    atomic_store(&duck_audio, enabled);
+}
+
 esp_err_t device_hw_audio_start(void)
 {
     if (!audio_ok) {
@@ -460,6 +580,7 @@ esp_err_t device_hw_audio_start(void)
         }
         err = expander_set(PCA_PA_ENABLE, true);
         playback_enabled = err == ESP_OK;
+        atomic_store(&monitor_echo, playback_enabled);
     }
     xSemaphoreGive(audio_output_lock);
     return err;
@@ -474,6 +595,8 @@ esp_err_t device_hw_audio_stop(void)
         return ESP_ERR_TIMEOUT;
     }
     playback_enabled = false;
+    atomic_store(&monitor_echo, false);
+    device_hw_audio_duck(false);
     playback_stopped_at = esp_timer_get_time();
     esp_err_t err = expander_set(PCA_PA_ENABLE, false);
     xSemaphoreGive(audio_output_lock);
@@ -492,7 +615,12 @@ esp_err_t device_hw_audio_write(const int16_t *pcm, size_t samples)
         return ESP_ERR_TIMEOUT;
     }
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (playback_enabled) {
+    if (playback_enabled && !atomic_load(&privacy_block)) {
+        int16_t reduced[DEVICE_HW_AUDIO_WRITE_MAX_SAMPLES];
+        if (atomic_load(&duck_audio)) {
+            for (size_t i = 0; i < samples; ++i) reduced[i] = pcm[i] / 6;
+            pcm = reduced;
+        }
         size_t written = 0;
         err = i2s_channel_write(audio_tx, pcm, samples * sizeof(*pcm), &written, 40);
         if (err == ESP_OK && written != samples * sizeof(*pcm)) {
@@ -505,7 +633,9 @@ esp_err_t device_hw_audio_write(const int16_t *pcm, size_t samples)
 
 static esp_err_t init_camera(void)
 {
-    ESP_RETURN_ON_ERROR(expander_set(PCA_CAMERA_POWER_DOWN, false), TAG, "camera power");
+    /* Initialize on the original internal app_main stack, before the display,
+     * Wi-Fi or TLS can fragment DMA memory or contend for the SCCB bus. */
+    ESP_RETURN_ON_ERROR(expander_apply(PCA_CAMERA_POWER_DOWN, false, true), TAG, "camera probe");
     const camera_config_t config = {
         .pin_d0 = 16, .pin_d1 = 18, .pin_d2 = 8, .pin_d3 = 17,
         .pin_d4 = 15, .pin_d5 = 6, .pin_d6 = 4, .pin_d7 = 9,
@@ -513,15 +643,48 @@ static esp_err_t init_camera(void)
         .pin_sccb_sda = -1, .pin_sccb_scl = 2, .sccb_i2c_port = BOARD_I2C,
         .pin_pwdn = -1, .pin_reset = -1,
         .xclk_freq_hz = 20000000, .pixel_format = PIXFORMAT_RGB565,
-        .frame_size = FRAMESIZE_QVGA, .fb_count = 1,
-        .fb_location = CAMERA_FB_IN_PSRAM, .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
+        .frame_size = FRAMESIZE_QVGA, .fb_count = 2,
+        .fb_location = CAMERA_FB_IN_PSRAM, .grab_mode = CAMERA_GRAB_LATEST,
     };
-    ESP_RETURN_ON_ERROR(esp_camera_init(&config), TAG, "GC0308 initialize");
+    esp_err_t result = esp_camera_init(&config);
+    /* Do not publish, encode or transmit any frame created while probing. */
+    ESP_RETURN_ON_ERROR(expander_set(PCA_CAMERA_POWER_DOWN, true), TAG, "camera standby");
+    ESP_RETURN_ON_ERROR(result, TAG, "GC0308 initialize");
     camera_lock = xSemaphoreCreateMutex();
     return camera_lock == NULL ? ESP_ERR_NO_MEM : ESP_OK;
 }
 
-esp_err_t device_hw_capture_jpeg(uint8_t **buf, size_t *len)
+static esp_err_t wake_camera(unsigned generation)
+{
+    if (atomic_load(&privacy_block)) return ESP_ERR_INVALID_STATE;
+    if (atomic_load(&camera_active)) return ESP_OK;
+    ESP_RETURN_ON_ERROR(expander_set(PCA_CAMERA_POWER_DOWN, false), TAG, "camera power");
+    atomic_store(&camera_active, true);
+    atomic_store(&camera_awake_ms, (uint32_t)(esp_timer_get_time() / 1000));
+    if (generation != atomic_load(&camera_generation) || atomic_load(&privacy_block)) {
+        device_hw_camera_sleep();
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+bool device_hw_camera_active(void)
+{
+    return atomic_load(&camera_active);
+}
+
+void device_hw_camera_sleep(void)
+{
+    /* Must also work while another task waits for a frame or compresses it. */
+    atomic_fetch_add(&camera_generation, 1);
+    if (expander_set(PCA_CAMERA_POWER_DOWN, true) == ESP_OK) {
+        atomic_store(&camera_active, false);
+    } else {
+        ESP_LOGE(TAG, "camera standby request failed");
+    }
+}
+
+esp_err_t device_hw_capture_frame(int quality, uint8_t **buf, size_t *len, uint32_t *captured_ms)
 {
     if (buf == NULL || len == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -531,21 +694,65 @@ esp_err_t device_hw_capture_jpeg(uint8_t **buf, size_t *len)
     if (!camera_ok) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (xSemaphoreTake(camera_lock, 0) != pdTRUE) {
+    if (quality < 20) quality = 20;
+    if (quality > 90) quality = 90;
+    if (xSemaphoreTake(camera_lock, pdMS_TO_TICKS(40)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    camera_fb_t *frame = esp_camera_fb_get();
-    esp_err_t err = ESP_ERR_TIMEOUT;
-    if (frame != NULL) {
-        if (frame->width != 320 || frame->height != 240 || frame->len != 320 * 240 * 2) {
-            err = ESP_ERR_INVALID_SIZE;
-        } else {
-            err = frame2jpg(frame, 75, buf, len) ? ESP_OK : ESP_FAIL;
+    unsigned generation = atomic_load(&camera_generation);
+    const uint32_t requested = (uint32_t)(esp_timer_get_time() / 1000);
+    esp_err_t err = wake_camera(generation);
+    if (err == ESP_OK) {
+        err = ESP_ERR_TIMEOUT;
+        /* A queued buffer can predate a pause or even the current consent. */
+        for (unsigned i = 0; i < 5 && generation == atomic_load(&camera_generation); ++i) {
+            camera_fb_t *frame = esp_camera_fb_get();
+            if (!frame) break;
+            const uint32_t stamp = (uint32_t)(frame->timestamp.tv_sec * 1000ULL + frame->timestamp.tv_usec / 1000);
+            const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+            if (now - stamp > 450 || (int32_t)(stamp - requested) < -75 ||
+                (int32_t)(stamp - atomic_load(&camera_awake_ms)) < 0) {
+                esp_camera_fb_return(frame);
+                continue;
+            }
+            if (frame->width != 320 || frame->height != 240 || frame->len != 320 * 240 * 2) {
+                err = ESP_ERR_INVALID_SIZE;
+            } else {
+                /* frame2jpg has a fixed-size output buffer. Check the EOI before
+                 * sending and retry at lower quality if it truncated a busy scene. */
+                for (int q = quality; q >= 20; q -= 15) {
+                    if (!frame2jpg(frame, (uint8_t)q, buf, len)) {
+                        err = ESP_FAIL;
+                        break;
+                    }
+                    if (*len >= 4 && (*buf)[*len - 2] == 0xff && (*buf)[*len - 1] == 0xd9 &&
+                        generation == atomic_load(&camera_generation)) {
+                        if (captured_ms) *captured_ms = stamp;
+                        err = ESP_OK;
+                        break;
+                    }
+                    free(*buf);
+                    *buf = NULL;
+                    *len = 0;
+                    if (generation != atomic_load(&camera_generation)) break;
+                }
+            }
+            esp_camera_fb_return(frame);
+            break;
         }
-        esp_camera_fb_return(frame);
     }
     xSemaphoreGive(camera_lock);
     return err;
+}
+
+esp_err_t device_hw_capture_jpeg_quality(int quality, uint8_t **buf, size_t *len)
+{
+    return device_hw_capture_frame(quality, buf, len, NULL);
+}
+
+esp_err_t device_hw_capture_jpeg(uint8_t **buf, size_t *len)
+{
+    return device_hw_capture_jpeg_quality(75, buf, len);
 }
 
 static esp_err_t display_spi_write(const void *bytes, size_t len, bool data)
@@ -628,11 +835,18 @@ static const uint8_t *display_glyph(char value)
 {
     static const uint8_t percent[] = {0x63,0x13,0x08,0x64,0x63};
     static const uint8_t slash[] = {0x60,0x18,0x04,0x02,0x01};
+    static const uint8_t dot[] = {0x00,0x60,0x60,0x00,0x00};
+    static const uint8_t dash[] = {0x08,0x08,0x08,0x08,0x08};
+    static const uint8_t colon[] = {0x00,0x36,0x36,0x00,0x00};
     int letter = toupper((unsigned char)value);
     if (letter >= 'A' && letter <= 'Z') return status_font[letter - 'A'];
     if (letter >= '0' && letter <= '9') return digit_font[letter - '0'];
     if (letter == '%') return percent;
-    return letter == '/' ? slash : NULL;
+    if (letter == '/') return slash;
+    if (letter == '.') return dot;
+    if (letter == '-') return dash;
+    if (letter == ':') return colon;
+    return NULL;
 }
 
 static esp_err_t display_line(int top, const char *text, uint16_t color, int scale)
@@ -890,6 +1104,8 @@ static esp_err_t verify_display_select(bool high)
                         TAG, "LCD select readback");
     ESP_RETURN_ON_FALSE(((input & PCA_LCD_CS) != 0) == high, ESP_ERR_INVALID_RESPONSE, TAG,
                         "LCD chip select did not reach %d with PCA inputs 0x%02x", high, input);
+    ESP_RETURN_ON_FALSE((input & (PCA_CAMERA_POWER_DOWN | PCA_PA_ENABLE)) == PCA_CAMERA_POWER_DOWN,
+                        ESP_ERR_INVALID_RESPONSE, TAG, "unsafe camera or PA at LCD startup: 0x%02x", input);
     return ESP_OK;
 }
 
@@ -969,7 +1185,8 @@ static esp_err_t init_display(void)
     ESP_RETURN_ON_ERROR(gpio_config(&dc), TAG, "LCD data/command GPIO39");
     ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI3_HOST, &spi, SPI_DMA_CH_AUTO), TAG, "LCD SPI");
     ESP_RETURN_ON_ERROR(spi_bus_add_device(SPI3_HOST, &device, &lcd_spi), TAG, "LCD SPI port");
-    ESP_RETURN_ON_ERROR(expander_set(PCA_CAMERA_POWER_DOWN, false), TAG, "LCD shared rail");
+    /* SZPI PCA9557 IO0 selects ST7789. IO2 is DVP_PWDN only. Keep it high
+     * while programming the LCD and illuminating the standby indicator. */
     ESP_RETURN_ON_ERROR(verify_display_select(false), TAG, "ST7789 chip select low");
     ESP_RETURN_ON_ERROR(verify_display_select(true), TAG, "ST7789 chip select idle");
     ESP_LOGI(TAG, "PCA9557 LCD CS responds low and high");
@@ -978,6 +1195,9 @@ static esp_err_t init_display(void)
     ESP_RETURN_ON_ERROR(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, LCD_BACKLIGHT_DUTY),
                         TAG, "LCD backlight duty");
     ESP_RETURN_ON_ERROR(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0), TAG, "LCD backlight on");
+    vTaskDelay(1);
+    ESP_RETURN_ON_FALSE(ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) == LCD_BACKLIGHT_DUTY,
+                        ESP_ERR_INVALID_RESPONSE, TAG, "LCD backlight duty readback");
     ESP_LOGI(TAG, "LCD boot screen transferred, SPI mode 3 %d Hz, GPIO42 PWM duty %u/1023 (active low)",
              LCD_SPI_CLOCK_HZ, (unsigned)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
     return ESP_OK;
@@ -1003,6 +1223,7 @@ esp_err_t device_hw_display(const char *status)
         line = newline == NULL ? "" : newline + 1;
     }
     if (err == ESP_OK) status_visible = true;
+    else atomic_store(&display_ok, false);
     xSemaphoreGive(display_lock);
     return err;
 }
@@ -1018,7 +1239,19 @@ esp_err_t device_hw_init(void)
     audio_ok = audio == ESP_OK;
     esp_err_t camera = init_camera();
     camera_ok = camera == ESP_OK;
+    /* Repeat the safe write even after failed camera probe or standby I/O.
+     * Do not start a usable session if the board cannot be put in standby. */
+    esp_err_t standby = ESP_ERR_INVALID_STATE;
+    for (unsigned i = 0; i < 3 && standby != ESP_OK; ++i) {
+        standby = expander_set(PCA_LCD_CS, true);
+        if (standby != ESP_OK) vTaskDelay(1);
+    }
+    ESP_RETURN_ON_ERROR(standby, TAG, "board standby");
     esp_err_t display = init_display();
+    if (display != ESP_OK) {
+        expander_set(PCA_LCD_CS, true);
+        ESP_LOGE(TAG, "LCD unavailable; local activation blocked");
+    }
     display_ok = display == ESP_OK;
     if (display_ok) {
         esp_err_t touch = device_touch_init(board_bus);
@@ -1036,5 +1269,5 @@ esp_err_t device_hw_init(void)
     }
     ESP_LOGI(TAG, "hardware audio=%s camera=%s display=%s", esp_err_to_name(audio),
              esp_err_to_name(camera), esp_err_to_name(display));
-    return ESP_OK;
+    return display;
 }

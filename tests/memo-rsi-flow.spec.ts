@@ -145,7 +145,8 @@ describe('Memo-RSI proactive end-to-end flow', () => {
 
     const masterPrompts = host.deliveries.mock.calls.filter(([d]) => d.sessionId === host.runtime.masterId)
     expect(masterPrompts.some(p => p[0].text.includes('traceId=tr_flow_1') && p[0].text.includes('feishu:om_old'))).toBe(true)
-    expect(sidecar.decisions.get('tr_flow_1')).toMatchObject({ outcome: 'worker_dispatched' })
+    expect(sidecar.decisions.get('tr_flow_1')).toMatchObject({ outcome: 'queued', requestId: 'kairos-proactive:tr_flow_1' })
+    expect(sidecar.decisions.get('tr_flow_1')).not.toHaveProperty('outboxIds')
 
     // 3. Telemetry correlates an ignored outbox settlement back to the sidecar
     host.runtime.outbox.send({

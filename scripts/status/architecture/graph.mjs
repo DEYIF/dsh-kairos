@@ -237,7 +237,8 @@ export async function buildMemoryGraph(config = {}) {
     ? ledger.activeIndexDir
     : ''
 
-  const cacheKey = `${dataDir}|${indexVersion}|${hotIds.length}|${coldIds.length}|${Object.keys(revoked).length}|${activeRel}`
+  const revisions = hotIds.map(sid => [sid, sources[sid]?.revision])
+  const cacheKey = JSON.stringify([dataDir, indexVersion, revisions, coldIds.length, Object.keys(revoked), activeRel])
   const cachedGraph = graphCache.get(cacheKey)
   if (cachedGraph) return cachedGraph
 
@@ -297,19 +298,34 @@ export async function buildMemoryGraph(config = {}) {
     })
   }
 
+  // While the new index is building, old passages (and their graph-only endpoints)
+  // may no longer belong to the current revision, or may depend on a revoked source.
+  const admissible = sid => {
+    if (!sid || sid in revoked) return false
+    const entry = cache[sid + '@' + (sources[sid]?.revision || '1')]
+    if (entry?.decision && entry.decision !== 'write') return false
+    return Object.entries(entry?.contextRevisions || {}).every(([id, revision]) =>
+      !(id in revoked) && sources[id]?.revision === revision)
+  }
+  const cold = new Set(coldIds)
+  const scoped = ledger.formationVersion >= 2
+  const eventsList = (Array.isArray(episodic?.events) ? episodic.events : [])
+    .filter(e => admissible(e.episode_id) && (!scoped || cold.has(e.episode_id)))
+  const visibleNames = new Set(eventsList.flatMap(e => e.entities || []))
+  const visibleFacts = new Set(eventsList.flatMap(e => (e.semantic || []).map(t => JSON.stringify(t))))
+
   // 1. Cold graph entity nodes with real entity embeddings
   if (Array.isArray(entityList)) {
     entityList.forEach((name, idx) => {
+      if (scoped && !visibleNames.has(name)) return
       const vec = entityEmb?.vectors[idx]
       ensureEntity(name, vec)
     })
   }
 
   // 2. Cold graph episodic passage nodes + triples
-  const eventsList = Array.isArray(episodic?.events) ? episodic.events : []
   for (const ev of eventsList) {
     const sid = String(ev?.episode_id || '')
-    if (!sid || sid in revoked) continue
     const src = sources[sid] || {}
     const modality = String(src.modality || ev.title || 'unknown')
     const fullText = String(ev.rewrite || src.text || '')
@@ -329,6 +345,12 @@ export async function buildMemoryGraph(config = {}) {
     const vec = Number.isInteger(ev.idx) ? passageEmb?.vectors[ev.idx] : undefined
     if (vec) vectorById.set(pId, vec)
 
+    for (const name of (ev.entities || [])) {
+      const entity = ensureEntity(name)
+      if (entity && !entity.sourceIds.includes(sid)) entity.sourceIds.push(sid)
+      if (entity) addEdge(pId, entity.id, 'mention', '提及', sid)
+    }
+
     for (const triple of (Array.isArray(ev.triples) ? ev.triples : [])) {
       if (!Array.isArray(triple) || triple.length < 3) continue
       const [subj, pred, obj] = triple.map(x => String(x || '').trim())
@@ -347,6 +369,7 @@ export async function buildMemoryGraph(config = {}) {
   const semTriples = Array.isArray(semantic?.triples) ? semantic.triples : []
   semTriples.forEach((triple, idx) => {
     if (!Array.isArray(triple) || triple.length < 3) return
+    if (scoped && !visibleFacts.has(JSON.stringify(triple))) return
     const [subj, pred, obj] = triple.map(x => String(x || '').trim())
     if (!subj || !obj) return
     const semId = `sem:${idx}`
@@ -369,7 +392,7 @@ export async function buildMemoryGraph(config = {}) {
 
   // 4. Hot buffer items (not yet rebuilt into cold index)
   for (const sid of hotIds) {
-    if (!sid || sid in revoked || nodeMap.has(`p:${sid}`)) continue
+    if (!admissible(sid) || nodeMap.has(`p:${sid}`)) continue
     const src = sources[sid]
     if (!src || typeof src !== 'object') continue
     const rev = String(src.revision || '1')

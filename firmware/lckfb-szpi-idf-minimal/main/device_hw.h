@@ -17,6 +17,10 @@ bool device_hw_display_ready(void);
 
 /* Enable the AFE feeder only while a capture session needs microphone data. */
 void device_hw_audio_capture(bool enabled);
+/* Revoke access immediately; perform the physical shutdown on its own task. */
+void device_hw_set_privacy(bool blocked);
+esp_err_t device_hw_power_down(void);
+void device_hw_acoustic_levels(unsigned *mic, unsigned *reference, unsigned *similarity);
 /* Call from one capture task. Returns processed 16 kHz mono PCM and its VAD state. */
 esp_err_t device_hw_audio_read(int16_t *pcm, size_t capacity_samples,
                                size_t *samples_read, bool *speech);
@@ -28,6 +32,13 @@ esp_err_t device_hw_audio_stop(void);
 esp_err_t device_hw_audio_write(const int16_t *pcm, size_t samples);
 /* The caller owns the JPEG buffer and releases it with free(). */
 esp_err_t device_hw_capture_jpeg(uint8_t **buf, size_t *len);
+/* Same as device_hw_capture_jpeg with an explicit JPEG quality in [20, 90]. */
+esp_err_t device_hw_capture_jpeg_quality(int quality, uint8_t **buf, size_t *len);
+/* Timestamp is the first DMA buffer time in the esp_timer boot clock. */
+esp_err_t device_hw_capture_frame(int quality, uint8_t **buf, size_t *len, uint32_t *captured_ms);
+void device_hw_camera_sleep(void);
+bool device_hw_camera_active(void);
+void device_hw_audio_duck(bool enabled);
 esp_err_t device_hw_display(const char *status);
 
 typedef struct {

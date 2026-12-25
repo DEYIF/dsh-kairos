@@ -45,6 +45,21 @@ describe('ESP32 output channel', () => {
     vi.unstubAllGlobals()
   })
 
+  it('distinguishes system cancellation from user interruption in channel receipts', async () => {
+    const receipt = vi.fn()
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response('{"status":"interrupted","systemCancelled":true}'))
+      .mockResolvedValueOnce(new Response('{"status":"interrupted"}')))
+    try {
+      for (const id of ['cancelled', 'barge-in']) {
+        await expect(esp32Kind.channel?.send({ commands: {} }, message({ id }), receipt)).resolves.toBe('gone')
+      }
+      expect(receipt.mock.calls).toEqual([['cancelled'], ['interrupted']])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('does not retry interrupted or uncertain playback and requires a device receipt for sent', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response('{"status":"interrupted"}'))

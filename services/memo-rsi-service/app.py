@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from audio_cue import classify_audio_cue
 from config import FakeChatBackend, FakeEmbeddingBackend, QwenChatBackend, QwenEmbeddingBackend, ServiceConfig
@@ -49,6 +49,15 @@ class ObserveRequest(BaseModel):
     activeSessionHint: str | None = None
 
 
+class AgentTraceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observationId: str = Field(min_length=1)
+    modality: Literal["feishu", "voice", "vision", "audio_cue"]
+    occurredAt: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    owner: str | None = None
+
+
 class AudioCueRequest(BaseModel):
     observationId: str = Field(min_length=1)
     wavPath: str = Field(min_length=1)
@@ -64,6 +73,9 @@ class FeedbackRequest(BaseModel):
     linkedTraceId: str | None = None
     modality: Literal["feishu", "voice", "vision", "audio_cue"] | None = None
     occurredAt: str
+    serviceId: str | None = Field(default=None, min_length=1)
+    action: str | None = Field(default=None, min_length=1)
+    preference: Literal["keep", "reduce", "pause"] | None = None
 
 
 class RollbackRequest(BaseModel):
@@ -71,8 +83,17 @@ class RollbackRequest(BaseModel):
     reason: str = Field(min_length=1)
 
 
-class TraceDecisionRequest(BaseModel):
-    outcome: Literal["silenced", "deferred", "notified", "worker_dispatched"]
+class TraceScope(BaseModel):
+    actor: str | None = None
+    serviceId: str | None = None
+    action: str | None = None
+    actionId: str | None = None
+    runId: str | None = None
+
+
+class TraceDecisionRequest(TraceScope):
+    outcome: Literal["queued", "silenced", "deferred", "notified", "worker_dispatched"]
+    requestId: str | None = None
     channels: list[str] = Field(default_factory=list)
     sessionId: str | None = None
     playbookVersionAtRouter: int | None = None
@@ -81,13 +102,28 @@ class TraceDecisionRequest(BaseModel):
     rationale: str | None = None
 
 
-class TraceReactionRequest(BaseModel):
-    kind: Literal["explicit_feedback", "barge_in", "ignored", "acknowledged", "material_used", "post_intervention_observation"]
+class DeliveryEvent(TraceScope):
+    eventId: str | None = Field(default=None, min_length=1)
+    at: str | None = None
+    ticketId: str | None = None
+    playbackId: str | None = None
+
+
+class DeliveryRequest(DeliveryEvent):
+    traceId: str | None = None
+    outboxId: str = Field(min_length=1)
+    status: str = Field(min_length=1)
+    channel: str | None = None
+    messageIds: list[str] = Field(default_factory=list)
+
+
+class TraceReactionRequest(DeliveryEvent):
+    kind: Literal["explicit_feedback", "barge_in", "dismissed", "ignored", "acknowledged", "material_used", "post_intervention_observation"]
     polarity: Literal["positive", "negative", "neutral"]
     text: str | None = None
-    at: str | None = None
     outboxId: str | None = None
-    ticketId: str | None = None
+    messageId: str | None = None
+    status: str | None = None
 
 
 class ServiceRuntime:
@@ -216,19 +252,52 @@ def create_app(config: ServiceConfig | None = None) -> FastAPI:
 
     @app.post("/rsi/feedback")
     async def rsi_feedback(req: FeedbackRequest) -> dict[str, Any]:
-        return await rt.rsi.apply_explicit_feedback(req.model_dump())
+        try:
+            return await rt.rsi.apply_explicit_feedback(req.model_dump(exclude_none=True))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+
+    @app.get("/rsi/preferences")
+    def preferences(actor: str, serviceId: str, action: str) -> dict[str, Any]:
+        return rt.traces.preference(actor, serviceId, action)
 
     @app.post("/rsi/reflect")
     async def rsi_reflect() -> dict[str, Any]:
         return await rt.rsi.run_slow_reflection()
 
+    @app.post("/traces/agent")
+    def agent_trace(req: AgentTraceRequest) -> dict[str, Any]:
+        if rt.memory.revoked_sources({req.observationId}):
+            raise HTTPException(status_code=409, detail="Observation was revoked")
+        trace = rt.traces.create(
+            observation_id=req.observationId, modality=req.modality, occurred_at=req.occurredAt,
+            observation_text=req.text, retrieved_evidence=[], decision="OBSERVED",
+            playbook_version=rt.playbook.active().version, memory_index_version=rt.memory.stats()["memoryIndexVersion"],
+        )
+        response: dict[str, Any] = {"traceId": trace.traceId}
+        if req.owner and (policy := rt.rsi.delivery_policy(req.owner, req.occurredAt)):
+            response["deliveryPolicy"] = policy
+        return response
+
     @app.post("/traces/{trace_id}/decision")
     def trace_decision(trace_id: str, req: TraceDecisionRequest) -> dict[str, Any]:
         try:
-            rec = rt.traces.set_router_decision(trace_id, req.model_dump())
+            rec = rt.traces.set_router_decision(trace_id, req.model_dump(exclude_none=True))
             return {"ok": True, "traceId": rec.traceId}
         except KeyError as err:
             raise HTTPException(status_code=404, detail=str(err)) from err
+        except ValueError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+
+    @app.post("/traces/delivery")
+    def trace_delivery(req: DeliveryRequest) -> dict[str, Any]:
+        try:
+            matched = rt.traces.record_delivery_outcome(req.outboxId, req.model_dump(exclude_none=True))
+            return {"ok": True, "matchedTraceId": matched}
+        except KeyError as err:
+            raise HTTPException(status_code=404, detail=str(err)) from err
+        except ValueError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
 
     @app.post("/traces/{trace_id}/reaction")
     def trace_reaction(trace_id: str, req: TraceReactionRequest) -> dict[str, Any]:
@@ -237,6 +306,8 @@ def create_app(config: ServiceConfig | None = None) -> FastAPI:
             return {"ok": True, "traceId": rec.traceId}
         except KeyError as err:
             raise HTTPException(status_code=404, detail=str(err)) from err
+        except ValueError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
 
     @app.post("/traces/reaction-by-delivery")
     def trace_reaction_by_delivery(req: TraceReactionRequest) -> dict[str, Any]:
@@ -254,6 +325,7 @@ def create_app(config: ServiceConfig | None = None) -> FastAPI:
                 "occurredAt": t.occurredAt,
                 "decision": t.decision,
                 "routerOutcome": (t.routerDecision or {}).get("outcome"),
+                "deliveryOutcomes": t.deliveryOutcomes,
                 "reactions": t.reactions,
             }
             for t in rt.traces.recent(15)

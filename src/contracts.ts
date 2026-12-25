@@ -54,7 +54,7 @@ export interface OutboundMessage {
 
 export interface SourceChannel<C> {
   allowed?(address: Record<string, string>, config: C): boolean
-  send(host: { commands: unknown }, message: OutboundMessage): Promise<'sent' | 'gone'>
+  send(host: { commands: unknown }, message: OutboundMessage, receipt?: (status: string, messageIds?: string[]) => void): Promise<'sent' | 'gone'>
   link(address: Record<string, string>, links: { repository?: string; feishu?: unknown }): ChannelLink
 }
 

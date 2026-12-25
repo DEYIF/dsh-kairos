@@ -6,7 +6,11 @@ const buttons = {
   stop: document.getElementById('stop'),
   open: document.getElementById('open'),
 }
-const serviceRows = ['server', 'feishu', 'voice', 'esp32']
+const serviceRows = ['server', 'memoRsi', 'feishu', 'voice', 'esp32', 'tunnel']
+const videoToggle = document.getElementById('video-toggle')
+const videoImg = document.getElementById('esp32-video')
+const videoNote = document.getElementById('video-note')
+let streaming = false
 const supervisorLabels = { starting: '启动中', running: '运行中', stopping: '停止中', stopped: '已停止', error: '异常', orphaned: '服务在运行，Supervisor 已退出' }
 let status
 let refreshInFlight
@@ -42,9 +46,11 @@ function render() {
     const service = status?.services?.[name]
     let text = error ? '状态未知' : '等待检查'
     if (service?.ready) text = '就绪'
+    else if (name === 'tunnel' && service?.enabled === false && service?.publicUrl) text = '外部隧道已配置'
     else if (service?.enabled === false) text = '未启用'
     else if (service) text = service.alive ? '运行中' : '未就绪'
-    document.getElementById(name).textContent = text
+    const rowEl = document.getElementById(name)
+    if (rowEl) rowEl.textContent = text
   }
   errorText.textContent = error || status?.operation?.error || ''
   errorText.hidden = !errorText.textContent
@@ -93,4 +99,30 @@ buttons.refresh.addEventListener('click', () => { void refresh() })
 buttons.start.addEventListener('click', () => { void action('start') })
 buttons.stop.addEventListener('click', () => { void action('stop') })
 buttons.open.addEventListener('click', () => { void action('open-kairos') })
+if (videoToggle && videoImg && videoNote) {
+  const stopPreview = message => {
+    streaming = false
+    videoImg.removeAttribute('src')
+    videoImg.hidden = true
+    videoToggle.textContent = '开启实时预览'
+    videoNote.textContent = message || '按需拉流（12fps MJPEG），关闭后 ESP32 自动停止推流。'
+  }
+  videoToggle.addEventListener('click', () => {
+    if (streaming) {
+      stopPreview()
+      return
+    }
+    streaming = true
+    videoToggle.textContent = '停止预览'
+    videoNote.textContent = '正在连接 ESP32 实时画面…'
+    videoImg.hidden = false
+    videoImg.src = `/api/esp32/stream?fps=12&quality=60&t=${Date.now()}`
+  })
+  videoImg.addEventListener('load', () => {
+    if (streaming) videoNote.textContent = '实时预览中（12fps MJPEG），点击“停止预览”即释放带宽。'
+  })
+  videoImg.addEventListener('error', () => {
+    if (streaming) stopPreview('无法拉取画面：请确认 ESP32 已上线且网关已启动。')
+  })
+}
 void refresh()

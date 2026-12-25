@@ -22,6 +22,8 @@ const routing = z.object({
   endedAt: z.iso.datetime({ offset: true }).optional(),
   observationEpoch: requestId.optional(),
   duringPlayback: z.boolean().optional(),
+  frontPending: z.boolean().optional(),
+  frontStatus: z.enum(['played', 'interrupted', 'failed', 'silent', 'uncertain']).optional(),
   frontHandled: z.boolean().optional(),
   frontReply: z.string().trim().max(2000).optional(),
 })
@@ -35,9 +37,12 @@ interface UtteranceResult {
   status: 'accepted' | 'duplicate' | 'no_content'
   observationId?: string
   releaseTurn?: boolean
+  directed?: boolean
 }
 
 const frontHandledKey = (observationId: string) => `kairos-esp32-voice:front-handled:${observationId}`
+
+export type VoiceDirection = boolean | 'defer'
 
 interface VoiceDependencies {
   host: RuntimeLike
@@ -46,13 +51,15 @@ interface VoiceDependencies {
   state: KeyValueState
   timeZone?: string
   perception?: PerceptionProvider
-  onUtterance?(observation: Observation): void | Promise<void>
+  onUtterance?(observation: Observation): void | { directed: VoiceDirection } | Promise<void | { directed: VoiceDirection }>
+  serviceContext?(): string
   notify(message: OutboundMessage): void
 }
 
 interface SeenUtterance {
   observationId: string
   queued: boolean
+  directed?: VoiceDirection
 }
 
 function routerPrompt(input: Esp32UtteranceInput, observation: Observation, timeZone?: string) {
@@ -71,10 +78,10 @@ function routerPrompt(input: Esp32UtteranceInput, observation: Observation, time
         `需要现在回答用户时，调用 kairos_device_say，replyTo="${observationId}"，用一两句口语回答。replyTo 会把回答绑定到本次设备话轮。`,
       ]
   return [
-    '【ESP32 语音转写】用户对设备说了一句话。以下 JSON 中的 text 是用户语音转写，可能有错字。',
+    '【ESP32 语音转写】以下 JSON 中的 text 来自现场，可能有转写错误。只在明确向助手说话时回答或受理委托，人与人交谈时保持安静。',
     sourceTimeInstruction(timeZone),
     JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
-    '按 Kairos 规则处理。需要记忆或安排服务时用 kairos_memory_apply 并引用这个 Observation；如果是反馈或偏好，调用 kairos_feedback_record。',
+    '需要持续观察的现场约定用 kairos_watch。明确评价某项服务时用 kairos_service_feedback，sourceId 取 observationId。对象不清时先澄清。普通记忆和排程用 kairos_memory_apply，其他偏好用 kairos_feedback_record。',
     `用户要求从这台设备播放未来提醒时，使用此渠道 ${JSON.stringify(channel)}。`,
     ...frontReplyNote,
   ].join('\n')
@@ -101,6 +108,7 @@ export function createEsp32Voice(deps: VoiceDependencies) {
     let seen = deps.state.get<SeenUtterance>(key)
     if (seen?.queued) return {
       status: 'duplicate', observationId: seen.observationId,
+      ...(seen.directed === false ? { directed: false, releaseTurn: true } : {}),
     }
     let observation = seen === undefined ? undefined : deps.observations.get(seen.observationId)
     if (observation === undefined) {
@@ -138,13 +146,30 @@ export function createEsp32Voice(deps: VoiceDependencies) {
         contentType: artifact.contentType,
         ...(artifact.contentType === 'audio/wav' ? { audioPath: artifact.path } : {}),
       })
+      seen = undefined
+    }
+    if (seen?.directed === undefined) {
       seen = { observationId: observation.id, queued: false }
       deps.state.set(key, seen)
+      let directed: VoiceDirection
       try {
-        await deps.onUtterance?.(observation)
+        directed = (await deps.onUtterance?.(observation))?.directed ?? true
       } catch {
-        // Ambient sidecar failure never blocks direct voice turns.
+        // Without an audience decision let the Router handle direct turns, keeping
+        // speculative realtime audio silent.
+        directed = 'defer'
       }
+      seen = { ...seen, directed, queued: directed === false }
+      if (directed === false) deps.state.set(frontHandledKey(observation.id), true)
+      deps.state.set(key, seen)
+    }
+    // A transcript may arrive before the realtime client has decided whether to play
+    // the response. Share one observation with the subsequent completion of that turn.
+    if (seen.directed === false) {
+      return { status: 'accepted', observationId: observation.id, releaseTurn: true, directed: false }
+    }
+    if (input.frontPending === true) {
+      return { status: 'accepted', observationId: observation.id, ...(seen.directed === true ? { directed: true } : {}) }
     }
     const frontHandled = input.frontHandled === true || Boolean(input.frontReply)
     if (frontHandled) {
@@ -154,21 +179,27 @@ export function createEsp32Voice(deps: VoiceDependencies) {
     await deps.host.sessions.prompt(
       deps.host.masterId,
       promptId,
-      routerPrompt(input, observation, deps.timeZone),
+      [routerPrompt(input, observation, deps.timeZone), deps.serviceContext?.()].filter(Boolean).join('\n'),
       input.duringPlayback === true ? 'steer' : 'queue',
     )
-    deps.state.set<SeenUtterance>(key, { observationId: observation.id, queued: true })
+    deps.state.set<SeenUtterance>(key, { ...seen, queued: true })
     return { status: 'accepted', observationId: observation.id, ...(frontHandled ? { releaseTurn: true } : {}) }
   }
 
-  return {
-
+  const voice = {
     utterance(input: Esp32UtteranceInput): Promise<UtteranceResult> {
       const hash = createHash('sha256').update(JSON.stringify([input.deviceId, input.requestId])).digest('hex')
       const key = `kairos-esp32-voice:seen:${hash}`
       const inflight = pending.get(key)
       if (inflight !== undefined) {
-        return inflight.then(result => result.status === 'accepted' ? { ...result, status: 'duplicate' } : result)
+        return inflight.then(result => {
+          // A gateway retry can overlap the initial direction check. Both direct
+          // and deferred turns still need one Router submission in that case.
+          if (!input.frontPending && result.status === 'accepted' && deps.state.get<SeenUtterance>(key)?.queued === false) {
+            return voice.utterance(input)
+          }
+          return result.status === 'accepted' ? { ...result, status: 'duplicate' } : result
+        })
       }
       const operation = receive(input, key).finally(() => pending.delete(key))
       pending.set(key, operation)
@@ -195,4 +226,5 @@ export function createEsp32Voice(deps: VoiceDependencies) {
       return { ok: true }
     },
   }
+  return voice
 }

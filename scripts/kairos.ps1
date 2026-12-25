@@ -98,6 +98,9 @@ $voiceGatewayPidPath = Join-Path $runDir 'voice-gateway.pid'
 $esp32BridgeOut = Join-Path $logDir 'esp32-bridge.out.log'
 $esp32BridgeErr = Join-Path $logDir 'esp32-bridge.err.log'
 $esp32BridgePidPath = Join-Path $runDir 'esp32-bridge.pid'
+$esp32TunnelOut = Join-Path $logDir 'esp32-tunnel.out.log'
+$esp32TunnelErr = Join-Path $logDir 'esp32-tunnel.err.log'
+$esp32TunnelPidPath = Join-Path $runDir 'esp32-tunnel.pid'
 $esp32GatewayDir = Join-Path $dataDir 'device-gateway'
 $esp32GatewayToken = Join-Path $esp32GatewayDir 'device.token'
 $esp32GatewayCert = Join-Path $esp32GatewayDir 'server.cert.pem'
@@ -129,6 +132,26 @@ if ($cfg.PSObject.Properties.Name -contains 'esp32BridgeEnabled') {
 $esp32BridgePort = 8790
 if ($cfg.PSObject.Properties.Name -contains 'esp32BridgePort') {
   $esp32BridgePort = [int]$cfg.esp32BridgePort
+}
+$esp32TunnelEnabled = $false
+if ($cfg.PSObject.Properties.Name -contains 'esp32TunnelEnabled') {
+  $esp32TunnelEnabled = [bool]$cfg.esp32TunnelEnabled
+}
+$esp32TunnelExe = ''
+if ($cfg.PSObject.Properties.Name -contains 'esp32TunnelExe' -and $cfg.esp32TunnelExe) {
+  $esp32TunnelExe = [string]$cfg.esp32TunnelExe
+}
+$esp32TunnelArgs = @()
+if ($cfg.PSObject.Properties.Name -contains 'esp32TunnelArgs' -and $cfg.esp32TunnelArgs) {
+  $esp32TunnelArgs = @($cfg.esp32TunnelArgs | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+$esp32TunnelPublicUrl = ''
+if ($cfg.PSObject.Properties.Name -contains 'esp32TunnelPublicUrl' -and $cfg.esp32TunnelPublicUrl) {
+  $esp32TunnelPublicUrl = [string]$cfg.esp32TunnelPublicUrl
+}
+$autoStartOnLogon = $false
+if ($cfg.PSObject.Properties.Name -contains 'autoStartOnLogon') {
+  $autoStartOnLogon = [bool]$cfg.autoStartOnLogon
 }
 
 $profileName = 'kairos'
@@ -168,6 +191,7 @@ $serverPattern = "--profile\s+$([regex]::Escape($profileName))"
 $bridgePattern = 'feishu-bridge\.mjs'
 $voiceGatewayPattern = 'src[\\/]index\.mjs'
 $esp32BridgePattern = 'esp32-device-gateway\.mjs'
+$esp32TunnelPattern = if ($esp32TunnelExe) { [regex]::Escape([System.IO.Path]::GetFileName($esp32TunnelExe)) } else { '' }
 $supervisorPattern = 'kairos\.ps1.*supervise'
 
 function Ensure-Dirs {
@@ -480,6 +504,61 @@ function Wait-Esp32BridgeReady([int]$seconds = 20) {
   return $false
 }
 
+function Get-Esp32TunnelPid {
+  if (-not (Test-Path -LiteralPath $esp32TunnelPidPath)) { return 0 }
+  try {
+    return [int](Get-Content -LiteralPath $esp32TunnelPidPath -Raw).Trim()
+  } catch {
+    return 0
+  }
+}
+
+function Test-Esp32TunnelReady {
+  if (-not $esp32TunnelEnabled) { return $false }
+  $pidValue = Get-Esp32TunnelPid
+  return (Test-ExpectedProcess $pidValue $esp32TunnelPattern)
+}
+
+function Start-Esp32TunnelProcess {
+  if (-not $esp32TunnelEnabled) { return $null }
+  if ([string]::IsNullOrWhiteSpace($esp32TunnelExe) -or -not (Test-Path -LiteralPath $esp32TunnelExe)) {
+    Append-Log "esp32 tunnel skipped: missing esp32TunnelExe ($esp32TunnelExe)"
+    return $null
+  }
+  if (Test-Esp32TunnelReady) {
+    Append-Log 'esp32 tunnel already running'
+    return $null
+  }
+  Rotate-Log $esp32TunnelOut
+  Rotate-Log $esp32TunnelErr
+  $formattedArgs = @($esp32TunnelArgs | ForEach-Object {
+    if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ }
+  })
+  $launch = @{
+    FilePath = $esp32TunnelExe
+    WorkingDirectory = (Split-Path -Parent $esp32TunnelExe)
+    WindowStyle = 'Hidden'
+    RedirectStandardOutput = $esp32TunnelOut
+    RedirectStandardError = $esp32TunnelErr
+    PassThru = $true
+  }
+  if ($formattedArgs.Count -gt 0) {
+    $launch.ArgumentList = $formattedArgs
+  }
+  $process = Start-Process @launch
+  [System.IO.File]::WriteAllText($esp32TunnelPidPath, [string]$process.Id, [Text.UTF8Encoding]::new($false))
+  Append-Log "esp32 tunnel started pid=$($process.Id) exe=$esp32TunnelExe"
+  return $process
+}
+
+function Stop-Esp32TunnelProcess {
+  $processId = Get-Esp32TunnelPid
+  if ($processId -gt 0) {
+    Stop-Tree $processId $esp32TunnelPattern
+  }
+  Remove-Item -LiteralPath $esp32TunnelPidPath -Force -ErrorAction SilentlyContinue
+}
+
 function Test-MemoRsiReady {
   if (-not $memoRsiEnabled) { return $true }
   return Test-Http ("http://127.0.0.1:{0}/health" -f $memoRsiPort)
@@ -751,9 +830,24 @@ function Install-Task {
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew `
     -RestartCount 0
-  Register-ScheduledTask -TaskName ([string]$cfg.taskName) -Action $action -Principal $principal -Settings $settings -Description 'Kairos background supervisor (manual start/stop).' -Force | Out-Null
+  $registerArgs = @{
+    TaskName = ([string]$cfg.taskName)
+    Action = $action
+    Principal = $principal
+    Settings = $settings
+    Description = 'Kairos background supervisor (manual start/stop).'
+    Force = $true
+  }
+  if ($autoStartOnLogon) {
+    $registerArgs.Trigger = (New-ScheduledTaskTrigger -AtLogOn -User ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME))
+  }
+  Register-ScheduledTask @registerArgs | Out-Null
   Write-Host "Installed scheduled task: $($cfg.taskName)"
-  Write-Host "No trigger is configured. Start it with: kairos.cmd start"
+  if ($autoStartOnLogon) {
+    Write-Host "Auto-start trigger: AtLogOn ($($env:USERDOMAIN)\$($env:USERNAME)). Start now with: kairos.cmd start"
+  } else {
+    Write-Host "No trigger is configured. Start it with: kairos.cmd start"
+  }
 }
 
 function Uninstall-Task {
@@ -787,6 +881,10 @@ function Start-Kairos {
     if ($esp32BridgeEnabled -and -not (Test-Esp32BridgeReady)) {
       $espBridge = Start-Esp32BridgeProcess
       if ($espBridge -and (Wait-Esp32BridgeReady 10)) { Write-Host "ESP32 bridge is running." }
+    }
+    if ($esp32TunnelEnabled -and -not (Test-Esp32TunnelReady)) {
+      $espTunnel = Start-Esp32TunnelProcess
+      if ($espTunnel -and (Test-Esp32TunnelReady)) { Write-Host "ESP32 tunnel is running." }
     }
     return
   }
@@ -833,6 +931,11 @@ function Start-Kairos {
         if (-not $espReady) { $espReady = Wait-Esp32BridgeReady 10 }
         Write-Host "ESP32 bridge: http://127.0.0.1:$esp32BridgePort ($(if ($espReady) { 'ready' } else { 'unavailable' }))"
       }
+      if ($esp32TunnelEnabled) {
+        $tunnelReady = Test-Esp32TunnelReady
+        $tunnelTarget = if ($esp32TunnelPublicUrl) { $esp32TunnelPublicUrl } else { "local :$esp32GatewayPort" }
+        Write-Host "ESP32 tunnel: $tunnelTarget ($(if ($tunnelReady) { 'ready' } else { 'unavailable' }))"
+      }
       return
     }
     if ($current -and $current.status -eq 'error') {
@@ -871,6 +974,7 @@ function Stop-Kairos {
     Stop-Tree ([int]$state.serverPid) $serverPattern
   }
   Stop-VoiceGatewayProcess
+  Stop-Esp32TunnelProcess
   Stop-Esp32BridgeProcess
   Stop-MemoRsiProcess
   Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
@@ -885,6 +989,7 @@ function Get-KairosStatus {
   $bridgePid = [int]$state.bridgePid
   $voicePid = Get-VoiceGatewayPid
   $esp32Pid = Get-Esp32BridgePid
+  $tunnelPid = Get-Esp32TunnelPid
   $serverAlive = Test-ExpectedProcess $serverPid $serverPattern
   $bridgeAlive = Test-ExpectedProcess $bridgePid $bridgePattern
   $supervisorAlive = Test-ExpectedProcess ([int]$state.supervisorPid) $supervisorPattern
@@ -908,6 +1013,7 @@ function Get-KairosStatus {
       feishu = @{ enabled = $feishuBridgeEnabled; ready = $(if ($feishuBridgeEnabled) { Test-BridgeReady } else { $false }); alive = $bridgeAlive; pid = $bridgePid; port = [int]$cfg.bridgePort }
       voice = @{ enabled = $voiceGatewayEnabled; ready = (Test-VoiceGatewayReady); alive = (Test-ExpectedProcess $voicePid $voiceGatewayPattern); pid = $voicePid; port = $voiceGatewayPort }
       esp32 = @{ enabled = $esp32BridgeEnabled; ready = (Test-Esp32BridgeReady); alive = (Test-ExpectedProcess $esp32Pid $esp32BridgePattern); pid = $esp32Pid; port = $esp32BridgePort }
+      tunnel = @{ enabled = $esp32TunnelEnabled; ready = (Test-Esp32TunnelReady); alive = (Test-ExpectedProcess $tunnelPid $esp32TunnelPattern); pid = $tunnelPid; publicUrl = $esp32TunnelPublicUrl }
       memoRsi = @{ enabled = $memoRsiEnabled; ready = (Test-MemoRsiReady); alive = (Test-ExpectedProcess (Get-MemoRsiPid) $memoRsiPattern); pid = (Get-MemoRsiPid); port = $memoRsiPort }
     }
     canStart = [bool]($task -and -not $managed -and -not $serverReady)
@@ -949,6 +1055,7 @@ function Show-Status {
   Write-Host "  memoRsi:       $(if (-not $services.memoRsi.enabled) { 'disabled' } elseif ($services.memoRsi.ready) { 'ready' } else { 'unavailable' }) (port $memoRsiPort, pid $($services.memoRsi.pid), alive $($services.memoRsi.alive))"
   Write-Host "  voiceGateway:  $(if (-not $services.voice.enabled) { 'disabled' } elseif ($services.voice.ready) { 'ready' } else { 'unavailable' }) (port $voiceGatewayPort, pid $($services.voice.pid), alive $($services.voice.alive))"
   Write-Host "  esp32Bridge:  $(if (-not $services.esp32.enabled) { 'disabled' } elseif ($services.esp32.ready) { 'ready' } else { 'unavailable' }) (port $esp32BridgePort, pid $($services.esp32.pid), alive $($services.esp32.alive))"
+  Write-Host "  esp32Tunnel:  $(if (-not $services.tunnel.enabled) { 'disabled' } elseif ($services.tunnel.ready) { 'ready' } else { 'unavailable' }) (pid $($services.tunnel.pid), alive $($services.tunnel.alive)$(if ($esp32TunnelPublicUrl) { ", url $esp32TunnelPublicUrl" }))"
   Write-Host "  statusUi:     $(if (Test-StatusUi) { 'ready' } else { 'unavailable' }) (port $statusPort, task $statusTaskName)"
   $url = Get-ServerUrl
   if ($url) { Write-Host "  url:           $url" }
@@ -1072,6 +1179,10 @@ function Show-Logs {
   Get-LogTail $esp32BridgeOut 20 | ForEach-Object { Write-Host "  $_" }
   Write-Host "ESP32 bridge stderr: $esp32BridgeErr"
   Get-LogTail $esp32BridgeErr 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "ESP32 tunnel stdout: $esp32TunnelOut"
+  Get-LogTail $esp32TunnelOut 20 | ForEach-Object { Write-Host "  $_" }
+  Write-Host "ESP32 tunnel stderr: $esp32TunnelErr"
+  Get-LogTail $esp32TunnelErr 20 | ForEach-Object { Write-Host "  $_" }
   Write-Host "Memo-RSI stdout: $memoRsiOut"
   Get-LogTail $memoRsiOut 20 | ForEach-Object { Write-Host "  $_" }
   Write-Host "Memo-RSI stderr: $memoRsiErr"
@@ -1089,6 +1200,8 @@ function Invoke-Supervisor {
   $bridge = $null
   $voiceGateway = $null
   $esp32Bridge = $null
+  $esp32Tunnel = $null
+  $nextTunnelRestartAt = [DateTime]::MinValue
   $finalStatus = 'stopped'
   $lastError = $null
   try {
@@ -1130,9 +1243,11 @@ function Invoke-Supervisor {
       Append-Log "esp32 bridge did not become ready within 15s"
     }
     $esp32Label = if ($esp32Bridge) { [string]$esp32Bridge.Id } else { 'external/none' }
+    $esp32Tunnel = Start-Esp32TunnelProcess
+    $tunnelLabel = if ($esp32Tunnel) { [string]$esp32Tunnel.Id } elseif ($esp32TunnelEnabled) { 'unavailable' } else { 'disabled' }
     $bridgeLabel = if ($bridge) { [string]$bridge.Id } else { 'disabled' }
     Write-State -Status 'running' -ServerPid $server.Id -BridgePid $bridgePidValue -SupervisorPid $PID
-    Append-Log "ready server=$($server.Id) bridge=$bridgeLabel voice=$voiceLabel esp32=$esp32Label"
+    Append-Log "ready server=$($server.Id) bridge=$bridgeLabel voice=$voiceLabel esp32=$esp32Label tunnel=$tunnelLabel"
     while ($true) {
       if (Test-Path -LiteralPath $stopPath) {
         Append-Log "stop requested"
@@ -1173,6 +1288,14 @@ function Invoke-Supervisor {
           }
         }
       }
+      if ($esp32TunnelEnabled -and -not (Test-Esp32TunnelReady)) {
+        if ((Get-Date) -ge $nextTunnelRestartAt) {
+          $exitCode = if ($esp32Tunnel -and $esp32Tunnel.HasExited) { $esp32Tunnel.ExitCode } else { 'not-running' }
+          Append-Log "esp32 tunnel unavailable (exit=$exitCode); restarting"
+          $esp32Tunnel = Start-Esp32TunnelProcess
+          $nextTunnelRestartAt = (Get-Date).AddSeconds(5)
+        }
+      }
       Start-Sleep -Seconds 2
     }
   } catch {
@@ -1181,6 +1304,7 @@ function Invoke-Supervisor {
     Append-Log "error: $lastError"
   } finally {
     Stop-MemoRsiProcess
+    Stop-Esp32TunnelProcess
     Stop-Esp32BridgeProcess
     Stop-VoiceGatewayProcess
     if ($bridge) { Stop-Tree $bridge.Id $bridgePattern }

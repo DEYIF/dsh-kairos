@@ -318,9 +318,12 @@ describe('memory Source', () => {
     const receive = vi.spyOn(h.ctx, 'receive')
     const controller = new AbortController()
     const watching = watchMemory({ ctx: h.ctx, facts: h.facts, signal: controller.signal, intervalMs: 10 })
-    await new Promise(resolve => setTimeout(resolve, 60))
-    controller.abort()
-    await watching
+    try {
+      await vi.waitFor(() => expect(h.outbox.send).toHaveBeenCalledTimes(1), { interval: 10 })
+    } finally {
+      controller.abort()
+      await watching
+    }
     expect(receive).not.toHaveBeenCalled()
     expect(h.outbox.send).toHaveBeenCalledTimes(1)
     expect(h.facts.get(fact.id)?.status).toBe('done')

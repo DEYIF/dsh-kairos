@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 export type SourceModality = 'feishu' | 'voice' | 'vision' | 'audio_cue'
 export type PlaybookSlot = 'gate' | 'agenda' | 'arbitration' | 'action'
 
@@ -29,14 +31,37 @@ export interface SourceRevokeResult {
   indexVersion: number
 }
 
+export interface TargetRef {
+  serviceId: string
+  revision: number
+  run: number
+}
+
+export interface PendingNeed {
+  sourceId: string
+  sourceAt: string
+  sourceRevision?: string
+  visualWatch: string
+  missing: string
+  expiresAt: string
+}
+
 export interface ObserveInput {
   observationId: string
+  deviceId?: string
+  directed?: boolean
+  replyTo?: string
   modality: SourceModality
   occurredAt: string
   actor?: string
   conversationId?: string
   text: string
   visualSummary?: string
+  visualSamples?: Array<{ serviceId: string; value: 'yes' | 'no' | 'unknown'; reason: string; frameValues?: Array<'yes' | 'no' | 'unknown'> }>
+  frameTimes?: string[]
+  frameSummaries?: string[]
+  sceneChanged?: boolean
+  sourceRevision?: string
   audioCue?: string
   recentContext?: readonly string[]
   activeSessionHint?: string
@@ -121,7 +146,13 @@ export interface FeedbackResult {
 }
 
 export interface TraceDecisionInput {
-  outcome: 'silenced' | 'deferred' | 'notified' | 'worker_dispatched'
+  outcome: 'queued' | 'silenced' | 'deferred' | 'notified' | 'worker_dispatched'
+  requestId?: string
+  actor?: string
+  serviceId?: string
+  action?: string
+  actionId?: string
+  runId?: string
   channels?: string[]
   sessionId?: string
   playbookVersionAtRouter?: number
@@ -131,6 +162,13 @@ export interface TraceDecisionInput {
 }
 
 export interface TraceReactionInput {
+  eventId?: string
+  actor?: string
+  serviceId?: string
+  action?: string
+  actionId?: string
+  playbackId?: string
+  messageId?: string
   kind: 'explicit_feedback' | 'barge_in' | 'ignored' | 'acknowledged' | 'material_used' | 'post_intervention_observation'
   polarity: 'positive' | 'negative' | 'neutral'
   text?: string
@@ -240,6 +278,20 @@ export class MemoRsiClient {
 
   observe(input: ObserveInput, signal?: AbortSignal): Promise<ObserveResult> {
     return this.request('/observe', { method: 'POST', body: JSON.stringify(input) }, 30_000, signal)
+  }
+
+  async recordAgentDecision(input: { observation: ObserveInput; owner: string; due?: TargetRef[]; pending?: PendingNeed[]
+    history?: ObserveInput[]; decision: unknown }, signal?: AbortSignal): Promise<unknown> {
+    const { observationId, modality, occurredAt, text } = input.observation
+    const entry = await this.request<{ traceId: string; deliveryPolicy?: unknown }>('/traces/agent',
+      { method: 'POST', body: JSON.stringify({ observationId, modality, occurredAt, text, owner: input.owner }) },
+      1200, signal).catch(() => undefined)
+    // Tracing cannot block a verified sample or create a new action.
+    return { ...input.decision as object, traceId: entry?.traceId || 'local-' + randomUUID(), deliveryPolicy: entry?.deliveryPolicy }
+  }
+
+  delivery(input: Omit<TraceReactionInput, 'kind' | 'polarity'> & { traceId?: string; outboxId: string; status: string; messageIds?: string[]; runId?: string }) {
+    return this.request('/traces/delivery', { method: 'POST', body: JSON.stringify(input) }, 5_000)
   }
 
   activePlaybook(signal?: AbortSignal): Promise<PlaybookSnapshot> {

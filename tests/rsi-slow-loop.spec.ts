@@ -46,7 +46,7 @@ async function startSlowLoopSidecar() {
       res.end(JSON.stringify({ ok: true }))
       return
     }
-    if (path.startsWith('/traces/') && path.endsWith('/reaction')) {
+    if (path === '/traces/reaction-by-delivery') {
       if (body.kind === 'barge_in') bargeIns++
       res.end(JSON.stringify({ ok: true }))
       return
@@ -122,7 +122,7 @@ describe('Slow-loop implicit barge-in RSI', () => {
     })
     const bargeRoute = routes.find(r => r.path === '/kairos/api/esp32/barge-in')!
     const req = Object.assign(
-      Readable.from([JSON.stringify({ deviceId: 'board-1', reason: 'user_interrupted_playback' })]),
+      Readable.from([JSON.stringify({ deviceId: 'board-1', playbackId: 'test-playback-1', reason: 'user_interrupted_playback' })]),
       { method: 'POST', headers: { 'x-kairos-token': 'gw-tok' } },
     ) as unknown as IncomingMessage
     const res = { writeHead: () => {}, end: () => {} } as unknown as ServerResponse

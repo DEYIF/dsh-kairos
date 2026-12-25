@@ -1,10 +1,14 @@
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
+import { JsonState } from '../src/data.ts'
+import { EmergentServices } from '../src/emergent-services.ts'
 import { createEsp32Voice } from '../src/esp32-voice.ts'
+import { MemoRsiClient } from '../src/memo-rsi-client.ts'
 import { ObservationStore } from '../src/observations.ts'
+import { ProactiveBridge } from '../src/proactive-bridge.ts'
 import { findSourceTime } from '../src/source-time.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
@@ -12,27 +16,91 @@ import { UnitStore } from '../src/units.ts'
 import { tools } from '../src/tools.ts'
 import { speechText } from '../src/source.ts'
 
-async function harness() {
-  const values = new Map<string, unknown>()
-  const state = {
-    get<V>(key: string) { return values.get(key) as V | undefined },
-    set<V>(key: string, value: V | undefined) { return void values.set(key, value) },
-    keys(prefix: string) { return [...values.keys()].filter(key => key.startsWith(prefix)) },
-  }
+async function harness(onUtterance?: Parameters<typeof createEsp32Voice>[0]['onUtterance']) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'kairos-esp32-voice-'))
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true, maxRetries: 3 }))
+  const state = new JsonState(join(dataDir, 'state.json'))
   const observations = new ObservationStore(state)
   const prompt = vi.fn().mockResolvedValue(undefined)
   const notify = vi.fn<(_: OutboundMessage) => void>()
-  const dataDir = await mkdtemp(join(tmpdir(), 'kairos-esp32-voice-'))
+  const host = { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike
   const transcribeAudio = vi.fn().mockResolvedValue({ transcript: '请提醒我下午开会' })
   const voice = createEsp32Voice({
-    observations, state, dataDir, notify, timeZone: 'Asia/Hong_Kong',
-    host: { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike,
+    observations, state, dataDir, notify, timeZone: 'Asia/Hong_Kong', onUtterance,
+    host,
     perception: { transcribeAudio },
   })
-  return { voice, observations, prompt, notify, dataDir, transcribeAudio, state }
+  return { voice, observations, prompt, notify, dataDir, transcribeAudio, state, host }
 }
 
 describe('ESP32 voice turns', () => {
+  it.each(['offline', 'ambient', 'direct', 'disabled'] as const)(
+    'relays the transcript to the Agent exactly once with %s input', async mode => {
+      const client = new MemoRsiClient('http://unused.invalid')
+      const upsert = vi.spyOn(client, 'upsertSource').mockResolvedValue({ ok: true } as never)
+      if (mode === 'offline') upsert.mockRejectedValueOnce(new Error('offline'))
+      const { voice, state, host, observations, prompt, notify } = await harness(obs => bridge.routeUtterance(obs))
+      const events = new EventStore(state)
+      const facts = new FactStore(state)
+      const services = mode === 'disabled' ? undefined : new EmergentServices({
+        state, events, facts, client, host, units: new UnitStore(state), principal: {}, enabled: true,
+      })
+      const bridge = new ProactiveBridge({ state, events, facts, client, host, services })
+      const input = { deviceId: 'board', requestId: mode, at: '2026-12-15T10:00:00+08:00',
+        text: mode === 'ambient' ? '小明，等会儿拿起手机就要放回桌上。' : '凯洛斯，你好！' }
+      const first = await voice.utterance({ ...input, frontPending: true })
+      expect(first.directed).toBe(mode === 'disabled' ? true : undefined)
+      expect(prompt).not.toHaveBeenCalled()
+      expect((await voice.utterance(input)).observationId).toBe(first.observationId)
+      expect((await voice.utterance(input)).status).toBe('duplicate')
+      expect(prompt).toHaveBeenCalledTimes(1)
+      expect(observations.list()).toHaveLength(1)
+      expect(upsert).toHaveBeenCalledTimes(1)
+      expect(notify).not.toHaveBeenCalled()
+    },
+  )
+
+  it('sends ambient speech to discovery once without queueing or speaking a direct reply', async () => {
+    const onUtterance = vi.fn().mockResolvedValue({ directed: false })
+    const { voice, observations, prompt, notify } = await harness(onUtterance)
+    const input = { deviceId: 'board', requestId: 'ambient', text: '小明，你的东西还在桌上。' }
+    const accepted = await voice.utterance(input)
+    expect(accepted).toMatchObject({ status: 'accepted', directed: false, releaseTurn: true })
+    expect(await voice.utterance(input)).toMatchObject({ status: 'duplicate', directed: false, releaseTurn: true })
+    expect(voice.reply(accepted.observationId!, '好的')).toEqual({ ok: true, suppressed: true })
+    expect(onUtterance).toHaveBeenCalledTimes(1)
+    expect(observations.list()).toHaveLength(1)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('handles gateway completion during a pending direction check with one model call', async () => {
+    const check = Promise.withResolvers<{ directed: boolean }>()
+    const onUtterance = vi.fn().mockReturnValue(check.promise)
+    const { voice, observations, prompt } = await harness(onUtterance)
+    const input = { deviceId: 'board', requestId: 'direct', text: '明天早上八点提醒我。' }
+    const pending = voice.utterance({ ...input, frontPending: true })
+    const completion = voice.utterance(input)
+    check.resolve({ directed: true })
+    const result = await pending
+    expect(result).toMatchObject({ directed: true })
+    expect(await completion).toMatchObject({ status: 'accepted', observationId: result.observationId })
+    expect(onUtterance).toHaveBeenCalledTimes(1)
+    expect(observations.list()).toHaveLength(1)
+    expect(prompt).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps speculative audio silent if the direction check fails and can still route the transcript', async () => {
+    const onUtterance = vi.fn().mockRejectedValue(new Error('sidecar unavailable'))
+    const { voice, prompt } = await harness(onUtterance)
+    const input = { deviceId: 'board', requestId: 'fallback', text: '谁的东西落在桌上了？' }
+    expect((await voice.utterance({ ...input, frontPending: true })).directed).toBeUndefined()
+    expect(prompt).not.toHaveBeenCalled()
+    expect((await voice.utterance(input)).status).toBe('accepted')
+    expect(onUtterance).toHaveBeenCalledTimes(1)
+    expect(prompt).toHaveBeenCalledTimes(1)
+  })
+
   it('queues a response to the exact originating device and turn', async () => {
     const { voice, observations, prompt, notify } = await harness()
     const input = { deviceId: 'board-1', requestId: 'request-1', turnId: 'turn-1', text: '提醒我开会' }

@@ -19,3 +19,5 @@ data/
 scripts/kairos.config.json
 scripts/kairos-rsi.config.json
 docs/advisor-*.md
+docs/internal/
+AGENTS.md

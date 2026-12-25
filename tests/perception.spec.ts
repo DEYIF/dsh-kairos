@@ -92,7 +92,15 @@ describe('perception adapter', () => {
 
     const content = (capturedBody.messages as Array<{ content: unknown[] }>)[0]!.content
     expect(content.filter(part => (part as { type?: string }).type === 'image_url')).toHaveLength(2)
-    expect(JSON.stringify(capturedBody)).toContain('第 1 帧')
+    expect(content).toMatchObject([
+      { type: 'text', text: expect.stringContaining('summary 只写末帧可见状态') },
+      { type: 'text', text: '第 1 帧，拍摄于 2026-11-28T01:00:00Z' },
+      { type: 'image_url' },
+      { type: 'text', text: '第 2 帧，拍摄于 2026-11-28T01:00:01Z' },
+      { type: 'image_url' },
+    ])
+    expect(JSON.stringify(capturedBody)).toContain('本次共 2 帧')
+    expect(JSON.stringify(capturedBody)).not.toContain('5 秒内按顺序采集的 5 帧')
     expect(result).toMatchObject({
       summary: '桌面上有一杯水，随后有人把杯子拿起来',
       changes: ['杯子从桌面被拿起'],
@@ -101,6 +109,52 @@ describe('perception adapter', () => {
       confidence: 0.7,
       model: 'vision-test',
     })
+  })
+
+  it('reads all scheduled checks in one request, using only the final frame for the current vote', async () => {
+    const path = await fixture('sensor.jpg', Buffer.from([1, 2, 3]))
+    const frames = [1, 2].map(() => ({ path, contentType: 'image/jpeg' }))
+    const prompts: string[] = []
+    const provider = createPerception({ vlmUrl: 'http://example.invalid/v1', vlmModel: 'test' }, {}, async (_, init) => {
+      prompts.push(JSON.parse(String(init?.body)).messages[0].content[0].text)
+      const samples = [
+        { serviceId: 'stopped', frameValues: ['yes', 'yes'], reason: 'unrequested' },
+        { serviceId: 'b', frameValues: ['unknown', 'yes'], reason: 'visible' },
+        { serviceId: 'a', value: 'yes', frameValues: ['yes', 'no'], reason: 'absent at end' },
+        { serviceId: 'c', frameValues: ['yes'], reason: 'wrong length' },
+        { serviceId: 'd', frameValues: ['yes', 'yes'], reason: 'first' },
+        { serviceId: 'd', frameValues: ['yes', 'no'], reason: 'second' },
+        { serviceId: 'e', frameValues: ['no', 'maybe'], reason: 'invalid' },
+        { serviceId: 'f', frameValues: ['no', 'yes'], reason: '  ' },
+        { serviceId: 'g', frameValues: ['no', 'unknown'], reason: 'occluded' },
+      ]
+      const content = JSON.stringify({ summary: 'two frames', visualSamples: samples })
+      return Response.json({ choices: [{ message: { content } }] })
+    })
+    const visualChecks = Array.from('abcdefgh', serviceId => ({ serviceId, condition: 'check ' + serviceId, mode: 'once' }))
+    const result = await provider!.describeImages!({ frames, visualChecks })
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain('check a')
+    expect(prompts[0]).toContain('check h')
+    expect(result.visualSamples).toEqual([
+      { serviceId: 'a', value: 'no', frameValues: ['yes', 'no'], reason: 'absent at end' },
+      { serviceId: 'b', value: 'yes', frameValues: ['unknown', 'yes'], reason: 'visible' },
+      { serviceId: 'g', value: 'unknown', frameValues: ['no', 'unknown'], reason: 'occluded' },
+    ])
+    expect((await provider!.describeImages!({ frames })).visualSamples).toBeUndefined()
+    expect(prompts[1]).not.toContain('visualSamples')
+  })
+
+  it('distinguishes a single-frame reading from a missing scheduled response', async () => {
+    const path = await fixture('single.jpg', Buffer.from([3]))
+    const answers = [{ summary: 'ok', visualSamples: [{ serviceId: 'a', reason: 'clear', value: 'yes' }] }, { summary: 'ok' }]
+    const provider = createPerception({ vlmUrl: 'http://example.invalid/v1', vlmModel: 'test' }, {}, async () =>
+      Response.json({ choices: [{ message: { content: JSON.stringify(answers.shift()) } }] }))
+    const input = { path, contentType: 'image/jpeg', visualChecks: [{ serviceId: 'a', condition: 'clear', mode: 'continuous' }] }
+    expect((await provider!.describeImage!(input)).visualSamples).toEqual([
+      { serviceId: 'a', value: 'yes', frameValues: ['yes'], reason: 'clear' },
+    ])
+    expect((await provider!.describeImage!(input)).visualSamples).toEqual([])
   })
 
   it('transcribes audio through an OpenAI-compatible endpoint', async () => {

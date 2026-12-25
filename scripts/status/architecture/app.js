@@ -3,10 +3,11 @@ import { createMemoryGraphCanvas } from './graph-canvas.js'
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 const state = {
-  level: 'L1',
+  level: location.hash === '#vision' ? 'L3' : 'L1',
   subtab: 'funnel',
   selectedId: 'pillar-kairos',
-  funnelTier: 1,
+  serviceId: '',
+  visionMinutes: 30,
   memoryLayer: 1,
   rsiPart: 'fast',
   traceId: '',
@@ -147,14 +148,15 @@ function getL1Nodes() {
       sub: `WSS :${ports.esp32Gateway} / 网关 :${ports.esp32Bridge}`,
       badge: live.esp32?.connected ? (live.esp32.autonomous ? '在线·ON' : '在线·待机') : '离线',
       tone: live.esp32?.connected ? 'ok' : 'warn',
-      summary: '全双工实时音视频前台 (Omni Realtime) + 1Hz 抓拍、硬件 AEC 防自打断与按需 Sense 采集。',
+      summary: '支持局域网或公网 TCP 透传 WSS 接入、NVS 多热点记忆与 BOOT 3s 网页配网，提供双工语音、1Hz/按需视觉采集与按需 MJPEG 实时流。',
       details: [
         ['设备 ID', live.esp32?.deviceId || '未连接'],
-        ['采集与语音', `每 ${prof.ambientIntervalSeconds ?? 1}s 抓拍 / Opus=${live.esp32?.opus ? '开' : '关'} / Omni=${live.esp32?.omniRealtime ? '开' : '关'}`],
+        ['采集与语音', `轮询间隔 ${prof.ambientIntervalSeconds ?? 1}s / Opus=${live.esp32?.opus ? '开' : '关'} / Omni=${live.esp32?.omniRealtime ? '开' : '关'}`],
+        ['视频流与隧道', `MJPEG=${live.esp32?.videoStream ? (live.esp32.videoStreaming ? `推流中(${live.esp32.videoViewers})` : '按需就绪') : '无'} / ${d.tunnel?.publicUrl || '局域网直连'}`],
         ['网关端口', `WSS :${ports.esp32Gateway} -> HTTP :${ports.esp32Bridge}`],
       ],
-      files: findFiles(['device_session.c', 'device_hw.c', 'esp32-kind.ts', 'device-api.ts']),
-      jump: { label: '深潜：查看视觉 Gate 四层漏斗', level: 'L3', subtab: 'funnel' },
+      files: findFiles(['device_session.c', 'device_hw.c', 'device_wifi.c', 'esp32-kind.ts', 'device-api.ts']),
+      jump: { label: '查看视觉采样与 VLM 结果', level: 'L3', subtab: 'funnel' },
     },
     {
       id: 'pillar-feishu',
@@ -175,11 +177,11 @@ function getL1Nodes() {
     {
       id: 'pillar-kairos',
       x: 284, y: 118, w: 220, h: 108,
-      title: 'dsh-kairos 感知与桥接',
-      sub: `VLM: ${prof.vlmModel || '-'} | ASR: ${prof.asrModel || '-'}`,
+      title: 'Kairos · 感知与服务编排',
+      sub: `视觉 · ${prof.vlmModel || '未配置'}`,
       badge: `插件 (${d.code?.typescript?.files?.length ?? 0} TS)`,
       tone: 'brand',
-      summary: '负责本地视觉差分拦截、多模态理解、实体聚焦提示注入、以及跨进程桥接 MemoProAgent 与 DSH。',
+      summary: '常驻视觉先在本地筛选，旁听语音记录说话者与受话者线索。Kairos 结合群聊和现场证据创建服务，跟踪触发条件并安排交付。',
       details: [
         ['视觉模型 (VLM)', prof.vlmModel || '未配置'],
         ['语音模型 (ASR)', prof.asrModel || '未配置'],
@@ -187,7 +189,7 @@ function getL1Nodes() {
         ['本地事件 / 观察', `Events ${live.stateCounts?.events ?? 0} · Obs ${live.stateCounts?.observations ?? 0}`],
       ],
       files: findFiles(['ambient-observer.ts', 'perception.ts', 'proactive-bridge.ts', 'index.ts']),
-      jump: { label: '拆解：查看 dsh-kairos 模块边界', level: 'L2', selectedId: 'mod-observer' },
+      jump: { label: '查看感知与模型统计', level: 'L3', subtab: 'funnel' },
     },
     {
       id: 'pillar-memo-rsi',
@@ -196,7 +198,7 @@ function getL1Nodes() {
       sub: `FastAPI Sidecar :${ports.memoRsi}`,
       badge: live.memoRsi?.online ? `Playbook v${live.memoRsi.playbook?.version ?? 0}` : '离线',
       tone: live.memoRsi?.online ? 'accent' : 'warn',
-      summary: '核心长期记忆检索（冷图谱 PPR + 热缓冲）、介入 Gate 门控，以及快慢双回路策略演进引擎。',
+      summary: '热记忆与冷图谱检索为服务发现提供证据。按人、服务和动作记录反馈，结合回放决定策略更新。',
       details: [
         ['Sidecar 端口', `HTTP :${ports.memoRsi}`],
         ['记忆条目', `${live.memoRsi?.activeSourceCount ?? 0} 条活跃 (已撤回 ${live.memoRsi?.revokedCount ?? 0})`],
@@ -213,7 +215,7 @@ function getL1Nodes() {
       sub: `Router: ${prof.routerModel || '-'} (:${ports.server})`,
       badge: live.dshServer?.online ? '在线' : '离线',
       tone: live.dshServer?.online ? 'ok' : 'warn',
-      summary: '长生命周期会话底座：负责 Router 最终仲裁、派发 Worker、动态注入 Calibration 策略以及 Outbox 遥测回传。',
+      summary: '处理明确委托和后台 Worker。直接提醒经 Fact 与 Outbox 投递，渠道回执与服务动作关联。',
       details: [
         ['Router 默认模型', `${prof.routerProvider || '-'} / ${prof.routerModel || '-'}`],
         ['Web 服务端口', `http://127.0.0.1:${ports.server}`],
@@ -230,8 +232,8 @@ function renderL1() {
   if (!nodes.some(n => n.id === state.selectedId)) state.selectedId = 'pillar-kairos'
 
   const header = el('div', { className: 'stage-header' },
-    el('h2', { className: 'stage-title' }, 'L1 · 宏观全景：五大支柱如何协作'),
-    el('p', { className: 'stage-subtitle' }, '点击任意节点查看真实端口、在线模型与源码文件；推荐从左向右讲解。'),
+    el('h2', { className: 'stage-title' }, 'Kairos · 从感知到主动交付'),
+    el('p', { className: 'stage-subtitle' }, '点击节点查看实时状态与源码。下方可直接查看视觉分析、服务和交付记录。'),
   )
 
   const svg = svgEl('svg', { class: 'arch-svg', viewBox: '0 0 830 340', role: 'img', 'aria-label': '系统宏观拓扑图' },
@@ -245,9 +247,9 @@ function renderL1() {
   const edges = [
     { d: 'M 214 85 C 245 85, 250 152, 284 152', label: '画面 / 语音流', cls: 'animated', lx: 222, ly: 112 },
     { d: 'M 214 252 C 245 252, 250 192, 284 192', label: '群聊 / 反馈', cls: 'animated', lx: 226, ly: 236 },
-    { d: 'M 504 150 C 540 150, 540 88, 576 88', label: '/sources + /observe', cls: 'animated', lx: 506, ly: 102 },
-    { d: 'M 504 194 C 540 194, 540 248, 576 248', label: 'CANDIDATE 唤醒', cls: 'animated', lx: 505, ly: 232 },
-    { d: 'M 691 140 L 691 204', label: 'Calibration / Telemetry', cls: 'rsi', lx: 698, ly: 176 },
+    { d: 'M 504 150 C 540 150, 540 88, 576 88', label: state.data.profile.emergentEnabled ? '发现服务' : '/observe', cls: 'animated', lx: 506, ly: 102 },
+    { d: 'M 504 194 C 540 194, 540 248, 576 248', label: '任务投递', cls: 'animated', lx: 505, ly: 232 },
+    { d: 'M 691 140 L 691 204', label: '策略与回执', cls: 'rsi', lx: 698, ly: 176 },
   ]
 
   for (const e of edges) {
@@ -272,7 +274,20 @@ function renderL1() {
     svg.append(g)
   }
 
-  stageEl.append(header, el('div', { className: 'svg-wrap' }, svg))
+  const { vision, emergent } = state.data.live
+  const tile = (subtab, label, info) => el('button', { type: 'button', onClick: () => {
+    state.level = 'L3'
+    state.subtab = subtab
+    render()
+  } }, el('span', {}, label + ' →'), el('strong', {}, info))
+  const total = vision?.windows.find(w => w.minutes === 30)?.count
+  const services = emergent?.services ?? []
+  const actions = emergent?.actions ?? []
+  stageEl.append(header, el('div', { className: 'svg-wrap' }, svg),
+    el('div', { className: 'arch-shortcuts' },
+      tile('funnel', 'VLM 成功分析', '近 30 分钟 · ' + (total ?? '—') + ' 次'),
+      tile('services', '涌现服务', services.filter(s => s.state === 'active').length + ' 运行中 / ' + services.length + ' 项'),
+      tile('trace', '服务动作回执', actions.filter(a => a.deliveredAt).length + ' 已交付 / 最近 ' + actions.length + ' 条')))
 
   const sel = nodes.find(n => n.id === state.selectedId) || nodes[0]
   renderInspectorNode(sel)
@@ -296,17 +311,17 @@ function getL2Modules() {
       items: [
         {
           id: 'mod-esp32-fw',
-          title: 'ESP32 Firmware (AEC + 采集)',
+          title: 'ESP32 Firmware (AEC + 配网 + 音视频)',
           badge: live.esp32?.connected ? '已连' : '离线',
           tone: live.esp32?.connected ? 'ok' : 'warn',
-          desc: '硬件参考回声消除 (ES7210 ref)、PA 起音保护与摄像头 JPEG 采集。',
+          desc: '硬件参考回声消除与近端语音检测。' + (live.esp32?.connected ? (live.esp32.audioStream ? '已协商连续音频上行。' : '按设备话段上传音频。') + (live.esp32.frameClock ? 'JPEG 带板端时钟。' : 'JPEG 使用网关接收时间。') : '设备离线，以下参数来自固件源码。'),
           details: [
             ['PLAYBACK_NEAR_END_RMS', String(fw.constants?.PLAYBACK_NEAR_END_RMS ?? '-')],
-            ['PLAYBACK_AEC_WARMUP_MS', `${fw.constants?.PLAYBACK_AEC_WARMUP_MS ?? '-'} ms`],
+            ['源码单帧时长', `${fw.frameMs ?? '-'} ms`],
             ['PLAYBACK_VOICE_MS', `${fw.constants?.PLAYBACK_VOICE_MS ?? '-'} ms`],
             ['IDLE_NEAR_END_RMS', String(fw.constants?.IDLE_NEAR_END_RMS ?? '-')],
           ],
-          files: findFiles(['device_session.c', 'device_hw.c', 'device_voice_gate.h']),
+          files: findFiles(['device_session.c', 'device_hw.c', 'device_wifi.c', 'device_voice_gate.h']),
           jump: { label: 'L3 · 查看视觉采集入口', level: 'L3', subtab: 'funnel' },
         },
         {
@@ -340,14 +355,28 @@ function getL2Modules() {
             ['当前动态关注实体', (live.memoRsi?.activeEntities || []).slice(0, 6).join('、') || '无'],
           ],
           files: findFiles(['ambient-observer.ts', 'perception.ts', 'observations.ts']),
-          jump: { label: 'L3 · 展开四层漏斗详解', level: 'L3', subtab: 'funnel' },
+          jump: { label: 'L3 · 查看视觉采样与 VLM', level: 'L3', subtab: 'funnel' },
+        },
+        {
+          id: 'mod-services',
+          title: '服务发现与工作流',
+          badge: prof.emergentEnabled ? 'C 级自主' : '已关闭',
+          tone: 'brand',
+          desc: '从自然约定和重复需求创建服务。先编排通用步骤，固化后复用通过测试的计算工具。',
+          details: [
+            ['服务定义', String(live.emergent?.services?.length ?? 0)],
+            ['工作流', String(live.emergent?.workflows?.length ?? 0)],
+            ['计算工具', String(live.emergent?.tools?.length ?? 0)],
+          ],
+          files: findFiles(['discovery.py', 'emergent-services.ts', 'workflow.ts', 'service-delivery.ts']),
+          jump: { label: 'L3 · 查看涌现服务', level: 'L3', subtab: 'services' },
         },
         {
           id: 'mod-bridge',
           title: 'ProactiveBridge & Kairos Tools',
           badge: `${ts.tools?.length ?? 0} tools`,
           tone: 'accent',
-          desc: '维护同步账本、跨模态 20s 去重合并，并将 Playbook 注入 Harness calibration 钩子。',
+          desc: '同步群聊和语音来源，向服务发现提供现场摘要。显式委托和服务反馈分别路由。',
           details: [
             ['注册工具', `${ts.tools?.length ?? 0} 个`],
             ['API 路由', `${ts.apiPaths?.length ?? 0} 个 /kairos/api/*`],
@@ -369,7 +398,7 @@ function getL2Modules() {
           title: 'MemoryEngine (Hot+Cold) & Gate',
           badge: `${live.memoRsi?.activeSourceCount ?? 0} 条记忆`,
           tone: 'accent',
-          desc: '即时热缓冲 + 异步冷图谱 (PPR 检索)，门控结合 Playbook[gate] 决定 SILENT 或 CANDIDATE。',
+          desc: '即时热缓冲与冷图谱 PPR 检索。长期实体先通过写入筛选，按当前场景检索相关证据。',
           details: [
             ['索引版本', `v${live.memoRsi?.memoryIndexVersion ?? 0}`],
             ['活跃实体数', `${live.memoRsi?.activeEntities?.length ?? 0} 个`],
@@ -384,7 +413,7 @@ function getL2Modules() {
           title: 'RSIEngine + Playbook + ReplayGate',
           badge: `v${live.memoRsi?.playbook?.version ?? 0}`,
           tone: 'accent',
-          desc: '快回路即时更新 Playbook，慢回路经 GEPA 回放回归门禁验证零回归后晋升。',
+          desc: '显式反馈可修订策略。隐式信号按接收人、服务和动作归因，候选策略经回放检验。',
           details: [
             ['Playbook 槽位', (py.playbookSlots || []).join(' / ')],
             ['生效规则数', `${(live.memoRsi?.playbook?.rules || []).filter(r => r.status === 'active').length} 条`],
@@ -404,7 +433,7 @@ function getL2Modules() {
           title: 'Sessions, Calibration & Router',
           badge: live.dshServer?.online ? '在线' : '离线',
           tone: live.dshServer?.online ? 'ok' : 'warn',
-          desc: '每次请求动态拼装 Personal Calibration，决定通知渠道（飞书/语音）或派发后台 Worker。',
+          desc: '明确委托进入 Router，材料制作可交给 Worker。提醒可直接进 Outbox，语音在播放前再次核对动作。',
           details: [
             ['Router 模型', `${prof.routerProvider || '-'} / ${prof.routerModel || '-'}`],
             ['Harness 路径', d.harness?.linkedPath || '未链接'],
@@ -454,109 +483,112 @@ function renderL2() {
   renderInspectorNode(sel)
 }
 
-/* ---------------- L3A: 视觉 Gate 四层漏斗 ---------------- */
+/* ---------------- L3A: 常驻视觉与模型结果 ---------------- */
+
+function visionState(d) {
+  const device = d.live.esp32
+  if (!d.profile?.ambientEnabled) return '常驻配置关闭'
+  if (!d.live.dshServer.online) return 'Host 不可达'
+  if (!device.connected) return '设备离线'
+  if (!device.autonomous) return '设备待机'
+  if (device.foregroundBusy) return '前台占用'
+  return '常驻开启'
+}
+
+function visionActivity(d) {
+  const { vision } = d.live
+  const row = vision?.windows.find(w => w.minutes === state.visionMinutes)
+  const head = el('div', { className: 'vision-heading' },
+    el('strong', {}, '常驻视觉 · VLM 成功分析'),
+    pill(visionState(d), visionState(d) === '常驻开启' ? 'ok' : 'warn'))
+  const box = el('div', { className: 'vision-panel' }, head)
+  if (!row) {
+    box.append(el('p', { className: 'insp-desc' }, '暂时无法读取本地观察记录。'))
+    return box
+  }
+  head.append(el('div', { className: 'vision-options', role: 'group', 'aria-label': '统计时段' },
+    vision.windows.map(w => el('button', { type: 'button', 'aria-pressed': String(row === w),
+      onClick: () => { state.visionMinutes = w.minutes; render() } }, w.minutes + ' 分钟'))))
+  const series = svgEl('svg', { class: 'vision-series', viewBox: '0 0 600 72', preserveAspectRatio: 'none',
+    role: 'img', 'aria-label': '每分钟成功结果数，过去 ' + row.minutes + ' 分钟共 ' + row.count + ' 次' })
+  const peak = Math.max(1, ...row.bins)
+  const step = 600 / row.minutes
+  row.bins.forEach((count, i) => {
+    const height = count ? 70 * count / peak : 2
+    const label = (row.minutes - i) + ' 至 ' + (row.minutes - i - 1) + ' 分钟前 · ' + count + ' 次'
+    series.append(svgEl('rect', { x: step * i + 1.5, y: 72 - height, width: step - 3, height,
+      rx: 2, class: count ? 'vision-fill' : 'vision-empty' }, svgEl('title', {}, label)))
+  })
+  const metric = (value, label) => el('div', {}, el('b', {}, value), el('span', {}, label))
+  box.append(el('div', { className: 'vision-metrics' },
+    metric(row.count + ' 次', '近 ' + row.minutes + ' 分钟'),
+    metric(row.medianMs === null ? '—' : (row.medianMs / 1000).toFixed(1) + ' 秒', '相邻结果间隔中位数'),
+    metric(vision.latest ? fmtTime(new Date(vision.latest.time).toISOString()) : '—', '最近一次成功')),
+    series,
+    el('div', { className: 'vision-axis' }, el('span', {}, row.minutes + ' 分钟前'),
+      el('span', {}, '每柱 1 分钟 · 峰值 ' + Math.max(...row.bins) + ' 次'), el('span', {}, '现在')),
+    el('p', { className: 'vision-note' }, '按本地记录创建时间统计。待机、离线和重启时间也在窗口内。未记录请求失败数、全部抓帧数或计费量。'))
+  return box
+}
 
 function renderL3Funnel() {
   const d = state.data
   const prof = d.profile || {}
+  const { vision, emergent } = d.live
   const delta = d.code?.typescript?.frameDeltaThreshold ?? 0.04
-  const entities = d.live?.memoRsi?.activeEntities || []
-  const gateRules = (d.live?.memoRsi?.playbook?.rules || []).filter(r => r.status === 'active' && r.slot === 'gate')
-
+  const timers = (emergent?.services || []).filter(s => s.state === 'active'
+    && ['continuous', 'cumulative'].includes(s.spec?.mode))
+  const recheck = timers.length ? Math.min(...timers.map(s => s.spec.maxGapSeconds / 2)) : null
   const tiers = [
-    {
-      tier: 1,
-      cls: 'funnel-tier-1',
-      title: `第 1 层：1Hz 零落盘抓拍与空白/忙线过滤（每 ${prof.ambientIntervalSeconds ?? 1}s）`,
-      badge: '0 次大模型调用',
-      tone: 'ok',
-      desc: '向 ESP32 网关请求内存级单帧（不落盘）；语音前台忙碌、离线或为空白帧直接跳过。',
-      codeRef: 'src/ambient-observer.ts · AmbientObserver.tickInMemory()',
-      dropCond: 'foregroundBusy / offline / bytes < 1800 -> skipped',
-      passCond: '有效画面缓冲进入第 2 层',
-    },
-    {
-      tier: 2,
-      cls: 'funnel-tier-2',
-      title: `第 2 层：32×24 像素灰度差分 + 动作稳定防抖 (delta < ${delta})`,
-      badge: '0 次大模型调用',
-      tone: 'ok',
-      desc: `解码 JPEG 为 32×24 灰度亮度网格并计算 MAD 与变化块占比（delta < ${delta} 直接拦截），检测到动作后等画面稳定再打包变化前后双帧（5s 冷却）。`,
-      codeRef: 'src/ambient-observer.ts · decodeLumaGrid() / frameDeltaScore()',
-      dropCond: `delta < ${delta} -> skipped_static / tracking_motion（不调 VLM）`,
-      passCond: `动作稳定后落盘 before+after 双帧至 observations/ 送第 3 层`,
-    },
-    {
-      tier: 3,
-      cls: 'funnel-tier-3',
-      title: `第 3 层：VLM 客观描述 + 运行时动态 focusHint (${prof.vlmModel || 'VLM'})`,
-      badge: `动态记忆实体 ${entities.length} 个`,
-      tone: 'brand',
-      desc: '无任何硬编码物品清单！每次调用 VLM 前从 MemoProAgent 活跃记忆实体与 Playbook[gate] 组装提示线索，让 VLM 只对真实看到的线索精准命名。',
-      codeRef: 'src/perception.ts · src/proactive-bridge.ts (visualFocusHint)',
-      dropCond: 'VLM 描述与个人记忆无关 -> 在第 4 层静默',
-      passCond: '产出客观视觉摘要 obs.summary 送入第 4 层',
-    },
-    {
-      tier: 4,
-      cls: 'funnel-tier-4',
-      title: `第 4 层：MemoProAgent 检索与个性化 Gate 门控 (${gateRules.length} 条规则生效)`,
-      badge: '决定是否唤醒 Router',
-      tone: 'accent',
-      desc: '检索冷图谱 PPR + 热缓冲记忆，若无相关证据或被 Playbook[gate] 规则判定“非介入时机”则 SILENT 丢弃；仅放行 CANDIDATE 唤醒 Router。',
-      codeRef: 'services/memo-rsi-service/memory_engine.py · observe_and_gate()',
-      dropCond: 'decision === SILENT（工位拿卡、无关联画面等）',
-      passCond: 'decision === CANDIDATE（20s 跨模态去重后入队 DSH Router）',
-    },
+    ['01', '设备可用时取一帧', '本地 · ' + (prof.ambientIntervalSeconds ?? 1) + ' 秒轮询',
+      '逐轮等待上次处理结束。设备待机、离线、前台语音忙或处于普通冷却期时跳过抓拍。小于 1,800 字节的 JPEG 也会跳过。',
+      'src/ambient-observer.ts · tickInMemory'],
+    ['02', '比较亮度，等待动作稳定', '本地 · 阈值 ' + delta,
+      '首帧建立基线。比较 32 × 24 亮度网格，低于阈值就更新基线。发现变化后，等下一帧稳定或等待达到 1.8 秒，再取变化前后画面。',
+      'src/ambient-observer.ts · frameDeltaScore'],
+    ['03', '保存画面，合并送入 VLM', prof.vlmModel || '视觉模型',
+      '先写入 ambient 目录，再将前后两张图放进同一次请求。模型返回有效描述后记录摘要，普通路径从分析结束起冷却 5 秒。计时复查可以只送一张图。',
+      'src/perception.ts · requestImages'],
+    ['04', prof.emergentEnabled ? '按已安装服务的条件判断是否触发' : '检索记忆并判断是否介入',
+      prof.emergentEnabled ? 'DSH Agent · /traces/agent' : '/observe',
+      prof.emergentEnabled
+        ? 'DSH Agent 建立服务，视觉模型直接给出观察结果。Kairos 跟踪状态、投递和播放回执。侧车只记录本次观察。'
+        : '涌现服务已关闭。旧路径用记忆和策略判断是否唤醒 DSH Router。',
+      'src/proactive-bridge.ts · observeAndRoute'],
   ]
-
   const header = el('div', { className: 'stage-header' },
-    el('h2', { className: 'stage-title' }, 'L3 · 视觉 Gate 四层漏斗：为什么高频采样也不会“疯狂烧模型”'),
-    el('p', { className: 'stage-subtitle' }, '点击任意漏斗层查看拦截条件、源码定位和当前线上活跃聚焦实体。'),
-  )
-
+    el('h2', { className: 'stage-title' }, '从镜头到主动服务'),
+    el('p', { className: 'stage-subtitle' }, '采样、落盘、模型分析和提醒各有自己的触发条件。'))
   const stack = el('div', { className: 'funnel-stack' })
-  tiers.forEach((t, idx) => {
-    if (idx > 0) stack.append(el('div', { className: 'funnel-arrow' }, '↓ 仅变化/有价值帧通过 ↓'))
-    stack.append(el('button', {
-      type: 'button',
-      className: `funnel-tier ${t.cls}${state.funnelTier === t.tier ? ' selected' : ''}`,
-      onClick: () => { state.funnelTier = t.tier; render() },
-    },
-    el('div', { className: 'funnel-row' },
-      el('span', { className: 'funnel-name' }, t.title),
-      pill(t.badge, t.tone),
-    ),
-    el('p', { className: 'funnel-desc' }, t.desc)))
-  })
-  stageEl.append(header, stack)
-
-  const sel = tiers.find(t => t.tier === state.funnelTier) || tiers[0]
+  for (const [num, title, badge, desc, file] of tiers) {
+    stack.append(el('div', { className: 'funnel-tier' },
+      el('div', { className: 'funnel-row' }, el('span', { className: 'funnel-name' }, num + '　' + title),
+        pill(badge, num < '03' ? 'ok' : 'brand')),
+      el('p', { className: 'funnel-desc' }, desc), el('code', { className: 'vision-ref' }, file)))
+  }
+  stageEl.append(header, visionActivity(d), stack)
+  const group = (title, row) => el('div', { className: 'insp-section' },
+    el('h3', {}, title),
+    row ? el('div', { className: 'folder-totals' },
+      el('strong', {}, (row.matched ?? '—') + ' / ' + row.groups + ' 组'),
+      el('span', {}, (row.images ?? '—') + ' 张图片')) : null,
+    el('p', { className: 'insp-desc' }, !row ? '目录不可读' : row.matched == null ? '观察记录不可读'
+      : '有模型结果的目录 / 当前保留目录。未匹配 ' + (row.groups - row.matched) + ' 组。'))
   clear(inspectorEl)
   inspectorEl.append(
-    el('h2', { className: 'insp-title' }, sel.title),
-    el('p', { className: 'insp-desc' }, sel.desc),
+    el('h2', { className: 'insp-title' }, '磁盘上的 observations'),
+    group('常驻观察 · ambient', vision?.ambient),
+    group('按需采集 · sense', vision?.sense),
     el('div', { className: 'insp-section' },
-      el('h3', {}, '流转判定详情'),
-      el('ul', { className: 'kv-list' },
-        el('li', {}, el('span', { className: 'kv-key' }, '源码锚点'), el('span', { className: 'kv-val' }, sel.codeRef)),
-        el('li', {}, el('span', { className: 'kv-key' }, '拦截/静默条件'), el('span', { className: 'kv-val' }, sel.dropCond)),
-        el('li', {}, el('span', { className: 'kv-key' }, '放行下游'), el('span', { className: 'kv-val' }, sel.passCond)),
-      ),
-    ),
+      el('h3', {}, '如何核对'),
+      el('p', { className: 'insp-desc' }, '按图片所在目录关联带模型名和摘要的图像记录。先写图再请求，未匹配可能是处理中、调用失败或记录缺失。'),
+      el('p', { className: 'insp-desc' }, '两类目录合计默认最多保留 200 组。记录中累计有 ' + (vision?.recorded ?? '—') + ' 条常驻分析结果，已清理的图片也可能留下记录。'),
+      el('p', { className: 'insp-desc' }, 'Sense 可同时采集多帧与音频。语音识别、Omni 对话附图和后续文本推理另计。')),
     el('div', { className: 'insp-section' },
-      el('h3', {}, `当前注入 VLM 的动态实体线索（${entities.length} 个，零硬编码）`),
-      entities.length
-        ? el('div', { className: 'chip-wrap' }, entities.map(e => el('span', { className: 'code-chip' }, e)))
-        : el('p', { className: 'insp-desc' }, '暂无活跃记忆实体，VLM 当前以纯中性基础视图工作。'),
-    ),
-    el('div', { className: 'insp-section' },
-      el('h3', {}, `当前生效的 Playbook[gate] 规则（${gateRules.length} 条）`),
-      gateRules.length
-        ? el('ul', { className: 'kv-list' }, gateRules.map(r => el('li', {}, el('span', { className: 'kv-val kv-val-left' }, r.text))))
-        : el('p', { className: 'insp-desc' }, '当前未配置个人门控规则（基线模式）。'),
-    ),
-  )
+      el('h3', {}, '计时服务复查'),
+      el('p', { className: 'insp-desc' }, recheck === null ? '当前无活跃计时服务。' : timers.length + ' 项计时服务，最短复查间隔 ' + recheck + ' 秒。'),
+      el('p', { className: 'insp-desc' }, '连续或累计计时取允许缺测时长的一半作为复查间隔。到期可跳过静止判断和普通冷却，仍需设备可用。'),
+      el('button', { type: 'button', onClick: () => { state.subtab = 'services'; render() } }, '查看涌现服务 →')))
 }
 
 /* ---------------- L3B-Memory: 记忆建模与双世界用户上下文 ---------------- */
@@ -587,7 +619,7 @@ function renderL3Memory() {
         el('span', {}, '📷 物理世界入口（ESP32-S3）'),
         pill(esp.connected ? (esp.autonomous ? '感知 ON' : '在线待机') : '离线', esp.connected ? 'ok' : 'warn'),
       ),
-      el('p', { className: 'world-card-desc' }, '1Hz 像素变化跃迁 (vision)、全双工实时语音转写 (voice)、按需多模态 Sense。仅在需要留证时落盘 JPEG/WAV，其余保持零落盘。'),
+      el('p', { className: 'world-card-desc' }, '常驻视觉在本地做变化检测，待分析帧先落盘再送模型。语音转写、按需 Sense 和常驻视觉分开记录。'),
     ),
     el('div', { className: 'world-card' },
       el('div', { className: 'world-card-head' },
@@ -613,7 +645,7 @@ function renderL3Memory() {
       badge: `Index v${memoRsi.memoryIndexVersion ?? 0} · Hot ${memoRsi.hotBufferCount ?? graph.hotCount ?? 0} / Cold ${graph.coldCount ?? 0}`,
       tone: 'accent',
       storage: 'memo-rsi/memory/ledger.json + indexes/index-vN/ (*.json + *.npy)',
-      desc: '每条历史被抽取为「客观摘要 rewrite + 实体 + 情景三元组 + 语义三元组」。新记忆进 Hot Buffer 立即可检，后台原子构建 Cold 图谱；检索融合冷图谱 PPR 多跳扩散 + Passage 向量 + 热向量，瞬间把今天的物理画面连上几周前的飞书讨论。',
+      desc: '来源记录先进入热缓冲。写入冷图谱前筛选实体和关系，过滤临时描述与已撤回来源。检索综合 PPR、段落向量与热记忆证据。',
     },
     {
       id: 3,
@@ -629,15 +661,15 @@ function renderL3Memory() {
       badge: `Playbook v${pb.version ?? 0} · 实体 ${entities.length} 个`,
       tone: 'brand',
       storage: 'memo-rsi/playbooks/ + DSH calibration 钩子 + 运行时内存态',
-      desc: '不在主对话里堆砌聊天记录，而在每次推理那一毫秒按角色拼装所需上下文，并由 activeEntities + Playbook[gate] 反向聚焦 VLM 注意力。',
+      desc: '语音前台与服务发现各自使用所需上下文。视觉分析还可利用活跃实体与策略提示。',
       extra: el('div', { className: 'context-split' },
         el('div', { className: 'context-card' },
           el('strong', {}, 'System 1 · Omni 实时语音前台'),
-          el('div', { className: 'context-card-sub' }, 'voice-front.md + Playbook[action] + 最近 8 条记忆摘要 + 开口瞬间缓存 1 帧画面'),
+          el('div', { className: 'context-card-sub' }, '可附最近一帧画面。Host 先判断是否在对助手说话，旁听时抑制回答。'),
         ),
         el('div', { className: 'context-card' },
-          el('strong', {}, 'System 2 · DSH Router 主动仲裁'),
-          el('div', { className: 'context-card-sub' }, '当前观察 + 30 分钟物理状态轨迹 + ESP32 实时忙闲 + 图谱召回证据 + 活跃 Event/Fact + Playbook'),
+          el('strong', {}, '服务发现与条件判定'),
+          el('div', { className: 'context-card-sub' }, '当前观察 + 对话与现场历史 + 可用记忆证据 + 已有服务和明确委托 + Playbook'),
         ),
       ),
     },
@@ -843,7 +875,7 @@ function populateGraphTraceOptions(selectEl) {
   selectEl.append(el('option', { value: '', selected: !state.graphTraceId }, '全局记忆视图（未叠加 Trace 检索高亮）'))
   for (const t of ordered) {
     const evN = t.retrievedEvidence?.length ?? 0
-    const tag = t.decision === 'CANDIDATE' ? '★ 介入' : '○ 静默'
+    const tag = t.decision === 'CANDIDATE' ? '★ 候选' : '○ 静默'
     const label = `${tag} | 命中 ${evN} | ${modalityLabel(t.modality)} | ${fmtTime(t.occurredAt)} | ${(t.observationText || '').slice(0, 22)}`
     selectEl.append(el('option', { value: t.traceId, selected: state.graphTraceId === t.traceId }, label))
   }
@@ -909,7 +941,7 @@ function renderGraphInspector() {
   const stats = g?.stats || {}
   const counts = stats.countsByKind || {}
   inspectorEl.append(
-    el('h2', { className: 'insp-title' }, state.graphMode === 'pointcloud' ? '✨ 语义点云空间 (2D PCA)' : '🕸 检索知识图谱 (PPR 拓扑)'),
+    el('h2', { className: 'insp-title' }, state.graphMode === 'pointcloud' ? '✨ 语义点云空间 (2D PCA)' : '情景与实体关联图'),
     el('p', { className: 'insp-desc' }, state.graphMode === 'pointcloud'
       ? '直接读取活跃索引的真实 Embedding 矩阵投影到二维主成分：语义相近的记忆与实体自动聚簇；点击任意点查看原文与关联三元组。'
       : '还原 MemoProAgent 进行 Personalized PageRank 多跳扩散时使用的真实情景/语义图谱；实线为情景边，虚线为长期语义偏好。'),
@@ -1038,7 +1070,7 @@ function renderL3Graph() {
       activeGraphController?.setMode('topology')
       renderGraphInspector()
     },
-  }, '🕸 检索拓扑 (PPR)')
+  }, '情景与实体')
 
   const searchInput = el('input', {
     type: 'search',
@@ -1099,13 +1131,91 @@ function renderL3Graph() {
 
 /* ---------------- L3C: RSI 双回路与改动生效方式 ---------------- */
 
+function renderL3Services() {
+  const { services = [], workflows = [], tools = [], actions = [], audit = [] } = state.data?.live?.emergent ?? {}
+  const activeTools = tools.filter(t => t.status === 'active')
+  const selected = services.find(s => s.serviceId === state.serviceId) || services[0]
+  const states = { active: '运行中', paused: '暂停', stopped: '停用', skipped: '本次已跳过', completed: '本次已触发' }
+  const modes = { once: '单次', continuous: '连续计时', cumulative: '累计计时', count: '计次' }
+  const channels = { voice: '语音', message: '消息', report: '报告' }
+  const labels = { create: '创建服务', revise: '修订条件', sample: '观察', reuse: '复用流程', resume: '恢复', skip: '跳过本次',
+    stop: '停用', reduce: '降低频率', paused: '暂停', generated: '工具已生成', adopt: '已采用', crystallize: '固化' }
+  const select = id => { state.serviceId = id; render() }
+  clear(inspectorEl)
+  stageEl.append(el('div', { className: 'stage-header' },
+    el('h2', { className: 'stage-title' }, 'L3 · 涌现服务'),
+    el('span', { className: 'stage-subtitle' }, services.length + ' 项服务 · ' + workflows.length + ' 个流程 · ' +
+      activeTools.length + ' 个固化工具')))
+  if (!selected) {
+    stageEl.append(el('p', { className: 'insp-desc' }, '当前快照没有服务。首次创建后，这里会展示服务的来源、执行进度与实际交付。'))
+    inspectorEl.append(el('h2', { className: 'insp-title' }, '近期发现记录'),
+      audit.length ? el('div', {}, audit.slice(-8).reverse().map(a => el('p', { className: 'insp-desc' }, a.reason)))
+        : el('p', { className: 'insp-desc' }, '暂无记录'))
+    return
+  }
+  const s = selected
+  const workflow = workflows.find(w => w.workflowId === s.workflowId)
+  const currentTool = activeTools.find(t => t.toolId === (s.toolId || s.progress?.toolId))
+  stageEl.append(el('div', { className: 'service-list' }, services.map(item =>
+    el('button', { type: 'button', className: 'service-option', 'aria-pressed': String(item === s),
+      onClick: () => select(item.serviceId) },
+      el('strong', {}, item.goal), el('span', {}, item.subject + ' · ' + (states[item.state] || item.state) + ' · v' + item.revision)))))
+  const rows = audit.filter(a => a.serviceId === s.serviceId).map(a =>
+    ({ at: a.at, label: labels[a.kind] || a.kind, text: a.reason, traceId: a.traceId }))
+  for (const a of actions.filter(a => a.serviceId === s.serviceId)) {
+    rows.push({ at: a.deliveredAt || a.createdAt, label: a.cancelled ? '已取消' : a.deliveredAt ? '交付已确认' : '执行记录',
+      text: [a.status, a.adopted ? '已采用' : '', a.runId, ...(a.outboxIds || []), ...(a.messageIds || [])].filter(Boolean).join(' · '),
+      traceId: a.traceId })
+  }
+  rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+  stageEl.append(el('h3', {}, '执行与反馈'),
+    el('ol', { className: 'service-log' }, rows.slice(0, 36).map(row => {
+      const hasTrace = row.traceId && state.data.traces?.some(t => t.traceId === row.traceId)
+      return el('li', {}, el('time', {}, fmtTime(row.at)), el('div', {},
+        el('strong', {}, row.label), el('p', {}, row.text), hasTrace && el('button', { type: 'button', onClick: () => {
+          state.traceId = row.traceId
+          state.traceStep = 0
+          state.subtab = 'trace'
+          render()
+        } }, '查看决策轨迹')))
+    })))
+  if (!rows.length) stageEl.append(el('p', { className: 'insp-desc' }, '近期快照中没有此服务的执行记录。'))
+  const fields = [
+    ['来源', s.origin === 'latent' ? '推断需求' : '自然约定'], ['对象', s.subject],
+    ['接收者', s.actor], ['动作', channels[s.action] || s.action], ['触发方式', modes[s.spec?.mode]],
+    ['触发条件', s.condition], ['成功信号', s.success], ['创建依据', s.reason],
+    ['执行步骤', workflow?.steps?.join(' → ')], ['流程 ID', s.workflowId],
+    ['证据 ID', s.evidenceIds?.join('、')], ['当前运行', 'v' + s.revision + ' · 第 ' + s.run + ' 次'],
+    ['最近执行方式', !s.progress ? '等待观察' : s.progress.engine === 'generated' ? '使用固化工具' : '工作流编排'],
+  ]
+  if (s.cooldownUntil) fields.push(['冷却截止', fmtTime(s.cooldownUntil)])
+  if (currentTool) fields.push(['固化工具', currentTool.toolId], ['工具版本', 'v' + currentTool.version],
+    ['差异测试', currentTool.testsPassed + ' 项通过'])
+  inspectorEl.append(el('h2', { className: 'insp-title' }, s.goal))
+  if (s.progress) {
+    const unit = ['continuous', 'cumulative'].includes(s.spec?.mode) ? ' 秒' : ' 次'
+    inspectorEl.append(el('p', { className: 'insp-desc' },
+      '已确认 ' + Number(s.progress.progress.toFixed(1)) + ' / ' + s.progress.threshold + unit),
+    el('progress', { className: 'service-progress', 'aria-label': '已确认进度', max: s.progress.threshold, value: s.progress.progress }))
+  }
+  inspectorEl.append(el('ul', { className: 'kv-list' }, fields.map(([label, value]) =>
+    el('li', {}, el('span', { className: 'kv-key' }, label), el('span', { className: 'kv-val' }, value || '—')))))
+}
+
 function renderL3Rsi() {
-  const pb = state.data?.live?.memoRsi?.playbook || { version: 0, rules: [] }
+  const live = state.data?.live
+  const pb = live?.memoRsi?.playbook || {}
   const activeRules = (pb.rules || []).filter(r => r.status === 'active')
+  const actions = live?.emergent?.actions || []
+  const confirmed = actions.filter(a => a.deliveredAt).length
+  const interrupted = actions.filter(a => a.interrupted).length
+  const adopted = actions.filter(a => a.adopted).length
+  const version = live?.memoRsi?.online ? 'v' + (pb.version ?? 0) : '离线'
 
   const header = el('div', { className: 'stage-header' },
-    el('h2', { className: 'stage-title' }, `L3 · RSI 双回路与跨 Session 生效机制 (当前 Playbook v${pb.version ?? 0})`),
-    el('p', { className: 'stage-subtitle' }, '点击「快回路」「慢回路」或「双轨生效链路」查看运行机理与当前生效规则。'),
+    el('h2', { className: 'stage-title' }, 'L3 · 反馈如何改变下一次服务'),
+    el('p', { className: 'stage-subtitle' },
+      `本次快照含 ${actions.length} 条服务动作 · 确认交付 ${confirmed} · 被打断 ${interrupted} · 已采用 ${adopted}`),
   )
 
   const cards = el('div', { className: 'loop-grid' },
@@ -1114,22 +1224,22 @@ function renderL3Rsi() {
       className: `loop-card${state.rsiPart === 'fast' ? ' selected' : ''}`,
       onClick: () => { state.rsiPart = 'fast'; render() },
     },
-    el('div', { className: 'funnel-row' }, el('h3', {}, '⚡ 快回路（Fast Loop）'), pill('实时生效', 'accent')),
+    el('div', { className: 'funnel-row' }, el('h3', {}, '快回路 · 明确反馈'), pill('按范围处理', 'accent')),
     el('ol', { className: 'loop-steps' },
-      el('li', {}, '输入：用户语音或飞书明确反馈（如“工位拿卡别打扰，只发飞书”）'),
-      el('li', {}, 'SCOPE + ACE Curator 提炼规则并填入 supersede_ids 消解冲突'),
-      el('li', {}, '直接提交新版本 Playbook 并广播 calibration 更新事件'),
+      el('li', {}, '明确叫停时停止对应服务，撤回尚未交付的动作。'),
+      el('li', {}, '对单项服务的偏好按接收人、服务和动作分别记录。'),
+      el('li', {}, '通用反馈由 SCOPE 与规则整理器处理，规则有变化才更新 Playbook。'),
     )),
     el('button', {
       type: 'button',
       className: `loop-card${state.rsiPart === 'slow' ? ' selected' : ''}`,
       onClick: () => { state.rsiPart = 'slow'; render() },
     },
-    el('div', { className: 'funnel-row' }, el('h3', {}, '🛡 慢回路（Slow Loop + 回放门禁）'), pill('零回归准入', 'brand')),
+    el('div', { className: 'funnel-row' }, el('h3', {}, '慢回路 · 轨迹反思'), pill('先回放再更新', 'brand')),
     el('ol', { className: 'loop-steps' },
-      el('li', {}, '输入：Outbox 忽略 (ignored) 或 ESP32 被打断 (barge_in) 等隐式轨迹'),
-      el('li', {}, '汇总负向轨迹诊断共性模式并产出候选 Playbook 补丁'),
-      el('li', {}, '必须通过 GEPA ReplayRegressionGate 回放校验（修复痛点且零回归），否则拒绝晋升'),
+      el('li', {}, '按交付回执匹配反馈，分开统计各项服务的采用与打断。'),
+      el('li', {}, '安装者明确驳回通用提醒后，才评估全局 Gate 规则。'),
+      el('li', {}, '用正反两类样本对照新旧规则，目标有改善且零回归才更新。'),
     )),
   )
 
@@ -1141,19 +1251,19 @@ function renderL3Rsi() {
     onKeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); state.rsiPart = 'prop'; render() } },
   },
   el('div', { className: 'funnel-row' },
-    el('strong', {}, '🎯 Playbook 改动如何生效？（并非改写代码或模型权重，而是 4 槽位版本化动态注入）'),
-    pill(`${activeRules.length} 条活跃规则`, 'ok'),
+    el('strong', {}, '单项服务怎样调整频率、保留流程？'),
+    pill('同一服务版本', 'brand'),
   ),
   el('div', { className: 'slot-branches' },
     el('div', { className: 'slot-branch' },
-      el('strong', {}, '路径 A · gate 槽位 → Sidecar 与视觉前哨'),
-      el('div', {}, '1) 注入 MemoProAgent /observe Gate System Prompt'),
-      el('div', {}, '2) 注入 AmbientObserver VLM 动态 focusHint'),
+      el('strong', {}, '语音打断'),
+      el('div', {}, '单次打断结束本次播放，连续两次进入 30 分钟冷却。'),
+      el('div', {}, '连续三次被打断且都未采用，暂停该服务。'),
     ),
     el('div', { className: 'slot-branch' },
-      el('strong', {}, '路径 B · agenda / arbitration / action → DSH Harness'),
-      el('div', {}, '1) ProactiveBridge.install() 注册 host.calibration 钩子'),
-      el('div', {}, '2) SuperAgent Sessions 在每次模型请求时动态拼入 Router System Prompt（新 Session 自动生效，支持一键回滚）'),
+      el('strong', {}, '确认采用'),
+      el('div', {}, '播完或发出只说明交付完成，采用需要另有记录。'),
+      el('div', {}, '两次确认采用或明确要求固化后，生成并测试可复用工具。'),
     ),
   ))
 
@@ -1161,23 +1271,23 @@ function renderL3Rsi() {
 
   clear(inspectorEl)
   const descMap = {
-    fast: '快回路入口为 POST /rsi/feedback（也可由 Router 工具 kairos_feedback_record 或语音吐槽触发），特点是零等待即时升版，专门快速修正用户明确不满的习惯。',
-    slow: '慢回路入口为 POST /rsi/reflect（可定时或面板手动触发），专门消化长期交互里的隐式负反馈，并靠 ReplayRegressionGate 防止把“正常显式日程提醒”误伤。',
-    prop: '所有规则均以结构化 JSON 保存在 PlaybookStore 中，支持 parentVersion 一键回滚。既不需要微调模型，也不会把旧规则写死在静态提示词文件里。',
+    fast: '服务启停由 Host 直接执行。/rsi/feedback 接收偏好更正，限定到具体服务的反馈只对相应接收人和动作生效。通用规则由 Playbook 保存，供服务发现、视觉提示和 Router 使用。',
+    slow: '/rsi/reflect 用已交付、能唯一归因的反馈做回放。明确驳回是负例，采用或确认是正例。未读、单次打断和技术性失败不会直接变成全局负例。Gate 回放只验证门控决策。',
+    prop: '查看涌现服务的执行记录，可以分别核对交付、冷却、暂停与工具固化。打断只影响对应的服务。单项服务的变化可以独立于 Playbook 版本发生。',
   }
-  const titleMap = { fast: '⚡ 快回路详情', slow: '🛡 慢回路与回放门禁详情', prop: '🎯 跨 Session 双轨生效链路' }
-  inspectorEl.append(
+  const titleMap = { fast: '明确反馈的作用范围', slow: '哪些反馈能改变全局规则？', prop: '服务调整与工作流固化' }
+  inspectorEl.append(el('div', {},
     el('h2', { className: 'insp-title' }, titleMap[state.rsiPart]),
     el('p', { className: 'insp-desc' }, descMap[state.rsiPart]),
     el('div', { className: 'insp-section' },
-      el('h3', {}, `当前 Playbook 状态 (v${pb.version ?? 0})`),
-      el('ul', { className: 'kv-list' },
+      el('h3', {}, 'Playbook · ' + version),
+      live?.memoRsi?.online && el('ul', { className: 'kv-list' },
         el('li', {}, el('span', { className: 'kv-key' }, '最近触发来源'), el('span', { className: 'kv-val' }, pb.triggerType || 'init')),
         el('li', {}, el('span', { className: 'kv-key' }, '可回滚基线'), el('span', { className: 'kv-val' }, pb.parentVersion !== null && pb.parentVersion !== undefined ? `v${pb.parentVersion}` : '已是初始版本')),
         el('li', {}, el('span', { className: 'kv-key' }, '最近变更摘要'), el('span', { className: 'kv-val' }, pb.changeSummary || '默认基线策略')),
       ),
     ),
-    el('div', { className: 'insp-section' },
+    live?.memoRsi?.online && el('div', { className: 'insp-section' },
       el('h3', {}, `全部活跃策略规则（${activeRules.length} 条）`),
       activeRules.length
         ? activeRules.map(r => el('div', { className: 'evidence-card' },
@@ -1186,22 +1296,29 @@ function renderL3Rsi() {
           ))
         : el('p', { className: 'insp-desc' }, '当前暂无自定义个人规则。'),
     ),
-  )
+  ))
 }
 
 /* ---------------- L3C: 真实 Trace 时光机回放 ---------------- */
 
 function renderL3Trace() {
   const traces = state.data?.traces || []
+  const { actions = [], audit = [], services = [] } = state.data?.live?.emergent || {}
+  const mode = t => t.gateReason === 'workflow observation' ? '条件判断'
+    : t.gateReason === 'service discovery' || Array.isArray(t.candidate?.changes) ? '服务发现' : 'Gate'
+  const labels = { create: '创建', revise: '修订', sample: '判断', stop: '停用', skip: '本次跳过',
+    resume: '恢复', adopt: '采用', crystallize: '固化', unbound: '接收者未绑定', rejected: '已拒绝', reuse: '复用' }
+  const values = { yes: '满足', no: '不满足', unknown: '证据不足' }
+  const describeChange = change => [labels[change.kind] || change.kind, values[change.value]].filter(Boolean).join(' · ')
   if (!state.traceId || !traces.some(t => t.traceId === state.traceId)) {
-    state.traceId = pickDefaultTrace(traces)
+    state.traceId = traces.find(t => actions.some(a => a.traceId === t.traceId))?.traceId || pickDefaultTrace(traces)
     state.traceStep = 0
   }
   const trace = traces.find(t => t.traceId === state.traceId)
 
   const header = el('div', { className: 'stage-header' },
-    el('h2', { className: 'stage-title' }, 'L3 · 真实 Trace 时光机单步回放'),
-    el('p', { className: 'stage-subtitle' }, '直接读取 traces.json 中的真实历史轨迹，答辩演示不依赖临场硬件。'),
+    el('h2', { className: 'stage-title' }, 'L3 · 从观察到交付'),
+    el('p', { className: 'stage-subtitle' }, '按轨迹 ID 关联模型判断、Host 执行记录和渠道回执。点击步骤查看依据。'),
   )
 
   if (!trace) {
@@ -1213,9 +1330,13 @@ function renderL3Trace() {
 
   const select = el('select', {
     className: 'trace-select',
+    'aria-label': '选择决策轨迹',
     onChange: ev => { state.traceId = ev.target.value; state.traceStep = 0; state.replayPlaying = false; render() },
   }, traces.map(t => {
-    const label = `${t.decision === 'CANDIDATE' ? '★ 触发建议' : '○ 保持静默'} | ${modalityLabel(t.modality)} | ${fmtTime(t.occurredAt)} | ${(t.observationText || '').slice(0, 26)}`
+    const action = actions.find(a => a.traceId === t.traceId)
+    const result = action?.status || (t.candidate?.changes?.[0] ? describeChange(t.candidate.changes[0])
+      : t.decision === 'CANDIDATE' ? '候选' : '静默')
+    const label = `${mode(t)} · ${result} | ${modalityLabel(t.modality)} | ${fmtTime(t.occurredAt)} | ${(t.observationText || '').slice(0, 26)}`
     return el('option', { value: t.traceId, selected: t.traceId === trace.traceId }, label)
   }))
 
@@ -1242,14 +1363,30 @@ function renderL3Trace() {
     }, state.replayPlaying ? '暂停自动回放' : '自动步进播放'),
   )
 
-  const evCount = trace.retrievedEvidence?.length ?? 0
+  const evidence = trace.retrievedEvidence || []
+  const evCount = trace.retrievedEvidenceCount ?? evidence.length
+  const isService = mode(trace) !== 'Gate'
+  const changes = trace.candidate?.changes || []
+  const executions = actions.filter(a => a.traceId === trace.traceId)
+  const events = audit.filter(a => a.traceId === trace.traceId)
+  const receipts = trace.deliveryOutcomes || []
+  const actionStatuses = executions.length ? executions.map(a => a.status) : receipts.map(r => r.status)
+  const linkedServices = services.filter(s => [...executions, ...events, ...changes].some(c => c.serviceId === s.serviceId))
   const isCandidate = trace.decision === 'CANDIDATE'
-  const routerText = trace.routerDecision
-    ? `${trace.routerDecision.outcome || '已处理'}${trace.routerDecision.ticketId ? ` (ticket=${trace.routerDecision.ticketId})` : ''}`
-    : (isCandidate ? '等待记录 Router 结果' : '已在第 3 步被 Gate 拦截，未唤醒 Router')
+  const outcome = trace.routerDecision?.outcome
+  const executionSummary = executions.length ? executions.map(a => {
+    const goal = services.find(s => s.serviceId === a.serviceId)?.goal || '服务动作'
+    return [goal, a.status, a.deliveredAt && fmtTime(a.deliveredAt)].filter(Boolean).join(' · ')
+  }).join('，') : receipts.length ? '渠道记录了 ' + receipts.length + ' 条回执'
+    : events.length ? 'Host 已记录' + events.map(a => labels[a.kind] || a.kind).join('、') + '，本条轨迹未关联交付。'
+      : trace.routerDecision?.rationale || (outcome ? '已记录执行决策，暂无渠道回执。' : '本条轨迹未关联执行记录。')
   const reactionText = trace.reactions?.length
-    ? `${trace.reactions.length} 条反应 (${trace.reactions.map(r => `${r.kind}:${r.polarity}`).join(', ')})`
-    : '暂无显式/隐式反馈（或等待慢回路反思）'
+    ? trace.reactions.map(r => {
+      const kind = { barge_in: '打断', material_used: '采用', post_intervention_observation: '干预后观察',
+        explicit_feedback: '明确反馈', dismissed: '驳回', acknowledged: '确认' }[r.kind] || r.kind
+      return [kind, { positive: '正向', negative: '负向', neutral: '中性' }[r.polarity]].filter(Boolean).join(' · ')
+    }).join('，')
+    : '暂无关联反馈。仅凭播放或发送回执无法确认用户采用。'
 
   const steps = [
     {
@@ -1260,28 +1397,28 @@ function renderL3Trace() {
     },
     {
       title: `2. MemoProAgent 记忆召回 (Index v${trace.memoryIndexVersion ?? 0})`,
-      badge: `命中 ${evCount} 条证据`,
+      badge: `召回 ${evCount} 条`,
       tone: evCount > 0 ? 'ok' : 'warn',
-      body: evCount > 0
-        ? `最高相似度分数 ${(trace.retrievedEvidence[0].score ?? 0).toFixed(3)}，来源 ${trace.retrievedEvidence[0].sourceId}`
-        : '未检索到高相关性未撤回记忆',
+      body: mode(trace) === '条件判断' ? '本轮模型只比对当前观察和既有服务条件，召回记录未输入判别模型。'
+        : evidence.length ? '首条来源 ' + evidence[0].sourceId : '本次没有召回长期记忆。',
     },
     {
-      title: `3. 个性化 Gate 门控判定 (Playbook v${trace.playbookVersionAtGate ?? 0})`,
-      badge: isCandidate ? 'CANDIDATE 放行' : 'SILENT 静默',
+      title: `3. ${mode(trace)} (Playbook v${trace.playbookVersionAtGate ?? 0})`,
+      badge: isService ? (changes.length ? describeChange(changes[0]) : '无变更') : trace.decision,
       tone: isCandidate ? 'accent' : 'warn',
-      body: trace.gateReason || trace.candidate?.rationale || 'Gate 未提供额外理由',
+      body: isService ? changes[0]?.reason || '本次未提出服务变更。'
+        : trace.gateReason || trace.candidate?.rationale || 'Gate 未提供额外理由',
     },
     {
-      title: '4. DSH Router 最终仲裁与动作',
-      badge: isCandidate ? (trace.routerDecision?.outcome || '已唤醒') : '未唤醒',
-      tone: isCandidate ? 'ok' : '',
-      body: routerText,
-      dropped: !isCandidate,
+      title: isService ? '4. 工作流执行与渠道回执' : '4. Router 决策与渠道回执',
+      badge: [...new Set(actionStatuses)].join(' · ') || outcome || '无交付记录',
+      tone: actionStatuses.length && actionStatuses.every(s => ['sent', 'played', 'delivered'].includes(s)) ? 'ok' : '',
+      body: executionSummary,
+      dropped: !isCandidate && !actionStatuses.length,
     },
     {
       title: '5. 反馈信号与 RSI 演进闭环',
-      badge: trace.reflected ? '已纳入反思' : '待反馈',
+      badge: trace.reflected ? '已纳入反思' : trace.reactions?.length ? '已记录反馈' : '无反馈',
       tone: trace.reactions?.length ? 'accent' : '',
       body: reactionText,
     },
@@ -1301,24 +1438,35 @@ function renderL3Trace() {
 
   const cur = steps[state.traceStep] || steps[0]
   clear(inspectorEl)
-  inspectorEl.append(
+  inspectorEl.append(el('div', {},
     el('h2', { className: 'insp-title' }, cur.title),
     el('p', { className: 'insp-desc' }, `Trace ID: ${trace.traceId} · 模态: ${modalityLabel(trace.modality)}`),
     el('div', { className: 'insp-section' },
       el('h3', {}, '当前步骤详情'),
       el('p', { className: 'insp-desc' }, cur.body),
     ),
-    trace.candidate ? el('div', { className: 'insp-section' },
+    changes.length ? el('div', { className: 'insp-section' },
+      el('h3', {}, '服务判断与依据'),
+      changes.map(c => el('div', { className: 'evidence-card' },
+        el('strong', {}, [describeChange(c), c.definition?.goal].filter(Boolean).join(' · ')),
+        el('div', {}, c.reason),
+        c.definition?.actor && el('div', {}, '接收人 · ' + c.definition.actor),
+        c.definition?.condition && el('div', {}, '条件 · ' + c.definition.condition),
+      )),
+    ) : !isService && trace.candidate ? el('div', { className: 'insp-section' },
       el('h3', {}, 'Gate 生成的介入建议 (Candidate)'),
       el('ul', { className: 'kv-list' },
-        el('li', {}, el('span', { className: 'kv-key' }, '意图 / 动作'), el('span', { className: 'kv-val' }, `${trace.candidate.intent} (${trace.candidate.suggestedAction})`)),
+        el('li', {}, el('span', { className: 'kv-key' }, '意图 / 动作'), el('span', { className: 'kv-val' }, [trace.candidate.intent, trace.candidate.suggestedAction].filter(Boolean).join(' · ') || '—')),
         el('li', {}, el('span', { className: 'kv-key' }, '摘要'), el('span', { className: 'kv-val' }, trace.candidate.summary)),
       ),
     ) : null,
+    linkedServices.map(s => el('button', { type: 'button', className: 'jump-btn',
+      onClick: () => { state.replayPlaying = false; state.serviceId = s.serviceId; state.subtab = 'services'; render() },
+    }, '查看服务 · ' + s.goal)),
     el('div', { className: 'insp-section' },
-      el('h3', {}, `召回的历史证据（${evCount} 条）`),
-      evCount
-        ? trace.retrievedEvidence.map(ev => el('div', { className: 'evidence-card' },
+      el('h3', {}, `召回的历史证据（展示 ${evidence.length} / ${evCount}）`),
+      evidence.length
+        ? evidence.map(ev => el('div', { className: 'evidence-card' },
             el('div', {}, el('strong', {}, ev.sourceId), ` · score=${ev.score ?? '-'} · ${ev.kind || 'memory'}`),
             el('div', {}, ev.text),
           ))
@@ -1331,7 +1479,7 @@ function renderL3Trace() {
         onClick: () => { state.subtab = 'graph'; state.graphTraceId = trace.traceId; state.graphSelected = null; render() },
       }, '🔍 在记忆图谱中高亮本次检索命中'),
     ),
-  )
+  ))
 }
 
 function renderInspectorNode(node) {
@@ -1392,6 +1540,7 @@ function render() {
   else if (state.subtab === 'funnel') renderL3Funnel()
   else if (state.subtab === 'memory') renderL3Memory()
   else if (state.subtab === 'graph') renderL3Graph()
+  else if (state.subtab === 'services') renderL3Services()
   else if (state.subtab === 'rsi') renderL3Rsi()
   else renderL3Trace()
 }

@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Kairos · 实时工作台</title>
+<style>
+:root{--ink:#142d30;--dim:#566e70;--faint:#738788;--teal:#007b68;--line:#dbe5e2;--wash:#edf5f1;--warn:#98550c;--red:#ac3d35;--muted:#f3f6f5}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#f3f6f5;font:14px/1.65 "Segoe UI Variable","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,dl,dd,ol{margin:0}h1{font-size:25px;font-weight:620;letter-spacing:-.4px}h2{font-size:17px}h3{font-size:15px}small,.meta,time{font-size:12px;color:var(--dim)}button{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--line);border-radius:9px;background:white;min-height:36px;padding:6px 15px;font-weight:550;transition:background .15s}button:hover{background:#f1f7f5}button:focus-visible{outline:3px solid #6bc9bc;outline-offset:3px}
+.wrap{width:min(1336px,94%);margin:auto}.row,.spread{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.spread{justify-content:space-between}.row>*{min-width:0}.muted{color:var(--dim)}
+header{background:white;border-bottom:1px solid var(--line)}header .wrap{min-height:72px;padding:12px 0}.brand{font-size:25px;letter-spacing:-1.3px;font-weight:700;line-height:1.15}.brand small{font-size:15px;font-weight:500;padding-left:16px;margin-left:15px;letter-spacing:0;border-left:1px solid var(--line)}
+.logo{width:34px;height:34px;border-radius:10px;background:#007d6a;display:flex;align-items:center;justify-content:center;gap:3px}.logo i{border-radius:5px;background:#c7f9ee;width:3px;height:9px}.logo i:nth-child(2){height:22px}.logo i:nth-child(3){height:15px}.logo i:nth-child(4){height:6px}
+#sync{display:flex;align-items:center;gap:7px}.dot{width:7px;height:7px;background:#8ba3a0;display:inline-block;border-radius:50%}.good .dot{background:#049776}.warn .dot{background:#de942f}
+#lost{margin:16px 0 0;color:var(--red);padding:10px 15px;border:1px solid #eec4b8;border-radius:9px;background:#fff5f1}
+main{padding:23px 0 32px}.board{border-radius:18px;background:#103738;color:white;padding:22px 28px}.board p,.board small{color:#acd3c9}.board p{margin-top:3px}.board h1{line-height:1.4}.board .good .dot{background:#5bdbac}.board .warn .dot{background:#ffc576}
+.pill{background:#09292a;color:#c8f3e4;padding:7px 14px;border-radius:10px;font-size:13px;font-weight:580;border:1px solid #235352}
+.statuses{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin-top:20px;padding-top:17px;border-top:1px solid #315454}.statuses b{display:flex;align-items:center;gap:8px;font-size:16px;font-weight:580;margin-top:2px}
+.grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(350px,1fr);gap:18px;align-items:start;margin-top:18px}
+.stack{display:grid;gap:18px;min-width:0}.box{background:white;border-radius:15px;border:1px solid var(--line);overflow:hidden;min-width:0}.head{padding:16px 21px 13px;border-bottom:1px solid #e7eeeb;min-height:58px}.pad{padding:18px 21px}.box p,.box h2,.box h3,.box dd,.box b,.box strong,.report{overflow-wrap:anywhere}
+.tag{color:#4f6664;background:#f0f4f3;border-radius:6px;padding:3px 9px;font-size:12px;font-weight:550}.tag.good{color:#006d53;background:#e4f6ed}.tag.warn{color:var(--warn);background:#fff2dd}.tag.bad{color:var(--red);background:#fff0ec}
+.empty{padding:30px 20px;text-align:center;color:var(--dim)}.empty p{font-size:13px;margin-top:6px}.empty strong{font-size:16px;font-weight:600;color:var(--ink)}.empty svg{display:block;margin:0 auto 12px;color:var(--teal)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:15px 0 0;background:#f5f8f7;border-radius:11px;padding:12px 14px}.stats strong{display:block;font-size:22px;font-weight:600;letter-spacing:-.5px}.stats span{font-size:12px;color:var(--dim)}
+.progress{height:7px;overflow:hidden;background:#e7efec;border-radius:8px;margin:8px 0}.progress i{height:100%;background:var(--teal);display:block;border-radius:inherit}.progress.view i{background:#45a692}
+.run+.run,.item+.item{border-top:1px solid var(--line)}.run h3{font-size:19px}
+.track{margin-top:17px;padding-top:13px;border-top:1px solid #eaf0ed}.track .spread b{font-size:15px}.track .progress{height:5px}
+.meta{display:flex;gap:7px 12px;align-items:center;flex-wrap:wrap}.item{padding:15px 0}.item:first-child{padding-top:0}.item:last-child{padding-bottom:0}.item p{margin-top:5px;white-space:pre-wrap}.item .answer{background:#eef6f2;border-radius:3px 10px 10px;padding:9px 13px;margin-top:10px}
+.report{white-space:pre-wrap;line-height:1.85;margin-top:12px;padding:15px 16px;border-radius:9px;background:#f6f8f7}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:9px 14px}dt{color:var(--dim)}dd{text-align:right;font-weight:540}
+.tabs{gap:0}.tabs button{padding:4px 10px;min-height:31px;border:0;font-size:13px;font-weight:500;color:var(--dim)}.tabs button[aria-pressed=true]{background:var(--wash);color:var(--teal);font-weight:600}
+.scroll{overflow:auto;max-height:535px;scrollbar-width:thin}summary{cursor:pointer;color:var(--teal);font-size:13px;margin-top:10px}details[open] summary{margin-bottom:8px}
+.rule{margin-top:11px;display:grid;grid-template-columns:55px auto;gap:5px;font-size:13px}.rule dd{text-align:left}.note{font-size:13px;color:var(--dim);padding-top:10px}.log{display:grid;grid-template-columns:61px 1fr;gap:10px}
+.persona-box{background:#f5f8f7;border-radius:10px;padding:12px 14px;margin-top:12px;font-size:13px;color:var(--dim);line-height:1.65}
+footer{margin-top:18px;font-size:12px;color:var(--dim)}
+@media(max-width:900px){.grid{grid-template-columns:1fr}.statuses{grid-template-columns:repeat(3,1fr)}.board{padding:20px}.wrap{width:94%}}
+@media(max-width:560px){.wrap{width:calc(100% - 24px)}header .wrap{min-height:60px}.brand{font-size:22px}.brand small,#sync{display:none}.board h1{font-size:22px}.board p{font-size:12px}.statuses{grid-template-columns:repeat(2,1fr);gap:10px;margin-top:14px;padding-top:13px}.statuses b{font-size:14px}.head,.pad{padding:14px 16px}.stats{padding:10px;gap:5px}.stats strong{font-size:18px}.grid,.stack{gap:12px}main{padding-top:12px}.scroll{max-height:465px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap spread">
+    <div class="row"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div class="brand">Kairos<small>实时工作台</small></div></div>
+    <div class="row"><small id="sync">正在连接</small></div>
+  </div>
+</header>
+<div class="wrap" id="lost" role="alert" hidden>实时连接中断，当前数据为上次记录。正在重新连接…</div>
+<main class="wrap">
+  <section class="board">
+    <div class="spread">
+      <div><h1 id="headline">正在读取设备状态</h1><p id="sub">等待本机服务返回数据</p></div>
+      <div class="pill">对话 + 主动服务</div>
+    </div>
+    <div id="status" class="statuses"></div>
+  </section>
+  <div class="grid">
+    <div class="stack">
+      <section class="box">
+        <div class="spread head"><h2>现场进展</h2><span class="meta" id="vision"></span></div>
+        <div id="runs"></div>
+      </section>
+      <section class="box">
+        <div class="spread head"><h2>服务约定</h2><span class="meta" id="count"></span></div>
+        <div id="agreements" class="pad scroll"></div>
+      </section>
+      <section class="box"><div class="spread head"><h2>场次报告</h2><span class="meta">结束后自动私发给发起人（含提问主题）</span></div><div class="pad" id="reports"></div></section>
+    </div>
+    <div class="stack">
+      <section class="box">
+        <div class="spread head"><h2>实时记录</h2><div class="row tabs" id="tabs"><button data-tab="talk" aria-pressed="true">对话</button><button data-tab="actions">反馈</button><button data-tab="events">事件</button></div></div>
+        <div class="pad" id="duplex" style="border-bottom:1px solid var(--line)"></div>
+        <div id="timeline" class="pad scroll"></div>
+      </section>
+      <section class="box">
+        <div class="spread head"><h2>人设与主动陪伴</h2><span id="personaTag"></span></div>
+        <div class="pad">
+          <dl id="policy"></dl>
+          <div id="companionStats" class="stats"></div>
+          <div id="personaPreview" class="persona-box"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+  <footer class="spread"><span id="version"></span><span id="timestamp">本机工作台</span></footer>
+</main>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+let data, pending = 0, timer, tab = 'talk'
+const mask = v => String(v ?? '').replace(/\b(?:o[ucm]_|cli_|sk-|t-|u-)[a-zA-Z0-9_-]{4,}\b/g, '〔已隐藏〕')
+  .replace(/\b[a-f0-9]{8}-[a-f0-9-]{27,}\b/gi, '〔已隐藏〕')
+  .replace(/(?:token|secret|api_key|authorization)\s*[:=]\s*[^\s,]+/ig, '〔已隐藏〕')
+const esc = v => mask(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
+const time = n => n && !isNaN(+new Date(n)) ? new Date(n).toLocaleTimeString('zh-CN',{hour12:false}) : '—'
+const clock = seconds => {
+  const n = Math.floor(Math.max(0,Number(seconds)||0)), part = value => String(value).padStart(2,'0')
+  return (n >= 3600 ? part(Math.floor(n/3600))+':' : '') + part(Math.floor(n/60)%60)+':'+part(n%60)
+}
+const text = (id, s) => { $(id).textContent = mask(s) }
+function html(id, value) {
+  const el = $(id)
+  if (el._view === value) return
+  const opened = [...el.querySelectorAll('details[open]')].map(v => v.dataset.key)
+  const scroll = el.scrollTop
+  el.innerHTML = value
+  el._view = value
+  el.querySelectorAll('details').forEach(v => { if (opened.includes(v.dataset.key)) v.open = true })
+  el.scrollTop = scroll
+}
+const tag = (name, type='') => '<span class="tag '+type+'">'+esc(name)+'</span>'
+const icon = '<svg viewBox="0 0 44 44" width="42" height="42" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="22" cy="22" r="19" opacity=".24"/><path d="M11 22h5l4-10 5 20 3-10h5"/></svg>'
+const empty = (title, body='', ill=false) => '<div class="empty">'+(ill ? icon : '')+'<strong>'+esc(title)+'</strong>'+(body?'<p>'+esc(body)+'</p>':'')+'</div>'
+const line = (key,val) => '<dt>'+esc(key)+'</dt><dd>'+esc(val)+'</dd>'
+const stat = (key,val) => '<div><span>'+esc(key)+'</span><strong>'+esc(val)+'</strong></div>'
+const bar = (rate,type='') => '<div class="progress '+type+'"><i style="width:'+Math.max(0,Math.min(100,(Number(rate)||0)*100))+'%"></i></div>'
+const point = (name,good,word) => '<div class="'+(good?'good':good===false?'warn':'')+'"><small>'+esc(name)+'</small><b><span class="dot"></span>'+esc(word)+'</b></div>'
+const purposes = {start:'开始确认',end:'结束反馈',due:'到时提醒',report:'报告',reminder:'主动提醒',gap:'观察中断',response:'现场回答',offer:'服务建议',companion:'主动陪伴'}
+const phase = {queued:'排队中',submitted:'等待回执',confirmed:'已确认',cancelled:'已取消',failed:'失败',uncertain:'待核实'}
+const states = {running:'进行中',paused:'已暂停',due:'已到时',extended:'延长中',closed:'已结束',revoked:'已停止'}
+const results = {played:'已播完',interrupted:'已打断',sent:'平台已受理',read:'对方已读',replied:'对方已回复',unknown:'待对账',revoked:'已撤销',partial:'部分完成',failed:'失败'}
+function delivery(a) {
+  if (!a) return tag('未投递')
+  if (a.channel==='private' && a.readAt) return tag((a.result==='replied'?'已回复 ':'已读 ')+time(a.readAt),'good')
+  const label = results[a.result] || (a.channel==='private' && a.messageId ? '平台已受理' : phase[a.phase] || '待核实')
+  return tag(label,a.phase==='failed'?'bad':a.phase==='uncertain'||a.result==='interrupted'?'warn':a.phase==='confirmed'?'good':'')
+}
+
+function runView(r) {
+  const d = r.definition, counted = d.clock==='observed' ? r.observedSeconds : r.elapsedSeconds
+  const questions = data.sources.filter(s => (s.run===r.id || s.outcome?.runId===r.id) && s.topic)
+  const reminder = data.actions.filter(a => a.run===r.id && a.purpose==='reminder')
+  const goals = r.tracks.map((track,index) => {
+    const coverage = r.coverage?.find(x=>x.id===track.id) || r.coverage?.[index]
+    const segments = track.episodes.map(e => {
+      const action = data.actions.find(a=>a.id===e.action)
+      return '<div class="spread item"><span>'+time(e.start)+' – '+(e.end?time(e.end):e.uncertain?'待核实':'持续中')+(e.uncertain?' · 有缺测':'')+'</span>'+(action ? delivery(action) : tag('无提醒记录'))+'</div>'
+    }).join('')
+    const n = coverage?.visible ? (track.episodes.some(e=>e.uncertain)?'至少 ':'') + track.episodes.length+' 次' : '暂无可用证据'
+    return '<div class="track"><div class="spread"><b>'+esc(track.goal.label)+(track.until?' · 旧约定':'')+'</b><strong>'+n+'</strong></div>'+
+      (coverage?.elapsed ? bar(coverage.rate, 'view')+'<div class="meta"><span>覆盖率 '+(100*coverage.rate).toFixed(1)+'%</span><span>可判断 '+clock(coverage.visible)+'</span><span>缺测 '+clock(coverage.unknown)+'</span><span>最长缺口 '+clock(coverage.longest)+'</span></div>' : '')+
+      (segments?'<details data-key="episodes'+index+'"><summary>查看行为时段</summary>'+segments+'</details>':'')+'</div>'
+  }).join('')
+  const progress = d.durationSeconds ? bar(counted/d.durationSeconds) + '<div class="spread meta"><span>目标 '+clock(d.durationSeconds)+'</span><span>'+(counted>=d.durationSeconds?'已达到时长目标':'还差 '+clock(d.durationSeconds-counted))+'</span></div>' : ''
+  return '<article class="run pad"><div class="spread"><h3>'+esc(d.title)+'</h3>'+tag(states[r.state]||'状态未知',r.state==='running'?'good':r.state==='due'?'warn':'')+'</div>'+
+    '<div class="meta"><span>'+time(r.start)+' 开始'+(r.end?' · '+time(r.end)+' 结束':'')+'</span><span>'+esc(d.subject)+'</span><span>'+(r.share?'结束后私发发起人':'仅本地总结')+'</span>'+(r.muted?'<span>已静音</span>':'')+'</div>'+
+    '<div class="stats">'+stat(d.clock==='observed'?'可确认活动':'已计时',clock(counted))+stat('已播提醒',reminder.filter(a=>a.result==='played').length+' 次')+stat('互动记录',questions.length+' 次')+'</div>'+progress+goals+
+    (questions.length ? '<details data-key="questions"><summary>互动与问答</summary>'+questions.map(s=>'<div class="spread item"><p>'+esc(s.topic)+'</p>'+tag(results[s.playback] || '未确认答复')+'</div>').join('')+'</details>' : '')+
+    (r.notice?'<p class="note">'+esc(r.notice)+'</p>':'')+'</article>'
+}
+
+function timeline() {
+  const { events, actions, sources } = data
+  const labels = {started:'开始',queued:'等待发送',cancelled:'取消',closed:'结束',installed:'新约定',revised:'修订约定',grant:'状态更新',summary:'报告',due:'到时',pause:'暂停',resume:'继续',ignore:'忽略',clarify:'待澄清',question:'提问',tool:'调用工具',voice:'语音输入',turn:'对话',denied:'未执行',companion:'主动陪伴',harness_task:'主系统任务',harness_done:'主系统完成'}
+  const entries = tab==='talk' ? sources.map(s=>{
+    const from = s.channel==='feishu' ? '飞书 · '+(s.groupNickname || s.actor || '群成员') : '现场语音'
+    return '<article class="item"><div class="spread"><div class="row">'+tag(from,s.channel==='voice'?'good':'')+(s.playback?tag(results[s.playback]||'未确认播放'):'')+'</div><time>'+time(s.at)+'</time></div><p>'+esc(s.text)+'</p>'+
+      (s.answer?'<p class="answer">'+esc(s.answer)+'</p>':'')+(s.outcome?.summary?'<p class="note">'+esc(s.outcome.summary)+'</p>':'')+'</article>'
+  }) : tab==='actions' ? actions.map(a=>'<article class="item"><div class="spread"><span><b>'+esc(purposes[a.purpose]||'服务反馈')+'</b> · '+(a.channel==='voice'?'现场':'发起人私信')+'</span>'+delivery(a)+'</div><p>'+esc(a.content)+'</p><time>'+time(a.updated||a.at)+'</time></article>')
+    : events.map(e=>'<div class="log item"><time>'+time(e.at)+'</time><div><b>'+esc(labels[e.event]||e.event)+'</b><p class="muted">'+esc(purposes[e.detail]||e.detail)+'</p></div></div>')
+  html('timeline',entries.slice(0,80).join('') || empty(({talk:'暂无对话记录',actions:'暂无反馈',events:'暂无事件'})[tab]))
+}
+function render() {
+  const { health:a, grant:g, runs, agreements, actions, vision:v, companion:c, bridge } = data
+  const h = a || {}, open = runs.filter(r=>!r.end && !['closed','revoked'].includes(r.state))
+  const dx=h.duplex || {}, turn=dx.lastTurn, tool=dx.lastTool
+  const tools={stay_quiet:'保持安静',get_weather:'查询天气',inspect_view:'看清画面',control_run:'调整服务',ask_harness:'主系统执行'}
+  const latency=n=> Number.isFinite(n) ? ' · '+(n/1000).toFixed(1)+' 秒' : ''
+  const show=n => Number.isFinite(n) ? n : '—'
+  const front = '<dl>'+line('最近一轮',turn ? time(turn.at)+' · '+(results[turn.status] || (turn.status==='silent'?'保持安静':'未确认'))+latency(turn.elapsedMs) : '暂无记录')+
+    line('最近工具',tool ? time(tool.at)+' · '+(tools[tool.name]||'工具调用')+(tool.ok?'成功':'失败')+latency(tool.elapsedMs) : '暂无记录')+'</dl>'
+  html('duplex',!h.connected?'<p class="muted">主板离线，实时数据暂不可用。</p>':
+    '<div class="meta" style="margin-bottom:11px">'+tag('共 '+show(dx.turns)+' 轮')+tag('已播完 '+show(dx.played),'good')+tag('打断 '+show(dx.interrupted))+tag('静默 '+show(dx.silent))+(dx.failed?tag('失败 '+show(dx.failed),'bad'):'')+'</div>'+
+    front+'<details data-key="media"><summary>音频与画面</summary><dl>'+
+      line('音频上行',h.audioStream?'已接通':'未接通')+line('播放期间上行包',show(h.audioDuringPlay))+
+      line('音频序号缺口',show(h.audioGaps))+line('画面通道',h.videoConnected?'已接通':'未接通')+
+      line('最近画面',time(h.frameAt))+line('画面序号',show(h.frameSequence))+'</dl></details>')
+  const waiting = agreements.filter(a=>a.state==='waiting' && !open.some(r=>r.agreement===a.id))
+  const title = !h.connected ? '等待主板连接' : !h.autonomous ? '物理开关已关闭' : h.foregroundBusy ? '正在对话' : h.omniReady ? '可以直接说话' : h.omniRealtime ? '正在连接实时模型' : '实时对话未配置'
+  text('headline', title)
+  text('sub', !h.connected ? '请检查设备供电和连接。' : !h.autonomous ? '在设备上按 BOOT 开关即可开始对话与主动观察。' :
+    open.length ? '当前有 '+open.length+' 场服务正在跟进。' : waiting.length ? '已收到约定，开口即可开始。' : '所有飞书群消息与现场语音均已就绪，随时可以开始。')
+  html('sync','<i class="dot" style="background:#049776"></i> 已同步 '+time(data.now))
+  html('status',point('ESP32 主板',h.connected,h.connected?'在线':'未连接')+point('物理开关',h.connected?h.autonomous:null,h.connected?(h.autonomous?'开启':'关闭'):'未知')+
+    point('实时对话',h.omniReady,h.omniReady?'就绪':h.omniRealtime?'未就绪':'未启用')+point('飞书全群接收',bridge,bridge?'已连接':'未连接')+point('主动服务',g.active && h.standalone!==true,g.active && h.standalone!==true?'始终开启':'待连接'))
+  text('vision', v?.error?'近期观察异常':v?.lastResult?'最近判断 '+time(v.lastResult):v?.lastFrame?'最近画面 '+time(v.lastFrame):'暂无观察结果')
+  const current = open.length ? open : runs.slice(0,1)
+  html('runs',current.map(runView).join('') || empty(waiting.length?'等待现场开始':'暂时没有进行中的场次',
+    waiting.length?'开始条件见下方约定。':'在任意飞书群发约定或直接对板子说话，这里会显示实时进度。',true))
+  text('count',waiting.length+' 项待启动')
+  html('agreements',agreements.map(a=>{
+    const d=a.definition, current=open.find(r=>r.agreement===a.id)
+    return '<article class="item"><div class="spread"><h3>'+esc(d.title)+'</h3>'+tag(a.state==='disabled'?'已失效':current?'执行中':'待启动',current?'good':'')+'</div>'+
+      '<div class="meta"><span>'+(a.channel==='voice'?'现场语音':'飞书委托')+'</span><span>版本 '+Number(a.revision)+'</span><span>'+time(a.updated)+'</span></div><dl class="rule">'+
+      line('开始',d.startWhen)+line('结束',d.finishWhen)+(d.durationSeconds?line('目标',clock(d.durationSeconds)):'')+
+      (d.goals?.length ? line('观察',d.goals.map(x=>x.condition).join('、')) : '')+(d.assistance?.length ? line('协助',d.assistance.join('、')):'')+'</dl>'+
+      (d.quote?'<details data-key="agreement'+Number(a.updated)+'"><summary>查看委托原文</summary><p>'+esc(d.quote)+'</p></details>':'')+'</article>'
+  }).join('') || empty('暂无约定'))
+  const reports = runs.filter(r=>r.report || r.pendingReportAt)
+  html('reports',reports.map((r,n)=>{
+    const out = actions.find(a=>a.purpose==='report'&&a.run===r.id&&a.channel==='private')
+    const body = r.report ? '<div class="report">'+esc(r.report)+'</div>' : '<p class="note">正在整理摘要</p>'
+    return '<article class="item"><div class="spread"><h3>'+esc(r.definition.title)+'</h3>'+(out?delivery(out):tag(r.share?'尚未私发':'仅本地'))+'</div>'+
+      '<div class="meta">结束 '+time(r.end)+(out?.messageId?' · 已取得平台回执':'')+'</div>'+
+      (n===0 ? body : '<details data-key="report'+Number(r.start)+'"><summary>查看报告</summary>'+body+'</details>')+'</article>'
+  }).join('') || empty('暂无场次报告','结束后在这里核对摘要与收件状态。'))
+  const comp = c || {}
+  html('personaTag',tag(comp.personaLoaded ? '已加载 KAIROS_PERSONA.md' : '默认话痨人设','good'))
+  html('policy',line('飞书群接收','全部群自动接收')+line('协助对象','不限（任意人员）')+
+    line('主动观察','按 ESP32 物理开关即开启')+line('私信与报告','默认私发主人，群聊需求私发发起人（含提问主题）'))
+  html('companionStats',stat('阶段鼓劲',(comp.cheers||0)+' 次')+stat('状态表扬',(comp.praises||0)+' 次')+stat('破纪录恭喜',(comp.records||0)+' 次'))
+  text('personaPreview', (comp.personaTitle ? comp.personaTitle + '：' : '') + (comp.personaPreview || '热情话痨的书桌陪伴伙伴，可在 config/KAIROS_PERSONA.md 自定义。'))
+  timeline()
+  text('timestamp','最后同步 '+time(data.now))
+  text('version',[data.version && 'Kairos '+data.version, h.firmware && typeof h.firmware==='string' && '固件 '+h.firmware, h.omniModel].filter(Boolean).join('   ·   '))
+}
+async function refresh() {
+  const seq = ++pending
+  try {
+    const response = await fetch('/api/state',{cache:'no-store',signal:AbortSignal.timeout(4800)})
+    if (!response.ok) throw Error()
+    const value = await response.json()
+    if (seq!==pending) return
+    data={health:{},grant:{},chats:[],agreements:[],runs:[],actions:[],sources:[],events:[],...value}
+    if (!data.grant || !Number.isFinite(data.grant.epoch)) throw Error()
+    render()
+    $('lost').hidden=true
+  } catch {
+    if (seq!==pending) return
+    text('sync','连接中断')
+    text('headline','实时连接中断')
+    text('sub','正在重新连接，请稍候。')
+    html('status','')
+    $('lost').hidden=false
+  } finally {
+    if (seq===pending) timer=setTimeout(refresh,1500)
+  }
+}
+$('tabs').onclick=e=>{
+  const next=e.target.dataset.tab
+  if (!next||!data) return
+  tab=next
+  $('tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===tab)))
+  timeline()
+}
+refresh()
+</script>
+</body>
+</html>

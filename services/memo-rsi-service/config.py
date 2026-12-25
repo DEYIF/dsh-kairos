@@ -66,7 +66,7 @@ class ServiceConfig:
         return cls(
             data_dir=raw_dir.resolve(),
             backend=chosen_backend,
-            llm_base_url=os.environ.get("MEMO_RSI_LLM_BASE_URL", "https://maas.qianwenaiapi.com/compatible-mode/v1").strip().rstrip("/"),
+            llm_base_url=os.environ.get("MEMO_RSI_LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/"),
             llm_model=os.environ.get("MEMO_RSI_LLM_MODEL", "qwen4-35b-a3b").strip(),
             gate_model=os.environ.get("MEMO_RSI_GATE_MODEL", "qwen3.8-flash").strip(),
             embed_model=os.environ.get("MEMO_RSI_EMBED_MODEL", "qwen3.7-text-embedding-flash").strip(),

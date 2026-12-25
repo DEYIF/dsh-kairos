@@ -1,5 +1,6 @@
 import { once } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -169,7 +170,7 @@ describe('Kairos status monitor', () => {
         code: {
           typescript: { files: Array<{ name: string }>; tools: string[]; frameDeltaThreshold: number }
           python: { files: Array<{ name: string }>; routes: string[] }
-          firmware: { constants: Record<string, unknown> }
+          firmware: { constants: Record<string, unknown>; frameMs: number }
         }
         live: {
           memoRsi: { online: boolean }
@@ -184,7 +185,9 @@ describe('Kairos status monitor', () => {
       expect(body.code.typescript.frameDeltaThreshold).toBe(0.04)
       expect(body.code.python.files.some(f => f.name.endsWith('memory_engine.py'))).toBe(true)
       expect(body.code.python.routes).toContain('POST /observe')
-      expect(body.code.firmware.constants.PLAYBACK_AEC_WARMUP_MS).toBe(500)
+      expect(body.code.firmware.constants).toMatchObject({ RATE: 16_000, CHUNK: 320, PLAYBACK_VOICE_MS: 96 })
+      expect(body.code.firmware.constants).not.toHaveProperty('PLAYBACK_AEC_WARMUP_MS')
+      expect(body.code.firmware.frameMs).toBe(20)
       expect(body.live.memoRsi.online).toBe(false)
       expect(body.live.esp32.online).toBe(false)
       expect(body.live.stateCounts.units).toBe(0)
@@ -291,6 +294,43 @@ describe('Kairos status monitor', () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('proxies ESP32 MJPEG stream and returns 503 when upstream gateway is offline', async () => {
+    const upstream = createServer((req, res) => {
+      if (req.url?.startsWith('/camera/stream')) {
+        res.writeHead(200, { 'Content-Type': 'multipart/x-mixed-replace; boundary=kairos-frame' })
+        res.end('--kairos-frame\r\nContent-Type: image/jpeg\r\n\r\nframe-bytes\r\n')
+        return
+      }
+      res.writeHead(404).end()
+    })
+    upstream.listen(0, '127.0.0.1')
+    await once(upstream, 'listening')
+    const upstreamPort = (upstream.address() as AddressInfo).port
+
+    const server = createStatusServer({
+      supervisorPort: 3083,
+      esp32BridgePort: upstreamPort,
+      runSupervisor: async () => '{}',
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const monitor = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    try {
+      const ok = await fetch(monitor + '/api/esp32/stream?fps=12')
+      expect(ok.status).toBe(200)
+      expect(ok.headers.get('content-type')).toContain('multipart/x-mixed-replace')
+      expect(await ok.text()).toContain('frame-bytes')
+
+      await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections() })
+      const down = await fetch(monitor + '/api/esp32/stream')
+      expect(down.status).toBe(503)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      upstream.close()
     }
   })
 })

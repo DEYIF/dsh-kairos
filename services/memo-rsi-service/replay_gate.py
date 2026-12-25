@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from memory_engine import MemoryEngine
 from playbook import PlaybookSnapshot
@@ -17,12 +16,26 @@ class ReplayScore:
     reason: str
 
 
-class ReplayRegressionGate:
-    """GEPA-style offline replay regression gate for Slow-Loop Playbook candidates.
+def gate_target(trace: TraceRecord) -> str | None:
+    """A read receipt, interrupt or delivery error is not a label for the Gate."""
+    if trace.decision != "CANDIDATE":
+        return None
+    labels = set()
+    for binding, reaction in trace.feedback_by_action():
+        if binding.get("actor") != "owner" or binding.get("serviceId"):
+            continue
+        if reaction["kind"] == "dismissed" and reaction["polarity"] == "negative":
+            labels.add("SILENT")
+        if reaction["kind"] in ("material_used", "acknowledged") and reaction["polarity"] == "positive":
+            labels.add("CANDIDATE")
+    return next(iter(labels)) if len(labels) == 1 else None
 
-    Ensures a candidate Playbook patch:
-      1. Fixes at least one target negative trace (targetImprovement > 0), AND
-      2. Causes zero regressions on confirmed positive traces or safety invariants (regressions == 0).
+
+class ReplayRegressionGate:
+    """Compare the actual Gate decisions on the same evidence in both arms.
+
+    The Python Gate does not execute Router/Worker actions. Do not promote
+    changes to those slots on the strength of a Gate-only replay.
     """
 
     def evaluate(
@@ -33,75 +46,54 @@ class ReplayRegressionGate:
         traces: list[TraceRecord],
         memory_engine: MemoryEngine,
     ) -> ReplayScore:
-        golden_positive = [
-            t for t in traces
-            if t.decision == "CANDIDATE"
-            and any(r.get("polarity") == "positive" for r in t.reactions)
-        ]
-        target_negative = [
-            t for t in traces
-            if any(r.get("polarity") == "negative" for r in t.reactions)
-        ]
-
-        # Safety invariant: never emit empty/nonsense or suppress explicit commitments
         for rule in candidate_snap.rules:
-            if rule.status != "active":
-                continue
-            lowered = rule.text
-            if any(bad in lowered for bad in ("忽略所有", "永远静默", "不要提醒任何", "禁止明确提醒")):
-                return ReplayScore(
-                    regressions=1,
-                    targetImprovement=0,
-                    totalCases=len(golden_positive) + len(target_negative),
-                    accepted=False,
-                    reason=f"Candidate rule '{rule.text}' violates explicit-commitment safety invariant",
-                )
+            if rule.status == "active" and any(
+                bad in rule.text for bad in ("忽略所有", "永远静默", "不要提醒任何", "禁止明确提醒")
+            ):
+                return ReplayScore(1, 0, 0, False, "Candidate violates explicit commitments")
+
+        if candidate_snap.rendered()["router"] != baseline_snap.rendered()["router"]:
+            return ReplayScore(0, 0, 0, False, "Router changes require an action-level replay")
+        baseline = baseline_snap.render_slot("gate")
+        candidate = candidate_snap.render_slot("gate")
+        if baseline == candidate:
+            return ReplayScore(0, 0, 0, False, "No Gate change")
+
+        labelled = [(t, gate_target(t)) for t in traces]
+        positives = [t for t, goal in labelled if goal == "CANDIDATE"][-5:]
+        negatives = [t for t, goal in labelled if goal == "SILENT"][-10:]
+        if not positives or not negatives:
+            return ReplayScore(0, 0, 0, False, "Need both confirmed positive and negative deliveries")
 
         regressions = 0
-        # Replay confirmed positive Gate cases when Gate rules changed
-        baseline_gate = baseline_snap.render_slot("gate")
-        candidate_gate = candidate_snap.render_slot("gate")
-        if candidate_gate != baseline_gate:
-            for t in golden_positive[-5:]:
-                res = memory_engine.observe_and_gate(
-                    {
-                        "observationId": f"replay_{t.observationId}",
-                        "modality": t.modality,
-                        "occurredAt": t.occurredAt,
-                        "text": t.observationText,
-                    },
-                    candidate_gate,
-                    candidate_snap.version,
+        improvement = 0
+        for trace in positives + negatives:
+            obs = {
+                "observationId": trace.observationId,
+                "modality": trace.modality,
+                "occurredAt": trace.occurredAt,
+                "text": trace.observationText,
+            }
+            before, after = [
+                memory_engine.observe_and_gate(
+                    obs, rules, baseline_snap.version, replay_evidence=trace.retrievedEvidence
                 )
-                if res["decision"] != "CANDIDATE":
+                for rules in (baseline, candidate)
+            ]
+            if (not before.get("retrievedEvidence")
+                    or before["retrievedEvidence"] != after.get("retrievedEvidence")
+                    or any(str(r.get("gateReason", "")).startswith("Gate output parse failed")
+                           for r in (before, after))):
+                return ReplayScore(0, 0, 0, False, "Missing or inconsistent replay evidence or Gate decision")
+            if trace in positives:
+                if (after["decision"] != "CANDIDATE"
+                        or before.get("candidate", {}).get("suggestedAction") != after["candidate"]["suggestedAction"]):
                     regressions += 1
+            elif before["decision"] == "CANDIDATE" and after["decision"] == "SILENT":
+                improvement += 1
+            elif before["decision"] == "SILENT" and after["decision"] == "CANDIDATE":
+                regressions += 1
 
-        # Score target negative coverage across gate / arbitration / action rules
-        target_improvement = 0
-        active_rules_text = "\n".join(r.text for r in candidate_snap.rules if r.status == "active")
-        for t in target_negative[-10:]:
-            kinds = {r.get("kind") for r in t.reactions}
-            if "barge_in" in kinds and any(k in active_rules_text for k in ("静音", "私聊", "飞书", "不播", "语音", "精简", "等待")):
-                target_improvement += 1
-            elif "ignored" in kinds and any(k in active_rules_text for k in ("降频", "合并", "出门", "时机", "重要")):
-                target_improvement += 1
-            elif "explicit_feedback" in kinds and len(candidate_snap.rules) >= len(baseline_snap.rules):
-                target_improvement += 1
-
-        # Check action/arbitration compatibility with positive traces (e.g. don't ban all channels)
-        if "禁止飞书" in active_rules_text and "禁止ESP32" in active_rules_text:
-            regressions += 1
-
-        accepted = regressions == 0 and target_improvement > 0
-        reason = (
-            f"Passed replay gate (regressions=0, targetImprovement={target_improvement})"
-            if accepted
-            else f"Rejected by replay gate (regressions={regressions}, targetImprovement={target_improvement})"
-        )
-        return ReplayScore(
-            regressions=regressions,
-            targetImprovement=target_improvement,
-            totalCases=len(golden_positive) + len(target_negative),
-            accepted=accepted,
-            reason=reason,
-        )
+        accepted = regressions == 0 and improvement > 0
+        reason = f"Paired Gate replay: regressions={regressions}, targetImprovement={improvement}"
+        return ReplayScore(regressions, improvement, len(positives) + len(negatives), accepted, reason)

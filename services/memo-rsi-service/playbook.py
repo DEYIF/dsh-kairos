@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from atomic_replace import replace_snapshot
+
 PlaybookSlot = Literal["gate", "agenda", "arbitration", "action"]
 SLOTS: tuple[PlaybookSlot, ...] = ("gate", "agenda", "arbitration", "action")
 
@@ -127,7 +129,7 @@ class PlaybookStore:
             "snapshots": {str(k): v.to_dict() for k, v in sorted(self.snapshots.items())},
         }
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.state_path)
+        replace_snapshot(tmp, self.state_path)
 
     def active(self) -> PlaybookSnapshot:
         return self.snapshots[self.active_version]

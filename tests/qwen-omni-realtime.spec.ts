@@ -42,12 +42,16 @@ describe('Qwen Omni Realtime client & resampler', () => {
           instructionsSeen = msg.session?.instructions ?? ''
           socket.send(JSON.stringify({ type: 'session.updated', session: msg.session ?? {} }))
         }
+        if (msg.type === 'input_audio_buffer.commit') {
+          socket.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'input_one' }))
+        }
         if (msg.type === 'response.create') {
+          socket.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_one' } }))
           const pcm24k = Buffer.alloc(4800, 1)
-          socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: '五分钟后提醒我开会' }))
-          socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', delta: '好的，五分钟后提醒你。' }))
-          socket.send(JSON.stringify({ type: 'response.audio.delta', delta: pcm24k.toString('base64') }))
-          socket.send(JSON.stringify({ type: 'response.done', response: { status: 'completed' } }))
+          socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'input_one', transcript: '五分钟后提醒我开会' }))
+          socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', response_id: 'resp_one', delta: '好的，五分钟后提醒你。' }))
+          socket.send(JSON.stringify({ type: 'response.audio.delta', response_id: 'resp_one', delta: pcm24k.toString('base64') }))
+          socket.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } }))
         }
       })
     })
@@ -101,11 +105,15 @@ describe('Qwen Omni Realtime client & resampler', () => {
         if (msg.type === 'session.update') {
           socket.send(JSON.stringify({ type: 'session.updated', session: msg.session ?? {} }))
         }
+        if (msg.type === 'input_audio_buffer.commit') {
+          socket.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'input_one' }))
+        }
         if (msg.type === 'response.create') {
-          socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: '这是什么' }))
-          socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', delta: '这是一只白色耳机。' }))
-          socket.send(JSON.stringify({ type: 'response.audio.delta', delta: Buffer.alloc(4800, 1).toString('base64') }))
-          socket.send(JSON.stringify({ type: 'response.done', response: { status: 'completed' } }))
+          socket.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_one' } }))
+          socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'input_one', transcript: '这是什么' }))
+          socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', response_id: 'resp_one', delta: '这是一只白色耳机。' }))
+          socket.send(JSON.stringify({ type: 'response.audio.delta', response_id: 'resp_one', delta: Buffer.alloc(4800, 1).toString('base64') }))
+          socket.send(JSON.stringify({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } }))
         }
       })
     })

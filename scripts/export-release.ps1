@@ -32,6 +32,7 @@ $excludedDirs = @(
   'promo',
   '.scratch',
   'docs\adr',
+  'docs\internal',
   'managed_components',
   'build',
   '.esphome',
@@ -40,6 +41,7 @@ $excludedDirs = @(
 
 $excludedFilePatterns = @(
   'STAGE-SUMMARY.md',
+  'AGENTS.md',
   'HANDOFF.md',
   'GLOSSARY.md',
   'docs\panel.png',

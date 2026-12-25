@@ -177,10 +177,28 @@ def test_slow_loop_reflection_with_replay_gate_promotion_and_rejection(tmp_path:
         assert matched == t_neg.traceId
 
         report = await rsi.run_slow_reflection()
-        assert report["promoted"] is True
-        assert report["toVersion"] == 1
-        assert report["candidateScores"][0]["regressions"] == 0
-        assert "飞书私聊" in pb.active().render_slot("action")
+        # A single barge-in with no receipt cannot change every user's channel.
+        assert report["promoted"] is False
+        assert report["toVersion"] == 0
+        assert pb.active().render_slot("action") == ""
+
+        traces.record_delivery_outcome("out_esp_1", {"actor": "owner", "status": "played"})
+        traces.record_delivery_outcome("out_doc_1", {
+            "traceId": t_pos.traceId, "actor": "owner", "status": "sent", "ticketId": "tk_1"
+        })
+        traces.add_reaction(t_neg.traceId, {"kind": "dismissed", "polarity": "negative"})
+        # The proposal must change actual decisions under frozen evidence.
+        rsi._curate_patch = lambda *args, **kw: {
+            "summary": "wait for leaving",
+            "rules": [{"slot": "gate", "text": "仅准备出门时才提醒钥匙"}],
+        }
+        promoted = await rsi.run_slow_reflection()
+        assert promoted["promoted"] is True
+        assert promoted["toVersion"] == 1
+        assert promoted["candidateScores"][0]["regressions"] == 0
+        assert promoted["candidateScores"][0]["targetImprovement"] == 1
+        assert pb.active().render_slot("action") == ""
+        assert "准备出门" in pb.active().render_slot("gate")
 
         bad_snap = PlaybookSnapshot(
             version=99,
@@ -227,3 +245,73 @@ def test_audio_cue_classifier_distinguishes_chime_from_noise() -> None:
         wf.setframerate(16000)
         wf.writeframes(noise_samples.tobytes())
     assert classify_audio_cue(buf.getvalue(), target_hz=2000.0, min_confidence=0.65) is None
+
+
+def test_identical_and_keyword_only_replays_cannot_be_promoted(tmp_path: Path) -> None:
+    store = TraceStore(tmp_path)
+    pb = PlaybookStore(tmp_path)
+    trace = store.create(
+        observation_id="sample", modality="vision", occurred_at="2026-12-15T12:00:00Z",
+        observation_text="test", retrieved_evidence=[], decision="CANDIDATE",
+        playbook_version=0, memory_index_version=0,
+    )
+    store.add_reaction(trace.traceId, {"kind": "ignored", "polarity": "negative"})
+    rule = PlaybookRule("old", "action", "owner", "tactical", "重要事项保持原渠道", "explicit_feedback")
+    baseline = pb.commit_rules([rule], "fast_explicit", "baseline")
+    unrelated = PlaybookRule("new", "action", "owner", "tactical", "改用简短的落款", "implicit_reflection")
+    candidate = pb.commit_rules([rule, unrelated], "slow_reflection", "unrelated")
+    for proposal in (baseline, candidate):
+        score = ReplayRegressionGate().evaluate(
+            candidate_snap=proposal, baseline_snap=baseline, traces=[trace], memory_engine=None
+        )
+        assert not score.accepted
+        assert score.targetImprovement == 0
+
+
+def test_reaction_reconciliation_after_restart_and_late_feedback(tmp_path: Path) -> None:
+    store = TraceStore(tmp_path)
+    ids = [
+        store.create(
+            observation_id=str(i), modality="vision", occurred_at="2026-12-15T12:00:00Z",
+            observation_text="scene", retrieved_evidence=[], decision="CANDIDATE",
+            playbook_version=0, memory_index_version=0,
+        ).traceId
+        for i in range(2)
+    ]
+    store.set_router_decision(ids[1], {"outcome": "notified", "outboxIds": ["other"]})
+    early = {"eventId": "adopt-1", "kind": "material_used", "polarity": "positive", "messageId": "doc"}
+    assert store.match_and_add_reaction(early) is None
+    assert store.match_and_add_reaction(early) is None
+    assert store.record_delivery_outcome("m", {"status": "sent", "messageIds": ["doc"]}) is None
+    store = TraceStore(tmp_path)
+    store.set_router_decision(ids[0], {"outcome": "queued", "outboxIds": ["m"], "ticketId": "tk"})
+    assert store.match_and_add_reaction({**early, "ticketId": "different"}) is None
+    assert store.match_and_add_reaction(early) == ids[0]
+    assert len(store.get(ids[0]).reactions) == 1
+    assert store.get(ids[1]).reactions == []
+    snap = store.unreflected_with_reactions()
+    late = {"eventId": "ack", "polarity": "positive", "kind": "acknowledged", "ticketId": "tk"}
+    assert store.match_and_add_reaction(late) == ids[0]
+    store.mark_reflected(ids[:1], snap)
+    assert [r["eventId"] for r in store.unreflected_with_reactions()[0].reactions] == ["ack"]
+    store.mark_reflected(ids[:1])
+    assert not store.unreflected_with_reactions()
+    assert store.match_and_add_reaction({**late, "eventId": "ack2"}) == ids[0]
+    assert len(TraceStore(tmp_path).unreflected_with_reactions()[0].reactions) == 1
+
+
+def test_channel_failures_and_ambiguous_ids_cannot_assign_blame(tmp_path: Path) -> None:
+    store = TraceStore(tmp_path)
+    for i in range(2):
+        rec = store.create(
+            observation_id=str(i), modality="vision", occurred_at="2026-12-15T12:00:00Z",
+            observation_text="scene", retrieved_evidence=[], decision="CANDIDATE",
+            playbook_version=0, memory_index_version=0,
+        )
+        store.set_router_decision(rec.traceId, {"outcome": "notified", "outboxIds": ["shared", str(i)]})
+    failure = {"kind": "ignored", "polarity": "negative", "text": "Outbox settled as channelGone"}
+    assert store.match_and_add_reaction({**failure, "outboxId": "shared"}) is None
+    assert store.match_and_add_reaction({**failure, "outboxId": "unrelated"}) is None
+    assert all(not t.reactions for t in store.recent())
+    assert store.match_and_add_reaction({**failure, "outboxId": "1"}) == rec.traceId
+    assert rec.reactions[0]["polarity"] == "neutral"

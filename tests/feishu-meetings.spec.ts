@@ -37,10 +37,14 @@ async function startMeetingInbox(batchSize = 1) {
   const unregisterTools = registerFactTools(host.ctx as never, runtime as never, facts, events, undefined, units,
     undefined, undefined, undefined, toolContext)
   const posts: { id: string; chatId?: string; userId?: string; text: string }[] = []
+  const submitted = vi.spyOn(runtime.outbox, 'send')
+  const destinations = () => submitted.mock.calls.map(([m]) => m.channel.address.chatId).sort()
+  vi.stubEnv('KAIROS_FEISHU_SEND_TOKEN', 'fixture')
+  vi.stubEnv('KAIROS_FEISHU_SEND_URL', INBOX_SEND_URL)
   const fetch = vi.fn(async (url: string, options: RequestInit) => {
     if (url !== INBOX_SEND_URL || typeof options.body !== 'string') throw new Error(`Unexpected request to ${url}`)
     posts.push(JSON.parse(options.body))
-    return new Response(null, { status: 204 })
+    return Response.json({ status: 'sent', messageId: 'om_result' })
   })
   vi.stubGlobal('fetch', fetch)
   const controller = new AbortController()
@@ -69,13 +73,13 @@ async function startMeetingInbox(batchSize = 1) {
     watchers.push(watchMemory({ ctx: memory as never, facts, units, host: runtime as never, principal: { feishuUserId: 'ou_owner' },
       signal: controller.signal, intervalMs: 15 }))
   }
-  return { relay, promptFor, tool, facts, finishTurn, startDeliveries, posts, outbox: runtime.outbox, async close() {
+  return { relay, promptFor, tool, facts, finishTurn, startDeliveries, posts, destinations, submitted, outbox: runtime.outbox, async close() {
     controller.abort()
     await Promise.all(watchers)
     unregisterTools()
     inboxKindRegistration()
     memoryKindRegistration()
-    try { await host.stop() } finally { vi.unstubAllGlobals() }
+    try { await host.stop() } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs() }
   } }
 }
 
@@ -95,7 +99,7 @@ async function scheduleMeeting(inbox: MeetingInbox, chatId: string, messageId: s
   return { event: result.event as EventMemory, unit: result.unit as { id: string }, facts: result.facts as { id: string }[] }
 }
 
-it('delivers two same-name same-time meetings to their own Feishu groups', async () => {
+it('retains separate source groups for simultaneous meetings and blocks public delivery', async () => {
   const inbox = await startMeetingInbox()
   try {
     const first = await scheduleMeeting(inbox, 'oc_observation', 'om_meeting1')
@@ -105,9 +109,10 @@ it('delivers two same-name same-time meetings to their own Feishu groups', async
     inbox.startDeliveries()
     await vi.waitFor(async () => {
       await inbox.outbox.sent()
-      expect(inbox.posts.map(post => post.chatId).sort()).toEqual(['oc_observation', 'oc_ordinary'])
+      expect(inbox.destinations()).toEqual(['oc_observation', 'oc_ordinary'])
+      expect(inbox.submitted.mock.calls.map(([m]) => inbox.outbox.status(m.id))).toEqual(['dropped', 'dropped'])
     })
-    expect(inbox.posts.every(post => inbox.outbox.status(post.id) === 'sent')).toBe(true)
+    expect(inbox.posts).toEqual([])
   } finally {
     await inbox.close()
   }
@@ -172,7 +177,8 @@ it('only lets a Feishu group rebuild or cancel its own confirmed meeting Unit', 
     inbox.startDeliveries()
     await vi.waitFor(async () => {
       await inbox.outbox.sent()
-      expect(inbox.posts.map(post => post.chatId).sort()).toEqual(['oc_legacy', 'oc_ordinary'])
+      expect(inbox.destinations()).toEqual(['oc_legacy', 'oc_ordinary'])
+      expect(inbox.posts).toEqual([])
     })
   } finally {
     await inbox.close()
@@ -205,7 +211,7 @@ it('finds and links only unlinked work from the meeting’s Feishu group', async
   }
 })
 
-it('sends a group-origin reminder to the meeting’s Feishu group', async () => {
+it('keeps a reminder scoped to its source group without sending it to any group', async () => {
   const inbox = await startMeetingInbox()
   try {
     const origin = await inbox.relay('oc_observation', 'om_meeting1', '五分钟后开例会，到时在群里提醒大家')
@@ -224,7 +230,8 @@ it('sends a group-origin reminder to the meeting’s Feishu group', async () => 
     inbox.startDeliveries()
     await vi.waitFor(async () => {
       await inbox.outbox.sent()
-      expect(inbox.posts.map(post => post.chatId)).toEqual(['oc_observation'])
+      expect(inbox.destinations()).toEqual(['oc_observation'])
+      expect(inbox.posts).toEqual([])
     })
   } finally {
     await inbox.close()

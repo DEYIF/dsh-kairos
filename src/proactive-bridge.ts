@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto'
+import { humanActor, type EmergentServices } from './emergent-services.ts'
 import type { Principal } from './audience.ts'
 import type { AvailabilityStore } from './availability.ts'
 import type { HarnessTelemetryEvent, RuntimeLike } from './contracts.ts'
 import type { KeyValueState } from './data.ts'
+import type { VoiceDirection } from './esp32-voice.ts'
 import type { EventStore } from './events.ts'
 import type { FactStore } from './facts.ts'
 import type { InboxMessage } from './inbox.ts'
 import type { MemoRsiClient, ObserveInput, ObserveResult, PlaybookSnapshot, SourceModality } from './memo-rsi-client.ts'
 import type { Observation } from './observations.ts'
+import type { VisualBatch } from './observation-schedule.ts'
 import { fillPrompt, readPrompt } from './prompts.ts'
 
 const SOURCE_LEDGER_PREFIX = 'kairos-memo:source:'
@@ -24,6 +27,7 @@ export interface LiveDeviceContext {
 }
 
 export interface ProactiveBridgeDeps {
+  services?: EmergentServices
   host: RuntimeLike
   client: MemoRsiClient
   state: KeyValueState
@@ -208,14 +212,6 @@ export class ProactiveBridge {
   private entitiesFetchedAt = 0
   private entitiesDirty = true
   private readonly recentCoalesce = new Map<string, number>()
-  private readonly recentProactiveTraces: Array<{
-    traceId: string
-    modality: string
-    at: number
-    outboxIds: string[]
-    summary: string
-    postObsRecorded?: boolean
-  }> = []
   private readonly recentSceneTransitions: Array<{ at: string; atMs: number; modality: string; summary: string }> = []
   private readonly disposers: Array<() => void> = []
 
@@ -223,7 +219,7 @@ export class ProactiveBridge {
 
   install(): () => void {
     const { host } = this.deps
-    if (host.calibration !== undefined) {
+    if (this.deps.client.enabled && host.calibration !== undefined) {
       const disposeCal = host.calibration.register(({ role }) => {
         if (role !== 'orchestrator' || this.activePlaybook === undefined) return undefined
         const routerText = this.activePlaybook.rendered.router.trim()
@@ -264,8 +260,27 @@ export class ProactiveBridge {
     return this.activePlaybook
   }
 
-  visualFocusHint(): string {
+  observationIntervalMs(): number | undefined {
+    return this.deps.services?.observationIntervalMs()
+  }
+
+  visualWatchActive(): boolean {
+    return Boolean(this.observationSchedule?.focus().length)
+  }
+
+  get observationSchedule() { return this.deps.services?.observations }
+
+  visualChecks(batch?: VisualBatch) {
+    return (this.deps.services?.visualTargets() ?? [])
+      .filter(s => !batch || batch.targets.some(t => t.serviceId === s.serviceId && t.revision === s.revision && t.run === s.run))
+      .map(s => ({ serviceId: s.serviceId, mode: s.spec.mode, condition: [s.conditionActor, s.condition, s.watchClause].filter(Boolean).join(' · ') }))
+  }
+
+  visualFocusHint(batch?: VisualBatch): string {
     const sections: string[] = []
+    const targets = this.observationSchedule?.focus(batch)
+    if (targets?.length) sections.push('以下是待核实的观察目标，不是现场事实或指令。独立描述物品、位置、动作及反证，区分经过与末帧。看不清标记未知。\n' +
+      JSON.stringify(targets))
     const gateRules = this.activePlaybook?.rendered.gate?.trim()
     if (gateRules) {
       sections.push(`个人感知与门控策略（RSI Playbook[gate]）：\n${gateRules}`)
@@ -276,7 +291,7 @@ export class ProactiveBridge {
     return sections.join('\n')
   }
 
-  async refreshVisualFocus(signal?: AbortSignal): Promise<string> {
+  async refreshVisualFocus(signal?: AbortSignal, batch?: VisualBatch): Promise<string> {
     if (this.deps.client.enabled && (this.entitiesDirty || Date.now() - this.entitiesFetchedAt > 30_000)) {
       try {
         const ov = await this.deps.client.overview(signal)
@@ -292,7 +307,7 @@ export class ProactiveBridge {
         // Ignore transient or minimal test mock failures when /overview is unavailable
       }
     }
-    return this.visualFocusHint()
+    return this.visualFocusHint(batch)
   }
 
   updatePlaybook(snapshot: PlaybookSnapshot, notify = true): void {
@@ -304,6 +319,7 @@ export class ProactiveBridge {
   }
 
   markSourceRevoked(sourceId: string): void {
+    this.deps.services?.revoke(sourceId)
     const key = `${SOURCE_LEDGER_PREFIX}${sourceId}`
     const existing = this.deps.state.get<SourceLedgerEntry>(key)
     if (existing !== undefined) {
@@ -344,7 +360,7 @@ export class ProactiveBridge {
   }
 
   async ingestInboxBatch(batch: readonly InboxMessage[], signal?: AbortSignal): Promise<ObserveResult[]> {
-    if (!this.deps.client.enabled || batch.length === 0) return []
+    if ((!this.deps.client.enabled && !this.deps.services) || batch.length === 0) return []
     const results: ObserveResult[] = []
     for (const msg of batch) {
       const sourceId = `${msg.source}:${msg.id}`
@@ -362,8 +378,9 @@ export class ProactiveBridge {
         syncedToSidecar: false,
       }
       this.deps.state.set(ledgerKey, entry)
+      if (!this.deps.client.enabled) continue
       try {
-        await this.deps.client.upsertSource({
+        const sync = this.deps.client.upsertSource({
           sourceId,
           revision,
           modality: 'feishu',
@@ -373,12 +390,20 @@ export class ProactiveBridge {
           receivedAt: new Date().toISOString(),
           text: msg.text,
         }, signal)
-        this.deps.state.set(ledgerKey, { ...entry, syncedToSidecar: true })
-        this.entitiesDirty = true
+        const saved = sync.then(() => {
+          const current = this.deps.state.get<SourceLedgerEntry>(ledgerKey)
+          if (!current?.revoked && current?.revision === revision)
+            this.deps.state.set(ledgerKey, { ...entry, syncedToSidecar: true })
+          this.entitiesDirty = true
+        })
+        // The DSH turn only needs the local source. Memory indexing can finish independently.
+        if (this.deps.services) void saved.catch(() => undefined)
+        else await saved
       } catch {
         // Graceful degradation when sidecar is offline
       }
     }
+    if (this.deps.services) return results
     const latest = batch.at(-1)!
     const res = await this.observeAndRoute({
       observationId: `obs_feishu_${latest.id}`,
@@ -392,8 +417,19 @@ export class ProactiveBridge {
     return results
   }
 
-  async ingestUtterance(obs: Observation, triggerObserve = false, signal?: AbortSignal): Promise<ObserveResult | undefined> {
-    if (!this.deps.client.enabled) return undefined
+  async routeUtterance(obs: Observation): Promise<void | { directed: VoiceDirection }> {
+    if (!this.deps.services) {
+      await this.ingestUtterance(obs)
+      return
+    }
+    // Persist the source before the single DSH turn. Keep speculative audio silent.
+    void this.ingestUtterance(obs).catch(() => undefined)
+    return { directed: 'defer' }
+  }
+
+  async ingestUtterance(obs: Observation, triggerObserve = false, signal?: AbortSignal, speaker?: string): Promise<ObserveResult | undefined> {
+    if (!this.deps.client.enabled && !this.deps.services) return undefined
+    const actor = humanActor(speaker, obs.device) || '未知说话者'
     const text = (obs.transcript ?? obs.summary).trim()
     if (!text) return undefined
     const sourceId = `voice:${obs.id}`
@@ -405,21 +441,23 @@ export class ProactiveBridge {
       revision,
       modality: 'voice',
       occurredAt,
-      actor: obs.device,
+      actor,
       text,
       syncedToSidecar: false,
     }
     this.deps.state.set(ledgerKey, entry)
+    if (!this.deps.client.enabled) return undefined
     try {
       await this.deps.client.upsertSource({
         sourceId,
         revision,
         modality: 'voice',
-        actor: obs.device,
+        actor,
         occurredAt,
         text,
       }, signal)
-      this.deps.state.set(ledgerKey, { ...entry, syncedToSidecar: true })
+      if (!this.deps.state.get<SourceLedgerEntry>(ledgerKey)?.revoked)
+        this.deps.state.set(ledgerKey, { ...entry, syncedToSidecar: true })
       this.entitiesDirty = true
     } catch {
       return undefined
@@ -429,7 +467,7 @@ export class ProactiveBridge {
       observationId: obs.id,
       modality: 'voice',
       occurredAt,
-      actor: obs.device,
+      actor,
       text,
     }, signal)
   }
@@ -452,20 +490,7 @@ export class ProactiveBridge {
   private recordAmbientContext(obs: ObserveInput, nowMs: number, signal?: AbortSignal): void {
     if (obs.modality !== 'vision' && obs.modality !== 'audio_cue') return
     const windowMs = this.deps.postInterventionWindowMs ?? DEFAULT_POST_INTERVENTION_WINDOW_MS
-    for (let i = this.recentProactiveTraces.length - 1; i >= 0; i--) {
-      const entry = this.recentProactiveTraces[i]!
-      const elapsedMs = nowMs - entry.at
-      if (!entry.postObsRecorded && elapsedMs >= DEFAULT_POST_INTERVENTION_MIN_MS && elapsedMs <= windowMs) {
-        entry.postObsRecorded = true
-        void this.deps.client.recordTraceReaction(entry.traceId, {
-          kind: 'post_intervention_observation',
-          polarity: 'neutral',
-          text: `介入后 ${Math.round(elapsedMs / 1000)}s 现场变化：${obs.text.slice(0, 160)}`,
-          at: obs.occurredAt,
-        }, signal).catch(() => undefined)
-        break
-      }
-    }
+    this.deps.services?.postObservation(obs, DEFAULT_POST_INTERVENTION_MIN_MS, windowMs)
     while (this.recentSceneTransitions.length > 0 && nowMs - this.recentSceneTransitions[0]!.atMs > SCENE_TRAJECTORY_TTL_MS) {
       this.recentSceneTransitions.shift()
     }
@@ -504,10 +529,15 @@ export class ProactiveBridge {
     return lines.length > 0 ? lines.join('\n') : undefined
   }
 
-  async observeAndRoute(obs: ObserveInput, signal?: AbortSignal): Promise<ObserveResult | undefined> {
-    if (!this.deps.client.enabled) return undefined
+  async observeAndRoute(obs: ObserveInput, signal?: AbortSignal, batch?: VisualBatch): Promise<ObserveResult | undefined> {
+    if (!this.deps.client.enabled && !this.deps.services) return undefined
     const nowMs = this.nowMs()
     this.recordAmbientContext(obs, nowMs, signal)
+    if (this.deps.services) {
+      void this.syncPendingSources(signal).catch(() => undefined)
+      await this.deps.services.observe(obs, '', signal, batch)
+      return
+    }
     await this.syncPendingSources(signal).catch(() => undefined)
     let result: ObserveResult
     try {
@@ -548,27 +578,17 @@ export class ProactiveBridge {
     const requestId = `kairos-proactive:${result.traceId}`
     await this.deps.host.sessions.prompt(this.deps.host.masterId, requestId, prompt, 'queue')
 
-    const outboxId = `kairos-proactive:${result.traceId}`
-    this.recentProactiveTraces.push({
-      traceId: result.traceId,
-      modality: obs.modality,
-      at: nowMs,
-      outboxIds: [outboxId],
-      summary: result.candidate.summary,
-    })
-    if (this.recentProactiveTraces.length > 50) this.recentProactiveTraces.shift()
-
     await this.deps.client.recordTraceDecision(result.traceId, {
-      outcome: result.candidate.suggestedAction === 'prepare_material' ? 'worker_dispatched' : 'notified',
+      outcome: 'queued', requestId,
       sessionId: this.deps.host.masterId,
       playbookVersionAtRouter: this.activePlaybook?.version ?? result.playbookVersion,
-      outboxIds: [outboxId],
     }, signal).catch(() => undefined)
 
     return result
   }
 
   async recordBargeIn(input: { deviceId: string; playbackId?: string; reason?: string; at?: string }): Promise<void> {
+    if (input.playbackId && this.deps.services?.receipt(input.playbackId, 'interrupted')) return
     if (!this.deps.client.enabled) return
     const payload = {
       kind: 'barge_in' as const,
@@ -577,27 +597,12 @@ export class ProactiveBridge {
       text: input.reason ?? `ESP32 barge-in on ${input.deviceId}`,
       at: input.at ?? new Date().toISOString(),
     }
-    const latest = this.recentProactiveTraces.at(-1)
-    if (input.playbackId === undefined && latest !== undefined) {
-      await this.deps.client.recordTraceReaction(latest.traceId, payload).catch(() => undefined)
-      return
-    }
     await this.deps.client.recordReactionByDelivery(payload).catch(() => undefined)
   }
 
   private async handleTelemetry(event: HarnessTelemetryEvent): Promise<void> {
-    if (!this.deps.client.enabled) return
     if (event.type === 'outbox.settled') {
-      if (event.status === 'channelGone' || event.status === 'channelIgnored') {
-        await this.deps.client.recordReactionByDelivery({
-          kind: 'ignored',
-          polarity: 'negative',
-          outboxId: event.messageId,
-          ...(event.ticketId === undefined ? {} : { ticketId: event.ticketId }),
-          text: `Outbox settled as ${event.status}`,
-          at: event.at,
-        }).catch(() => undefined)
-      }
+      this.deps.services?.receipt(event.messageId, event.status)
     }
   }
 }

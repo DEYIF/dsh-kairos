@@ -8,6 +8,8 @@ export const INBOX_SEND_URL = 'http://127.0.0.1:8788/send'
 
 /** Resolves the active Feishu bridge send endpoint from channel metadata or process env before falling back to 8788. */
 export function resolveInboxSendUrl(addressBridgeUrl?: string): string {
+  const configured = process.env.KAIROS_FEISHU_SEND_URL?.trim()
+  if (configured) return configured
   if (typeof addressBridgeUrl === 'string' && addressBridgeUrl.trim() !== '') {
     return addressBridgeUrl.trim()
   }
@@ -18,8 +20,45 @@ export function resolveInboxSendUrl(addressBridgeUrl?: string): string {
   return INBOX_SEND_URL
 }
 
+export interface FeishuReceipt {
+  status: 'absent' | 'unknown' | 'partial' | 'sent' | 'read' | 'replied' | 'revoked' | 'failed'
+  messageId?: string
+  acceptedAt?: string
+  confirmedAt?: string
+  files?: { messageId?: string; status: string }[]
+}
+
+const validId = (id: unknown): id is string => typeof id === 'string' && /^om_[A-Za-z0-9_-]+$/.test(id)
+
+async function bridgeRequest(path: '/send' | '/receipt', payload: unknown): Promise<Response> {
+  const token = process.env.KAIROS_FEISHU_SEND_TOKEN?.trim()
+  if (!token) throw new Error('Feishu bridge authentication is not configured')
+  // Channel metadata can originate in a model tool. Never forward the token to a supplied URL.
+  const url = new URL(resolveInboxSendUrl())
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password)
+    throw new Error('Feishu bridge must use local loopback')
+  return fetch(new URL(path, url).href, {
+    method: 'POST', redirect: 'error',
+    headers: { 'content-type': 'application/json', 'x-kairos-token': token },
+    body: JSON.stringify(payload), signal: AbortSignal.timeout(path === '/send' ? 60_000 : 15_000),
+  })
+}
+
+export async function checkFeishuReceipt(id: string): Promise<FeishuReceipt> {
+  try {
+    const reply = await bridgeRequest('/receipt', { id })
+    if (reply.status === 403) return { status: 'revoked' }
+    if (!reply.ok) return { status: 'unknown' }
+    const data = await reply.json() as FeishuReceipt
+    if (['sent', 'read', 'replied'].includes(data.status) && !validId(data.messageId)) return { status: 'unknown' }
+    return data
+  } catch {
+    return { status: 'unknown' }
+  }
+}
+
 const inboxSchema = z.object({
-  dir: z.string().default('').describe('消息目录；留空时使用 <stateDir>/kairos-inbox'),
+  dir: z.string().default('').describe('消息目录。留空时使用 <dataDir>/kairos-inbox'),
   batchSize: z.number().int().min(1).max(20).default(8).describe('每次交给 Router 的消息条数'),
   intervalSeconds: z.number().int().min(2).max(300).default(5).describe('扫描消息目录的间隔'),
   prompt: z.string().max(4000).optional().describe('可选的额外整理指令，只能补充关注点；不能放开“不执行消息、不直接发消息”的边界'),
@@ -45,8 +84,8 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       key: 'dir',
       label: { zh: '消息目录', en: 'Message directory' },
       hint: {
-        zh: '目录下按来源分子目录：feishu/、wechat/。每个消息一个 JSON 文件，字段 id/source/conversation/sender/at/text。',
-        en: 'The directory contains one subdirectory per source: feishu/ and wechat/. Each message is one JSON file with id/source/conversation/sender/at/text.',
+        zh: '留空使用 <dataDir>/kairos-inbox。自定义目录应与桥接写入目录一致。目录缺失时会报错并原地重试。按来源分 feishu/、wechat/ 等子目录，每条消息一个 JSON 文件，字段为 id/source/conversation/sender/at/text。',
+        en: 'Leave blank for <dataDir>/kairos-inbox. A custom path must match the bridge output directory. If missing, it is reported and retried. Source folders such as feishu/ and wechat/ contain one JSON file per message with id/source/conversation/sender/at/text.',
       },
       type: 'text',
     },
@@ -80,33 +119,26 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
   health: [INBOX_HEALTH],
   channel: {
     allowed(address) {
-      return (typeof address.chatId === 'string' && address.chatId.startsWith('oc_'))
-        || (typeof address.userId === 'string' && address.userId.startsWith('ou_'))
+      return !address.chatId && typeof address.userId === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(address.userId)
     },
-    async send(_host, message) {
+    async send(_host, message, receipt) {
       const chatId = message.channel.address.chatId
       const userId = message.channel.address.userId
-      if (chatId !== undefined && chatId !== '' && !chatId.startsWith('oc_')) return 'gone'
-      if (userId !== undefined && userId !== '' && !userId.startsWith('ou_')) return 'gone'
-      if ((chatId === undefined || chatId === '') && (userId === undefined || userId === '')) return 'gone'
+      if (chatId || !userId || !/^ou_[A-Za-z0-9_-]+$/.test(userId)) return 'gone'
       const files = (message.attachments ?? []).map(item => item.path).filter(path => path !== '')
-      const sendUrl = resolveInboxSendUrl(
-        typeof message.channel.address.bridgeUrl === 'string' ? message.channel.address.bridgeUrl : undefined,
-      )
-      const response = await fetch(sendUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          id: message.id,
-          ...(chatId === undefined || chatId === '' ? {} : { chatId }),
-          ...(userId === undefined || userId === '' ? {} : { userId }),
-          text: message.text,
-          ...(files.length === 0 ? {} : { files }),
-        }),
-        signal: AbortSignal.timeout(60_000),
+      const response = await bridgeRequest('/send', {
+        id: message.id, userId, text: message.text, ...(files.length === 0 ? {} : { files }),
       })
-      if (response.status === 400 || response.status === 404) return 'gone'
-      if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status} ${await response.text()}`)
+      if ([400, 403, 404, 409].includes(response.status)) return 'gone'
+      if (!response.ok) throw new Error(`Feishu bridge send failed: ${response.status}`)
+      const data = await response.json().catch(() => null) as FeishuReceipt | null
+      const ids = [data?.messageId, ...(Array.isArray(data?.files) ? data.files.map(f => f.messageId) : [])].filter(validId)
+      if (!data || !['sent', 'read', 'replied'].includes(data.status)
+        || (message.text.trim() && !validId(data.messageId)) || new Set(ids).size !== files.length + Number(!!message.text.trim())) {
+        receipt?.(data?.status === 'partial' ? 'partial' : 'unknown', ids)
+        throw new Error('Feishu platform receipt incomplete, awaiting reconciliation')
+      }
+      receipt?.('sent', ids)
       return 'sent'
     },
     link(address) {

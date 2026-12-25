@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
 
 from scope import SCOPEOptimizer
 from scope.models import Message as ScopeMessage, ModelResponse, SyncModelAdapter
 
 from config import ServiceConfig, load_prompt
+from delivery_replay import candidates as delivery_candidates
 from memoproagent.backends.base import ChatBackend, GenerationConfig, Message
 from memory_engine import MemoryEngine, _parse_json_obj
 from playbook import PlaybookRule, PlaybookSlot, PlaybookStore, SLOTS, utc_now
-from replay_gate import ReplayRegressionGate
-from trace_store import TraceStore
+from replay_gate import ReplayRegressionGate, gate_target
+from trace_store import SCOPE_KEYS, TraceStore, scoped_to
 
 
 CURATOR_SYSTEM_PROMPT = (
@@ -212,13 +212,52 @@ class RSIEngine:
 
         text = str(feedback["text"])
         linked_trace_id = feedback.get("linkedTraceId")
-        if linked_trace_id and self.trace_store.get(linked_trace_id) is not None:
-            self.trace_store.add_reaction(
-                linked_trace_id,
-                {"kind": "explicit_feedback", "polarity": "negative", "text": text},
-            )
-
+        linked = self.trace_store.get(linked_trace_id) if linked_trace_id else None
+        if linked_trace_id and linked is None:
+            raise ValueError("Unknown linked trace")
         snap = self.playbook_store.active()
+        binding = linked.binding_for(feedback) if linked else {}
+        if not scoped_to(binding, feedback):
+            raise ValueError("Feedback does not match the linked action")
+        if (feedback.get("serviceId") or feedback.get("action") or feedback.get("preference")
+                or binding.get("serviceId")
+                or linked and (linked.actionBindings or any(d.get("serviceId") for d in linked.deliveryOutcomes)
+                               or "changes" in (linked.candidate or {}))):
+            scope = {**binding, **feedback}
+            if linked and (linked.deliveryOutcomes or linked.actionBindings):
+                actions = [*linked.actionBindings.values(), *linked.deliveryOutcomes]
+                matches = [d for d in actions if scoped_to(d, scope)]
+                if not matches:
+                    raise ValueError("Feedback does not match the linked recipient")
+                for field in SCOPE_KEYS:
+                    candidates = {d[field] for d in matches if d.get(field)}
+                    if len(candidates) == 1:
+                        scope.setdefault(field, next(iter(candidates)))
+            if not all(scope.get(k) for k in SCOPE_KEYS):
+                raise ValueError("Scoped feedback requires actor, serviceId and action")
+            if feedback.get("preference"):
+                self.trace_store.set_preference({
+                    **feedback, **{k: scope[k] for k in SCOPE_KEYS}
+                })
+            if linked:
+                self.trace_store.add_reaction(linked.traceId, {
+                    **{k: scope[k] for k in SCOPE_KEYS}, "eventId": feedback_id, "kind": "explicit_feedback",
+                    "polarity": "neutral", "text": text, "at": feedback["occurredAt"],
+                })
+            result = {
+                "ok": True, "duplicate": False, "playbookVersion": snap.version, "changedSlots": [],
+                "diffSummary": "Recorded feedback for this actor, service and action only",
+                "rendered": snap.rendered(),
+                "preference": self.trace_store.preference(scope["actor"], scope["serviceId"], scope["action"]),
+            }
+            self.trace_store.save_feedback_result(feedback_id, result)
+            return result
+
+        if linked:
+            self.trace_store.add_reaction(
+                linked.traceId, {"kind": "explicit_feedback", "polarity": "neutral", "text": text,
+                                  "eventId": feedback_id, "at": feedback["occurredAt"]},
+            )
         try:
             await self.scope.on_step_complete(
                 agent_name="kairos_router",
@@ -265,9 +304,18 @@ class RSIEngine:
         self.trace_store.save_feedback_result(feedback_id, result)
         return result
 
+    def delivery_policy(self, actor: str, at: str) -> dict[str, Any] | None:
+        # A replay-derived view of the durable ledger. No stale promotions:
+        # evidence expiry or a regression automatically restores the baseline.
+        return next(iter(delivery_candidates(self.trace_store, actor, at)), None)
+
     async def run_slow_reflection(self) -> dict[str, Any]:
+        result = await self._reflect_gate()
+        result["deliveryCandidates"] = delivery_candidates(self.trace_store)
+        return result
+
+    async def _reflect_gate(self) -> dict[str, Any]:
         snap = self.playbook_store.active()
-        all_traces = [self.trace_store.traces[tid] for tid in self.trace_store.order if tid in self.trace_store.traces]
         unreflected = self.trace_store.unreflected_with_reactions()
         if not unreflected:
             return {
@@ -279,42 +327,36 @@ class RSIEngine:
                 "reason": "No unreflected traces with reactions",
             }
 
-        neg_traces = [t for t in unreflected if any(r.get("polarity") == "negative" for r in t.reactions)]
-        post_obs = [t for t in unreflected if any(r.get("kind") == "post_intervention_observation" for r in t.reactions)]
+        all_traces = self.trace_store.recent(1000)[::-1]
+        neg_traces = [t for t in unreflected if gate_target(t) == "SILENT"]
+        post_obs = [t for t in unreflected if any(r["kind"] == "post_intervention_observation" for r in t.reactions)]
+        scopes = {
+            tuple(d[k] for k in SCOPE_KEYS)
+            for t in unreflected for d, _ in t.feedback_by_action()
+            if all(d.get(k) for k in SCOPE_KEYS)
+        }
+        scoped = [self.trace_store.preference(*key) for key in sorted(scopes)]
+        patterns: list[str] = []
+        if post_obs:
+            patterns.append(f"观察到 {len(post_obs)} 条介入后现场记录，单独保留现场变化。")
+        if scoped:
+            patterns.append(f"已按人、服务和动作分别评估 {len(scoped)} 组反馈。")
         if not neg_traces:
-            self.trace_store.mark_reflected([t.traceId for t in unreflected])
-            patterns_ok = [
-                f"观察到 {len(post_obs)} 条介入后现场行为变化记录且无负向打断，当前主动策略表现稳定。"
-            ] if post_obs else ["Only positive/neutral reactions observed; keeping current policy."]
+            self.trace_store.mark_reflected([t.traceId for t in unreflected], unreflected)
             return {
                 "promoted": False,
                 "fromVersion": snap.version,
                 "toVersion": snap.version,
-                "diagnosedPatterns": patterns_ok,
+                "diagnosedPatterns": patterns,
+                "scopedPreferences": scoped,
                 "candidateScores": [],
-                "reason": "No negative patterns requiring adjustment",
+                "reason": "No new owner dismissals attributable to the global Gate",
             }
-
-        barge_ins = [t for t in neg_traces if any(r.get("kind") == "barge_in" for r in t.reactions)]
-        ignored = [t for t in neg_traces if any(r.get("kind") == "ignored" for r in t.reactions)]
-        explicit = [t for t in neg_traces if any(r.get("kind") == "explicit_feedback" for r in t.reactions)]
-
-        patterns: list[str] = []
-        if barge_ins:
-            patterns.append(f"检测到 {len(barge_ins)} 次 ESP32 语音打断（barge-in）；日常提醒不要用音箱播报，优先改为飞书私聊或保持静音。")
-        if ignored:
-            patterns.append(f"检测到 {len(ignored)} 次主动通知被忽略（ignored）；建议收紧触发时机并降频。")
-        if explicit:
-            patterns.append(f"检测到 {len(explicit)} 条待整理的单次负向反馈轨迹。")
-        if post_obs:
-            patterns.append(f"同时参考了 {len(post_obs)} 条介入后现场视觉变化轨迹，用于区分有效提醒与过度打扰。")
-
+        patterns.append(f"检测到 {len(neg_traces)} 次已送达后由 owner 明确驳回的主动介入，仅评估 gate 规则。")
         diagnosis = "\n".join(patterns)
-        seen_tids = {t.traceId for t in neg_traces[-8:]}
-        summary_traces = list(neg_traces[-8:]) + [t for t in post_obs[-4:] if t.traceId not in seen_tids]
         trace_summary = "\n".join(
-            f"- {t.traceId} ({t.modality}): obs={t.observationText[:80]} reactions={t.reactions}"
-            for t in summary_traces
+            f"- {t.traceId} ({t.modality}): obs={t.observationText[:80]}"
+            for t in neg_traces[-8:]
         )
 
         try:
@@ -335,7 +377,7 @@ class RSIEngine:
             snap.rules, patch, "implicit_reflection", [t.traceId for t in neg_traces]
         )
         if not changed_slots:
-            self.trace_store.mark_reflected([t.traceId for t in unreflected])
+            self.trace_store.mark_reflected([t.traceId for t in unreflected], unreflected)
             return {
                 "promoted": False,
                 "fromVersion": snap.version,
@@ -369,8 +411,18 @@ class RSIEngine:
             "reason": score.reason,
         }
 
+        if self.playbook_store.active().version != snap.version:
+            return {
+                "promoted": False,
+                "fromVersion": snap.version,
+                "toVersion": self.playbook_store.active().version,
+                "diagnosedPatterns": patterns,
+                "candidateScores": [score_dict],
+                "reason": "Playbook changed during reflection; retry on current policy",
+            }
+
         if not score.accepted:
-            self.trace_store.mark_reflected([t.traceId for t in unreflected])
+            self.trace_store.mark_reflected([t.traceId for t in unreflected], unreflected)
             return {
                 "promoted": False,
                 "fromVersion": snap.version,
@@ -386,7 +438,7 @@ class RSIEngine:
             change_summary=candidate_snap.changeSummary,
             regression_report=score_dict,
         )
-        self.trace_store.mark_reflected([t.traceId for t in unreflected])
+        self.trace_store.mark_reflected([t.traceId for t in unreflected], unreflected)
         return {
             "promoted": True,
             "fromVersion": snap.version,

@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inboxDir, memoryPrompt, memoryRulesPath, readMemoryRules, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
+import { scopedContext } from '../src/data.ts'
 import { EventStore } from '../src/events.ts'
 import { FactStore } from '../src/facts.ts'
-import { INBOX_HEALTH, INBOX_KIND, type InboxConfig } from '../src/inbox-kind.ts'
+import { INBOX_HEALTH, INBOX_KIND, inboxKind, type InboxConfig } from '../src/inbox-kind.ts'
 import { findSourceTime } from '../src/source-time.ts'
 import { isoTime, writeInboxMessage } from '../scripts/inbox-file.mjs'
 
@@ -50,6 +51,52 @@ function fakeContext(config: InboxConfig, dir: string, overrides: { configured?:
 }
 
 describe('chat inbox', () => {
+  it('reads the default inbox in the plugin data directory when no directory is configured', async () => {
+    const dataDir = temp()
+    const base = fakeContext(inboxKind.schema.parse({}), temp())
+    const ctx = scopedContext(base as never, dataDir, base.state as never)
+    const root = join(dataDir, 'kairos-inbox')
+    await writeInboxMessage(root, 'test', { id: 'default', text: 'sample' })
+    const prompt = vi.fn()
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx, host: { masterId: 'master', sessions: { prompt } } as never,
+      signal: controller.signal, intervalMs: 20 })
+    try {
+      await vi.waitFor(() => expect(base.values.get('kairos-inbox:seen:test:default')).toBe(true))
+      expect(prompt).toHaveBeenCalledTimes(1)
+      expect(base.reports[0]).toMatchObject({ entry: INBOX_HEALTH, health: { state: 'ready' } })
+    } finally {
+      controller.abort()
+      await watching
+    }
+  })
+
+  it('reports a missing configured directory and recovers there without reading the default inbox', async () => {
+    const dataDir = temp()
+    const custom = join(dataDir, 'custom')
+    await writeInboxMessage(join(dataDir, 'kairos-inbox'), 'test', { id: 'default', text: 'sample' })
+    const ctx = fakeContext({ dir: custom, batchSize: 8, intervalSeconds: 5 }, dataDir)
+    const prompt = vi.fn()
+    const controller = new AbortController()
+    const watching = watchInbox({ ctx: ctx as never, host: { masterId: 'master', sessions: { prompt } } as never,
+      signal: controller.signal, intervalMs: 20 })
+    try {
+      await vi.waitFor(() => expect(ctx.reports.length).toBeGreaterThan(0))
+      expect(ctx.reports[0]).toMatchObject({
+        entry: INBOX_HEALTH, health: { state: 'error', detail: expect.stringContaining(custom) },
+      })
+      expect(prompt).not.toHaveBeenCalled()
+      await writeInboxMessage(custom, 'test', { id: 'custom', text: 'sample' })
+      await vi.waitFor(() => expect(ctx.values.get('kairos-inbox:seen:test:custom')).toBe(true))
+      expect(ctx.reports.at(-1)?.health).toMatchObject({ state: 'ready' })
+      expect(ctx.values.has('kairos-inbox:seen:test:default')).toBe(false)
+      expect(prompt).toHaveBeenCalledTimes(1)
+    } finally {
+      controller.abort()
+      await watching
+    }
+  })
+
   it('reads one JSON file per message and reports unparseable files', async () => {
     const root = temp()
     mkdirSync(join(root, 'feishu'))

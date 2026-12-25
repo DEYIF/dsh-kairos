@@ -373,8 +373,137 @@ window.__ModuleLoader__.load({
       audio_cue: '环境音',
     }
     const TRACE_DECISION_LABELS = {
+      OBSERVED: '已记录观察',
       CANDIDATE: '触发建议',
       SILENT: '保持静默',
+    }
+
+    const SERVICE_STATES = { active: '运行中', paused: '已暂停', stopped: '已停用', skipped: '已跳过', completed: '本次已触发' }
+    const SERVICE_ACTIONS = { voice: '语音', message: '消息', report: '报告' }
+    const SERVICE_COMMANDS = { stop: '停用', skip: '跳过本次', resume: '恢复', adopt: '标记已采用', crystallize: '固化为工具' }
+
+    function EmergentSection({ refreshAt }) {
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [notice, setNotice] = React.useState('')
+      const [commandError, setCommandError] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const requestVersion = React.useRef(0)
+      const load = React.useCallback(async command => {
+        const version = ++requestVersion.current
+        if (command) {
+          setBusy(true)
+          setNotice('')
+          setError('')
+          setCommandError('')
+        }
+        try {
+          const response = await fetch('/kairos/api/rsi/services', {
+            headers: { 'X-Kairos-Request': '1', 'content-type': 'application/json' },
+            method: command ? 'POST' : 'GET',
+            body: command ? JSON.stringify(command) : undefined,
+            signal: AbortSignal.timeout(10000),
+          })
+          if (!command && response.status === 404) return
+          const result = await response.json()
+          if (version !== requestVersion.current) return
+          if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status)
+          setData(result)
+          setError('')
+          if (command?.kind === 'offer') setNotice(command.accept ? '请求已提交，请等待处理。' : '已记录，今后会少推这类建议。')
+        } catch (err) {
+          if (version === requestVersion.current) {
+            if (command) setCommandError(err.message)
+            else setError(err.message)
+          }
+        } finally {
+          if (command) setBusy(false)
+        }
+      }, [])
+      React.useEffect(() => { if (!busy) void load() }, [load, refreshAt])
+      if (!data && !error) return null
+      const services = data?.services || []
+      const offers = (data?.offers || []).filter(o => o.status === 'open')
+      const tools = data?.tools || []
+      const control = (label, command) => h('button', {
+        key: label, type: 'button', style: buttonStyle, disabled: busy, onClick: () => void load(command),
+      }, label)
+      const rating = a => {
+        if (a.feedback) return '已反馈 · ' + (a.feedback === 'positive' ? '更主动' : '少打扰')
+        if (a.canRate === false || a.interrupted || !a.outboxIds.length || a.status !== (a.action === 'voice' ? 'played' : 'sent')) return null
+        return [
+          control('不喜欢，暂停此服务', { kind: 'rate', actionId: a.actionId, positive: false }),
+          control('更主动', { kind: 'rate', actionId: a.actionId, positive: true }),
+        ]
+      }
+      return h('section', { style: { ...cardStyle, marginTop: '14px', padding: '12px 16px' } },
+        h('h2', { style: { margin: 0, fontSize: '15px' } },
+          '涌现服务 · ' + services.length + ' 项 · ' + (data?.workflows?.length || 0) + ' 个流程 · 已固化工具 ' +
+            tools.filter(t => t.status === 'active').length + ' 个'),
+        error || commandError ? h('p', { role: 'alert', style: { ...textStyle, color: COLORS.danger } }, error || commandError) : null,
+        notice ? h('p', { role: 'status', style: textStyle }, notice) : null,
+        data && !data.enabled ? h('p', { style: textStyle }, '自动发现已关闭') : null,
+        h('div', { 'aria-live': 'polite' },
+          offers.map(o => h('article', { key: o.id, style: { ...textStyle, marginTop: '12px', overflowWrap: 'anywhere' } },
+            h('div', { style: metadataStyle }, '主动建议（不会启用现场规则） · ' + formatTime(o.createdAt) +
+              (o.expiresAt ? ' · 有效至 ' + formatTime(o.expiresAt) : '')),
+            h('strong', {}, o.title),
+            h('div', {}, o.text),
+            o.channel === 'report' ? h('div', { style: metadataStyle }, o.recordTitle
+              ? '确认生成会附上这项观察的本轮记录 · ' + o.recordTitle
+              : '没有关联到观察记录，只能提供建议或列出缺少的资料。') : null,
+            h('div', { style: metadataStyle }, o.channel === 'report'
+              ? '点击后将请求生成材料，完成后只发到安装者绑定的私聊。'
+              : '点击后将这条建议发到安装者绑定的私聊。'),
+            h('div', { style: { ...metadataStyle, marginTop: '6px' } },
+              control(o.channel === 'report' ? '生成材料' : '发给我', { kind: 'offer', offerId: o.id, accept: true }),
+              control('少推这类', { kind: 'offer', offerId: o.id, accept: false }))))),
+        data && !services.length && !offers.length ? h('p', { style: textStyle }, '暂时没有已安装的服务。') : null,
+        services.map(s => {
+          const id = s.serviceId
+          const log = data.audit.filter(a => a.serviceId === id).slice(-6).reverse()
+          const actions = data.actions.filter(a => a.serviceId === id).reverse()
+          const tool = tools.find(t => t.toolId === (s.toolId || s.progress?.toolId) && t.status === 'active')
+          const workflow = data.workflows?.find(w => w.workflowId === s.workflowId)
+          const progress = s.progress
+          const unit = ['continuous', 'cumulative'].includes(s.spec?.mode) ? ' 秒' : ' 次'
+          const command = (kind, actionId) => control(SERVICE_COMMANDS[kind], { serviceId: id, kind, actionId })
+          const paused = s.state === 'paused'
+          const scope = [s.subject !== s.goal && s.subject, s.conditionActor && '行为人 ' + s.conditionActor,
+            s.actor && '接收者 ' + s.actor, s.recurring === true ? '每次满足条件时' : s.recurring === false ? '仅一次' : '',
+            s.sampling?.until && '截至 ' + formatTime(s.sampling.until)].filter(Boolean).join(' · ')
+          return h('details', { key: id, style: { ...textStyle, overflowWrap: 'anywhere', borderTop: '1px solid ' + COLORS.border, marginTop: '10px', paddingTop: '10px' } },
+            h('summary', { style: { cursor: 'pointer', color: COLORS.primary, fontWeight: 600 } },
+              s.goal + ' · ' + (SERVICE_STATES[s.state] || s.state) + ' · v' + s.revision,
+              paused ? h('span', { style: { ...metadataStyle, color: COLORS.warning } },
+                (s.reason || '已暂停') + (data.enabled ? ' · 展开后可恢复' : '')) : null,
+              h('span', { style: metadataStyle }, '适用范围　' + (scope || '未指定')),
+              h('span', { style: metadataStyle }, '触发条件　' + s.condition)),
+            h('p', { style: metadataStyle }, [s.origin === 'latent' ? '推断需求' : '自然约定',
+              SERVICE_ACTIONS[s.action], '第 ' + s.run + ' 次运行'].join(' · ')),
+            s.visualWatch && !s.condition?.startsWith(s.visualWatch) ? h('div', {}, '观察内容　' + s.visualWatch) : null,
+            !paused && s.reason ? h('div', {}, '原因　' + s.reason) : null,
+            h('div', {}, '来源　' + s.evidenceIds.join('、')),
+            s.success && s.success !== s.goal ? h('div', {}, '目标　' + s.success) : null,
+            workflow ? h('div', {}, '流程　' + workflow.steps.join(' → ')) : null,
+            progress ? h('div', {}, '进度　' + Number(progress.progress.toFixed(1)) + ' / ' + progress.threshold + unit +
+              (progress.engine === 'generated' ? ' · 使用固化工具' : ' · 按工作流执行')) : null,
+            tool ? h('div', {}, '已注册工具　' + tool.toolId + ' · v' + tool.version + ' · 通过 ' + tool.testsPassed + ' 项测试') : null,
+            h('div', { style: { ...metadataStyle, margin: '10px 0' } },
+              s.state === 'active' ? command('skip') : null,
+              ['paused', 'stopped'].includes(s.state) ? command('resume') : command('stop'),
+              !tool && !paused && s.state !== 'stopped' ? command('crystallize') : null),
+            h('strong', {}, '近期交付和反馈'),
+            !actions.length ? h('div', {}, '尚未投递') : null,
+            actions.map(a => h('div', { key: a.actionId, style: { margin: '6px 0' } },
+              h('div', {}, formatTime(a.deliveredAt || a.createdAt) + ' · ' + (a.cancelled ? '已取消' : a.status) +
+                (a.adopted ? ' · 已采用' : '')),
+              h('div', { style: metadataStyle }, [...a.outboxIds, ...(a.messageIds || [])].join(' · ') || '暂无渠道回执'),
+              a.deliveredAt && !a.cancelled ? h('div', { style: metadataStyle },
+                !a.adopted ? command('adopt', a.actionId) : null,
+                rating(a)) : null)),
+            log.map((entry, i) => h('div', { key: i }, formatTime(entry.at) + ' · ' + entry.kind + ' · ' + entry.reason)))
+        }))
     }
 
     function MemoRsiSection({ refreshAt }) {
@@ -735,6 +864,7 @@ window.__ModuleLoader__.load({
             }, loading ? '刷新中…' : '刷新'),
           ),
           h(AvailabilitySection, { availability: data?.availability }),
+          data?.canViewRsi === true ? h(EmergentSection, { refreshAt: data.generatedAt }) : null,
           data?.canViewRsi === true ? h(MemoRsiSection, { refreshAt: data.generatedAt }) : null,
           data?.statusUrl || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
             ? h(StatusSection, { url: data?.statusUrl || STATUS_URL }) : null,

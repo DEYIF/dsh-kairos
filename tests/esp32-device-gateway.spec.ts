@@ -4,16 +4,31 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { Effects } from '@upstream/app/effects.ts'
+import { Outbox } from '@upstream/app/outbox.ts'
+import { Store } from '@upstream/app/store.ts'
+import { Commands } from '@upstream/infra/commands.ts'
+import { HealthBoard } from '@upstream/infra/health.ts'
+import { SettingsSchema } from '@upstream/policy.ts'
+import { SourceRegistry } from '@upstream/sources/registry.ts'
 import OpusScript from 'opusscript'
 import { expect, test, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
-import type { RuntimeLike } from '../src/contracts.ts'
+import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
 import type { KeyValueState } from '../src/data.ts'
 import { registerDeviceApi, type DeviceApiHost } from '../src/device-api.ts'
-import { readEsp32Health } from '../src/esp32-kind.ts'
+import { ESP32_KIND, esp32Kind, readEsp32Health } from '../src/esp32-kind.ts'
 import { createEsp32Voice } from '../src/esp32-voice.ts'
+import { JsonState } from '../src/data.ts'
+import { FactStore } from '../src/facts.ts'
+import { UnitStore } from '../src/units.ts'
+import { EventStore } from '../src/events.ts'
+import { EmergentServices } from '../src/emergent-services.ts'
+import { actionFor, withReceipts } from '../src/service-delivery.ts'
+import { MemoRsiClient } from '../src/memo-rsi-client.ts'
+import { notifyFact } from '../src/source.ts'
 import { ObservationStore } from '../src/observations.ts'
 import { createPerception } from '../src/perception.ts'
 
@@ -49,7 +64,7 @@ async function connect(port: number, handler: (socket: WebSocket) => (message: B
   socket.on('message', handler(socket))
   await once(socket, 'open')
   socket.send(JSON.stringify({
-    type: 'hello', version: 2, deviceId: 'lckfb-szpi', bootId, autonomous: false, opus,
+    type: 'hello', version: 2, deviceId: 'lckfb-szpi', bootId, autonomous: false, display: true, opus,
   }))
   await hello
   return socket
@@ -63,6 +78,315 @@ function client(port: number) {
     return { status: response.status, data: await response.json() }
   }
 }
+
+async function playbackHost(dir: string, outbox: RuntimeLike['outbox'], beforeCheck?: () => Promise<void>) {
+  const state = new JsonState(join(dir, 'state.json'))
+  const facts = new FactStore(state)
+  const units = new UnitStore(state)
+  const events = new EventStore(state)
+  const model = new MemoRsiClient('http://unused.invalid')
+  const plan = vi.spyOn(model, 'recordAgentDecision')
+  vi.spyOn(model, 'recordTraceDecision').mockResolvedValue({ ok: true })
+  vi.spyOn(model, 'delivery').mockResolvedValue({})
+  vi.spyOn(model, 'recordTraceReaction').mockResolvedValue({ ok: true })
+  const runtime = { outbox } as RuntimeLike
+  const services = new EmergentServices({ state, facts, units, events, client: model, principal: {}, host: runtime, enabled: true })
+  const host = createServer()
+  registerDeviceApi({ register: ({ path, handler }) => {
+    expect(path).toBe('/kairos/api/esp32/observation-authorize')
+    const check: typeof handler = async (req, res) => {
+      await beforeCheck?.()
+      await handler(req, res)
+    }
+    host.on('request', check)
+    return () => { host.off('request', check) }
+  } }, runtime, { gatewayToken: token, playback: { state, facts, units, services } })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const url = `http://127.0.0.1:${(host.address() as {port: number}).port}/kairos/api/esp32/observation-authorize`
+  async function schedule(goal: string, content = goal) {
+    plan.mockResolvedValueOnce({ traceId: goal, changes: [{
+      kind: 'create', value: 'yes', reason: 'test',
+      definition: { goal, actor: 'test', subject: goal, condition: goal + ' present', action: 'voice',
+        success: 'done', content, origin: 'agreement', recurring: false,
+        evidenceIds: [goal], spec: { mode: 'once', threshold: 1, maxGapSeconds: 0, windowSeconds: 0 } },
+    }] })
+    await services.observe({ observationId: goal, occurredAt: new Date().toISOString(), modality: 'vision', text: goal }, '')
+    const notify = vi.fn<(message: OutboundMessage) => void>()
+    const action = services.actions().find(a => a.traceId === goal)!
+    notifyFact({ state, notify, threads: { describe: vi.fn() } } as never, facts, facts.get(action.factId)!)
+    return { ...notify.mock.calls[0]![0], serviceId: action.serviceId }
+  }
+  return { state, services, host, url, schedule }
+}
+
+test('authorizes live service output on the production callback path only for the bound device and current run', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-autoplay-callback-'))
+  const { state, services, host, url, schedule } = await playbackHost(dir, { withdraw: vi.fn() })
+  const synthStarted = Promise.withResolvers<void>()
+  const pending = Promise.withResolvers<Buffer>()
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    observationAuthorizationUrl: url,
+    tts: async (text: string) => {
+      if (text === 'second') { synthStarted.resolve(); return pending.promise }
+      return Buffer.alloc(640)
+    },
+  })
+  try {
+    const request = client(gateway.localAddress.port)
+    let plays = 0
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'play') plays++
+      if (message.type === 'play.end') socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played' }))
+    })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
+    const check = async (id: string, deviceId: string, secret = token) => fetch(url, {
+      method: 'POST', headers: { 'x-kairos-token': secret }, body: JSON.stringify({ id, deviceId }),
+    })
+    const first = await schedule('first')
+    expect((await check(first.id, 'lckfb-szpi', 'wrong')).status).toBe(401)
+    expect(await (await check(first.id, 'another-board')).json()).toEqual({ authorized: false })
+    expect(await (await check('unbound', 'lckfb-szpi')).json()).toEqual({ authorized: false })
+    expect(await request('/say/autonomous', { id: first.id, device: 'kairos-szpi', text: 'first' })).toMatchObject({
+      status: 200, data: { status: 'played' },
+    })
+    // A coarse queue settlement must not hide the missing receipt or block later confirmation.
+    services.receipt(first.id, 'uncertain')
+    services.receipt(first.id, 'channelGone')
+    expect(actionFor(state, first.id)?.status).toBe('uncertain')
+    services.receipt(first.id, 'played')
+    expect(actionFor(state, first.id)?.deliveredAt).toBeDefined()
+    expect(await (await check(first.id, 'lckfb-szpi')).json()).toEqual({ authorized: false })
+    const second = await schedule('second')
+    const playing = request('/say/autonomous', { id: second.id, device: 'kairos-szpi', text: 'second' })
+    await synthStarted.promise
+    services.command(second.serviceId, 'stop')
+    pending.resolve(Buffer.alloc(640))
+    expect(await playing).toMatchObject({ status: 409, data: { status: 'revoked' } })
+    expect(plays).toBe(1)
+  } finally {
+    await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrupt', 'system revoke'])('boundary K08 · revoke A before dispatch, then deliver identical B once with %s', async outcome => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-outbox-gateway-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const health = new HealthBoard()
+  const effects = new Effects(store, health)
+  const sources = new SourceRegistry(() => store.settings(), health)
+  const commands = new Commands(() => ({ stateDir: dir }) as never, {}, new AbortController().signal)
+  const outbox = new Outbox({
+    store, effects, commands, sources, paused: () => false,
+    onSettled: ({ messageId, status }) => { services.receipt(messageId, status) },
+  })
+  const checking = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const beforeCheck = vi.fn(async () => {
+    checking.resolve()
+    await release.promise
+  })
+  const { state, services, host, url, schedule } = await playbackHost(dir, outbox, beforeCheck)
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    tls: undefined, bargeInUrl: undefined, qwenTts: undefined, omniRealtime: undefined,
+    observationAuthorizationUrl: url, tts: async () => Buffer.alloc(640),
+  })
+  try {
+    const bridgeUrl = `http://127.0.0.1:${gateway.localAddress.port}/say`
+    vi.stubEnv('KAIROS_ESP32_BRIDGE_URL', bridgeUrl)
+    vi.stubEnv('KAIROS_DEVICE_GATEWAY_TOKEN', token)
+    store.saveSettings(SettingsSchema.parse({ sources: { [ESP32_KIND]: { enabled: true, config: { bridgeUrl } } } }))
+    sources.register(withReceipts(esp32Kind, state, services.receipt.bind(services)) as never)
+    const request = client(gateway.localAddress.port)
+    const end = Promise.withResolvers<{ id: number, samples: number }>()
+    const starts: number[] = []
+    const frames: number[] = []
+    async function online() {
+      const socket = await connect(gateway.deviceAddress.port, () => (bytes, binary) => {
+        if (binary) { frames.push(bytes.readUInt32BE(1)); return }
+        const message = JSON.parse(bytes.toString())
+        if (message.type === 'play') starts.push(message.id)
+        if (message.type === 'play.end') end.resolve(message)
+      })
+      socket.send(JSON.stringify({ type: 'state', autonomous: true }))
+      await expect.poll(async () => (await readEsp32Health({ bridgeUrl, token })).autonomous).toBe(true)
+      return socket
+    }
+    const board = await online()
+    const a = await schedule('agreement-A', 'same words')
+    outbox.send(a)
+    effects.start()
+    // The authorization request arrives after synthesis, before any play control or audio.
+    await checking.promise
+    expect(outbox.status(a.id)).toBe('pending')
+    services.revoke('agreement-A')
+    expect(outbox.status(a.id)).toBeUndefined()
+    release.resolve()
+    await outbox.sent()
+    expect(outbox.status(a.id)).toBe('dropped')
+    expect(actionFor(state, a.id)).toMatchObject({ cancelled: true, status: 'disabled' })
+    expect([starts, frames]).toEqual([[], []])
+
+    const b = await schedule('agreement-B', 'same words')
+    const initialServiceState = services.services().find(s => s.serviceId === b.serviceId)?.state
+    expect(initialServiceState).toBeDefined()
+    expect(b.text).toBe(a.text)
+    expect(actionFor(state, b.id)?.actionId).not.toBe(actionFor(state, a.id)?.actionId)
+    outbox.send(b)
+    const { id, samples } = await end.promise
+    expect(samples).toBe(320)
+    expect(outbox.status(b.id)).toBe('pending')
+    const userInterrupted = outcome === 'local off' || outcome === 'voice interrupt'
+    const receipt = JSON.stringify({ type: 'play.done', id,
+      ...((userInterrupted || outcome === 'system revoke') ? { status: 'interrupted' }
+        : { status: 'played', samples: outcome === 'wrong samples' ? 319 : samples }) })
+    const retry = () => request('/say/autonomous', { id: b.id, text: b.text })
+    if (outcome === 'disconnect') {
+      const reconnected = await online()
+      expect(await retry()).toMatchObject({ status: 502, data: { status: 'uncertain', retryable: false } })
+      // A wire ID from another socket is insufficient evidence of playback.
+      reconnected.send(receipt)
+      reconnected.send(JSON.stringify({ type: 'state', autonomous: false }))
+      await expect.poll(async () => (await readEsp32Health({ bridgeUrl, token })).autonomous).toBe(false)
+    } else {
+      board.send(JSON.stringify({ type: 'play.started', id }))
+      // Capture sends speech.start before acknowledging the interruption. GPIO0
+      // acknowledges the same wire ID before announcing its autonomy change.
+      if (outcome === 'voice interrupt') board.send(JSON.stringify({ type: 'speech.start', id: 0x80000001 }))
+      if (outcome === 'system revoke') {
+        const response = await fetch(new URL('/observation/playback/revoke', bridgeUrl), {
+          method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+          body: JSON.stringify({ id: b.id }),
+        })
+        expect(response.status).toBe(200)
+      }
+      board.send(receipt)
+      if (outcome === 'local off') board.send(JSON.stringify({ type: 'state', autonomous: false }))
+    }
+    await outbox.sent()
+    const expected = outcome === 'disconnect' ? 'uncertain' : outcome === 'played' ? 'played'
+      : userInterrupted ? 'interrupted' : outcome === 'system revoke' ? 'cancelled' : 'failed'
+    const cached = await retry()
+    expect(cached).toMatchObject({ data: { id: b.id, status: expected === 'cancelled' ? 'interrupted' : expected } })
+    expect(Boolean(cached.data.systemCancelled)).toBe(outcome === 'system revoke')
+    outbox.send(b)
+    await outbox.sent()
+    expect(outbox.status(b.id)).toBe(outcome === 'played' ? 'sent' : 'dropped')
+    expect(effects.pending('reply')).toBe(false)
+    expect(actionFor(state, b.id)?.status).toBe(expected)
+    expect(Boolean(actionFor(state, b.id)?.deliveredAt)).toBe(outcome === 'played')
+    expect(Boolean(actionFor(state, b.id)?.interrupted)).toBe(userInterrupted)
+    expect(actionFor(state, b.id)?.feedback).toBeUndefined()
+    if (userInterrupted) expect(services.services().find(s => s.serviceId === b.serviceId)?.state).toBe(initialServiceState)
+    expect(actionFor(state, a.id)?.deliveredAt).toBeUndefined()
+    expect(beforeCheck).toHaveBeenCalledTimes(2)
+    expect([starts, frames]).toEqual([[id], [id]])
+    if (process.env.KAIROS_TEST_EVIDENCE === '1') {
+      console.log('K08 ' + JSON.stringify({
+        outcome, starts, frames, samples, simulatedReceipt: JSON.parse(receipt),
+        messages: [a, b].map(m => ({ id: m.id, outbox: outbox.status(m.id), action: actionFor(state, m.id) })),
+        pending: store.receipts.waiting().length,
+      }))
+    }
+  } finally {
+    release.resolve()
+    vi.unstubAllEnvs()
+    await gateway.close()
+    await effects.drain()
+    store.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Omni suppresses a bystander with stay_quiet and can play a direct turn without waiting for the host', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-omni-direction-'))
+  const omni = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(omni, 'listening')
+  const transcripts = ['小林你等一下，我把这个留给你。', '帮我查一下明天的安排。']
+  omni.on('connection', socket => {
+    socket.send(JSON.stringify({ type: 'session.created', session: {} }))
+    let n = 0
+    socket.on('message', data => {
+      const { type } = JSON.parse(data.toString())
+      if (type === 'session.update') socket.send(JSON.stringify({ type: 'session.updated' }))
+      if (type === 'input_audio_buffer.commit') {
+        n++
+        socket.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'input_' + n }))
+      }
+      if (type !== 'response.create') return
+      const rid = 'response_' + n
+      socket.send(JSON.stringify({ type: 'response.created', response: { id: rid } }))
+      if (n === 1) {
+        socket.send(JSON.stringify({ type: 'response.function_call_arguments.done', response_id: rid,
+          call_id: 'call_1', name: 'stay_quiet', arguments: '{}' }))
+      } else {
+        socket.send(JSON.stringify({ type: 'response.audio.delta', response_id: rid, delta: Buffer.alloc(4_800, 1).toString('base64') }))
+        socket.send(JSON.stringify({ type: 'response.audio_transcript.delta', response_id: rid, delta: '我帮你查。' }))
+      }
+      socket.send(JSON.stringify({ type: 'response.done', response: { id: rid, status: 'completed' } }))
+      socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'input_' + n, transcript: transcripts.shift() }))
+    })
+  })
+  const state = new JsonState(join(dir, 'state.json'))
+  const observations = new ObservationStore(state)
+  const prompt = vi.fn().mockResolvedValue(undefined)
+  const onUtterance = vi.fn().mockResolvedValueOnce({ directed: false }).mockResolvedValueOnce({ directed: true })
+  const runtime = { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike
+  const voice = createEsp32Voice({ observations, state, dataDir: dir, host: runtime, onUtterance, notify: vi.fn() })
+  const host = createServer()
+  registerDeviceApi({
+    register: ({ handler }) => {
+      host.on('request', handler)
+      return () => { host.off('request', handler) }
+    },
+  }, runtime, { utterance: voice.utterance, gatewayToken: token })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const hostPort = (host.address() as { port: number }).port
+  const omniPort = (omni.address() as { port: number }).port
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    omniRealtime: { url: `ws://127.0.0.1:${omniPort}`, apiKey: 'test-omni' },
+    utteranceUrl: `http://127.0.0.1:${hostPort}/kairos/api/esp32/utterance`,
+  })
+  try {
+    let plays = 0
+    const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
+      if (binary) return
+      const message = JSON.parse(payload.toString())
+      if (message.type === 'play') plays++
+      if (message.type === 'play.end') socket.send(JSON.stringify({
+        type: 'play.done', id: message.id, status: 'played', samples: message.samples,
+      }))
+    })
+    board.send(JSON.stringify({ type: 'state', autonomous: true }))
+    const request = client(gateway.localAddress.port)
+    for (const id of [1, 2]) {
+      board.send(JSON.stringify({ type: 'speech.start', id }))
+      sendPcm(board, 4, id, Buffer.alloc(640))
+      board.send(JSON.stringify({ type: 'speech.end', id }))
+      await expect.poll(() => onUtterance.mock.calls.length).toBe(id)
+      await expect.poll(async () => (await request('/health')).data.foregroundBusy).toBe(false)
+      expect(observations.list()).toHaveLength(id)
+      expect(plays).toBe(id - 1)
+      await expect.poll(() => prompt.mock.calls.length).toBe(id - 1)
+    }
+    expect(prompt.mock.calls[0]![2]).toContain('我帮你查。')
+  } finally {
+    await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    await new Promise<void>(resolve => omni.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('isolates observation while the Host is unavailable and keeps it isolated across gateway restart', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-isolation-'))
@@ -121,7 +445,7 @@ test('isolates observation while the Host is unavailable and keeps it isolated a
   }
 })
 
-test('gates autonomous snapshots and cancels a capture on board OFF or host abort', async () => {
+test.each(['/camera/snapshot/autonomous', '/camera/frame'])('gates autonomous %s and cancels capture on board OFF or host abort', async route => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-autonomous-capture-'))
   const gateway = await createDeviceGateway({
     host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
@@ -140,17 +464,17 @@ test('gates autonomous snapshots and cancels a capture on board OFF or host abor
       if (message.type === 'cancel') canceled.resolve(message.id)
     })
     const request = client(gateway.localAddress.port)
-    const route = '/camera/snapshot/autonomous'
+    const input = { requireAutonomous: true }
     const mode = async (autonomous: boolean) => {
       board.send(JSON.stringify({ type: 'state', autonomous }))
       await expect.poll(async () => (await request('/health')).data.autonomous).toBe(autonomous)
     }
-    expect(await request(route, {})).toMatchObject({ status: 409, data: { status: 'disabled', retryable: false } })
+    expect(await request(route, input)).toMatchObject({ status: 409, data: { status: 'disabled', retryable: false } })
     expect(frames).toHaveLength(0)
     await mode(true)
     const startEpoch = (await request('/health')).data.observationEpoch
 
-    const withdrawn = request(route, {})
+    const withdrawn = request(route, input)
     const withdrawnId = await requested.promise
     sendPcm(board, 3, withdrawnId, jpeg)
     await mode(false)
@@ -164,7 +488,7 @@ test('gates autonomous snapshots and cancels a capture on board OFF or host abor
     await mode(true)
     expect((await request('/health')).data.observationEpoch).not.toBe(startEpoch)
     const controller = new AbortController()
-    const aborted = expect(request(route, {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    const aborted = expect(request(route, input, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
     const abortedId = await requested.promise
     controller.abort()
     await aborted
@@ -374,8 +698,19 @@ test('rechecks autonomous playback before dispatch, cancels it during playback, 
   const synthStarted = Promise.withResolvers<void>()
   const synthAudio = Promise.withResolvers<Buffer>()
   let syntheses = 0
+  const bargedIn: string[] = []
+  const host = createServer(async (req, res) => {
+    let payload = ''
+    for await (const chunk of req) payload += chunk
+    bargedIn.push(JSON.parse(payload).playbackId)
+    res.end('{}')
+  })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const { port } = host.address() as { port: number }
   const gateway = await createDeviceGateway({
     host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    bargeInUrl: `http://127.0.0.1:${port}/barge-in`,
     tts: async (text: string) => {
       syntheses++
       if (text === 'wait for synthesis') {
@@ -387,7 +722,7 @@ test('rechecks autonomous playback before dispatch, cancels it during playback, 
   })
   try {
     let starts = 0
-    let acknowledge = false
+    let acknowledge: 'played' | 'interrupted' | undefined
     const played = Promise.withResolvers<number>()
     const canceled = Promise.withResolvers<number>()
     const board = await connect(gateway.deviceAddress.port, socket => (payload, binary) => {
@@ -398,7 +733,7 @@ test('rechecks autonomous playback before dispatch, cancels it during playback, 
         played.resolve(message.id)
       }
       if (message.type === 'play.end' && acknowledge) {
-        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: 'played', samples: message.samples }))
+        socket.send(JSON.stringify({ type: 'play.done', id: message.id, status: acknowledge, samples: message.samples }))
       }
       if (message.type === 'cancel') {
         canceled.resolve(message.id)
@@ -427,37 +762,56 @@ test('rechecks autonomous playback before dispatch, cancels it during playback, 
     const playingId = await played.promise
     await mode(false)
     expect(await canceled.promise).toBe(playingId)
-    const interrupted = { status: 200, data: { status: 'interrupted' } }
+    const interrupted = { status: 200, data: { status: 'interrupted', systemCancelled: true } }
     expect(await playing).toMatchObject(interrupted)
     await mode(true)
     expect(await request(route, { text: 'playing', id: 'revoked-during-play' })).toMatchObject(interrupted)
     expect(starts).toBe(1)
 
-    acknowledge = true
+    acknowledge = 'played'
     expect(await request(route, { text: 'confirmed', id: 'confirmed' })).toMatchObject({
       status: 200, data: { status: 'played', samples: 320 },
     })
     expect(starts).toBe(2)
+    expect(bargedIn).toEqual([])
+
+    acknowledge = 'interrupted'
+    const userInterrupted = await request(route, { text: 'user interrupted', id: 'user-barge-in' })
+    expect(userInterrupted.data.status).toBe('interrupted')
+    expect(userInterrupted.data.systemCancelled).toBeUndefined()
+    await expect.poll(() => bargedIn).toEqual(['user-barge-in'])
   } finally {
     await gateway.close()
+    await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('reconciles a late interruption receipt by delivery ID without replaying the observation', async () => {
+test.each(['interrupted', 'played', 'local off'])('reconciles late %s by delivery ID on the same connection without replay', async event => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-observation-receipt-'))
+  const feedback: string[] = []
+  const callback = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    feedback.push(JSON.parse(body).playbackId)
+    res.end()
+  })
+  callback.listen(0, '127.0.0.1')
+  await once(callback, 'listening')
   const gateway = await createDeviceGateway({
     host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+    bargeInUrl: 'http://127.0.0.1:' + (callback.address() as { port: number }).port,
     tts: () => Promise.resolve(Buffer.alloc(640)),
   })
   try {
-    const media = Promise.withResolvers<number>()
+    const end = Promise.withResolvers<number>()
     const canceled = Promise.withResolvers<number>()
     let starts = 0
     const board = await connect(gateway.deviceAddress.port, () => (payload, binary) => {
-      if (binary) { media.resolve(payload.readUInt32BE(1)); return }
+      if (binary) return
       const message = JSON.parse(payload.toString())
       if (message.type === 'play') starts++
+      if (message.type === 'play.end') end.resolve(message.id)
       if (message.type === 'cancel') canceled.resolve(message.id)
     })
     const request = client(gateway.localAddress.port)
@@ -465,21 +819,31 @@ test('reconciles a late interruption receipt by delivery ID without replaying th
     await expect.poll(async () => (await request('/health')).data.autonomous).toBe(true)
     const body = { id: 'late-receipt', text: 'watching' }
     const playing = request('/say/autonomous', body).catch(error => error)
-    const wire = await media.promise
-    const response = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/observation/playback/revoke`, {
-      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ id: body.id }),
-    })
-    expect(response.status).toBe(200)
+    const wire = await end.promise
+    const status = event === 'local off' ? 'interrupted' : event
+    if (event === 'local off') {
+      board.send(JSON.stringify({ type: 'play.started', id: wire }))
+      board.send(JSON.stringify({ type: 'state', autonomous: false }))
+    } else {
+      const response = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/observation/playback/revoke`, {
+        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: body.id }),
+      })
+      expect(response.status).toBe(200)
+    }
     expect(await canceled.promise).toBe(wire)
     expect(await playing).toMatchObject({ status: 502, data: { status: 'uncertain', retryable: false } })
     expect(await request('/say/autonomous', body)).toMatchObject({ status: 502, data: { status: 'uncertain' } })
     expect(starts).toBe(1)
-    board.send(JSON.stringify({ type: 'play.done', id: wire, status: 'interrupted' }))
-    await expect.poll(async () => (await request('/say/autonomous', body)).data.status).toBe('interrupted')
+    board.send(JSON.stringify({ type: 'play.done', id: wire, status, samples: 320 }))
+    await expect.poll(async () => (await request('/say/autonomous', body)).data)
+      .toMatchObject({ status, samples: 320, ...(event === 'interrupted' ? { systemCancelled: true } : {}) })
+    await expect.poll(() => feedback).toEqual(event === 'local off' ? [body.id] : [])
     expect(starts).toBe(1)
   } finally {
     await gateway.close()
+    callback.closeAllConnections()
+    callback.close()
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -829,6 +1193,46 @@ test('reconnecting the same ESP32 closes the old socket and completes its pendin
   }
 })
 
+test('playback receipts separate device time from acknowledgement latency and never log arbitrary board errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-diagnostics-'))
+  const traces: Record<string, unknown>[] = []
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0,
+    log: (_prefix: string, json: string) => traces.push(JSON.parse(json)),
+    tts: async () => Buffer.alloc(3200),
+  })
+  try {
+    const errors = ['ESP_ERR_TIMEOUT', 'playback sample count mismatch', 'invalid Opus audio', 'private error payload']
+    let index = 0
+    await connect(gateway.deviceAddress.port, socket => (data, binary) => {
+      if (binary) return
+      const message = JSON.parse(data.toString())
+      if (message.type === 'play') socket.send(JSON.stringify({ type: 'play.started', id: message.id, clockMs: 0xfffffff0 }))
+      if (message.type !== 'play.end') return
+      const error = errors[index++]
+      socket.send(JSON.stringify({ type: 'play.done', id: message.id, ...(error
+        ? { status: 'failed', error }
+        : { status: 'played', samples: message.samples, generation: 5, clockMs: 0x54 }) }))
+    })
+    const request = client(gateway.localAddress.port)
+    for (let i = 0; i <= errors.length; i++) {
+      const result = await request('/say', { text: 'private speech payload', id: 'play-test-' + i })
+      expect(result.data.status).toBe(i === errors.length ? 'played' : 'failed')
+    }
+    const receipts = traces.filter(t => t.event === 'play.receipt')
+    expect(receipts.map(t => t.error)).toEqual(['ESP_ERR_TIMEOUT', 'playback sample count mismatch', 'invalid Opus audio', 'unknown', undefined])
+    expect(receipts[0]).not.toHaveProperty('durationMs')
+    expect(receipts.at(-1)).toMatchObject({
+      durationMs: 100, endSent: true, audioMs: 100, sentFrames: 5, sentSamples: 1600, playedSamples: 1600,
+      sendMs: expect.any(Number), receiptMs: expect.any(Number), endAckMs: expect.any(Number),
+    })
+    expect(JSON.stringify(traces)).not.toMatch(/private speech payload|private error payload/)
+  } finally {
+    await gateway.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('playback rejects premature acknowledgements and sample-count mismatches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-ack-'))
   const gateway = await createDeviceGateway({
@@ -920,6 +1324,60 @@ test('negotiated Opus transport plays Windows speech and forwards only complete 
     decoder.delete()
     await gateway.close()
     await new Promise<void>(resolve => { ingest.close(() => resolve()); ingest.closeAllConnections() })
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('on-demand MJPEG video stream sends video.start/video.stop and forwards JPEG frames', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kairos-gateway-video-'))
+  const gateway = await createDeviceGateway({
+    host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
+  })
+  const commands: Array<{ type: string; fps?: number; quality?: number }> = []
+  let socket: WebSocket | undefined
+  const viewerAbort = new AbortController()
+  try {
+    const offline = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/camera/stream`)
+    expect(offline.status).toBe(503)
+
+    socket = await connect(gateway.deviceAddress.port, () => (bytes, isBinary) => {
+      if (isBinary) return
+      const msg = JSON.parse(bytes.toString())
+      if (msg.type === 'video.start' || msg.type === 'video.stop') commands.push(msg)
+    })
+
+    const streamRes = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/camera/stream?fps=15&quality=70`, {
+      signal: viewerAbort.signal,
+    })
+    expect(streamRes.status).toBe(200)
+    expect(streamRes.headers.get('content-type')).toContain('multipart/x-mixed-replace')
+
+    for (let i = 0; commands.length === 0 && i < 40; i++) await delay(20)
+    expect(commands[0]).toEqual({ type: 'video.start', fps: 15, quality: 70 })
+
+    sendPcm(socket, 7, 1, jpeg)
+    const reader = streamRes.body!.getReader()
+    let received = Buffer.alloc(0)
+    while (!received.includes(jpeg)) {
+      const { value, done } = await reader.read()
+      if (done) break
+      received = Buffer.concat([received, Buffer.from(value)])
+    }
+    expect(received.toString('latin1')).toContain('--kairos-frame')
+    expect(received.includes(jpeg)).toBe(true)
+
+    const healthRes = await fetch(`http://127.0.0.1:${gateway.localAddress.port}/health`)
+    const health = await healthRes.json() as { videoStreaming: boolean; videoViewers: number }
+    expect(health).toMatchObject({ videoStreaming: true, videoViewers: 1 })
+
+    viewerAbort.abort()
+    await reader.cancel().catch(() => {})
+    for (let i = 0; commands.length < 2 && i < 40; i++) await delay(20)
+    expect(commands[1]).toEqual({ type: 'video.stop' })
+  } finally {
+    viewerAbort.abort()
+    socket?.terminate()
+    await gateway.close()
     await rm(dir, { recursive: true, force: true })
   }
 })

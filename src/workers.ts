@@ -10,9 +10,25 @@ export interface WorkerAssignment {
 /** Minimal structural view of an upstream Ticket; only fields used by the watchdog. */
 export interface WorkerTicket {
   id: string
+  origin?: { triggerId?: string, triggerIds?: string[] }
   ended?: unknown
   mandate?: { basis?: { source?: string } }
   assignments?: WorkerAssignment[]
+}
+
+/** A subscription also covers unrelated context. Only originating work may
+ * satisfy an emergent report. Do not start a second Worker on timeout. */
+export function reportWorker(tickets: WorkerTicket[], triggerId: string, now: number, requestedAt: string) {
+  const matches = tickets.filter(t => t.origin?.triggerId === triggerId &&
+    (!t.origin.triggerIds || t.origin.triggerIds.every(id => id === triggerId)))
+  if (matches.length !== 1) {
+    const overdue = now - Date.parse(requestedAt) >= DEFAULT_NUDGE_AFTER_MS
+    return { status: matches.length ? 'ticket_ambiguous' : overdue ? 'ticket_unlinked' : 'ticket_pending' }
+  }
+  const ticket = matches[0]!
+  const running = runningAssignment(ticket)
+  const overdue = !ticket.ended && now - Date.parse(running?.startedAt ?? requestedAt) >= DEFAULT_NUDGE_AFTER_MS
+  return { ticketId: ticket.id, status: overdue ? 'worker_timeout' : 'ticket_linked' }
 }
 
 export interface WorkerCandidates {

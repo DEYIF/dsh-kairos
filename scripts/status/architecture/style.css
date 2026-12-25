@@ -141,6 +141,18 @@ button:disabled { opacity: .45; cursor: default; }
 .stage-title { margin: 0; font-size: 16px; }
 .stage-subtitle { margin: 0; font-size: 12px; color: var(--muted); }
 
+.service-list { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.service-option { text-align: left; overflow-wrap: anywhere; padding: 12px; }
+.service-option[aria-pressed=true] { background: var(--brand-soft); color: var(--brand); border-color: var(--brand); }
+.service-option span { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+.service-log { list-style: none; padding: 0; font-size: 13px; overflow-wrap: anywhere; }
+.service-log li { display: grid; grid-template-columns: minmax(75px, 120px) 1fr; gap: 18px; }
+.service-log time { text-align: right; color: var(--muted); font-size: 12px; }
+.service-log li > div { border-left: 2px solid var(--border); position: relative; padding: 0 0 18px 14px; }
+.service-log li > div::before { content: ""; position: absolute; left: -5px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--brand); }
+.service-log p { margin: 4px 0 6px; line-height: 1.6; color: var(--muted); }
+.service-progress { width: 100%; accent-color: var(--ok); }
+
 /* SVG Canvas */
 .svg-wrap {
   width: 100%;
@@ -275,28 +287,49 @@ svg.arch-svg {
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
 
 /* L3 Funnel */
-.funnel-stack { display: flex; flex-direction: column; gap: 10px; align-items: center; }
-.funnel-tier {
-  border: 1.5px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
-  padding: 12px 14px;
-  cursor: pointer;
-  text-align: left;
-  transition: border-color .15s, background .15s;
+.arch-shortcuts, .vision-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 12px;
+  margin: 16px 0;
+  font-variant-numeric: tabular-nums;
 }
-.funnel-tier:hover { border-color: var(--brand); }
-.funnel-tier.selected { border-color: var(--accent); background: var(--accent-soft); }
-.funnel-tier-1 { width: 100%; }
-.funnel-tier-2 { width: 92%; }
-.funnel-tier-3 { width: 84%; }
-.funnel-tier-4 { width: 76%; }
-@media (max-width: 680px) {
-  .funnel-tier-2, .funnel-tier-3, .funnel-tier-4 { width: 100%; }
+.arch-shortcuts button { padding: 15px; text-align: left; line-height: 1.6; }
+.arch-shortcuts button:hover, .vision-options [aria-pressed="true"] {
+  background: var(--brand-soft); border-color: var(--brand); color: var(--brand);
 }
-.funnel-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.arch-shortcuts span { color: var(--brand); font-size: 12px; }
+.arch-shortcuts strong { display: block; font-size: 15px; }
+.vision-panel { padding: 18px; border: 1px solid var(--border); border-radius: 14px; margin-bottom: 16px; background: var(--surface-2); }
+.vision-heading, .vision-options, .folder-totals, .funnel-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between;
+}
+.vision-heading { justify-content: flex-start; font-size: 14px; }
+.vision-options { margin-left: auto; gap: 4px; }
+.vision-options button { font-size: 12px; padding: 5px 8px; }
+.vision-metrics b { display: block; font-size: clamp(16px, 1.85vw, 26px); font-weight: 650; margin-bottom: 3px; }
+.vision-axis, .vision-metrics span, .vision-ref, .vision-note { font-size: 12px; color: var(--muted); }
+.vision-axis { display: flex; justify-content: space-between; margin-top: 6px; }
+.vision-series { display: block; width: 100%; height: 76px; }
+.vision-fill { fill: var(--brand); }
+.vision-fill:hover { fill: var(--ok); }
+.vision-empty { fill: var(--border-strong); }
+.vision-note { line-height: 1.6; margin: 12px 0 0; }
+.folder-totals { font-size: 13px; }
+.folder-totals strong { color: var(--brand); font-size: 19px; font-variant-numeric: tabular-nums; }
+.funnel-stack { display: grid; gap: 10px; }
+.funnel-tier { padding: 12px 15px; border: 1px solid var(--border); border-radius: 12px; }
 .funnel-name { font-size: 14px; font-weight: 700; }
-.funnel-desc { margin: 6px 0 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.funnel-desc { margin: 6px 0; font-size: 13px; line-height: 1.6; }
+.vision-ref { font-size: 11px; overflow-wrap: anywhere; }
+@media (max-width: 680px) {
+  .arch-shortcuts { grid-template-columns: 1fr; }
+  .vision-panel { padding: 12px; }
+  .vision-options { margin: 4px 0 0; }
+  .vision-metrics { gap: 6px; }
+  .vision-metrics b { font-size: 14px; }
+  .vision-metrics span { font-size: 11px; }
+}
 .funnel-arrow { font-size: 12px; color: var(--muted); font-weight: 600; }
 
 /* L3 RSI Dual Loop */

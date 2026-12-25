@@ -1,3 +1,4 @@
+import { DuplexRuntime } from './duplex-runtime.ts'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -18,8 +19,11 @@ import { createDuetVoice, DUET_KIND, registerDuetTools } from './duet.ts'
 import { registerPanelApi, type PanelApiHost } from './panel.ts'
 import { MemoRsiClient } from './memo-rsi-client.ts'
 import { ProactiveBridge } from './proactive-bridge.ts'
+import { EmergentServices } from './emergent-services.ts'
+import { withReceipts } from './service-delivery.ts'
 import { AmbientObserver } from './ambient-observer.ts'
 import { rsiTools } from './rsi-tools.ts'
+import { agentTools } from './agent-tools.ts'
 import { registerRsiPanelApi } from './rsi-panel-api.ts'
 import { ObservationStore } from './observations.ts'
 import { createPerception } from './perception.ts'
@@ -56,6 +60,7 @@ export const Config = z.object({
   feishuChatId: z.string().trim().default('').describe('Owner private Feishu chat_id (oc_...) if it already exists'),
   memoRsiUrl: z.string().trim().default('http://127.0.0.1:8795').describe('MemoProAgent + RSI Python sidecar 服务地址；留空则禁用主动记忆检索与自演进'),
   ambientEnabled: z.boolean().default(false).describe('启用无任务的 7x24 常驻多模态环境感知（需配合 ESP32 在线）'),
+  emergentEnabled: z.boolean().default(true).describe('从上下文自动生成服务，首次命中即执行'),
   ambientIntervalSeconds: z.number().int().min(1).max(300).default(1).describe('常驻环境感知采样间隔秒数'),
   ambientAudioCueEnabled: z.boolean().default(false).describe('启用本地声学提示音分类入口'),
 })
@@ -84,14 +89,27 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   prepareConfigDir(configDir)
   const host = (ctx as unknown as { orchestrator: RuntimeLike }).orchestrator
 
+  const state = new JsonState(join(dataDir, 'state.json'))
+  const duplexRoot = process.env.KAIROS_DUPLEX_ROOT
+  const duplex = duplexRoot ? new DuplexRuntime({
+    host, root: duplexRoot, owner: options.feishuUserId || undefined, token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN ?? '',
+    port: Number(process.env.KAIROS_DUPLEX_UI_PORT ?? 3194), html: join(configDir, 'duplex.html'),
+    personaPath: join(configDir, 'KAIROS_PERSONA.md'),
+    notify: message => (message.channel.source === INBOX_KIND ? inbox : esp32).notify(message),
+    receive: trigger => esp32Base.receive(trigger),
+    config: { url: process.env.KAIROS_VLM_URL || options.vlmUrl, key: process.env.KAIROS_VLM_API_KEY ?? '',
+      model: process.env.KAIROS_PLANNER_MODEL || 'deepseek-v4.1-flash-1017',
+      visionModel: process.env.KAIROS_OBSERVER_MODEL || 'qwen3.8-flash' },
+  }) : undefined
+  let services: EmergentServices
+  const receipt = (id: string, status: string, ids?: string[]) => { services?.receipt(id, status, ids) }
   ctx.effect(() => host.sources.register(memoryKind), 'dsh-kairos: memory Source')
-  ctx.effect(() => host.sources.register(inboxKind), 'dsh-kairos: message inbox Source')
-  ctx.effect(() => host.sources.register(esp32Kind), 'dsh-kairos: ESP32 output Channel')
+  ctx.effect(() => host.sources.register(duplex?.delivery.wrap(inboxKind) ?? withReceipts(inboxKind, state, receipt)), 'dsh-kairos: message inbox Source')
+  ctx.effect(() => host.sources.register(duplex?.delivery.wrap(esp32Kind) ?? withReceipts(esp32Kind, state, receipt)), 'dsh-kairos: ESP32 output Channel')
 
   const memoryBase: SourceContextLike = host.context({ kind: MEMORY_KIND, health: memoryKind.health })
   const inboxBase: SourceContextLike = host.context({ kind: INBOX_KIND, health: inboxKind.health })
   const esp32Base: SourceContextLike = host.context({ kind: ESP32_KIND, health: esp32Kind.health })
-  const state = new JsonState(join(dataDir, 'state.json'))
   try {
     migrateLegacyFiles(memoryBase.deployment.stateDir, dataDir, configDir)
   } catch {
@@ -123,8 +141,12 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     configDir,
   })
   const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
-  const memoRsiClient = new MemoRsiClient(options.memoRsiUrl)
+  if (duplex) ctx.effect(() => duplex.start(), 'dsh-kairos: duplex session controller')
+  const memoRsiClient = new MemoRsiClient(duplex ? '' : options.memoRsiUrl)
+  services = new EmergentServices({ host, state, events, units, facts, principal, client: memoRsiClient,
+    enabled: options.emergentEnabled })
   const bridge = new ProactiveBridge({
+    ...(options.emergentEnabled ? { services } : {}),
     host,
     client: memoRsiClient,
     state,
@@ -139,13 +161,14 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
       return readEsp32Health(bridgeUrl === undefined ? { signal } : { bridgeUrl, signal })
     },
   })
-  if (memoRsiClient.enabled) {
+  if (memoRsiClient.enabled || options.emergentEnabled) {
     ctx.effect(() => bridge.install(), 'dsh-kairos: Memo-RSI proactive bridge & calibration')
   }
   const esp32Voice = createEsp32Voice({
     host, observations, dataDir, state, timeZone: options.timeZone,
     ...(perception === undefined ? {} : { perception }),
-    onUtterance: memoRsiClient.enabled ? async obs => { await bridge.ingestUtterance(obs, false) } : undefined,
+    onUtterance: (memoRsiClient.enabled || options.emergentEnabled) ? obs => bridge.routeUtterance(obs) : undefined,
+    serviceContext: () => services.context(),
     notify: message => esp32.notify(message),
   })
   const bridgeOptions = () => {
@@ -227,12 +250,16 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     const controller = new AbortController()
     void watchInbox({
       ctx: inbox, host, events, observations, facts, availability, principal, timeZone: options.timeZone, signal: controller.signal,
-      ...(memoRsiClient.enabled ? { onInboundBatch: batch => bridge.ingestInboxBatch(batch, controller.signal).then(() => undefined) } : {}),
+      ...(duplex ? { onRunInput: (message: import('./inbox.ts').InboxMessage) => duplex.inbox(message) }
+        : memoRsiClient.enabled || options.emergentEnabled ? {
+        onInboundBatch: async batch => { await bridge.ingestInboxBatch(batch, controller.signal) },
+        serviceContext: batch => services.context(batch[0]?.conversation),
+      } : {}),
     })
     return () => controller.abort()
   }, 'dsh-kairos: inbox watch')
 
-  if (options.ambientEnabled && memoRsiClient.enabled) {
+  if (!duplex && options.ambientEnabled && (memoRsiClient.enabled || options.emergentEnabled)) {
     ctx.effect(() => {
       const controller = new AbortController()
       const observer = new AmbientObserver({
@@ -240,7 +267,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
         observations,
         ...(perception === undefined ? {} : { perception }),
         readHealth: signal => readEsp32Health({ ...bridgeOptions(), signal }),
-        captureFrame: (device, signal) => captureFrameOnEsp32({ ...bridgeOptions(), ...(device === undefined ? {} : { device }), signal }),
+        captureFrame: (device, signal) => captureFrameOnEsp32({ ...bridgeOptions(), ...(device === undefined ? {} : { device }), signal, requireAutonomous: true }),
         dataDir,
         intervalMs: options.ambientIntervalSeconds * 1_000,
         cooldownMs: 5_000,
@@ -289,6 +316,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   const extraRsiTools = memoRsiClient.enabled ? rsiTools({
     client: memoRsiClient,
+    state,
     defaultActor: options.feishuUserId || options.principalName || 'owner',
     onPlaybookUpdated: snap => bridge.updatePlaybook(snap),
     onSourceRevoked: sourceId => bridge.markSourceRevoked(sourceId),
@@ -296,7 +324,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   ctx.effect(() => registerFactTools(ctx, host, facts, events, configDir, units, observations, perception, sense, {
     availability, reports, workspaceDir, dataDir, principal, timeContext, inboxState: state,
-    extraTools: extraRsiTools,
+    extraTools: [...extraRsiTools, ...(options.emergentEnabled && !duplex ? agentTools(services) : [])],
     withdrawReminder: fact => {
       if (host.outbox !== undefined) withdrawFactReminders(fact, host.outbox)
     },
@@ -321,12 +349,17 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
         memoRsiClient,
         snap => bridge.updatePlaybook(snap),
         sourceId => bridge.markSourceRevoked(sourceId),
+        services,
       ), 'dsh-kairos: RSI panel API')
     }
   }
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
-    utterance: esp32Voice.utterance,
-    bargeIn: memoRsiClient.enabled ? input => bridge.recordBargeIn(input) : undefined,
+    utterance: duplex ? input => duplex.utterance(input) : esp32Voice.utterance,
+    ...(duplex ? { run: input => duplex.run(input), harness: input => duplex.harness(input), permit: (id, device) => duplex.delivery.permit(id, device) } : {}),
+    playback: options.emergentEnabled ? { state, facts, units, services } : undefined,
+    bargeIn: duplex ? input => {
+      if (input.playbackId) duplex.delivery.receipt(input.playbackId, 'interrupted')
+    } : input => bridge.recordBargeIn(input),
     ...(process.env.KAIROS_DEVICE_GATEWAY_TOKEN === undefined ? {} : { gatewayToken: process.env.KAIROS_DEVICE_GATEWAY_TOKEN }),
   }), 'dsh-kairos: ESP32 device event API')
 }

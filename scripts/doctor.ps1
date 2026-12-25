@@ -195,14 +195,35 @@ if ($cfg) {
   if ($espEnabled) {
     $dataDir = if ([string]::IsNullOrWhiteSpace([string]$cfg.dataDir)) { Join-Path $env:LOCALAPPDATA 'Kairos\data' } else { [string]$cfg.dataDir }
     $gwDir = Join-Path $dataDir 'device-gateway'
-    $hasCerts = (Test-Path -LiteralPath (Join-Path $gwDir 'device.token')) -and (Test-Path -LiteralPath (Join-Path $gwDir 'server.cert.pem')) -and (Test-Path -LiteralPath (Join-Path $gwDir 'server.key.pem'))
+    $certFile = Join-Path $gwDir 'server.cert.pem'
+    $hasCerts = (Test-Path -LiteralPath (Join-Path $gwDir 'device.token')) -and (Test-Path -LiteralPath $certFile) -and (Test-Path -LiteralPath (Join-Path $gwDir 'server.key.pem'))
     if ($hasCerts -and -not [string]::IsNullOrWhiteSpace([string]$cfg.esp32GatewayHost)) {
       Report-Pass 'Optional ESP32' "enabled; host=$($cfg.esp32GatewayHost), TLS/token present"
+      $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
+      if ($opensslCmd) {
+        $sanLine = (& $opensslCmd.Source x509 -in $certFile -noout -ext subjectAltName 2>$null | Out-String).Trim()
+        if ($sanLine) {
+          Report-Pass 'ESP32 TLS SAN' ($sanLine -replace '\s+', ' ')
+        }
+      }
     } else {
       Report-Warn 'Optional ESP32' "enabled, but gateway host or TLS cert/token missing in $gwDir"
     }
   } else {
     Report-Pass 'Optional ESP32' 'disabled'
+  }
+
+  $tunnelEnabled = ($cfg.PSObject.Properties.Name -contains 'esp32TunnelEnabled') -and [bool]$cfg.esp32TunnelEnabled
+  if ($tunnelEnabled) {
+    $tunnelExe = [string]$cfg.esp32TunnelExe
+    if (-not [string]::IsNullOrWhiteSpace($tunnelExe) -and (Test-Path -LiteralPath $tunnelExe)) {
+      $urlHint = if ($cfg.esp32TunnelPublicUrl) { " -> $($cfg.esp32TunnelPublicUrl)" } else { '' }
+      Report-Pass 'ESP32 Tunnel' "enabled; $tunnelExe$urlHint"
+    } else {
+      Report-Warn 'ESP32 Tunnel' "enabled, but esp32TunnelExe is missing ($tunnelExe)"
+    }
+  } else {
+    Report-Pass 'ESP32 Tunnel' 'disabled'
   }
 }
 

@@ -10,14 +10,14 @@ Kairos pairs a DeepSeek Harness host plugin (`dsh-kairos`) with a local Python m
 
 ## Key Capabilities
 
-| Area | What Kairos v1.0.0 Provides |
+| Area | What Kairos Provides |
 | --- | --- |
-| **Structured Proactive Memory** | Models user intentions as `Event` (memory root), `ProactiveUnit` (per-event service bundle with stale/review lifecycle), and `Fact` (`notify` reminders or `ticket` work requests). |
+| **Proactive Memory & Emergent Services** | Models intentions as `Event` → `ProactiveUnit` → `Fact` (`notify` / `ticket`) and supports C-level autonomous **Emergent Services & Workflow Tool Synthesis** (`src/emergent-services.ts`, `src/workflow.ts`, `services/memo-rsi-service/discovery.py`) from natural conversations and observations. |
 | **MemoProAgent × Dual-Loop RSI** | Local FastAPI sidecar (`services/memo-rsi-service`) combining `Memo-Pro-Agent` (Cold Graph PPR + Hot Buffer retrieval) and `SCOPE` (`scope-optimizer`) for fast/slow-loop prompt & playbook calibration with replay regression gating. |
-| **Full-Duplex Voice & 1Hz Vision Funnel** | Optional Qwen Omni realtime voice (`scripts/qwen-omni-realtime.mjs`), anti-double-speaking safeguards, and `AmbientObserver` (`src/ambient-observer.ts`) 4-layer 1Hz visual change filtering. |
+| **Full-Duplex Voice, 1Hz Vision & Live MJPEG** | Optional Qwen Omni realtime voice (`scripts/qwen-omni-realtime.mjs`), anti-double-speaking safeguards, `AmbientObserver` (`src/ambient-observer.ts`) 1Hz visual change funnel, and on-demand 10–15fps MJPEG live video streaming (`GET /camera/stream`). |
 | **Time, Availability & Delivery** | Resolves relative, calendar, and event-relative intents (`after_source`, `source_calendar`, `calendar`, `before_event`) in the user's IANA time zone, respects busy windows, and defaults deliverables to `owner_private`. |
-| **Living Architecture & Point-Cloud UI** | Built-in status console (`http://127.0.0.1:3084/`) and interactive live architecture + memory point-cloud explorer (`http://127.0.0.1:3084/architecture`) that inspects live code, active models, Playbook versions, and trace replays. |
-| **Optional Feishu & ESP32-S3** | Standalone mode works out of the box without hardware or chat bots; Feishu (`scripts/feishu-bridge.mjs`) and ESP32-S3 (`scripts/esp32-device-gateway.mjs` + `firmware/lckfb-szpi-idf-minimal/`) can be enabled independently. |
+| **Living Architecture & Status Console** | Built-in status console (`http://127.0.0.1:3084/`, configurable via `statusPort`) with service/tunnel health and on-demand ESP32 live video preview, plus interactive live architecture & memory point-cloud UI (`http://127.0.0.1:3084/architecture`). |
+| **Optional Feishu & WAN-Ready ESP32-S3** | Standalone mode works without hardware or chat bots; Feishu (`scripts/feishu-bridge.mjs`) and ESP32-S3 (`scripts/esp32-device-gateway.mjs` + `firmware/lckfb-szpi-idf-minimal/`) enable independently, supporting LAN hotspots or WAN L4 TCP tunnels (e.g. ChmlFrp / `frpc`) with NVS + Captive Portal Wi-Fi provisioning. |
 
 ---
 
@@ -30,11 +30,12 @@ Rather than maintaining static architecture docs that drift from the codebase, K
 - **L1 · 5-Pillar Topology**: Live health, ports, and connections across ESP32-S3 Edge, Feishu Inbox, `dsh-kairos` Host Plugin, `MemoProAgent × RSI` Sidecar, and `DSH SuperAgent Harness`.
 - **L2 · Subsystem Boundaries**: Clickable modules showing live TypeScript/Python/firmware source files, registered `kairos_*` tools, and FastAPI routes.
 - **L3 · Deep Dive & Memory Point Cloud**:
-  - 4-layer 1Hz Vision & Audio Gate funnel (`AmbientObserver`)
+  - 1Hz Vision Sampling & VLM analysis funnel (`AmbientObserver`)
   - Dual-world memory & context injection
   - Interactive semantic memory graph & point cloud (`graph-canvas.js`)
+  - Emergent Services & synthesized workflow tools (`emergent-services.ts`, `workflow.ts`, `discovery.py`)
   - Dual-loop RSI Playbook slots (`gate`, `agenda`, `arbitration`, `action`) & rollback state
-  - Trace Time-Machine replay for end-to-end decision auditing
+  - Trace Time-Machine replay for end-to-end decision & delivery auditing
 
 ---
 
@@ -89,29 +90,32 @@ The interactive `init` wizard (`scripts/setup.ps1`) automatically:
 3. In your DSH `kairos` profile `cordis.patch.yml`, set `feishuUserId` (`ou_...`) for `owner_private` delivery routing.
 4. Restart Kairos (`.\scripts\kairos.cmd stop` then `start`).
 
-### 2. ESP32-S3 Multimodal Device
+### 2. ESP32-S3 Multimodal Device (LAN Hotspot or WAN TCP Tunnel)
 
-1. Enable Windows 2.4 GHz Mobile Hotspot (hotspot IPv4 is typically `192.168.137.1`).
-2. Generate the gateway TLS certificate, private key, and bearer token under `<dataDir>/device-gateway/`:
+All ESP32 audio (Opus 24 kbps bidirectional), 1Hz/on-demand JPEG frames, live MJPEG preview, and control messages share a single end-to-end TLS WebSocket (`wss://<host>:<port>/device`) authenticated with a 32-byte Bearer token. All other Kairos services remain bound to `127.0.0.1`.
+
+1. **Choose a connection mode**:
+   - **WAN access from any 2.4 GHz Wi-Fi or phone hotspot (Recommended)**: create a single **L4 TCP tunnel** (e.g., ChmlFrp GUI Launcher or `frpc`) forwarding `<tunnel-domain>:<remote-port>` → `127.0.0.1:<esp32GatewayPort>` (default `8791`). End-to-end TLS terminates on your PC; the relay cannot decrypt audio/video or tokens. To let Kairos Supervisor manage `frpc.exe` automatically, run `.\scripts\chmlfrp-setup.ps1` and configure `esp32TunnelEnabled`, `esp32TunnelExe`, `esp32TunnelArgs`, and `esp32TunnelPublicUrl` in `scripts/kairos.config.json` (leave `esp32TunnelEnabled: false` if you run a GUI launcher).
+   - **Local LAN / Windows 2.4 GHz Mobile Hotspot**: enable Windows Mobile Hotspot (`192.168.137.1`) or use your PC's LAN IP.
+2. **Generate a multi-SAN TLS certificate & Bearer token** under `<dataDir>/device-gateway/`:
 
    ```powershell
-   $cfg = Get-Content .\scripts\kairos.config.json -Raw | ConvertFrom-Json
-   $dataDir = if ($cfg.dataDir) { $cfg.dataDir } else { Join-Path $env:LOCALAPPDATA 'Kairos\data' }
-   $gatewayHost = '192.168.137.1'
-   $gatewayDir = Join-Path $dataDir 'device-gateway'
-   $null = New-Item -ItemType Directory -Force -Path $gatewayDir
-   openssl req -config NUL -x509 -newkey rsa:2048 -nodes -days 365 -sha256 `
-     -subj "/CN=$gatewayHost" -addext "subjectAltName=IP:$gatewayHost" `
-     -keyout (Join-Path $gatewayDir 'server.key.pem') `
-     -out (Join-Path $gatewayDir 'server.cert.pem')
-   $tokenBytes = [byte[]]::new(32)
-   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-   try { $rng.GetBytes($tokenBytes) } finally { $rng.Dispose() }
-   [Convert]::ToBase64String($tokenBytes) | Set-Content -Encoding ascii (Join-Path $gatewayDir 'device.token')
+   # Works for both WAN tunnel domains (e.g. your-node.chmlfrp.net) and LAN IPs (e.g. 192.168.137.1)
+   .\scripts\esp32-cert-gen.ps1 -PublicHost <tunnel-domain-or-lan-ip> -PublicPort <remote-or-gateway-port>
    ```
 
-3. Copy `firmware/lckfb-szpi-idf-minimal/main/kairos_secrets.h.example` to `main/kairos_secrets.h`, fill in Wi-Fi credentials, `wss://<hotspot-ip>:8791/device`, `device.token`, and `server.cert.pem`, then build and flash with **ESP-IDF 5.4.5** (`idf.py build` and `idf.py -p <COMx> flash`; pass `-D KAIROS_DUAL_MIC=ON` for dual-mic MMR comparison).
-4. Set `"esp32BridgeEnabled": true` and `"esp32GatewayHost": "192.168.137.1"` in `scripts/kairos.config.json` and restart Kairos.
+   This generates `server.cert.pem` and `server.key.pem` with `subjectAltName` covering `<PublicHost>`, `127.0.0.1`, and `192.168.137.1`, preserves any existing `device.token` (pass `-RotateToken` to rotate), and prints ready-to-paste `KAIROS_DEVICE_GATEWAY_URL` and `KAIROS_DEVICE_GATEWAY_CERT` macros.
+3. **Build and flash firmware (`ESP-IDF 5.4.5`)**: copy `firmware/lckfb-szpi-idf-minimal/main/kairos_secrets.h.example` to `main/kairos_secrets.h`, fill in a default 2.4 GHz Wi-Fi, `KAIROS_DEVICE_GATEWAY_URL`, `device.token`, and `KAIROS_DEVICE_GATEWAY_CERT`, then run:
+
+   ```powershell
+   idf.py -C firmware\lckfb-szpi-idf-minimal -p <COMx> build flash
+   # Optional dual-mic MMR comparison profile: pass -D KAIROS_DUAL_MIC=ON
+   ```
+
+4. **Enable gateway & restart services**: in `scripts/kairos.config.json`, set `"esp32BridgeEnabled": true` and `"esp32GatewayHost": "0.0.0.0"` (serves both local `127.0.0.1` tunnels and LAN hotspots). Restart with `.\scripts\kairos.cmd stop` → `start` (and `status-stop` → `status-start` if updating the Status UI). For always-on Windows server usage, optionally set `"autoStartOnLogon": true` before `kairos.cmd install` and run `powercfg /change standby-timeout-ac 0`.
+5. **Field Wi-Fi switching & live MJPEG preview**:
+   - **Switch Wi-Fi without reflashing**: the board remembers up to 4 Wi-Fi networks in NVS (`kairos_wifi`). If none are reachable—or whenever you **hold `BOOT` (`GPIO0`) for 3 seconds**—it starts the `Kairos-Setup` SoftAP (`http://192.168.4.1`) so your phone can configure any 2.4 GHz Wi-Fi or mobile hotspot. Short-pressing `BOOT` toggles autonomous mode (`OFF` / `ON`).
+   - **Live 10–15fps MJPEG preview**: open `http://127.0.0.1:<statusPort>/` and click **开启实时预览** (or fetch `GET http://127.0.0.1:<esp32BridgePort>/camera/stream?fps=12&quality=60`). Streaming is on-demand and stops automatically when the last viewer disconnects.
 
 ### 3. Snapshots & Rollback
 
@@ -126,14 +130,14 @@ The interactive `init` wizard (`scripts/setup.ps1`) automatically:
 ## Development & Testing
 
 ```powershell
-# TypeScript build, typecheck, and Vitest suite (uses ../dsh-superagent-prototype or $env:DSH_SUPERAGENT_ROOT)
+# TypeScript build, typecheck, and Vitest suite (uses $env:DSH_SUPERAGENT_ROOT, ../dsh-superagent-prototype, or ../dsh-superagent-rsi)
 pnpm check
 
 # Python Memo-RSI service tests
-.\services\memo-rsi-service\.venv\Scripts\pytest.exe .\services\memo-rsi-service\tests
+.\services\memo-rsi-service\.venv\Scripts\python.exe -m pytest services\memo-rsi-service\tests
 
-# Privacy & leak audit before publishing
-node scripts/privacy-audit.mjs
+# Export a clean public tree and run the privacy & leak audit gate
+.\scripts\export-release.ps1 -TargetDir .tmp-release-audit
 ```
 
 ---

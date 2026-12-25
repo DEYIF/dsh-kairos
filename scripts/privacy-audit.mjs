@@ -23,6 +23,10 @@ const SKIP_DIRS = new Set([
   'coverage',
   'promo',
   '.scratch',
+  'build',
+  'managed_components',
+  '.esphome',
+  '.pio',
 ])
 
 const SKIP_FILES = new Set([

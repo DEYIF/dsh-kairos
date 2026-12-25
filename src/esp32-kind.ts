@@ -35,7 +35,7 @@ export interface Esp32Say {
   requireAutonomous?: boolean
 }
 
-export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'expired' | 'stale' | 'failed'
+export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'uncertain' | 'expired' | 'stale' | 'failed'
 export type Esp32SenseStatus = 'ok' | 'partial' | 'no_content' | 'failed' | 'disabled' | 'offline' | 'interrupted'
 
 interface BridgeOptions {
@@ -125,7 +125,7 @@ export async function readEsp32Health(options: BridgeOptions & { signal?: AbortS
 export async function playOnEsp32(
   input: Esp32Say,
   options: BridgeOptions = {},
-): Promise<{ status: Esp32PlaybackStatus; detail?: string; retryable?: boolean }> {
+): Promise<{ status: Esp32PlaybackStatus; detail?: string; retryable?: boolean; systemCancelled?: boolean }> {
   if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.now()) return { status: 'expired' }
   const path = input.requireAutonomous ? '/say/autonomous' : '/say'
   const response = await fetch(bridgeEndpoint(path, options.bridgeUrl), {
@@ -135,7 +135,7 @@ export async function playOnEsp32(
     signal: AbortSignal.timeout(90_000),
   })
   const raw = await response.text()
-  let body: { status?: string; detail?: string; error?: string; retryable?: boolean } | undefined
+  let body: { status?: string; detail?: string; error?: string; retryable?: boolean; systemCancelled?: boolean } | undefined
   try { body = JSON.parse(raw) as typeof body } catch { /* proxy errors need not be JSON */ }
   const detail = body?.detail ?? body?.error
   switch (body?.status) {
@@ -146,11 +146,13 @@ export async function playOnEsp32(
     case 'revoked':
     case 'disabled':
     case 'offline':
+    case 'uncertain':
     case 'expired':
     case 'stale':
     case 'failed':
       return {
         status: body.status === 'revoked' ? 'disabled' : body.status,
+        ...(body.status === 'interrupted' && body.systemCancelled === true ? { systemCancelled: true } : {}),
         ...(typeof detail === 'string' ? { detail } : {}),
         ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
       }
@@ -171,13 +173,13 @@ export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): 
 
 /** Capture a single JPEG frame in memory without writing temporary disk files. */
 export async function captureFrameOnEsp32(
-  options: BridgeOptions & { device?: string; signal?: AbortSignal } = {},
+  options: BridgeOptions & { device?: string; signal?: AbortSignal; requireAutonomous?: boolean } = {},
 ): Promise<Esp32MemoryFrame | 'busy' | 'gone'> {
   const timeout = AbortSignal.timeout(8_000)
   const response = await fetch(bridgeEndpoint('/camera/frame', options.bridgeUrl), {
     method: 'POST',
     headers: bridgeHeaders(options.token),
-    body: JSON.stringify({ deviceId: options.device }),
+    body: JSON.stringify({ deviceId: options.device, requireAutonomous: options.requireAutonomous }),
     signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
   })
   if (response.status === 409 || response.status === 503) return 'busy'
@@ -334,7 +336,7 @@ const channel: SourceChannel<Esp32Config> = {
     return (address.requireAutonomous === undefined || address.requireAutonomous === 'true')
       && (typeof address.bridgeUrl !== 'string' || address.bridgeUrl.length > 0)
   },
-  async send(_host, message: OutboundMessage) {
+  async send(_host, message: OutboundMessage, receipt) {
     const address = message.channel.address
     const device = address.device
     const bridgeUrl = address.bridgeUrl
@@ -353,6 +355,7 @@ const channel: SourceChannel<Esp32Config> = {
           ? { token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN } : {}),
     }
     const result = await playOnEsp32(sayInput, bridgeOpts)
+    receipt?.(result.systemCancelled ? 'cancelled' : result.status)
     if (result.status === 'played') return 'sent'
     if (result.retryable !== false && (result.status === 'failed' || (result.status === 'offline' && sayInput.turnId === undefined))) {
       throw new Error(`ESP32 playback ${result.status}${result.detail === undefined ? '' : `: ${result.detail}`}`)
@@ -394,5 +397,6 @@ export const esp32Kind: SourceKindLike<Esp32Config> = {
     },
   ],
   health: [ESP32_HEALTH],
+  scope: () => ({ listened: true, observed: false, row: 'voice' }),
   channel,
 }

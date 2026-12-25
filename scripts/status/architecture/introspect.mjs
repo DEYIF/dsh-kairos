@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { scanVisionFolders, summarizeVision } from './vision.mjs'
 
 const HTTP_TIMEOUT_MS = 2000
 
@@ -225,16 +226,18 @@ async function inspectFirmware(repoDir) {
     })
     if (name === 'device_session.c') {
       constants = extractDefines(content, [
+        'RATE',
+        'CHUNK',
         'PLAYBACK_NEAR_END_RMS',
         'IDLE_NEAR_END_RMS',
         'PLAYBACK_VOICE_MS',
-        'PLAYBACK_AEC_WARMUP_MS',
         'SPEECH_CONTINUATION_RMS',
       ])
     }
   }
 
-  return { files, constants }
+  const frameMs = constants.RATE > 0 && constants.CHUNK > 0 ? 1000 * constants.CHUNK / constants.RATE : undefined
+  return { files, constants, frameMs }
 }
 
 async function inspectPrompts(repoDir) {
@@ -269,6 +272,7 @@ async function inspectProfileAndHarness(profileName) {
     vlmModel: yamlScalar(kairosBlock, 'vlmModel'),
     asrModel: yamlScalar(kairosBlock, 'asrModel'),
     ambientEnabled: yamlScalar(kairosBlock, 'ambientEnabled'),
+    emergentEnabled: yamlScalar(kairosBlock, 'emergentEnabled') ?? true,
     ambientIntervalSeconds: yamlScalar(kairosBlock, 'ambientIntervalSeconds'),
     localMode: yamlScalar(superagentBlock, 'localMode'),
   }
@@ -314,6 +318,9 @@ function trimTrace(trace) {
     occurredAt: trace.occurredAt,
     observationText: trace.observationText,
     retrievedEvidence: evidence,
+    retrievedEvidenceCount: Array.isArray(trace.retrievedEvidence) ? trace.retrievedEvidence.length : 0,
+    deliveryOutcomes: (Array.isArray(trace.deliveryOutcomes) ? trace.deliveryOutcomes : [])
+      .filter(Boolean).map(({ status, actionId, outboxId, playbackId, at }) => ({ status, actionId, outboxId, playbackId, at })),
     decision: trace.decision,
     playbookVersionAtGate: trace.playbookVersionAtGate,
     memoryIndexVersion: trace.memoryIndexVersion,
@@ -325,20 +332,11 @@ function trimTrace(trace) {
   }
 }
 
-async function countObservationDirs(dataDir) {
-  try {
-    const entries = await readdir(join(dataDir, 'observations'), { withFileTypes: true })
-    return entries.filter(
-      entry => entry.isDirectory() && (entry.name.startsWith('ambient-') || entry.name.startsWith('sense-')),
-    ).length
-  } catch {
-    return 0
-  }
-}
-
 function emptyLocalData() {
   return {
     traces: [],
+    vision: summarizeVision(null, null),
+    emergent: { services: [], workflows: [], tools: [], actions: [], audit: [] },
     stateCounts: {
       events: 0,
       activeEvents: 0,
@@ -374,20 +372,40 @@ async function readLocalData(dataDir) {
     }
   }
 
-  const [stateJson, observationDirs, ledgerJson] = await Promise.all([
+  const [stateJson, folders, ledgerJson] = await Promise.all([
     readJsonSafe(join(dataDir, 'state.json')),
-    countObservationDirs(dataDir),
+    scanVisionFolders(dataDir),
     readJsonSafe(join(dataDir, 'memo-rsi', 'memory', 'ledger.json')),
   ])
 
-  const stateCounts = { ...base.stateCounts, observationDirs }
+  const vision = summarizeVision(stateJson, folders)
+  const stateCounts = { ...base.stateCounts, observationDirs: folders?.length ?? 0 }
+  const emergent = base.emergent
   const eventSamples = []
   const factSamples = []
   const obsSamples = []
   if (stateJson && typeof stateJson === 'object') {
     for (const [key, val] of Object.entries(stateJson)) {
       if (!val || typeof val !== 'object') continue
-      if (key.startsWith('kairos-memory:event:')) {
+      if (key.startsWith('kairos-service:definition:')) {
+        const { serviceId, goal, subject, actor, action, origin, state, condition, success, revision, lastAt, run,
+          workflowId, toolId, evidenceIds, progress, spec, reason, cooldownUntil } = val
+        emergent.services.push({ serviceId, goal, subject, actor, action, origin, state, condition, success, revision,
+          lastAt, run, workflowId, toolId, evidenceIds, progress, spec, reason, cooldownUntil })
+      } else if (key.startsWith('kairos-workflow:definition:')) {
+        const { workflowId, steps } = val
+        emergent.workflows.push({ workflowId, steps })
+      } else if (key.startsWith('kairos-workflow:tool:')) {
+        const { toolId, version, status, testsPassed, createdAt } = val
+        emergent.tools.push({ toolId, version, status, testsPassed, createdAt })
+      } else if (key.startsWith('kairos-service:action:')) {
+        const { serviceId, actionId, runId, status, adopted, interrupted, deliveredAt, cancelled, createdAt,
+          traceId, outboxIds, messageIds } = val
+        emergent.actions.push({ serviceId, actionId, runId, status, adopted, interrupted, deliveredAt, cancelled,
+          createdAt, traceId, outboxIds, messageIds })
+      } else if (key === 'kairos-service:audit' && Array.isArray(val)) {
+        emergent.audit = val.slice(-100).map(({ serviceId, kind, at, traceId, reason }) => ({ serviceId, kind, at, traceId, reason }))
+      } else if (key.startsWith('kairos-memory:event:')) {
         stateCounts.events += 1
         if (val.status === 'active') stateCounts.activeEvents += 1
         eventSamples.push({
@@ -481,7 +499,8 @@ async function readLocalData(dataDir) {
     }
   }
 
-  return { traces, stateCounts, operationalSample, memoryGraph }
+  emergent.actions = emergent.actions.slice(-100)
+  return { traces, stateCounts, operationalSample, memoryGraph, emergent, vision }
 }
 
 /**
@@ -526,6 +545,10 @@ export async function buildArchitectureSnapshot(config = {}) {
     profile: profInfo.profile,
     harness: profInfo.harness,
     ports,
+    tunnel: {
+      enabled: Boolean(config.esp32TunnelEnabled),
+      publicUrl: typeof config.esp32TunnelPublicUrl === 'string' ? config.esp32TunnelPublicUrl : '',
+    },
     code: {
       typescript: tsInfo,
       python: pyInfo,
@@ -544,7 +567,12 @@ export async function buildArchitectureSnapshot(config = {}) {
         camera: Boolean(espData?.camera),
         opus: Boolean(espData?.opus),
         omniRealtime: Boolean(espData?.omniRealtime),
+        audioStream: Boolean(espData?.audioStream),
+        frameClock: Boolean(espData?.frameClock),
         foregroundBusy: Boolean(espData?.foregroundBusy),
+        videoStream: Boolean(espData?.videoStream),
+        videoStreaming: Boolean(espData?.videoStreaming),
+        videoViewers: Number(espData?.videoViewers ?? 0),
       },
       memoRsi: {
         online: Boolean(memoData?.healthy),
@@ -557,6 +585,8 @@ export async function buildArchitectureSnapshot(config = {}) {
         playbook: memoData?.playbook ?? { version: 0, parentVersion: null, rules: [], rendered: {} },
       },
       stateCounts: localData.stateCounts,
+      vision: localData.vision,
+      emergent: localData.emergent,
       memoryGraph: localData.memoryGraph,
       operationalSample: localData.operationalSample,
     },

@@ -5,6 +5,9 @@ import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } 
 import { DUET_KIND } from './duet.ts'
 import type { Fact, FactChannel, FactStore } from './facts.ts'
 import { factChannels, factDelivery, primaryChannel } from './facts.ts'
+import { bindOutbox } from './service-delivery.ts'
+import { reportStep, serviceForFact } from './report-workflow.ts'
+import { reportWorker, type WorkerTicket } from './workers.ts'
 import { MEMORY_HEALTH, MEMORY_KIND } from './kind.ts'
 import { fillPrompt, hasPlaceholder, readPrompt } from './prompts.ts'
 import { guardDelivery } from './safety.ts'
@@ -59,7 +62,8 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: strin
   const chosen = template !== undefined && hasPlaceholder(template, 'subject') ? template : DEFAULT_TICKET_TEMPLATE
   const text = fillPrompt(chosen, {
     subject: fact.subject,
-    text: fact.text,
+    text: fact.reportId && fact.evidence && serviceForFact(ctx.state, fact.id)?.report
+      ? [fact.text, fact.evidence].join('\n') : fact.text,
     event: fact.eventId === undefined ? '' : `关联事件 id=${fact.eventId}；如事件已被更新/解决，请先核对再执行。`,
   })
   return {
@@ -104,13 +108,16 @@ export async function emitFact(ctx: SourceContextLike, facts: FactStore, fact: F
     describe(ctx, fact, '已按安全策略拦截')
     return 'filtered'
   }
-  const result = await ctx.receive(factTrigger(ctx, fact, template))
+  const trigger = factTrigger(ctx, fact, template)
+  const result = await ctx.receive(trigger)
   const current = facts.get(fact.id)
   if (current === undefined || current.status === 'cancelled' || current.deliveryVersion !== fact.deliveryVersion) return result
   if (result === 'stored' || result === 'duplicate') {
+    reportStep(ctx.state, fact.id, 'request', 'ticket_pending', { triggerId: trigger.id })
     facts.markEmitted(fact.id)
     describe(ctx, fact, result === 'duplicate' ? '已交给 Router（重复投递）' : '已交给 Router 评估')
   } else {
+    reportStep(ctx.state, fact.id, undefined, 'ticket_filtered')
     facts.attempt(fact.id)
     ctx.report(MEMORY_HEALTH, { state: 'paused', detail: `记忆事实“${fact.subject}”未进入 Eval（Source 未监听或被准入规则忽略）；检查 Source 开关与 Policy 的“记忆事实”行。` })
   }
@@ -200,6 +207,18 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
   if (!current || current.status === 'cancelled') return 'skipped'
   if (current.status === 'done') return 'sent'
   const channels = factChannels(current)
+  const service = serviceForFact(ctx.state, current.id)
+  if (service?.report) {
+    reportStep(ctx.state, current.id, undefined, 'report_blocked')
+    facts.cancel(current.id)
+    return 'skipped'
+  }
+  if (service?.action === 'message' && (!principal || service.actor !== (principal.feishuUserId || principal.name || 'owner') ||
+    !channels.some(c => principal.feishuUserId ? c.address.userId === principal.feishuUserId :
+      Boolean(principal.feishuChatId) && c.address.chatId === principal.feishuChatId))) {
+    facts.attempt(current.id)
+    return 'failed'
+  }
   let targets: FactChannel[]
   try {
     targets = resolveDeliveryChannels(current, principal, channels, factChannel(ctx, current))
@@ -222,8 +241,10 @@ export function notifyFact(ctx: SourceContextLike, facts: FactStore, fact: Fact,
       const expiresAt = channel.source === VOICE_CHANNEL && current.dueAt !== undefined
         ? new Date(Date.now() + ESP32_NOTICE_TTL_MS).toISOString()
         : undefined
+      const outboxId = `kairos-reminder:${key}`
+      if (!bindOutbox(ctx.state, current.id, outboxId)) return 'skipped'
       ctx.notify({
-        id: `kairos-reminder:${key}`,
+        id: outboxId,
         channel: expiresAt === undefined ? channel : { ...channel, address: { ...channel.address, expiresAt } },
         text: textForChannel(current, channel, voiceMaxChars),
         kind: 'notice',
@@ -335,6 +356,36 @@ function stageAttachments(attachments: OutboundAttachment[], ticketId: string, d
 
 function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, ticketIds: readonly string[], origin: FactChannel | undefined,
   reports?: ReportStore, dataDir?: string, principal?: Principal): void {
+  const service = serviceForFact(ctx.state, fact.id)
+  if (service?.cancelled || service?.deliveredAt) return
+  if (service?.report) {
+    if (service.report.sources.some(id => ctx.state.get('kairos-service:revoked:' + id))) {
+      reportStep(ctx.state, fact.id, undefined, 'source_revoked')
+      return
+    }
+    if (fact.audience !== 'owner_private' || service.actor !== (principal?.feishuUserId || principal?.name || 'owner')
+      || (!principal?.feishuUserId && !principal?.feishuChatId) || !origin ||
+      !(principal.feishuUserId ? origin.address.userId === principal.feishuUserId : origin.address.chatId === principal.feishuChatId)) {
+      reportStep(ctx.state, fact.id, undefined, 'recipient_unbound')
+      return
+    }
+    const { triggerId, requestedAt } = service.report
+    if (!triggerId || !requestedAt || !reports || fact.reportId !== service.actionId) {
+      reportStep(ctx.state, fact.id, undefined, 'report_unbound')
+      return
+    }
+    const tickets = ticketIds.map(id => ctx.tickets.get(id) as WorkerTicket | undefined)
+      .filter((ticket): ticket is WorkerTicket => !!ticket && (!service.ticketId || ticket.id === service.ticketId))
+    const worker = reportWorker(tickets, triggerId, Date.now(), requestedAt)
+    if (!worker.ticketId) {
+      reportStep(ctx.state, fact.id, undefined, worker.status)
+      return
+    }
+    if (ctx.state.get<boolean>(DELIVERED_PREFIX + worker.ticketId)) return
+    reportStep(ctx.state, fact.id, 'ticket', worker.status, { ticketId: worker.ticketId })
+    ticketIds = [worker.ticketId]
+    if (worker.status === 'worker_timeout') reportStep(ctx.state, fact.id, undefined, worker.status)
+  }
   if (ticketIds.length === 0 || origin === undefined) return
   let destination: FactChannel
   try {
@@ -354,8 +405,18 @@ function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, tick
     if (ctx.state.get<boolean>(`${DELIVERED_PREFIX}${id}`)) continue
     const ticket = ctx.tickets.get(id) as CompletedTicket | undefined
     const summary = ticket?.assignments?.at(-1)?.report?.summary
-    if (ticket?.ended?.outcome !== 'completed' || !summary) continue
+    if (ticket?.ended?.outcome !== 'completed' || !summary) {
+      if (ticket?.ended) reportStep(ctx.state, fact.id, undefined, 'worker_incomplete')
+      continue
+    }
     const attachments = stageAttachments(collectAttachments(ticket?.execution?.directory), ticket.id, dataDir)
+    if (service?.report) {
+      if (!attachments.length) {
+        reportStep(ctx.state, fact.id, undefined, 'artifact_missing')
+        continue
+      }
+      reportStep(ctx.state, fact.id, 'artifact', 'worker_ready')
+    }
     if (reports !== undefined && fact.reportId !== undefined && attachments[0] !== undefined
       && !reports.get(fact.reportId)?.versions.some(version => version.workerId === ticket.id)) {
       reports.record({
@@ -367,16 +428,20 @@ function deliverTicketResults(ctx: SourceContextLike, fact: CompletionFact, tick
         workerId: ticket.id,
       })
     }
+    reportStep(ctx.state, fact.id, 'register', 'report_registered')
+    const outboxId = `kairos-result:${ticket.id}`
+    if (!bindOutbox(ctx.state, fact.id, outboxId, ticket.id)) continue
     ctx.notify({
-      id: `kairos-result:${ticket.id}`,
+      id: outboxId,
       channel: destination,
       text: summary,
       kind: 'reply',
       ticketId: ticket.id,
       ...(attachments.length === 0 ? {} : { attachments }),
     })
+    reportStep(ctx.state, fact.id, 'outbox', 'outbox_queued')
     ctx.state.set(`${DELIVERED_PREFIX}${id}`, true)
-    describe(ctx, fact, '已完成，结果已交付')
+    describe(ctx, fact, '结果已入队，等待通道回执')
   }
 }
 
@@ -384,7 +449,7 @@ export function deliverCompleted(ctx: SourceContextLike, fact: Fact, reports?: R
   const threadKey = factThreadKey(fact)
   const thread = ctx.threads.get(threadKey) as CompletionThread | undefined
   const ticketIds = thread?.subscriptions ?? []
-  if (ticketIds.length === 0) return
+  if (ticketIds.length === 0 && !serviceForFact(ctx.state, fact.id)?.report) return
   deliverTicketResults(ctx, fact, ticketIds, completionChannel(ctx, threadKey), reports, dataDir, principal)
 }
 
