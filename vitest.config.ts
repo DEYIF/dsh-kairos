@@ -10,10 +10,16 @@ const candidates = [
   resolve(rootDir, '../dsh-superagent-rsi'),
 ].filter((value): value is string => Boolean(value))
 
-const upstreamRoot = candidates.find(dir => existsSync(resolve(dir, 'src')))
+// A source-only checkout cannot load the Host fixtures. Prefer an installed
+// sibling when the user hasn't selected an explicit checkout.
+const usable = candidates.filter(dir => existsSync(resolve(dir, 'src')))
+const upstreamRoot = usable.find(dir => dir === process.env.DSH_SUPERAGENT_ROOT
+    || existsSync(resolve(dir, 'node_modules/@deepseek-ai/cordis')))
+  ?? usable[0]
   ?? resolve(rootDir, '../dsh-superagent-prototype')
 
 export default defineConfig({
+  envDir: false,
   resolve: {
     alias: {
       '@upstream': `${upstreamRoot}/src`,

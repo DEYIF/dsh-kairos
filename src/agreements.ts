@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 
 const field = (max = 160) => z.string().trim().min(1).max(max)
@@ -40,7 +41,12 @@ export const planSchema = z.object({
   detail: field(230).nullish(),
   offer: field(120).nullish(),
 })
-export type Plan = z.infer<typeof planSchema>
+// Offsets use String.slice on the original message. No second copy of the text.
+interface EvidenceSpan { sourceId: string; start: number; end: number }
+export type Plan = z.infer<typeof planSchema> & {
+  // Resolved against the Router's input, never accepted as raw model-provided source IDs.
+  evidence?: (EvidenceSpan & { fingerprint: string })[]
+}
 
 export interface Grant {
   epoch: number
@@ -56,9 +62,18 @@ export interface Grant {
   since: number
   subject?: string
 }
+/** An opaque fingerprint, resolved against currently visible records before display. */
+export interface SceneReference {
+  kind: 'run' | 'voice' | 'say' | 'observation' | 'report' | 'service' | 'feishu'
+  id: string
+  at: number
+}
 export interface Source {
   id: string
-  channel: 'voice' | 'feishu'
+  study?: string
+  studyChecked?: boolean
+  channel: 'voice' | 'feishu' | 'home'
+  observationEpoch?: string
   epoch: number
   actor: string
   chat?: string
@@ -74,9 +89,14 @@ export interface Source {
   outcome?: Result
   run?: string
   topic?: string
+  frontPending?: boolean
   playback?: string
   answer?: string
   attempts?: number
+  homeIntent?: 'confirmed' | 'request' | 'discovery'
+  homeEvidence?: string[]
+  sceneEvidence?: SceneReference[]
+  formation?: { kind: 'create' | 'revise'; apply: Plan['apply']; evidence: EvidenceSpan[] }
 }
 export interface Agreement {
   id: string
@@ -86,13 +106,22 @@ export interface Agreement {
   sourceId: string
   creator: string
   channel: Source['channel']
+  groupScope?: string
   state: 'waiting' | 'disabled'
   definition: Definition
+  origin?: {
+    createdFrom?: Source['channel']
+    updatedFrom: Source['channel']
+    homeIntent?: Source['homeIntent']
+  }
 }
 export interface Episode {
   start: number
   end?: number
   confirmedAt: number
+  decisionAt?: number
+  review?: 'waiting' | 'used' | 'preset'
+  failedAt?: number
   action?: string
   uncertain?: boolean
 }
@@ -144,7 +173,11 @@ export interface Action {
   run?: string
   sourceId?: string
   channel: 'voice' | 'private'
-  purpose: 'start' | 'end' | 'due' | 'report' | 'reminder' | 'gap' | 'response' | 'offer' | 'companion'
+  purpose: 'start' | 'end' | 'due' | 'report' | 'reminder' | 'gap' | 'response' | 'offer' | 'companion' | 'announcement' | 'study'
+  startedAt?: number
+  deviceStartedAt?: number
+  submittedAt?: number
+  observationEpoch?: string
   content: string
   at: number
   validUntil: number
@@ -163,9 +196,28 @@ export const ok = (status: string, summary: string, runId?: string, agreementId?
 
 export function trusted(grant: Grant, s: Source) {
   return grant.active && s.epoch === grant.epoch && s.at >= grant.since &&
-    (s.channel === 'voice' ? s.actor === grant.device
+    (s.channel === 'voice' || s.channel === 'home' ? s.actor === grant.device
       : !!s.chat && (grant.chat === '*' || (!!grant.chat && s.chat === grant.chat)) && !!s.actor &&
         (!grant.appId || grant.appId === s.appId) && (!grant.tenantKey || grant.tenantKey === s.tenantKey))
+}
+
+export const evidenceLimits = { count: 4, length: 120, visible: 1800 } as const
+
+export function canCite(grant: Grant, current: Source, prior: Source, now = current.at) {
+  return current.channel === 'feishu' && prior.channel === 'feishu' &&
+    !!grant.appId && !!grant.tenantKey && !prior.run && !prior.outcome?.runId && !prior.outcome?.agreementId &&
+    (!prior.outcome || ['ignored', 'clarify', 'noted'].includes(prior.outcome.status)) &&
+    trusted(grant, current) && trusted(grant, prior) && current.id !== prior.id &&
+    current.chat === prior.chat && !!current.appId && current.appId === prior.appId &&
+    !!current.tenantKey && current.tenantKey === prior.tenantKey &&
+    prior.at >= now - 7 * 86400_000 && prior.at <= current.at && prior.received <= current.received
+}
+
+// Ignore mutable processing fields such as outcome while detecting changed premises in flight.
+export function evidenceFingerprint(s: Source) {
+  return createHash('sha256').update(JSON.stringify([
+    s.id, s.epoch, s.chat, s.appId, s.tenantKey, s.actor, s.at, s.received, s.revision, s.text,
+  ])).digest('hex')
 }
 
 export function elapsedMs(r: Run, now: number) {

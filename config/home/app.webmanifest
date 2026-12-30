@@ -1,0 +1,15 @@
+{
+  "name": "Kairos 家庭助手",
+  "short_name": "Kairos",
+  "id": "/",
+  "lang": "zh-CN",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "background_color": "#f7f9f5",
+  "theme_color": "#f7f9f5",
+  "icons": [
+    {"src": "/icon-192.png","sizes": "192x192","type": "image/png"},
+    {"src": "/icon-512.png","sizes": "512x512","type": "image/png","purpose": "any maskable"}
+  ]
+}

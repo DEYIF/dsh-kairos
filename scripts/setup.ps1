@@ -181,24 +181,9 @@ if (-not $SkipPython) {
   }
 }
 
-Write-Step '5. Preparing .env and scripts/kairos.config.json'
-$envExamplePath = Join-Path $repoDir '.env.example'
-$envPath = Join-Path $repoDir '.env'
-if (-not (Test-Path -LiteralPath $envPath) -and (Test-Path -LiteralPath $envExamplePath)) {
-  Copy-Item -LiteralPath $envExamplePath -Destination $envPath
-  if (-not $NonInteractive) {
-    $apiKey = Read-Host 'Enter DASHSCOPE_API_KEY (optional, press Enter to skip and use fake/offline mode)'
-    if (-not [string]::IsNullOrWhiteSpace($apiKey)) {
-      $content = Get-Content -LiteralPath $envPath -Raw -Encoding UTF8
-      $content = $content -replace '(?m)^DASHSCOPE_API_KEY=.*$', ("DASHSCOPE_API_KEY=" + $apiKey.Trim())
-      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-      [System.IO.File]::WriteAllText($envPath, $content, $utf8NoBom)
-    }
-  }
-  Write-Host "  Created $envPath"
-} else {
-  Write-Host "  Keeping existing $envPath"
-}
+Write-Step '5. Preparing scripts/kairos.config.json'
+Write-Host '  Set model API keys in the environment only. Keep them out of the config file.'
+Write-Host '  For the scheduled supervisor, set Windows user environment variables before starting it.'
 
 $configExamplePath = Join-Path $scriptDir 'kairos.config.example.json'
 $configPath = Join-Path $scriptDir 'kairos.config.json'

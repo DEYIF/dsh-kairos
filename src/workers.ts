@@ -1,3 +1,4 @@
+import { promptText } from './prompt-text.ts'
 import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 
 /** Minimal structural view of an upstream Assignment; only fields used by the watchdog. */
@@ -52,12 +53,7 @@ export const NUDGED_PREFIX = 'kairos-worker:nudged:'
 export const DEFAULT_INTERVAL_MS = 30_000
 export const DEFAULT_NUDGE_AFTER_MS = 5 * 60_000
 
-export const TIMEBOX_TEXT = [
-  'Kairos timebox: this Ticket has been running for more than five minutes.',
-  'Stop optional polishing now. Make sure the primary deliverable exists in the Ticket work directory, then call orchestrator_report with state ready and a concise summary immediately.',
-  'Do not create extra formats (PDF, DOCX, slides) unless the Ticket explicitly asks for them.',
-  'If the deliverable cannot be finished now, report ready with the partial deliverable and say exactly what remains.',
-].join(' ')
+export const TIMEBOX_TEXT = promptText('classic-worker-timebox')
 
 /** Returns the latest Assignment on a Ticket when it is still running. */
 export function runningAssignment(ticket: WorkerTicket): WorkerAssignment | undefined {

@@ -1,10 +1,34 @@
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { planSchema } from '../src/agreements.ts'
 import { loadPersona, personalBest, RunCompanion } from '../src/run-companion.ts'
+import type { ActivityEvent } from '../src/activity-worker.ts'
 import { definition, setup } from './run-fixture.ts'
 
 describe('Kairos persona and proactive companion', () => {
+  it('projects real milestones and applies only the bound household style when generating a cheer', async () => {
+    const h = setup({},true)
+    const run = h.start(definition({ goals:[], durationSeconds:600 }))
+    const profile = { epoch:h.grant.epoch, device:h.grant.device, persona:'亲切', text:'简短提醒' }
+    const file = join(h.root,'home-preference.json')
+    writeFileSync(file, JSON.stringify(profile))
+    const decide = vi.fn(async (_event: ActivityEvent) => ({ action: 'speak' as const, text: '加油' }))
+    const companion = new RunCompanion(h.control,{ decide },undefined,h.root)
+    expect(companion.nextCheer(h.run(run),h.now)).toBe(300)
+    const health = { connected:true, autonomous:true, deviceId:h.grant.device }
+    h.advance(300_000)
+    await companion.tick(health)
+    expect(JSON.stringify(decide.mock.calls[0]![0].packet)).toContain('简短提醒')
+    expect(JSON.stringify(decide.mock.calls[0]![0].packet)).toContain('亲切')
+    expect(companion.nextCheer(h.run(run),h.now)).toBe(480)
+    writeFileSync(file, JSON.stringify({ ...profile, epoch:h.grant.epoch + 1 }))
+    h.advance(180_000)
+    await companion.tick(health)
+    expect(JSON.stringify(decide.mock.calls[1]![0].packet)).not.toContain('亲切')
+    expect(companion.nextCheer(h.run(run),h.now)).toBeUndefined()
+  })
+
   it('loads the default config/KAIROS_PERSONA.md definition', () => {
     const persona = loadPersona(join(process.cwd(), 'config', 'KAIROS_PERSONA.md'))
     expect(persona.loaded).toBe(true)
@@ -26,12 +50,12 @@ describe('Kairos persona and proactive companion', () => {
     const runId = h.command('start').runId!
     expect(personalBest(h.store, h.grant.epoch, h.run(runId)).bestDurationSec).toBe(360)
 
-    const companionLine = vi.fn(async (_persona: string, prompt: string) => {
-      if (prompt.includes('打破')) return '太强了！刚刚直接刷新你的历史最长记录，继续保持！'
-      if (prompt.includes('偏离提醒')) return '稳住了兄弟，连续这么久节奏一直在线，太赞了！'
-      return '五分钟热身稳稳拿下，状态在线，咱们接着往下冲！'
+    const decide = vi.fn(async (event: ActivityEvent) => {
+      const kind = (event.packet as { kind: string }).kind
+      return { action: 'speak' as const, text: kind === 'record' ? '刷新了你的记录！' :
+        kind === 'praise' ? '稳住了！' : '五分钟热身稳稳拿下，咱们接着往下冲！' }
     })
-    const companion = new RunCompanion(h.control, { companionLine }, join(process.cwd(), 'config', 'KAIROS_PERSONA.md'))
+    const companion = new RunCompanion(h.control, { decide }, join(process.cwd(), 'config', 'KAIROS_PERSONA.md'))
     const health = { connected: true, autonomous: true, standalone: false, deviceId: h.grant.device, foregroundBusy: false }
 
     // Before 5 minutes (290s): no trigger yet

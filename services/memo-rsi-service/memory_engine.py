@@ -26,29 +26,6 @@ from memoproagent.memory.store import MANIFEST_SCHEMA, MemoryStore, sha256_file 
 
 UID = "kairos_owner"
 
-EXTRACT_SYSTEM_PROMPT = (
-    "EXTRACT_MEMORY_JSON: 你是一个严谨的多模态记忆抽取器。请将输入的用户历史（飞书消息/语音转写/观察记录）抽取为客观结构化 JSON。\n"
-    "要求：\n"
-    "1. 只提取明确事实，decision 取 write（证据）、defer（信息不全）、lookup（指代待补查）、ignore（寒暄）。补查时用 contextIds 引用历史 sourceId。\n"
-    "2. 输出严格 JSON，不要 Markdown：\n"
-    '{"decision":"write","rewrite":"客观摘要","entities":["可跨事件识别的原文实体名"],"episodic_triples":[["实体","关系","实体"]],"semantic_triples":[],'
-    '"expectations":[{"issuer":"提出者","recipient":"受话者","subject":"主体","statement":"约定","exceptions":[],"validFrom":null,"validUntil":null}],"contextIds":[]}\n'
-    "3. 明确约定即使没有合格实体也可保留。长期关系放 semantic_triples，参与人不明写 null，时限用带时区的 ISO 时间。"
-)
-
-GATE_SYSTEM_PROMPT = (
-    "GATE_DECISION_JSON: 你是主动式个人助手 MemoProAgent 的介入判断门控（Gate）。\n"
-    "你会收到用户当前的现场观察（视觉/语音/飞书/提示音）以及从长期记忆图谱召回的历史证据（每条带 [evidence:sourceId]）。\n"
-    "你的唯一职责：判断当前观察 + 召回证据是否**真正值得现在主动介入**，还是保持静默（SILENT）。\n"
-    "严格原则：\n"
-    "1. 如果没有真正未闭环的事项、约束、承诺或准备需求，或者当前时机与【个人策略 Gate 规则】冲突，必须输出 SILENT。\n"
-    "2. 如果值得介入，输出 CANDIDATE，并只在 evidenceIds 中引用实际依赖且出现在输入里的 sourceId。\n"
-    "3. 建议动作 suggestedAction：需要产出文档/材料/提纲时选 prepare_material；纯提醒选 notify；身份或事实不确定需要确认时选 clarify。\n"
-    "4. 输出严格 JSON，不要 Markdown：\n"
-    '{"decision":"SILENT|CANDIDATE","intent":"简短意图","summary":"一句话说明为什么此时介入","urgency":"low|medium|high","suggestedAction":"notify|prepare_material|clarify","evidenceIds":["sourceId"],"rationale":"判断依据"}'
-)
-
-
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -216,7 +193,7 @@ class MemoryEngine:
         sid, revision = source["sourceId"], source["revision"]
         actor, modality = source.get("actor") or "未知", source["modality"]
         user_msg = f"[来源={modality} | 发送人={actor} | 时间={source['occurredAt']}]\n{source['text']}"
-        prompt = load_prompt(self.config.prompts_dir, "memo-extract", EXTRACT_SYSTEM_PROMPT)
+        prompt = load_prompt(self.config.prompts_dir, "memo-extract")
         signature = [FORMATION_VERSION, prompt, self.config.llm_model, self.embedder.signature, source.get("conversationId"), user_msg]
         fingerprint = hashlib.sha256(json.dumps(signature, ensure_ascii=False).encode()).hexdigest()
         with self._lock:
@@ -640,7 +617,7 @@ class MemoryEngine:
                 "gateReason": "No relevant non-revoked memory retrieved",
             }
 
-        system_prompt = load_prompt(self.config.prompts_dir, "memo-gate", GATE_SYSTEM_PROMPT)
+        system_prompt = load_prompt(self.config.prompts_dir, "memo-gate")
         if gate_rules_text.strip():
             system_prompt += f"\n\n## 当前生效的个人策略 Gate 规则 (Playbook v{playbook_version})\n{gate_rules_text.strip()}"
 

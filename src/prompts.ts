@@ -19,11 +19,9 @@ export async function readPrompt(stateDir: string | undefined, name: string): Pr
 }
 
 export function fillPrompt(template: string, values: Record<string, string>): string {
-  let result = template
-  for (const [key, value] of Object.entries(values)) {
-    result = result.split(`{{${key}}}`).join(value)
-  }
-  return result
+  // Never interpret a placeholder inside a transcript, tool result or another field.
+  return template.replace(/\{\{(\w+)\}\}/g, (match, key: string) =>
+    Object.hasOwn(values, key) ? values[key]! : match)
 }
 
 export function hasPlaceholder(template: string, key: string): boolean {

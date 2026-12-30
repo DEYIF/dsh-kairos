@@ -36,6 +36,8 @@ export interface Esp32Say {
 }
 
 export type Esp32PlaybackStatus = 'played' | 'interrupted' | 'disabled' | 'offline' | 'uncertain' | 'expired' | 'stale' | 'failed'
+// Only the gateway's explicit refusal *before* sending play is safe to reschedule.
+export class Esp32BusyBeforePlayback extends Error {}
 export type Esp32SenseStatus = 'ok' | 'partial' | 'no_content' | 'failed' | 'disabled' | 'offline' | 'interrupted'
 
 interface BridgeOptions {
@@ -45,6 +47,11 @@ interface BridgeOptions {
 
 export interface Esp32Health {
   connected: boolean
+  videoDisabled?: boolean
+  camera?: boolean
+  frameAt?: string
+  omniReady?: boolean
+  studyVersion?: string
   autonomous: boolean
   deviceId?: string
   observationEpoch?: string
@@ -132,12 +139,15 @@ export async function playOnEsp32(
     method: 'POST',
     headers: bridgeHeaders(options.token),
     body: JSON.stringify(input),
-    signal: AbortSignal.timeout(90_000),
+    // A long, segmented narration is one delivery. Wait for its final receipt.
+    signal: AbortSignal.timeout(300_000),
   })
   const raw = await response.text()
   let body: { status?: string; detail?: string; error?: string; retryable?: boolean; systemCancelled?: boolean } | undefined
   try { body = JSON.parse(raw) as typeof body } catch { /* proxy errors need not be JSON */ }
   const detail = body?.detail ?? body?.error
+  if (response.status === 503 && body?.status === 'busy' && body.retryable === true)
+    throw new Esp32BusyBeforePlayback('ESP32 busy before playback')
   switch (body?.status) {
     case 'played':
       if (response.ok) return { status: 'played' }
@@ -173,13 +183,13 @@ export async function sayOnEsp32(input: Esp32Say, options: BridgeOptions = {}): 
 
 /** Capture a single JPEG frame in memory without writing temporary disk files. */
 export async function captureFrameOnEsp32(
-  options: BridgeOptions & { device?: string; signal?: AbortSignal; requireAutonomous?: boolean } = {},
+  options: BridgeOptions & { device?: string; signal?: AbortSignal; requireAutonomous?: boolean; fresh?: boolean } = {},
 ): Promise<Esp32MemoryFrame | 'busy' | 'gone'> {
   const timeout = AbortSignal.timeout(8_000)
   const response = await fetch(bridgeEndpoint('/camera/frame', options.bridgeUrl), {
     method: 'POST',
     headers: bridgeHeaders(options.token),
-    body: JSON.stringify({ deviceId: options.device, requireAutonomous: options.requireAutonomous }),
+    body: JSON.stringify({ deviceId: options.device, requireAutonomous: options.requireAutonomous, fresh: options.fresh }),
     signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
   })
   if (response.status === 409 || response.status === 503) return 'busy'

@@ -1,16 +1,17 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import net from 'node:net'
-import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const DEFAULT_ROOT = process.env.KAIROS_DUPLEX_ROOT || join(process.env.LOCALAPPDATA || homedir(), 'Kairos', 'duplex')
+const DEFAULT_ROOT = process.env.KAIROS_DUPLEX_ROOT || resolve(import.meta.dirname, '../../Kairos/duplex')
 const SENSITIVE_PATTERN = /\b(?:ou_|oc_|cli_|om_)[A-Za-z0-9_-]{4,}|\bsk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+/i
 const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:/-]{1,64}$/
 const OM_ID_PATTERN = /^om_[a-zA-Z0-9_-]{1,116}$/
 const SETTLED_RECEIPT = new Set(['sent', 'read', 'replied'])
+const RTC_GATEWAY_COUNTERS = ['rtpIn', 'rtpOut', 'rtpLost', 'rtpLate']
+const RTC_BOARD_COUNTERS = ['rtcRx', 'rtcLost', 'rtcLate', 'rtcTxDropped']
 
 function isValidOmId(value) {
   return typeof value === 'string' && value.length >= 4 && value.length <= 119 && OM_ID_PATTERN.test(value)
@@ -144,15 +145,47 @@ function analyzeUsbLog(usbPath) {
   }
 }
 
-function analyzeGatewayLog(gatewayPath, usbMetrics) {
+function collectRtcCounters(peaks, sample, fields) {
+  for (const field of fields) {
+    const value = sample?.[field]
+    if (Number.isSafeInteger(value) && value >= 0) peaks[field] = Math.max(peaks[field] ?? 0, value)
+  }
+}
+
+function analyzeGatewayLog(gatewayPath) {
   const events = gatewayPath && existsSync(gatewayPath)
     ? parseLogEvents(readFileSync(gatewayPath, 'utf8'))
     : []
 
+  // A gateway can span a transport switch or an app reflash. Count reconnects
+  // within the latest build without inheriting another build's boot counters.
+  let transport = null
+  let lastBuild = null
+  let windowStart = 0
+  let transportChanges = 0
+  const links = new Set()
+  for (const [index, row] of events.entries()) {
+    if (row.event !== 'device.connected' || row.linkRole === 'video') continue
+    const kind = row.transport ?? (typeof row.firmware === 'string' && row.firmware.match(/-(usb|wifi)$/)?.[1])
+    // Only the gateway's admitted peer can establish WebRTC. A firmware
+    // suffix, an offer or a WSS connection alone is insufficient evidence.
+    const next = ['usb', 'wifi', 'webrtc'].includes(kind) ? kind : null
+    const nextBuild = typeof row.build === 'string' && row.build ? row.build : null
+    if (transport !== next || (nextBuild && lastBuild && nextBuild !== lastBuild)) {
+      if (transport !== null && transport !== next) transportChanges++
+      windowStart = index
+      links.clear()
+      transport = next
+      lastBuild = null
+    }
+    if (nextBuild) lastBuild = nextBuild
+    if (row.linkId) links.add(row.linkId)
+  }
+
   // Hardware & link tracking (matches duplex-check.mjs semantics)
   let firmware = null
   let build = null
-  let transport = null
+  let tls = null
   let display = null
   let displayBlocked = null
   let displayBlockedCount = 0
@@ -170,7 +203,17 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
   const wsStackLeftValues = []
   const audioOverrunsValues = []
   const audioSendErrorsValues = []
+  const wifiRssiValues = []
+  const maxAudioSendValues = []
+  const playbackStallsValues = []
+  const wireless = transport === 'wifi' || transport === 'webrtc'
+  const rtcStats = transport === 'webrtc'
+    ? Object.fromEntries([...RTC_GATEWAY_COUNTERS, ...RTC_BOARD_COUNTERS].map(field => [field, null]))
+    : null
+  let metricsEvents = 0
   const framesSentValues = []
+  const framesDroppedValues = []
+  const videoPreemptedValues = []
   const videoAcksValues = []
   const videoAckTimeoutsValues = []
 
@@ -211,13 +254,16 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
   let prevImageSeq
   let staleSequenceReuses = 0
 
-  for (const row of events) {
+  for (let i = windowStart; i < events.length; i++) {
+    const row = events[i]
     if (row.linkRole === 'video') continue
+    // A replaced connection can emit its final disconnect after the switch.
+    if (row.event === 'device.disconnected' && row.linkId && !links.has(row.linkId)) continue
 
     if (row.event === 'device.connected') {
       if (typeof row.firmware === 'string' && row.firmware) firmware = safeToken(row.firmware, firmware)
       if (typeof row.build === 'string' && row.build) build = safeToken(row.build, build)
-      if (typeof row.transport === 'string' && row.transport) transport = safeToken(row.transport, transport)
+      if (typeof row.tls === 'boolean') tls = row.tls
       if (typeof row.display === 'boolean') display = row.display
       if (typeof row.displayBlocked === 'boolean') {
         displayBlocked = row.displayBlocked
@@ -240,7 +286,7 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
       }
     }
 
-    if (active && row.event === 'device.disconnected' && row.reason !== 'shutdown') {
+    if (active && row.event === 'device.disconnected' && !['shutdown', 'gateway_shutdown'].includes(row.reason)) {
       droppedDisconnects++
     }
     if (off && (row.event === 'duplex.image' || row.event === 'duplex.start' || row.event === 'video.first')) {
@@ -248,12 +294,24 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
     }
 
     if (row.event === 'device.metrics') {
+      metricsEvents++
       if (Number.isFinite(row.dmaLargest)) dmaLargestValues.push(row.dmaLargest)
       if (Number.isFinite(row.internalFree)) internalFreeValues.push(row.internalFree)
       if (Number.isFinite(row.wsStackLeft)) wsStackLeftValues.push(row.wsStackLeft)
       if (Number.isFinite(row.audioOverruns)) audioOverrunsValues.push(row.audioOverruns)
       if (Number.isFinite(row.audioSendErrors)) audioSendErrorsValues.push(row.audioSendErrors)
+      if (wireless && Number.isInteger(row.wifiRssiDbm) && row.wifiRssiDbm >= -127 && row.wifiRssiDbm <= 0) {
+        wifiRssiValues.push(row.wifiRssiDbm)
+      }
+      if (rtcStats) {
+        collectRtcCounters(rtcStats, row.rtcStats, RTC_GATEWAY_COUNTERS)
+        collectRtcCounters(rtcStats, row, RTC_BOARD_COUNTERS)
+      }
+      if (Number.isSafeInteger(row.maxAudioSendMs) && row.maxAudioSendMs >= 0) maxAudioSendValues.push(row.maxAudioSendMs)
+      if (Number.isSafeInteger(row.playbackStalls) && row.playbackStalls >= 0) playbackStallsValues.push(row.playbackStalls)
       if (Number.isFinite(row.framesSent)) framesSentValues.push(row.framesSent)
+      if (Number.isFinite(row.framesDropped)) framesDroppedValues.push(row.framesDropped)
+      if (Number.isFinite(row.videoPreempted)) videoPreemptedValues.push(row.videoPreempted)
       if (Number.isFinite(row.videoAcks)) videoAcksValues.push(row.videoAcks)
       if (Number.isFinite(row.videoAckTimeouts)) videoAckTimeoutsValues.push(row.videoAckTimeouts)
     }
@@ -320,6 +378,8 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
       firmware,
       build,
       transport,
+      transportChanges,
+      tls,
       display,
       displayBlocked,
       displayBlockedCount,
@@ -328,14 +388,20 @@ function analyzeGatewayLog(gatewayPath, usbMetrics) {
       continuedAfterOff,
       droppedDisconnects,
       restartedBoots,
-      usbMetrics,
-      metricsEvents: dmaLargestValues.length,
+      usbMetrics: null,
+      rtcStats,
+      metricsEvents,
+      wifiRssiDbm: minMaxLatest(wifiRssiValues),
+      maxAudioSendMs: maxOrNull(maxAudioSendValues),
+      playbackStalls: maxOrNull(playbackStallsValues),
       dmaLargest: minMaxLatest(dmaLargestValues),
       internalFree: minMaxLatest(internalFreeValues),
       wsStackLeft: minOrNull(wsStackLeftValues),
       audioOverruns: maxOrNull(audioOverrunsValues),
       audioSendErrors: maxOrNull(audioSendErrorsValues),
       framesSent: maxOrNull(framesSentValues),
+      framesDropped: maxOrNull(framesDroppedValues),
+      videoPreempted: maxOrNull(videoPreemptedValues),
       videoAcks: maxOrNull(videoAcksValues),
       videoAckTimeouts: maxOrNull(videoAckTimeoutsValues),
     },
@@ -684,15 +750,17 @@ export async function buildAcceptanceReport({
     throw new Error(`Gateway log not found: ${basename(gatewayPath)}`)
   }
 
-  const usbPath = usbLog
-    ? resolve(usbLog)
-    : findLatestLog(logsDir, /^usb-.*\.out$/i)
-  if (usbLog && !existsSync(usbPath)) {
-    throw new Error(`USB log not found: ${basename(usbPath)}`)
+  const logReport = analyzeGatewayLog(gatewayPath)
+  const hw = logReport.hardwareAndLink
+  // A previous USB relay's log can outlive many Wi-Fi gateway restarts.
+  // Only auto-discover it for a known USB session. Explicit relay-only
+  // reports are still supported when there is no gateway handshake.
+  if (hw.transport === 'usb' || (usbLog && hw.transport === null)) {
+    const usbPath = usbLog ? resolve(usbLog) : findLatestLog(logsDir, /^usb-.*\.out$/i)
+    if (usbLog && !existsSync(usbPath)) throw new Error(`USB log not found: ${basename(usbPath)}`)
+    hw.usbMetrics = analyzeUsbLog(usbPath)
   }
 
-  const usbMetrics = analyzeUsbLog(usbPath)
-  const logReport = analyzeGatewayLog(gatewayPath, usbMetrics)
   const runsSqlite = analyzeRunsSqlite(join(resolvedRoot, 'runs.sqlite'))
   const feishuReceiptsSqlite = analyzeFeishuReceiptsSqlite(join(resolvedRoot, 'data', 'feishu-receipts.sqlite'))
   const memoRsiPort8795Listening = await probeTcpPort('127.0.0.1', 8795, 200)
@@ -720,7 +788,7 @@ function fmtMap(obj) {
   return entries.length ? entries.map(([k, v]) => `${k}=${v}`).join(', ') : 'none'
 }
 
-function formatTextReport(r) {
+export function formatTextReport(r) {
   const hw = r.hardwareAndLink
   const v1 = r.v1DuplexQa
   const v2 = r.v2BargeIn
@@ -734,15 +802,25 @@ function formatTextReport(r) {
     '',
     '1. Hardware & Link',
     `  gatewayLog=${hw.gatewayLog ?? 'none'} firmware=${hw.firmware ?? 'n/a'} build=${hw.build ?? 'n/a'} transport=${hw.transport ?? 'n/a'}`,
+    `  ${hw.transport === 'webrtc' ? 'signalingTls' : 'tls'}=${hw.tls ?? 'n/a'} transportChanges=${hw.transportChanges} (latest transport and build only)`,
     `  display=${hw.display ?? 'n/a'} displayBlocked=${hw.displayBlocked ?? 'n/a'} (count=${hw.displayBlockedCount})`,
     `  autonomousOnSeen=${hw.autonomousOnSeen} autonomousOffSeen=${hw.autonomousOffSeen} continuedAfterOff=${hw.continuedAfterOff}`,
     `  droppedDisconnects=${hw.droppedDisconnects} restartedBoots=${hw.restartedBoots}`,
     `  dmaLargest: ${fmtStat(hw.dmaLargest)} | internalFree: ${fmtStat(hw.internalFree)}`,
     `  wsStackLeftMin=${hw.wsStackLeft ?? 'n/a'} audioOverrunsMax=${hw.audioOverruns ?? 'n/a'} audioSendErrorsMax=${hw.audioSendErrors ?? 'n/a'}`,
-    `  framesSentMax=${hw.framesSent ?? 'n/a'} videoAcksMax=${hw.videoAcks ?? 'n/a'} videoAckTimeoutsMax=${hw.videoAckTimeouts ?? 'n/a'}`,
+    ...(hw.transport === 'wifi' || hw.transport === 'webrtc' ? [
+      `  wifiRssiDbm ${fmtStat(hw.wifiRssiDbm)} | maxAudioSendMs=${hw.maxAudioSendMs ?? 'n/a'} playbackStallsMax=${hw.playbackStalls ?? 'n/a'}`,
+    ] : []),
+    ...(hw.rtcStats ? [
+      `  WebRTC gateway peaks: ${RTC_GATEWAY_COUNTERS.map(key => `${key}=${hw.rtcStats[key] ?? 'n/a'}`).join(' ')}`,
+      `  WebRTC device peaks: ${RTC_BOARD_COUNTERS.map(key => `${key}=${hw.rtcStats[key] ?? 'n/a'}`).join(' ')}`,
+    ] : []),
+    `  framesSentMax=${hw.framesSent ?? 'n/a'} framesDroppedMax=${hw.framesDropped ?? 'n/a'} videoPreemptedMax=${hw.videoPreempted ?? 'n/a'}`,
+    `  videoAcksMax=${hw.videoAcks ?? 'n/a'} videoAckTimeoutsMax=${hw.videoAckTimeouts ?? 'n/a'}`,
     hw.usbMetrics
       ? `  usbMetrics (${hw.usbMetrics.usbLog}): boardHello=${hw.usbMetrics.boardHelloCount} relayOffline=${hw.usbMetrics.relayOfflineCount} (${fmtMap(hw.usbMetrics.relayOfflineReasons)}) discardedBytes=${hw.usbMetrics.discardedBytes}`
-      : '  usbMetrics: none',
+      : hw.transport === 'webrtc' ? '  usbMetrics: not applicable (WebRTC)'
+        : hw.transport === 'wifi' ? '  usbMetrics: not applicable (Wi-Fi)' : '  usbMetrics: none',
     '',
     '2. V1 (Duplex Q&A Latency & Continuity)',
     `  turnsStarted=${v1.turnsStarted} played=${v1.played} interrupted=${v1.interrupted} silent=${v1.silent} failed=${v1.failed} uncertain=${v1.uncertain} unconfirmed=${v1.unconfirmed}`,

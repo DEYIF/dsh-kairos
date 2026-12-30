@@ -1,9 +1,18 @@
+import { hasSearch, searchWeb, type LookupResult, type VoiceLookup } from './voice-lookup.ts'
+import { recallTask, voiceTaskId } from './voice-task.ts'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { performance } from 'node:perf_hooks'
 import { z } from 'zod'
 import { fail, ok, trusted, type Grant, type Result, type Source } from './agreements.ts'
-import type { RuntimeLike, OutboundMessage, TriggerLike } from './contracts.ts'
+import type { RuntimeLike, OutboundMessage, SourceContextLike, TriggerLike } from './contracts.ts'
+import type { ToolContext } from './tools.ts'
+import { HomeDevice } from './home-device.ts'
+import { StudyService } from './study/service.ts'
+import { requestStudyStyle } from './study/style-agent.ts'
+import { protectedRequest, relatedStudy } from './study/intent.ts'
+import { Household } from './household.ts'
 import type { RunCommand } from './device-api.ts'
 import { readEsp32Health, resolveEsp32SendUrl, type Esp32Health } from './esp32-kind.ts'
 import type { Esp32UtteranceInput } from './esp32-voice.ts'
@@ -13,14 +22,20 @@ import { HarnessBridge, type HarnessRequest, type HarnessResult } from './harnes
 import { RunCompanion } from './run-companion.ts'
 import { RunControl } from './run-control.ts'
 import { RunDelivery } from './run-delivery.ts'
-import { RunPlanner, type AgentConfig } from './run-planner.ts'
+import { RunIntent } from './run-intent.ts'
+import { ActivityWorker } from './activity-worker.ts'
+import { HouseholdRouter } from './household-router.ts'
+import { HarnessVision } from './harness-vision.ts'
 import { RunStore } from './run-store.ts'
 import { RunVision } from './run-vision.ts'
 import { startRunPanel } from './run-panel.ts'
+import { openArchive } from '../scripts/home/archive.mjs'
 
 type Health = Esp32Health & { standalone?: boolean; firmware?: string }
 interface Options {
+  homeController?: import('./home-chat.ts').HomeController
   host: RuntimeLike
+  lookup?: () => Pick<SourceContextLike, 'triggers' | 'tickets'>
   notify: (m: OutboundMessage) => void
   receive?: (trigger: TriggerLike) => 'stored' | 'duplicate' | 'filtered' | Promise<'stored' | 'duplicate' | 'filtered'>
   root: string
@@ -29,7 +44,9 @@ interface Options {
   token: string
   owner?: string
   personaPath?: string
-  config: AgentConfig
+  toolContext?: ToolContext
+  visionModel?: string
+  intent?: Pick<RunIntent, 'plan'>
 }
 const chats = z.array(z.object({ id: z.string().regex(/^oc_[\w-]+$/), label: z.string() }))
 const shareInput = z.object({ epoch: z.number().int(), share: z.boolean(), shareTopics: z.boolean() })
@@ -40,18 +57,29 @@ export class DuplexRuntime {
   readonly control: RunControl
   readonly store: RunStore
   readonly delivery: RunDelivery
-  readonly planner: RunPlanner
+  readonly planner: Pick<RunIntent, 'plan'>
+  readonly router: HouseholdRouter
+  readonly activity: ActivityWorker
   readonly vision: RunVision
   readonly companion: RunCompanion
   readonly harnessBridge: HarnessBridge
+  readonly household?: Household
+  readonly homeDevice: HomeDevice
+  readonly study?: StudyService
+  private readonly starting = new Set<string>()
+  private homeArchive?: ReturnType<typeof openArchive>
   readonly chats: { id: string; label: string }[]
   health: Health = { connected: false, autonomous: false, standalone: false }
   bridge = false
+  searchAvailable?: boolean
+  lastLookup?: { kind: VoiceLookup['kind']; status: LookupResult['status']; ms: number }
   private readonly shutdown = new AbortController()
   private queue: Promise<void> = Promise.resolve()
   private jobs = new Map<string, Promise<Result>>()
   private viaTool = new Set<string>()
+  private planning = new Map<string, AbortController>()
   private viaHarness = new Set<string>()
+  private viaLookup = new Set<string>()
   private checking = false
   private changing = false
   private revision = 0
@@ -73,11 +101,51 @@ export class DuplexRuntime {
     if (!g || g.owner !== opts.owner || (g.chat && g.chat !== '*' && !this.chats.some(c => c.id === g.chat)))
       this.control.setGrant({ device: process.env.KAIROS_PRIMARY_DEVICE || 'lckfb-szpi', owner: opts.owner,
         chat: '*', active: true, observe: true, share: true, shareTopics: true })
-    this.planner = new RunPlanner(opts.config)
-    this.delivery = new RunDelivery(this.control, opts.host, opts.notify, this.enabled)
-    this.vision = new RunVision(this.control, this.planner, opts.token)
-    this.companion = new RunCompanion(this.control, this.planner, opts.personaPath)
-    this.harnessBridge = new HarnessBridge(opts.host, this.control, this.now, { receiveTrigger: opts.receive })
+    const home = process.env.KAIROS_HOME_ROOT && !relative(process.env.KAIROS_HOME_ROOT, opts.root)
+    let householdPolicy: string | undefined
+    if (home && opts.homeController) {
+      try { householdPolicy = readFileSync(join(dirname(opts.html), 'KAIROS_HOUSEHOLD.md'), 'utf8').trim() }
+      catch { /* Older installations retain the private chat path. */ }
+    }
+    if (householdPolicy && opts.homeController && opts.host.calibration && opts.host.sessions?.promptedId) {
+      this.household = new Household(this, householdPolicy, () => this.homeArchive ??= openArchive(opts.root), this.enabled)
+    }
+    this.router = this.household?.router ?? new HouseholdRouter(opts.host, householdPolicy ?? '')
+    this.planner = opts.intent ?? new RunIntent(this.router, householdPolicy)
+    this.homeDevice = new HomeDevice(this.control,
+      () => this.active && this.modeKnown && !this.changing && this.now() - this.healthAt < 3000 ? this.health : undefined,
+      () => this.homeArchive ??= openArchive(opts.root), opts.token, this.shutdown.signal)
+    this.delivery = new RunDelivery(this.control, opts.host, opts.notify, this.enabled, () => this.homeDevice.session())
+    let instructions = ''
+    try { instructions = readFileSync(join(dirname(opts.html), 'KAIROS_ACTIVITY.md'), 'utf8').trim() }
+    catch { /* No optional speech without the activity policy. */ }
+    const observer = new HarnessVision(opts.toolContext, opts.visionModel)
+    if (home && opts.homeController) this.study = new StudyService(this.control, {
+      health: () => this.active && this.modeKnown && !this.changing && this.now() - this.healthAt < 3000 ? this.health : undefined,
+      withdraw: id => opts.host.outbox?.withdraw(id),
+      archive: () => this.homeArchive ??= openArchive(opts.root), device: this.homeDevice,
+      interpret: opts.toolContext ? observer.studyInterpret.bind(observer) : undefined,
+      editStyle: (packet, valid) => requestStudyStyle(this.router, packet, this.shutdown.signal, valid),
+      timeToLive: process.env.KAIROS_HOME_DAYS === '1' ? 86400000 : undefined,
+    })
+    this.activity = new ActivityWorker(opts.host, instructions, observer)
+    this.companion = new RunCompanion(this.control, this.activity, opts.personaPath, home ? opts.root : undefined,
+      () => this.enabled() ? this.health : undefined)
+    this.vision = new RunVision(this.control, observer, opts.token, undefined, home ? (deviceId, frames, runs) => {
+      this.homeArchive ??= openArchive(opts.root)
+      for (const { bytes, capturedAt } of frames) {
+        this.homeArchive.image({ deviceId, bytes, capturedAt, runs, kind: 'observation' })
+      }
+    } : undefined, (event, signal) => {
+      void this.companion.observation(event, AbortSignal.any([signal, this.shutdown.signal])).catch(() => {})
+    }, this.study)
+    this.harnessBridge = new HarnessBridge(opts.host, this.control, this.now, {
+      receiveTrigger: opts.receive, lookup: opts.lookup,
+      beforeDispatch: async () => {
+        await this.router.whenUnrestricted(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(100_000)]))
+        if (!this.enabled()) throw new Error('主系统已暂停')
+      },
+    })
     this.store.expire(this.now() - 7 * 86400_000)
   }
 
@@ -201,8 +269,13 @@ export class DuplexRuntime {
     if (existing) return existing
     const task = this.queue.then(async () => {
       if (!this.active) return fail('failed', '服务已停止')
+      // ASR often arrives just before Omni's tool for the very same turn.
+      if (input.channel === 'voice' && !this.viaTool.has(input.id)) await delay(250)
+      if (!this.active) return fail('failed', '服务已停止')
       const s = this.store.get('origin', input.id)
       const grant = this.control.grant
+      const sameDeviceTurn = () => input.channel !== 'voice' || (!!input.observationEpoch &&
+        input.observationEpoch === this.health.observationEpoch && this.health.connected && this.health.autonomous && !this.health.observationIsolated)
       if (!s || !trusted(grant, s) || !this.enabled()) return fail('denied', '当前未获授权。')
       if (this.viaHarness.has(input.id)) {
         const outcome = ok('delegated', '')
@@ -211,10 +284,26 @@ export class DuplexRuntime {
         return outcome
       }
       if (s.outcome) return s.outcome
+      if (s.channel === 'feishu' && !s.studyChecked && this.study && await this.study.group(s))
+        return this.active && this.store.get('origin', s.id)?.outcome || ok('ignored','')
+      if (!sameDeviceTurn()) {
+        s.outcome = fail('denied', '设备已暂停或本轮失效。')
+        this.store.save('origin', s)
+        return s.outcome
+      }
       let result: Result
       try {
-        const plan = await this.planner.plan(s, { grant, agreements: this.control.waiting(), runs: this.control.open(),
-          recent: this.store.list('origin', grant.epoch, 30) }, AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(9000)]))
+        const version = () => JSON.stringify([this.control.grant,
+          this.control.waiting().map(a => [a.id, a.revision]), this.control.open().map(r => [r.id, r.last, r.state])])
+        const initial = version()
+        const valid = () => this.enabled() && sameDeviceTurn() && !this.viaHarness.has(s.id) && !this.store.get('origin', s.id)?.outcome &&
+          initial === version()
+        const controller = new AbortController()
+        this.planning.set(input.id, controller)
+        const plan = await this.planner.plan(s, { grant, ...this.control.candidates(s),
+          recent: this.store.plannerContext(grant, s), valid },
+          AbortSignal.any([controller.signal, this.shutdown.signal, AbortSignal.timeout(35_000)]))
+        if (!this.active) return fail('failed', '服务已停止')
         if (this.viaHarness.has(input.id)) {
           const outcome = ok('delegated', '')
           s.outcome = outcome
@@ -222,20 +311,34 @@ export class DuplexRuntime {
           return outcome
         }
         if (!this.enabled()) return fail('denied', '当前仅对话')
-        // A gateway call and its transcript are two views of ONE command.
-        // The controller resolves the actual operation and target from the original words.
+        const settled = this.store.get('origin', s.id)?.outcome
+        if (settled) return settled
+        if (!valid() && trusted(this.control.grant, s)) throw new Error('活动状态已变化')
         const tool = this.viaTool.has(input.id)
         result = this.control.apply(s, plan, !tool)
-      } catch (err) {
+      } catch {
         if (!this.active) return fail('failed','服务已停止')
-        const latest = this.store.get('origin', s.id)!
+        const latest = this.store.get('origin', s.id)
+        if (!latest) return fail('denied', '来源已过期')
+        if (latest.outcome) return latest.outcome
+        if (this.viaHarness.has(input.id)) {
+          latest.outcome = ok('delegated', '')
+          this.store.save('origin', latest)
+          return latest.outcome
+        }
+        if (!sameDeviceTurn()) {
+          latest.outcome = fail('denied', '设备已暂停或本轮失效。')
+          this.store.save('origin', latest)
+          return latest.outcome
+        }
         latest.attempts = (latest.attempts ?? 0) + 1
         this.store.save('origin', latest)
-        this.store.log(s.epoch, this.now(), 'plan_error', s.id, err instanceof Error && err.message.startsWith('模型 HTTP') ? err.message : '解析未完成')
+        this.store.log(s.epoch, this.now(), 'plan_error', s.id, 'Router 未完成或现场已变化')
         result = fail('failed', '暂时未能确认这项操作。')
       }
       return result
     }).finally(() => {
+      this.planning.delete(input.id)
       this.jobs.delete(input.id)
       this.viaTool.delete(input.id)
     })
@@ -246,6 +349,7 @@ export class DuplexRuntime {
 
   async inbox(m: InboxMessage) {
     if (m.source !== 'feishu') return false
+    if (m.chatType !== undefined && m.chatType !== 'group') return true
     const grant = this.control.grant
     if (!grant.active || !grant.chat || (grant.chat !== '*' && m.conversation !== grant.chat) || !this.enabled()) return true
     const at = Date.parse(m.at ?? m.capturedAt ?? '')
@@ -262,8 +366,26 @@ export class DuplexRuntime {
       appId: m.appId, tenantKey: m.tenantKey, revision: m.revision, replyTo: m.replyTo,
     }
     if (!trusted(grant, source)) source.outcome = fail('context','仅用于理解同群上下文')
-    this.store.save('origin', source)
-    if (!source.outcome) void this.submit(source).catch(() => {})
+    this.store.atomic(() => {
+      this.store.save('origin', source)
+      // Only an admitted group event can supply the paired app's original text.
+      // The study path intentionally removes it from the general planner's copy.
+      if (!source.outcome && m.chatType === 'group' && process.env.KAIROS_HOME_ROOT &&
+        !relative(process.env.KAIROS_HOME_ROOT, this.opts.root))
+        this.store.save('group_text', { id, epoch: grant.epoch, at, text: m.text })
+    })
+    if (!source.outcome) {
+      if (this.study) {
+        source.frontPending = true
+        this.store.save('origin', source)
+        if (await this.study.group(source)) return true
+        if (!this.active || !trusted(this.control.grant, source)) return true
+        delete source.frontPending
+        source.studyChecked = true
+        this.store.save('origin', source)
+      }
+      if (this.active) void this.submit(source).catch(() => {})
+    }
     return true
   }
 
@@ -273,20 +395,33 @@ export class DuplexRuntime {
     if (!g.active || g.device !== input.deviceId) return fail('denied', '尚未授权该设备。')
     if (this.healthAt + 1200 < this.now() || this.health.observationEpoch !== input.observationEpoch) await this.fetchHealth()
     const h = this.health
-    if (!this.enabled() || !h.connected || !h.autonomous || !input.observationEpoch || input.observationEpoch !== h.observationEpoch || h.observationIsolated)
+    if (!this.enabled() || g.epoch !== this.control.grant.epoch || !h.connected || !h.autonomous ||
+      (h.deviceId && h.deviceId !== g.device) || !input.observationEpoch || input.observationEpoch !== h.observationEpoch || h.observationIsolated)
       return fail('denied','设备已暂停或本轮失效。')
     const at = Date.parse(input.at ?? '')
     const id = 'voice:' + input.deviceId + ':' + input.requestId
-    if (!tool && this.viaHarness.has(id)) return ok('delegated', '')
     const s: Source = this.store.get('origin', id) ?? { id, at, channel: 'voice', epoch: g.epoch,
-      actor: input.deviceId, received: this.now(), text: input.text }
-    if (!Number.isFinite(s.at) || !trusted(g, s) || s.text !== input.text || s.at > this.now() + 1000 || this.now() - s.at > 180_000)
+      actor: input.deviceId, received: this.now(), text: input.text, observationEpoch: input.observationEpoch }
+    if (!Number.isFinite(s.at) || s.observationEpoch !== input.observationEpoch || !trusted(g, s) || s.text !== input.text || s.at > this.now() + 1000 || this.now() - s.at > 180_000)
       return fail('denied', '无效来源。')
     if ('frontStatus' in input && input.frontStatus) {
       s.playback = input.frontStatus
       if (s.playback === 'played') s.answer = input.frontReply
     }
+    const student = this.study?.student(s, 'operation' in input ? { visual: input.visual, intent: input.intent } : {},
+      'operation' in input ? input.operation : undefined)
+    if (student) return student
+    if ('operation' in input && input.operation === 'study') return fail('denied', '当前未启用伴学。')
+    // The live gateway posts ASR before it knows which tool Omni will choose.
+    // Persist that turn immediately, but never let the retry sweep classify it
+    // while the foreground still owns it. Older ASR-only senders work as before.
+    if (this.viaHarness.has(id)) s.outcome = ok('delegated', '')
+    else if (this.viaLookup.has(id)) s.outcome ??= ok('answered', '')
+    if (!tool && 'frontHandled' in input && input.frontHandled && input.frontPending && !s.playback && !s.outcome)
+      s.frontPending = true
+    else delete s.frontPending
     this.store.save('origin', s)
+    if (s.frontPending) return ok('accepted', '')
     if (s.outcome) {
       if (tool) {
         // ASR may win the race. The live foreground tool now owns the acknowledgment.
@@ -297,20 +432,114 @@ export class DuplexRuntime {
       }
       return s.outcome
     }
+    // Status is a read even if the opening operation is still pending or no
+    // unique activity exists. Never reinterpret a follow-up as a fresh start.
+    if (tool && 'operation' in input && input.operation === 'status') {
+      if (!this.control.open().length && [...this.starting].some(key => {
+        const start = this.store.get('origin', key)
+        return start?.epoch === g.epoch && start.observationEpoch === input.observationEpoch && !start.outcome
+      })) {
+        s.outcome = fail('pending', '启动请求已受理，仍在核对，尚未确认开始。')
+        this.store.save('origin', s)
+      }
+      const result = s.outcome ?? this.control.apply(s, { kind: 'control', operation: 'status', target: input.target,
+        startNow: false, apply: 'current' }, false)
+      this.planning.get(id)?.abort()
+      return result
+    }
+    // A validated, foreground command already names the operation. Only the
+    // Router may choose between activities or alter a standing agreement.
+    if (tool && 'operation' in input && input.operation !== 'study' && ['pause', 'resume', 'continue', 'finish'].includes(input.operation)) {
+      const open = this.control.open()
+      const run = open.length === 1 ? open[0] : undefined
+      if (run && run.start <= s.at && (!input.target || input.target === run.id || input.target === run.definition.title)) {
+        const result = this.control.apply(s, { kind: 'control', operation: input.operation, target: run.id,
+          startNow: false, apply: 'current' }, false)
+        this.planning.get(id)?.abort()
+        return result
+      }
+    }
     const job = this.submit(s, tool)
-    if (tool) return job
+    if (tool && 'operation' in input && input.operation === 'start') {
+      this.starting.add(id)
+      const done = () => this.starting.delete(id)
+      void job.then(done, done)
+    }
+    if (tool) {
+      // The gateway gives control_run 3.3 s. Slow decisions acknowledge
+      // receipt only, then use the existing single Outbox response.
+      const result = await Promise.race([job, delay(2300, undefined, { ref: false })])
+      if (result) return result
+      this.viaTool.delete(id)
+      return fail('pending', '正在核对约定，请稍候。尚未确认执行结果。')
+    }
     void job.catch(() => {})
     return { ok: true, status: 'accepted', summary: '' }
   }
 
   run(input: RunCommand) { return this.voice(input, true) }
+  async lookupVoice(input: VoiceLookup, signal: AbortSignal): Promise<LookupResult> {
+    const denied: LookupResult = { ok: false, status: 'denied' }
+    const g = this.control.grant
+    const at = Date.parse(input.at)
+    if (!g.active || g.device !== input.deviceId || !Number.isFinite(at) || at < g.since ||
+        at > this.now() + 1000 || this.now() - at > 180_000 || !input.observationEpoch) return denied
+    const valid = () => {
+      if (!this.enabled() || signal.aborted) return false
+      const live = this.control.grant, h = this.health
+      return live.active && live.epoch === g.epoch && live.device === g.device && live.since === g.since &&
+        h.connected && h.autonomous && !h.observationIsolated && (!h.deviceId || h.deviceId === g.device) &&
+        input.observationEpoch === h.observationEpoch
+    }
+    if (this.healthAt + 1200 < this.now() || this.health.observationEpoch !== input.observationEpoch) await this.fetchHealth()
+    if (!valid()) return denied
+    const id = 'voice:' + input.deviceId + ':' + input.turnId
+    const source = this.store.get('origin', id)
+    if (source && (source.epoch !== g.epoch || source.observationEpoch !== input.observationEpoch)) return denied
+    // Claim this turn before any I/O. Omni may still explicitly delegate if
+    // search finds conflicting sources, but ASR must not start an activity.
+    this.viaLookup.add(id)
+    if (this.viaLookup.size > 100) this.viaLookup.delete(this.viaLookup.values().next().value!)
+    if (source && !source.outcome) {
+      delete source.frontPending
+      source.outcome = ok('answered', '')
+      this.store.save('origin', source)
+      this.planning.get(id)?.abort()
+    }
+    const started = this.now()
+    const measured = (r: LookupResult) => {
+      this.lastLookup = { kind: input.kind, status: r.status, ms: this.now() - started }
+      return r
+    }
+    if (input.kind === 'recall') return measured(recallTask(this.store, g, this.now(), input.query, input.turnId))
+    const timeout = AbortSignal.any([signal, this.shutdown.signal, AbortSignal.timeout(12_000)])
+    const result = await searchWeb(this.opts.toolContext, this.opts.host.masterId, input.query, timeout)
+    if (!valid() || timeout.aborted) return { ok: false, status: 'failed' }
+    if (result.ok) this.searchAvailable = true
+    if (result.ok && result.answer) this.store.save('voice_task', {
+      id: voiceTaskId(g.epoch, g.device, input.requestId), epoch: g.epoch, device: g.device, turnId: input.turnId,
+      at: Math.min(at, this.now()), kind: 'search', status: 'completed', query: input.query,
+      completedAt: this.now(), answer: result.answer,
+    })
+    return measured(result)
+  }
+
   async harness(input: HarnessRequest): Promise<HarnessResult> {
     const g = this.control.grant
+    if (this.study?.live() || this.study?.current() && (relatedStudy(input.task) || protectedRequest(input.task)))
+      return { ok: false, status: 'failed', error: '伴学里的操作由配对家长管理，现场可以直接提问。' }
     if (!g.active || g.device !== input.deviceId || !this.enabled()) {
       return { ok: false, status: 'failed', error: '主系统当前未就绪。' }
     }
     const sourceId = 'voice:' + input.deviceId + ':' + input.turnId
     this.viaHarness.add(sourceId)
+    const source = this.store.get('origin', sourceId)
+    if (source && source.epoch === g.epoch) {
+      delete source.frontPending
+      source.outcome = ok('delegated', '')
+      this.store.save('origin', source)
+    }
+    this.planning.get(sourceId)?.abort()
     if (this.viaHarness.size > 100) {
       const oldest = this.viaHarness.values().next().value
       if (oldest) this.viaHarness.delete(oldest)
@@ -334,24 +563,30 @@ export class DuplexRuntime {
     if (now - this.healthAt > 650) void this.fetchHealth().catch(() => {})
     const h = this.health
     const g = this.control.grant
+    this.study?.tick()
     if (!g.active || !this.enabled()) return
-    this.control.clock()
+    for (const run of this.control.clock()) void this.companion.report(run, this.shutdown.signal).catch(() => {})
     void this.vision.tick(h).catch(() => {})
     void this.companion.tick(h, this.shutdown.signal).catch(() => {})
     this.delivery.tick(h.connected && h.autonomous && !h.foregroundBusy && !h.observationIsolated)
     if (now - this.lastPoll < 5500) return
     this.lastPoll = now
+    if (!h.foregroundBusy && !h.observationIsolated) this.household?.tick()
     for (const s of this.store.list('origin', g.epoch, 30)) {
-      if (!s.outcome && !this.jobs.has(s.id) && (s.attempts ?? 0) < 3 && now - s.at < 120000 && trusted(g,s)) {
+      if (!s.outcome && !s.frontPending && !this.jobs.has(s.id) && (s.attempts ?? 0) < 3 && now - s.at < 120000 && trusted(g,s)) {
         void this.submit(s).catch(() => {})
       }
     }
   }
 
-  start() {
+  start(ctx?: ToolContext) {
+    const stopHousehold = ctx && (this.household?.install(ctx) ?? this.router.install(ctx))
+    const stopActivity = ctx && this.activity.install(ctx)
     this.active = true
     this.syncGrants()
     const panel = startRunPanel(this)
+    if (this.opts.toolContext) void hasSearch(this.opts.toolContext, this.opts.host.masterId)
+      .then(ready => { this.searchAvailable ??= ready })
     const stopHarness = this.harnessBridge.start()
     const off = this.opts.host.telemetry?.subscribe(event => {
       if (event.type === 'outbox.settled') this.delivery.receipt(event.messageId, event.status)
@@ -367,11 +602,15 @@ export class DuplexRuntime {
       off?.()
       stopHarness()
       this.active = false
+      stopActivity?.()
+      stopHousehold?.()
       this.syncGrants()
       this.shutdown.abort()
       panel.close()
       this.vision.reset()
       this.delivery.closed = true
+      this.study?.close()
+      this.homeArchive?.close()
       this.store.close()
     }
   }

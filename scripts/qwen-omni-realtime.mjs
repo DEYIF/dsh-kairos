@@ -1,11 +1,25 @@
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { WebSocket } from 'ws'
+import { promptText } from './prompt-text.mjs'
 
-const DEFAULT_REALTIME_URL = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime'
+const DEFAULT_REALTIME_URL = 'wss://maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime'
 const CONNECT_TIMEOUT_MS = 10_000
 const TURN_TIMEOUT_MS = 35_000
-const DEFAULT_MAX_PCM16K_BYTES = 16_000 * 2 * 90
+export const MAX_FOREGROUND_SECONDS = 90
+const DEFAULT_MAX_PCM16K_BYTES = 16_000 * 2 * MAX_FOREGROUND_SECONDS
+
+// Only external notifications need narration. Tool speech belongs to the live conversation.
+export function createOmniNarrator({ url, apiKey, voice }) {
+  const client = createOmniRealtimeClient({
+    url, apiKey, voice,
+    loadInstructions: () => promptText('omni-narrator-system'),
+  })
+  return {
+    speak: (text, signal) => client.speakText(promptText('omni-narrator', { text }), signal),
+    close: client.close,
+  }
+}
 
 export function omniRealtimeUrl(baseOrModel, model = 'qwen3.8-omni-flash-realtime') {
   if (typeof baseOrModel === 'string' && baseOrModel.startsWith('ws')) {
@@ -68,6 +82,12 @@ function deferred() {
   return result
 }
 
+function speechPart() {
+  const stream = new Readable({ read() {} })
+  stream.on('error', () => {})
+  return { stream, bytes: 0 }
+}
+
 /**
  * One client per foreground device. A turn owns a transcript, a playback stream,
  * and potentially several response IDs (function call followed by an answer).
@@ -76,7 +96,7 @@ function deferred() {
 export function createOmniRealtimeClient({
   url = DEFAULT_REALTIME_URL, apiKey, voice = 'Tina',
   idleTimeoutMs = 45_000, connectTimeoutMs = CONNECT_TIMEOUT_MS, turnTimeoutMs = TURN_TIMEOUT_MS,
-  maxBytes = DEFAULT_MAX_PCM16K_BYTES, loadInstructions, onTrace,
+  maxBytes = DEFAULT_MAX_PCM16K_BYTES, loadInstructions, onTrace, splitToolSpeech = false, onSessionUpdated,
   vad = 'manual', silenceDurationMs = 900, tools = [], executeTool, onSpeechStart, onSpeechStop, onVoiceTurn, onDisconnect,
 }) {
   if (!apiKey) throw new Error('Omni Realtime API key is missing')
@@ -175,13 +195,13 @@ export function createOmniRealtimeClient({
     const turn = {
       context, itemId, transcript: deferred(), front: deferred(), bytes: 0, text: '',
       pendingCalls: [], calls: new Set(), controller: new AbortController(),
-      status: 'pending', audioStream: new Readable({ read() {} }),
+      status: 'pending', speech: speechPart(),
+      get audioStream() { return this.speech.stream },
       cancel: () => cancel(turn, 'cancelled'),
     }
     active = turn
     turn.transcriptPromise = turn.transcript.promise
     turn.frontReplyPromise = turn.front.promise
-    turn.audioStream.on('error', () => {})
     if (itemId) pendingTranscripts.set(itemId, turn)
     if (!transcript) settleTranscript(turn)
     turn.timer = setTimeout(() => {
@@ -212,17 +232,30 @@ export function createOmniRealtimeClient({
   }
 
   async function continueWithTools(turn) {
-    let silent = false
-    for (const call of turn.pendingCalls.splice(0)) {
+    const calls = turn.pendingCalls.splice(0)
+    let silent = calls.some(call => call.name === 'stay_quiet')
+    let acknowledgement
+    // A spoken message and a function call can share one model response.
+    // Drain the message without keeping the ESP32 in playback during a slow
+    // request. The next response can already buffer while this one plays.
+    if (splitToolSpeech && !silent && turn.speech.bytes) {
+      const part = turn.speech
+      part.toolName = calls[0].name
+      part.receipt = deferred()
+      acknowledgement = part.receipt.promise
+      turn.speech = part.next = speechPart()
+      turn.text = ''
+      part.stream.push(null)
+    }
+    for (const call of calls) {
       if (active !== turn) return
       const started = performance.now()
       let result
       try {
-        if (!tools.some(tool => tool.function?.name === call.name)) throw new Error('Unknown tool')
+        if (!link.tools.some(tool => tool.function?.name === call.name)) throw new Error('Unknown tool')
         const args = JSON.parse(call.arguments || '{}')
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid tool arguments')
         if (call.name === 'stay_quiet') {
-          silent = true
           result = { ok: true }
         } else {
           result = await executeTool(call.name, args, {
@@ -231,14 +264,19 @@ export function createOmniRealtimeClient({
           })
         }
       } catch {
-        result = { ok: false, error: '工具不可用或参数无效，请说明无法完成，不能猜测结果。' }
+        result = { ok: false, error: promptText('omni-tools#tool-failed') }
       }
       if (active !== turn) return
+      turn.timer.refresh()
       trace('omni.tool.done', { name: call.name, callId: call.call_id, turnId: turn.context?.turnId,
-        ok: result?.ok === true, elapsedMs: Math.round(performance.now() - started) })
+        spokenBeforeCall: Boolean(acknowledgement), ok: result?.ok === true, elapsedMs: Math.round(performance.now() - started) })
       send('conversation.item.create', {
         item: { type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(result) },
       })
+      // A running job has its own completion announcement from HarnessBridge.
+      // Suppress only the redundant "please wait" after confirmed playback.
+      if (call.name === 'ask_harness' && turn.calls.size === 1 && result?.ok === true
+        && result.status === 'running' && acknowledgement && await acknowledgement === 'played') silent = true
     }
     if (silent) finish(turn, 'silent')
     else requestResponse(turn)
@@ -270,6 +308,7 @@ export function createOmniRealtimeClient({
 
   function onEvent(event) {
     armIdleTimer()
+    if (event.type === 'session.updated') { onSessionUpdated?.(); return }
     if (event.type === 'input_audio_buffer.speech_started' && automatic) {
       if (link.speaking?.itemId === event.item_id && link.speaking) return
       cancel(active, 'server speech')
@@ -320,7 +359,10 @@ export function createOmniRealtimeClient({
         if (!event.delta || turn.pendingCalls.length) return
         const pcm = downsample24kTo16k(Buffer.from(event.delta, 'base64'), turn.carry)
         if (!pcm.length) return
+        // The watchdog bounds silence, not the length of a healthy audio stream.
+        turn.timer.refresh()
         turn.bytes += pcm.length
+        turn.speech.bytes += pcm.length
         if (turn.bytes > maxBytes) throw new Error('Omni response too long')
         if (!turn.audioStream.destroyed) turn.audioStream.push(pcm)
         break
@@ -340,7 +382,7 @@ export function createOmniRealtimeClient({
           void continueWithTools(turn).catch(error => {
             if (active === turn) finish(turn, 'failed', error)
           })
-        } else finish(turn, turn.bytes ? 'completed' : 'silent')
+        } else finish(turn, turn.speech.bytes ? 'completed' : 'silent')
         break
       }
     }
@@ -349,9 +391,11 @@ export function createOmniRealtimeClient({
   function flushImage() {
     const input = currentInput
     if (!input?.image || !input.sent || !connected()) return
-    send('input_image_buffer.append', { image: input.image.toString('base64') })
-    trace('omni.image.attached', { bytes: input.image.length })
+    const { jpeg, onSent } = input.image
+    send('input_image_buffer.append', { image: jpeg.toString('base64') })
+    trace('omni.image.attached', { bytes: jpeg.length })
     input.image = undefined
+    onSent?.()
   }
 
   function upload(pcm) {
@@ -361,15 +405,17 @@ export function createOmniRealtimeClient({
   }
 
   async function configure(owner) {
-    const instructions = (await loadInstructions?.())?.trim()
+    const settings = await loadInstructions?.()
     if (link !== owner) return
+    const instructions = (typeof settings === 'string' ? settings : settings?.instructions)?.trim()
+    owner.tools = settings?.tools ?? tools
     send('session.update', {
       session: {
         modalities: ['text', 'audio'], voice,
         input_audio_format: 'pcm16', output_audio_format: 'pcm16',
         input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
         ...(instructions && { instructions }),
-        ...(tools.length && { tools }),
+        ...(owner.tools.length && { tools: owner.tools }),
         turn_detection: automatic ? { type: vad, silence_duration_ms: silenceDurationMs } : null,
       },
     })
@@ -400,6 +446,7 @@ export function createOmniRealtimeClient({
           void configure(owner).catch(() => disconnect('configuration failed', owner))
         } else if (event.type === 'session.updated') {
           owner.ready = true
+          onSessionUpdated?.()
           clearTimeout(owner.timeout)
           if (currentInput && !currentInput.invalid) {
             for (const pcm of currentInput.pending.splice(0)) upload(pcm)
@@ -426,6 +473,12 @@ export function createOmniRealtimeClient({
     get vad() { return vad },
     get speaking() { return Boolean(link?.speaking) },
     prewarm: ensureConnected,
+    updateInstructions(instructions, nextTools) {
+      if (!connected() || active || link.speaking || pendingTranscripts.size || (!automatic && currentInput)) return false
+      send('session.update', { session: { instructions, ...(nextTools && { tools: nextTools }) } })
+      if (nextTools) link.tools = nextTools
+      return true
+    },
     interrupt() { cancel(active, 'local barge in') },
 
     beginSpeech() {
@@ -437,11 +490,11 @@ export function createOmniRealtimeClient({
       void ensureConnected().catch(() => {})
     },
 
-    attachImage(jpeg) {
+    attachImage(jpeg, onSent) {
       if (!Buffer.isBuffer(jpeg) || !jpeg.length || jpeg.length > 190_000 || closed) return
       if (automatic) currentInput ??= { pending: [], bytes: 0 }
       if (!currentInput || currentInput.invalid) return
-      currentInput.image = jpeg
+      currentInput.image = { jpeg, onSent }
       try { flushImage() } catch { disconnect('image upload failed') }
     },
 

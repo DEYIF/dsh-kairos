@@ -109,6 +109,8 @@ describe('tool description overrides', () => {
     expect(registered).toHaveLength(3)
     expect(record.description).toBe('注册路径自定义说明。')
     expect(record.parameters.properties.limit.description).toBe('注册路径数量说明')
+    const fallback = registered.find(tool => tool.name === 'kairos_fact_deliver')
+    expect(fallback?.description).toBe(readToolDescription('config', 'kairos_fact_deliver'))
     dispose()
   })
 

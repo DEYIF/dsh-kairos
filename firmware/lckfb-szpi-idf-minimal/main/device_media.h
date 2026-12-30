@@ -5,6 +5,13 @@
 #include <stddef.h>
 #include <string.h>
 
+/* The first 20 ms Opus packet is already held by the player. Wait at most
+ * 60 ms for the remaining five packets of the gateway's 120 ms lead. */
+static inline bool device_wifi_buffering(unsigned queued, uint32_t elapsed_ms)
+{
+    return queued < 5 && elapsed_ms < 60;
+}
+
 /* Both sequence number and timestamp use big endian, and wrap independently. */
 static inline void device_write_u32(uint8_t *target, uint32_t value)
 {
@@ -90,4 +97,11 @@ static inline bool device_video_can_send(bool active, uint32_t now, uint32_t cap
                                           unsigned urgent, unsigned queued_audio)
 {
     return active && now - captured < DEVICE_VIDEO_MAX_AGE_MS && !urgent && !queued_audio;
+}
+
+/* A short TLS write or a burst of Opus packets can span multiple RTOS ticks.
+ * Pause this fragment while audio drains, within both the stall and frame budgets. */
+static inline bool device_wifi_video_wait(bool active, uint32_t now, uint32_t captured, uint32_t blocked_at)
+{
+    return active && now - captured < DEVICE_VIDEO_MAX_AGE_MS && now - blocked_at < 120;
 }

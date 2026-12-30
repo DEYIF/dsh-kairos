@@ -7,6 +7,8 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
+import config
+import pytest
 from config import FakeChatBackend, FakeEmbeddingBackend, ServiceConfig, load_prompt
 from memory_engine import MemoryEngine, _format_local_time
 
@@ -116,3 +118,26 @@ def test_load_prompt_hot_reload_and_fallback(tmp_path: Path) -> None:
     assert load_prompt(prompts_dir, "memo-gate", "FALLBACK_GATE") == "FALLBACK_GATE"
     (prompts_dir / "memo-gate.md").write_text("\ufeffGATE_DECISION_JSON: CUSTOM GATE OVERRIDE", encoding="utf-8")
     assert load_prompt(prompts_dir, "memo-gate", "FALLBACK_GATE") == "GATE_DECISION_JSON: CUSTOM GATE OVERRIDE"
+
+
+@pytest.mark.parametrize("name", ["memo-extract", "memo-gate", "rsi-curator"])
+def test_missing_or_invalid_overrides_use_the_shipped_markdown(tmp_path: Path, name: str) -> None:
+    default = (SERVICE_DIR.parent.parent / "config" / "prompts" / f"{name}.md").read_text(encoding="utf-8-sig").strip()
+    override = tmp_path / f"{name}.md"
+    assert load_prompt(tmp_path, name) == default
+    override.write_bytes(b"\xff")
+    assert load_prompt(tmp_path, name) == default
+    override.write_text("custom", encoding="utf-8-sig")
+    assert load_prompt(tmp_path, name) == "custom"
+    override.write_text("  ", encoding="utf-8")
+    assert load_prompt(tmp_path, name) == default
+
+
+def test_standalone_prompts_can_live_beside_the_service(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config, "DEFAULT_PROMPTS_DIR", tmp_path / "missing")
+    monkeypatch.setattr(config, "LOCAL_PROMPTS_DIR", tmp_path / "prompts")
+    with pytest.raises(FileNotFoundError, match="memo-gate.md"):
+        load_prompt(None, "memo-gate")
+    config.LOCAL_PROMPTS_DIR.mkdir()
+    (config.LOCAL_PROMPTS_DIR / "memo-gate.md").write_text("standalone gate", encoding="utf-8")
+    assert load_prompt(None, "memo-gate") == "standalone gate"

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { defaultToolDescription } from './tool-prompts.ts'
 import type { EmergentServices } from './emergent-services.ts'
 import type { FactTool } from './tools.ts'
 
@@ -32,7 +33,7 @@ export function agentTools(services: EmergentServices): FactTool[] {
   return [
     {
       name: 'kairos_watch',
-      description: '登记或修订持续观察的现场约定。已有可行动的需求和触发条件时直接调用。背景事实只作上下文，不自行添加义务。独立目标同次分别登记，返回生效的服务。仅存偏好不会启动观察。',
+      description: defaultToolDescription('kairos_watch'),
       schema: create,
       execute: (args, signal, inbox) => {
         const input = create.parse(args)
@@ -42,7 +43,7 @@ export function agentTools(services: EmergentServices): FactTool[] {
     },
     {
       name: 'kairos_offer',
-      description: '针对尚未满足的需要主动提供一次性建议或材料。由安装者决定是否接受，返回实际状态。不要另建重复工单。',
+      description: defaultToolDescription('kairos_offer'),
       schema: offer,
       execute: (args, signal, inbox) => {
         const { sourceId, ...draft } = offer.parse(args)
@@ -51,7 +52,7 @@ export function agentTools(services: EmergentServices): FactTool[] {
     },
     {
       name: 'kairos_service_feedback',
-      description: '按用户明确的评价调整指定服务。负面评价立即暂停，明确要求重新提供时恢复。对象不明时先澄清。',
+      description: defaultToolDescription('kairos_service_feedback'),
       schema: feedback,
       async execute(args, _signal, inbox) {
         const input = feedback.parse(args)

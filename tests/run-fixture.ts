@@ -50,7 +50,7 @@ export function setup(options: Partial<Grant> = {}, persistent = false) {
     return started.runId!
   }
   return {
-    grant, source, create, command, start,
+    root, grant, source, create, command, start,
     get store() { return store },
     get control() { return control },
     get now() { return now },
@@ -65,7 +65,12 @@ export function setup(options: Partial<Grant> = {}, persistent = false) {
       control = new RunControl(store, () => now)
     },
     observe(run: string, values: Record<string, Vote>, frame = 'frame-' + now, at = now) {
-      control.observe(run, at, frame, Object.entries(values).map(([id, value]) => ({ id, value, reason: 'fixture' })))
+      // Simulate a Worker accepting the configured line. RunControl alone only records evidence.
+      const events = control.observe(run, at, frame, Object.entries(values).map(([id, value]) => ({ id, value, reason: 'fixture' })))
+      for (const event of events) {
+        const goal = store.get('run', run)!.tracks.find(t => t.id === event.trackId)!.goal
+        control.remind(run, event.trackId, event.confirmedAt, goal.reminder)
+      }
     },
     close(run: string) {
       expect(command('finish', 'voice', run).status).toBe('finished')

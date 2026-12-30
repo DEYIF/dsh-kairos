@@ -374,7 +374,8 @@ test('Omni suppresses a bystander with stay_quiet and can play a direct turn wit
       sendPcm(board, 4, id, Buffer.alloc(640))
       board.send(JSON.stringify({ type: 'speech.end', id }))
       await expect.poll(() => onUtterance.mock.calls.length).toBe(id)
-      await expect.poll(async () => (await request('/health')).data.foregroundBusy).toBe(false)
+      // The audible reply reserves a short follow-up window for another question.
+      await expect.poll(async () => (await request('/health')).data.foregroundBusy, { timeout: 3500 }).toBe(false)
       expect(observations.list()).toHaveLength(id)
       expect(plays).toBe(id - 1)
       await expect.poll(() => prompt.mock.calls.length).toBe(id - 1)

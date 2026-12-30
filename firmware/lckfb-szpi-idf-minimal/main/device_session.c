@@ -19,10 +19,25 @@
 #define DEVICE_TRANSPORT "\"transport\":\"usb\","
 #else
 #include "device_wifi.h"
+#include "esp_wifi.h"
 #include "esp_websocket_client.h"
 #include "kairos_secrets.h"
-#define DEVICE_FW "duplex-5"
-#define DEVICE_TRANSPORT ""
+#ifndef KAIROS_WIFI_URL
+#define KAIROS_WIFI_URL KAIROS_DEVICE_GATEWAY_URL
+#endif
+#if KAIROS_WEBRTC
+#include "kairos_rtc.h"
+#include "device_rtc_play.h"
+#define DEVICE_FW "duplex-8-webrtc"
+#define DEVICE_TRANSPORT "\"transport\":\"webrtc\","
+static device_rtc_play_t rtc_play;
+static uint32_t rtc_rx, rtc_lost, rtc_late;
+static uint8_t *rtc_sdp;
+static atomic_bool signaling;
+#else
+#define DEVICE_FW "duplex-7-wifi"
+#define DEVICE_TRANSPORT "\"transport\":\"wifi\","
+#endif
 #endif
 #include "driver/gpio.h"
 #include "esp_event.h"
@@ -52,8 +67,11 @@
 #define ENROLLMENT_VOICE_SECONDS 4
 
 static const char *TAG = "kairos-session";
+static void local_stop(void);
 #if !KAIROS_USB_SERIAL
 static esp_websocket_client_handle_t socket_client;
+static atomic_bool wifi_ready;
+static atomic_uint playback_stalls, max_audio_send_ms;
 #endif
 static char boot_id[17];
 static char build_id[CONFIG_APP_RETRIEVE_LEN_ELF_SHA + 1];
@@ -168,6 +186,8 @@ static bool send_text(const char *json)
     atomic_fetch_add(&urgent_writers, 1);
 #if KAIROS_USB_SERIAL
     bool sent = device_usb_send(KDU_TEXT, (const uint8_t *)json, length);
+#elif KAIROS_WEBRTC
+    bool sent = kairos_rtc_send_data(false, false, (const uint8_t *)json, length);
 #else
     bool sent = esp_websocket_client_is_connected(socket_client) &&
                 esp_websocket_client_send_text(socket_client, json, length, pdMS_TO_TICKS(1000)) == length;
@@ -181,6 +201,14 @@ static bool send_bytes_timeout(const uint8_t *bytes, size_t length, uint32_t tim
 #if KAIROS_USB_SERIAL
     (void)timeout_ms;
     return device_usb_send(KDU_BINARY, bytes, length);
+#elif KAIROS_WEBRTC
+    (void)timeout_ms;
+    if (length <= HEADER || !device_hw_display_ready() || !atomic_load(&online) ||
+        !atomic_load(&autonomous)) return false;
+    if (bytes[0] == CONTINUOUS_OPUS) {
+        return kairos_rtc_send_opus(bytes + HEADER, length - HEADER, read_id(bytes));
+    }
+    return kairos_rtc_send_data(bytes[0] == DEVICE_VIDEO_FRAGMENT_TYPE, true, bytes, length);
 #else
     return device_hw_display_ready() && atomic_load(&online) && atomic_load(&autonomous) &&
            esp_websocket_client_send_bin(socket_client, (const char *)bytes, length, pdMS_TO_TICKS(timeout_ms)) == (int)length;
@@ -190,8 +218,16 @@ static bool send_bytes_timeout(const uint8_t *bytes, size_t length, uint32_t tim
 static bool send_bytes(const uint8_t *bytes, size_t length)
 {
     atomic_fetch_add(&urgent_writers, 1);
+#if !KAIROS_USB_SERIAL
+    uint32_t before = clock_ms();
+#endif
     bool sent = send_bytes_timeout(bytes, length, 1200);
     atomic_fetch_sub(&urgent_writers, 1);
+#if !KAIROS_USB_SERIAL
+    unsigned elapsed = clock_ms() - before;
+    unsigned peak = atomic_load(&max_audio_send_ms);
+    while (elapsed > peak && !atomic_compare_exchange_weak(&max_audio_send_ms, &peak, elapsed)) {}
+#endif
     if (!sent) atomic_fetch_add(&audio_send_errors, 1);
     return sent;
 }
@@ -419,19 +455,33 @@ static void on_command(const uint8_t *bytes, size_t length)
         send_text(status);
         ESP_LOGI(TAG, "gateway ready stream=%d chunks=%d", atomic_load(&stream_audio), atomic_load(&video_chunks));
     } else if (type && strcmp(type, "clock.ping") == 0 && atomic_load(&online)) {
-        char pong[525];
+        char pong[768];
+        char link[236] = "";
+#if !KAIROS_USB_SERIAL
+        int rssi = 0;
+        if (esp_wifi_sta_get_rssi(&rssi) != ESP_OK) rssi = 0;
+        snprintf(link, sizeof(link), ",\"wifiRssiDbm\":%d,\"maxAudioSendMs\":%u,\"playbackStalls\":%u",
+                 rssi, atomic_load(&max_audio_send_ms), atomic_load(&playback_stalls));
+#if KAIROS_WEBRTC
+        size_t used = strlen(link);
+        snprintf(link + used, sizeof(link) - used,
+                 ",\"rtcRx\":%lu,\"rtcLost\":%lu,\"rtcLate\":%lu,\"rtcTxDropped\":%lu",
+                 (unsigned long)rtc_rx, (unsigned long)rtc_lost, (unsigned long)rtc_late,
+                 (unsigned long)kairos_rtc_tx_dropped());
+#endif
+#endif
         snprintf(pong, sizeof(pong), "{\"type\":\"clock.pong\",\"id\":%lu,\"clockMs\":%lu,"
                  "\"dmaLargest\":%u,\"internalFree\":%u,\"wsStackLeft\":%u,"
                  "\"audioOverruns\":%u,\"framesSent\":%u,\"framesDropped\":%u,"
                  "\"audioEncodeErrors\":%u,\"audioSendErrors\":%u,\"videoAckTimeouts\":%u,"
-                 "\"videoAcks\":%u,\"videoPreempted\":%u,\"maxVideoSendMs\":%u}",
+                 "\"videoAcks\":%u,\"videoPreempted\":%u,\"maxVideoSendMs\":%u%s}",
                  (unsigned long)id, (unsigned long)clock_ms(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned)uxTaskGetStackHighWaterMark(NULL),
                  atomic_load(&uplink_overruns), atomic_load(&jpeg_sent), atomic_load(&jpeg_dropped),
                  atomic_load(&audio_encode_errors), atomic_load(&audio_send_errors), atomic_load(&video_timeouts),
-                 atomic_load(&video_acks), atomic_load(&video_preempted), atomic_load(&max_video_send_ms));
+                 atomic_load(&video_acks), atomic_load(&video_preempted), atomic_load(&max_video_send_ms), link);
         send_text(pong);
     } else if (type && strcmp(type, "video.ack") == 0 && atomic_load(&video_chunks)) {
         portENTER_CRITICAL(&video_lock);
@@ -483,6 +533,15 @@ static void on_command(const uint8_t *bytes, size_t length)
             }
         } else if (strcmp(type, "play") == 0) {
             uint32_t previous = atomic_load(&playing);
+#if KAIROS_WEBRTC
+            const cJSON *origin = cJSON_GetObjectItemCaseSensitive(root, "rtpTimestamp");
+            if (!cJSON_IsNumber(origin) || origin->valuedouble < 0 || origin->valuedouble > UINT32_MAX ||
+                floor(origin->valuedouble) != origin->valuedouble) {
+                send_status("play.done", id, "failed", "invalid Opus audio");
+                cJSON_Delete(root);
+                return;
+            }
+#endif
             if (!atomic_load(&autonomous)) send_status("play.done", id, "failed", "privacy mode");
             else if (!device_hw_audio_ready()) send_status("play.done", id, "failed", "speaker unavailable");
             else if (previous != 0 || current_enrollment().id || atomic_load(&enrollment_capture)) {
@@ -495,15 +554,33 @@ static void on_command(const uint8_t *bytes, size_t length)
                 atomic_store(&playback_samples, 0);
                 atomic_store(&playing, id);
                 if (!atomic_load(&autonomous)) finish_play(id, "interrupted", NULL);
+#if KAIROS_WEBRTC
+                else {
+                    rtc_play = (device_rtc_play_t){ .id = id, .next_timestamp = (uint32_t)origin->valuedouble };
+                    char ready[64];
+                    snprintf(ready, sizeof(ready), "{\"type\":\"play.ready\",\"id\":%lu}", (unsigned long)id);
+                    if (!send_text(ready)) finish_play(id, "failed", "speaker busy");
+                }
+#endif
             }
         } else if (strcmp(type, "play.end") == 0 && atomic_load(&playing) == id) {
             const cJSON *samples = cJSON_GetObjectItemCaseSensitive(root, "samples");
+#if KAIROS_WEBRTC
+            if (!cJSON_IsNumber(samples) || samples->valueint <= 0 || samples->valueint % RTC_PCM ||
+                id != rtc_play.id || rtc_play.expected) {
+                finish_play(id, "failed", "playback sample count mismatch");
+            } else {
+                rtc_play.expected = (uint32_t)samples->valueint / RTC_PCM;
+                rtc_play.ended_ms = clock_ms();
+            }
+#else
             struct playback_item item = {
                 .id = id,
                 .generation = atomic_load(&playback_generation),
                 .total_samples = cJSON_IsNumber(samples) && samples->valueint > 0 ? samples->valueint : 0,
             };
             if (xQueueSend(playback_queue, &item, 0) != pdTRUE) finish_play(id, "failed", "playback buffer full");
+#endif
         } else if (strcmp(type, "cancel") == 0) {
             finish_play(id, "interrupted", NULL);
             uint32_t sense = id;
@@ -552,34 +629,131 @@ static bool send_hello(void)
 }
 
 #if !KAIROS_USB_SERIAL
+static void wifi_session_lost(void)
+{
+    // A single loss can report DISCONNECTED, CLOSED, FINISH and a station event.
+    // Revoke media immediately. Defer I2C and codec work to the power task.
+    if (!atomic_exchange(&online, false)) return;
+    atomic_fetch_add(&connection, 1);
+    local_stop();
+    ESP_LOGW(TAG, "gateway disconnected, standby");
+}
+
+#if KAIROS_WEBRTC
+static bool rtc_media_enabled(void)
+{
+    return atomic_load(&signaling) && atomic_load(&online) &&
+           atomic_load(&autonomous) && device_hw_display_ready();
+}
+
+static bool rtc_offer(const char *sdp, size_t length)
+{
+    if (!atomic_load(&signaling) || !length || length >= 8192) return false;
+    cJSON *offer = cJSON_CreateObject();
+    char *copy = strndup(sdp, length);
+    bool ok = copy && offer && cJSON_AddStringToObject(offer, "type", "rtc.offer") &&
+              cJSON_AddNumberToObject(offer, "version", 1) &&
+              cJSON_AddStringToObject(offer, "deviceId", KAIROS_DEVICE_ID) &&
+              cJSON_AddStringToObject(offer, "sdp", copy);
+    char *json = ok ? cJSON_PrintUnformatted(offer) : NULL;
+    free(copy);
+    cJSON_Delete(offer);
+    if (!json) return false;
+    int size = strlen(json);
+    bool sent = size <= 12288 && atomic_load(&signaling) &&
+                esp_websocket_client_send_text(socket_client, json, size, pdMS_TO_TICKS(2000)) == size;
+    cJSON_free(json);
+    return sent;
+}
+
+static void rtc_closed(void)
+{
+    wifi_session_lost();
+    // Request a new authenticated offer/answer exchange if only UDP failed.
+    if (atomic_exchange(&signaling, false) && esp_websocket_client_is_connected(socket_client)) {
+        const char reset[] = "{\"type\":\"rtc.reset\"}";
+        esp_websocket_client_send_text(socket_client, reset, sizeof(reset) - 1, pdMS_TO_TICKS(500));
+    }
+}
+
+static void rtc_opened(void)
+{
+    rtc_play = (device_rtc_play_t){0};
+    if (!atomic_load(&signaling) || !send_hello()) rtc_closed();
+}
+
+static void rtc_control(bool video, bool binary, const uint8_t *bytes, size_t length)
+{
+    if (video || binary || !length || length > 2048 || !atomic_load(&signaling)) return;
+    on_command(bytes, length);
+}
+
+static void rtc_opus(const uint8_t *bytes, size_t length, uint32_t timestamp)
+{
+    uint32_t id = atomic_load(&playing);
+    uint32_t missing;
+    if (!rtc_media_enabled() || !length || length > DEVICE_OPUS_MAX_PACKET ||
+        !device_rtc_packet(&rtc_play, id, timestamp, &missing)) {
+        rtc_late++;
+        return;
+    }
+    rtc_lost += missing;
+    rtc_rx++;
+    uint8_t packet[HEADER + DEVICE_OPUS_MAX_PACKET];
+    write_header(packet, PLAY_OPUS, id);
+    memcpy(packet + HEADER, bytes, length);
+    on_media(packet, HEADER + length);
+}
+
+static void rtc_tick(void)
+{
+    if (!rtc_play.expected || rtc_play.id != atomic_load(&playing)) return;
+    device_rtc_tail_t tail = device_rtc_tail(&rtc_play, clock_ms());
+    if (tail == RTC_WAIT) return;
+    if (rtc_play.received < rtc_play.expected) rtc_lost += rtc_play.expected - rtc_play.received;
+    struct playback_item item = {
+        .id = rtc_play.id,
+        .generation = atomic_load(&playback_generation),
+        // Drain audio already queued, but never acknowledge a damaged turn as played.
+        .total_samples = tail == RTC_COMPLETE ? rtc_play.expected * RTC_PCM : UINT32_MAX,
+    };
+    rtc_play = (device_rtc_play_t){0};
+    if (xQueueSend(playback_queue, &item, 0) != pdTRUE) finish_play(item.id, "failed", "playback buffer full");
+}
+#endif
+
 static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *data)
 {
     (void)arg;
     (void)base;
+#if KAIROS_WEBRTC
+    uint8_t *inbound = rtc_sdp;
+    const size_t capacity = 8192;
+#else
     static uint8_t inbound[2048];
+    const size_t capacity = sizeof(inbound);
+#endif
     static int message_kind;
     static size_t inbound_length;
     if (event == WEBSOCKET_EVENT_CONNECTED) {
-        send_hello();
+#if KAIROS_WEBRTC
+        if (atomic_load(&wifi_ready)) {
+            atomic_store(&signaling, true);
+            if (!kairos_rtc_start()) rtc_closed();
+        }
+#else
+        if (atomic_load(&wifi_ready)) send_hello();
+#endif
     } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED ||
                event == WEBSOCKET_EVENT_FINISH) {
-        // A local stop can emit FINISH without a preceding disconnect.
-        atomic_store(&online, false);
-        atomic_store(&video_streaming, false);
-        reset_video();
-        atomic_fetch_add(&capture_epoch, 1);
-        if (device_hw_camera_active()) device_hw_camera_sleep();
-        atomic_fetch_add(&connection, 1);
-        atomic_store(&playing, 0);
-        device_hw_audio_stop();
-        atomic_store(&sense_id, 0);
-        atomic_store(&speaking, 0);
-        atomic_store(&sense_audio_armed, false);
-        clear_enrollment(0);
+#if KAIROS_WEBRTC
+        atomic_store(&signaling, false);
+        kairos_rtc_stop();
+#endif
+        wifi_session_lost();
         inbound_length = 0;
         message_kind = 0;
-        ESP_LOGW(TAG, "gateway disconnected");
-    } else if (event == WEBSOCKET_EVENT_DATA) {
+    } else if (event == WEBSOCKET_EVENT_DATA && atomic_load(&wifi_ready)) {
         const esp_websocket_event_data_t *frame = data;
         if (frame->op_code >= 8) return;
         if (frame->payload_offset == 0 && (frame->op_code == 1 || frame->op_code == 2)) {
@@ -587,15 +761,20 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
             inbound_length = 0;
         }
         if (!message_kind || frame->data_len < 0 ||
-            (size_t)frame->data_len > sizeof(inbound) - inbound_length) {
+            (size_t)frame->data_len > capacity - inbound_length) {
             message_kind = 0;
             return;
         }
         if (frame->data_len) memcpy(inbound + inbound_length, frame->data_ptr, frame->data_len);
         inbound_length += frame->data_len;
         if (frame->fin && frame->payload_offset + frame->data_len == frame->payload_len) {
+#if KAIROS_WEBRTC
+            if (message_kind != 1 || inbound_length >= capacity || !atomic_load(&signaling) ||
+                !kairos_rtc_answer((const char *)inbound, inbound_length)) rtc_closed();
+#else
             if (message_kind == 1) on_command(inbound, inbound_length);
             if (message_kind == 2) on_media(inbound, inbound_length);
+#endif
             message_kind = 0;
         }
     }
@@ -611,11 +790,28 @@ static void play_task(void *arg)
     unsigned started_connection = 0;
     unsigned written_samples = 0;
     while (true) {
+#if !KAIROS_USB_SERIAL
+        uint32_t waiting_since = clock_ms();
+#endif
         if (xQueueReceive(playback_queue, &item, portMAX_DELAY) != pdTRUE) continue;
         if (!atomic_load(&online) || !atomic_load(&autonomous) || atomic_load(&playing) != item.id) continue;
         unsigned session = atomic_load(&connection);
         if (item.generation != atomic_load(&playback_generation)) continue;
         bool started = item.generation == started_generation && started_connection == session;
+#if !KAIROS_USB_SERIAL
+        if (started && item.length && clock_ms() - waiting_since > 40) atomic_fetch_add(&playback_stalls, 1);
+        if (!started && item.opus && item.length) {
+            // The gateway bursts up to six packets before pacing. Gather only
+            // that lead, with a hard deadline for short or delayed responses.
+            uint32_t first = clock_ms();
+            while (device_wifi_buffering(uxQueueMessagesWaiting(playback_queue), clock_ms() - first) &&
+                   item.id == atomic_load(&playing) && item.generation == atomic_load(&playback_generation)) {
+                vTaskDelay(1);
+            }
+            if (!atomic_load(&online) || !atomic_load(&autonomous) || item.id != atomic_load(&playing) ||
+                session != atomic_load(&connection) || item.generation != atomic_load(&playback_generation)) continue;
+        }
+#endif
         if (!item.length) {
             if (started) {
                 // A final block may still be draining through TX DMA.
@@ -723,11 +919,15 @@ static bool video_turn_available(void)
     return available;
 }
 
+static bool video_current(unsigned epoch)
+{
+    return video_requested() && epoch == atomic_load(&video_epoch) &&
+           !atomic_load(&sense_id) && !atomic_load(&enrollment_capture);
+}
+
 static bool video_slot(unsigned epoch, uint32_t stamp)
 {
-    bool active = video_requested() && epoch == atomic_load(&video_epoch) &&
-                  !atomic_load(&sense_id) && !atomic_load(&enrollment_capture);
-    return device_video_can_send(active, clock_ms(), stamp, atomic_load(&urgent_writers),
+    return device_video_can_send(video_current(epoch), clock_ms(), stamp, atomic_load(&urgent_writers),
                                  uxQueueMessagesWaiting(uplink_queue));
 }
 
@@ -763,10 +963,17 @@ static bool send_video(unsigned epoch, uint32_t sequence, uint32_t stamp,
         size_t count = device_video_pack(packet, sizeof(packet), sequence, stamp, jpeg, length, offset);
         if (!count) return false;
         offset += count - DEVICE_VIDEO_HEADER;
-        /* Give the audio and mode queues a scheduling opportunity between
-         * complete messages. A single current Opus frame isn't a backlog. */
+        /* Never send a fragment ahead of waiting audio or a mode change. */
         if (!video_slot(epoch, stamp)) {
+#if KAIROS_USB_SERIAL
             vTaskDelay(1);
+#else
+            uint32_t blocked_at = clock_ms();
+            while (device_wifi_video_wait(video_current(epoch), clock_ms(), stamp, blocked_at)) {
+                vTaskDelay(1);
+                if (video_slot(epoch, stamp)) break;
+            }
+#endif
             if (!video_slot(epoch, stamp)) {
                 atomic_fetch_add(&video_preempted, 1);
                 return false;
@@ -1096,6 +1303,9 @@ static void local_stop(void)
     atomic_store(&stopping, true);
     atomic_store(&autonomous, false);
     device_hw_set_privacy(true);
+#if KAIROS_WEBRTC
+    kairos_rtc_clear_media();
+#endif
     atomic_store(&video_streaming, false);
     reset_video();
     atomic_fetch_add(&capture_epoch, 1);
@@ -1161,9 +1371,9 @@ static void mode_task(void *arg)
 
 static void start_local_capture(void)
 {
-    if (!device_hw_display_ready()) return;
+    if (!device_hw_display_ready() || !atomic_load(&online)) return;
 #if KAIROS_USB_SERIAL
-    if (!atomic_load(&online) || !device_usb_alive()) return;
+    if (!device_usb_alive()) return;
 #endif
     device_hw_set_privacy(false);
     atomic_fetch_add(&capture_epoch, 1);
@@ -1178,9 +1388,9 @@ static void button_task(void *arg)
     while (true) {
         bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
         device_button_event_t event = device_button_update(&button, pressed, clock_ms(), atomic_load(&autonomous));
-        bool available = device_hw_display_ready();
+        bool available = device_hw_display_ready() && atomic_load(&online);
 #if KAIROS_USB_SERIAL
-        available = available && device_usb_alive() && atomic_load(&online);
+        available = available && device_usb_alive();
 #endif
         if (event == BUTTON_STOP || (atomic_load(&autonomous) && !available)) {
             local_stop();
@@ -1297,6 +1507,7 @@ static void on_usb_disconnected(void)
 #else
 static void on_wifi_connected(void)
 {
+    atomic_store(&wifi_ready, true);
     ESP_LOGI(TAG, "wifi ready, internal free=%zu largest=%zu",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -1310,11 +1521,13 @@ static void on_wifi_connected(void)
 
 static void on_wifi_disconnected(void)
 {
-    atomic_store(&online, false);
-    atomic_store(&video_streaming, false);
-    reset_video();
+    atomic_store(&wifi_ready, false);
+#if KAIROS_WEBRTC
+    atomic_store(&signaling, false);
+    kairos_rtc_stop();
+#endif
+    wifi_session_lost();
     // Stop even during reconnect backoff before the next GOT_IP starts a new task.
-    if (device_hw_camera_active()) device_hw_camera_sleep();
     if (socket_client) {
         esp_websocket_client_stop(socket_client);
     }
@@ -1340,14 +1553,22 @@ esp_err_t device_session_start(void)
     if (!playback_queue || !sense_queue || !uplink_queue) return ESP_ERR_NO_MEM;
 
 #if !KAIROS_USB_SERIAL
-    const esp_websocket_client_config_t config = {
-        .uri = KAIROS_DEVICE_GATEWAY_URL,
-        .headers = "Authorization: Bearer " KAIROS_DEVICE_GATEWAY_TOKEN "\r\n",
-#ifdef KAIROS_DEVICE_GATEWAY_CERT
-        .cert_pem = KAIROS_DEVICE_GATEWAY_CERT,
+    if (strncmp(KAIROS_WIFI_URL, "wss://", 6) != 0) return ESP_ERR_INVALID_ARG;
+#if KAIROS_WEBRTC
+    if (!opus_ready) return ESP_FAIL;
+    rtc_sdp = heap_caps_malloc(8192, external);
+    if (!rtc_sdp) return ESP_ERR_NO_MEM;
+    ESP_ERROR_CHECK(kairos_rtc_init((kairos_rtc_callbacks_t){
+        .offer = rtc_offer, .opened = rtc_opened, .closed = rtc_closed, .media_enabled = rtc_media_enabled,
+        .opus = rtc_opus, .data = rtc_control, .tick = rtc_tick,
+    }));
 #endif
-        .network_timeout_ms = 8000, .reconnect_timeout_ms = 3000, .enable_close_reconnect = true,
-        .ping_interval_sec = 10, .task_stack = 8192, .buffer_size = 2048,
+    const esp_websocket_client_config_t config = {
+        .uri = KAIROS_WIFI_URL,
+        .headers = "Authorization: Bearer " KAIROS_DEVICE_GATEWAY_TOKEN "\r\n",
+        .cert_pem = KAIROS_DEVICE_GATEWAY_CERT,
+        .network_timeout_ms = 5000, .reconnect_timeout_ms = 1500, .enable_close_reconnect = true,
+        .ping_interval_sec = 3, .pingpong_timeout_sec = 5, .task_stack = 8192, .buffer_size = 2048,
     };
     socket_client = esp_websocket_client_init(&config);
     if (!socket_client) return ESP_FAIL;

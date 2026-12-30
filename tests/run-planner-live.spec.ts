@@ -3,7 +3,7 @@ import { RunControl } from '../src/run-control.ts'
 import jpeg from 'jpeg-js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { definitionSchema, type Agreement, type Grant, type Run, type Source } from '../src/agreements.ts'
-import { RunPlanner, type IntentContext } from '../src/run-planner.ts'
+import { RunPlanner, type IntentContext } from './legacy-planner.ts'
 
 // Optional real inference on synthetic prompts and generated geometry only.
 // No disk-backed runtime, device, inbox, user configuration or delivery access.

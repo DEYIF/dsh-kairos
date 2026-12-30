@@ -4,9 +4,10 @@ import hashlib
 import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -17,29 +18,52 @@ if VENDOR_MPA.is_dir() and str(VENDOR_MPA) not in sys.path:
 from memoproagent.backends.base import GenerationConfig, Message, l2_normalize  # noqa: E402
 
 
-DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "config" / "prompts"
+SERVICE_DIR = Path(__file__).resolve().parent
+LOCAL_PROMPTS_DIR = SERVICE_DIR / "prompts"
+DEFAULT_PROMPTS_DIR = (
+    SERVICE_DIR.parent.parent / "config" / "prompts" if SERVICE_DIR.parent.name == "services" else LOCAL_PROMPTS_DIR
+)
+DEFAULT_LLM_BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
+QWEN_HOSTS = {
+    "maas.qianwenaiapi.com", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+}
 
 
-def resolve_api_key() -> str:
-    for name in ("MEMO_RSI_API_KEY", "KAIROS_VLM_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY"):
+def resolve_api_key(base_url: str) -> str:
+    # An explicit service key also supports custom OpenAI-compatible endpoints.
+    # Never reuse another provider's ambient credentials for such endpoints.
+    explicit = os.environ.get("MEMO_RSI_API_KEY", "").strip()
+    if explicit:
+        return explicit
+    endpoint = urlsplit(base_url)
+    if endpoint.scheme != "https" or endpoint.username is not None or endpoint.port not in (None, 443):
+        return ""
+    if endpoint.hostname == "api.openai.com":
+        return os.environ.get("OPENAI_API_KEY", "").strip()
+    if endpoint.hostname not in QWEN_HOSTS:
+        return ""
+    for name in ("KAIROS_VLM_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY"):
         val = os.environ.get(name, "").strip()
         if val:
             return val
     return ""
 
 
-def load_prompt(prompts_dir: Path | None, name: str, fallback: str) -> str:
-    """Hot-load an editable prompt override from config/prompts/<name>.md with clean fallback."""
-    if prompts_dir is not None:
-        candidate = prompts_dir / f"{name}.md"
+def load_prompt(prompts_dir: Path | None, name: str, fallback: str | None = None) -> str:
+    """Prefer editable overrides, then the shipped Markdown. Respect explicit legacy fallbacks."""
+    roots = (prompts_dir,) if fallback is not None else (prompts_dir, DEFAULT_PROMPTS_DIR, LOCAL_PROMPTS_DIR)
+    for root in dict.fromkeys(roots):
+        if root is None:
+            continue
         try:
-            if candidate.is_file():
-                text = candidate.read_text(encoding="utf-8-sig").strip()
-                if text:
-                    return text
-        except Exception:
-            pass
-    return fallback
+            text = (root / f"{name}.md").read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            continue
+        if text:
+            return text
+    if fallback is not None:
+        return fallback
+    raise FileNotFoundError(f"Missing {name}.md. Install config/prompts or set MEMO_RSI_PROMPTS_DIR.")
 
 
 @dataclass(frozen=True)
@@ -50,7 +74,7 @@ class ServiceConfig:
     llm_model: str
     gate_model: str
     embed_model: str
-    api_key: str
+    api_key: str = field(repr=False)
     prompts_dir: Path = DEFAULT_PROMPTS_DIR
     host: str = "127.0.0.1"
     port: int = 8795
@@ -61,12 +85,13 @@ class ServiceConfig:
         raw_dir = data_dir or Path(os.environ.get("MEMO_RSI_DATA_DIR", "./data/memo-rsi")).expanduser()
         raw_prompts = os.environ.get("MEMO_RSI_PROMPTS_DIR", "").strip()
         prompts_dir = Path(raw_prompts).expanduser().resolve() if raw_prompts else DEFAULT_PROMPTS_DIR
-        api_key = resolve_api_key()
+        base_url = os.environ.get("MEMO_RSI_LLM_BASE_URL", DEFAULT_LLM_BASE_URL).strip().rstrip("/")
+        api_key = resolve_api_key(base_url)
         chosen_backend = (backend or os.environ.get("MEMO_RSI_BACKEND") or ("qwen" if api_key else "fake")).strip().lower()
         return cls(
             data_dir=raw_dir.resolve(),
             backend=chosen_backend,
-            llm_base_url=os.environ.get("MEMO_RSI_LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/"),
+            llm_base_url=base_url,
             llm_model=os.environ.get("MEMO_RSI_LLM_MODEL", "qwen4-35b-a3b").strip(),
             gate_model=os.environ.get("MEMO_RSI_GATE_MODEL", "qwen3.8-flash").strip(),
             embed_model=os.environ.get("MEMO_RSI_EMBED_MODEL", "qwen3.7-text-embedding-flash").strip(),

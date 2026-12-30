@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { describeRun, duration, elapsedMs, fail, meetingTime, ok, trusted } from './agreements.ts'
+import { canCite, describeRun, duration, elapsedMs, evidenceFingerprint, evidenceLimits, fail, meetingTime, ok, trusted } from './agreements.ts'
 import type { Action, Agreement, Definition, Grant, Plan, Result, Run, Source, Track, Vote } from './agreements.ts'
 import { eligible, finishTrack, openEpisode, recordVote, tickAt } from './episodes.ts'
 import { buildReport } from './run-report.ts'
@@ -20,14 +20,40 @@ function key(...args: unknown[]) {
   return createHash('sha256').update(JSON.stringify(args)).digest('hex').slice(0, 32)
 }
 
+function groupScope(s?: Source) {
+  return s?.channel === 'feishu' && s.chat ? key(s.epoch, s.appId, s.tenantKey, s.chat) : undefined
+}
+
 export type Reading = { id: string; value: Vote; reason: string; preceding?: { at: number; value: Vote } }
-type NewAction = Pick<Action, 'purpose' | 'content'> & Partial<Pick<Action, 'channel' | 'run' | 'sourceId' | 'track' | 'validUntil' | 'recipient'>>
+type NewAction = Pick<Action, 'purpose' | 'content'> & Partial<Pick<Action, 'channel' | 'run' | 'sourceId' | 'track' | 'validUntil' | 'recipient' | 'observationEpoch'>>
 
 export class RunControl {
+  studyPermit?: (a: Action) => boolean
+  studyDispatch?: (a: Action) => boolean
+  studyDeferred?: (id: string) => void
+  studyStarted?: (a: Action, at: number) => void
+  studyReserved?: (s: Source, plan: Plan) => boolean
   constructor(readonly store: RunStore, readonly now: () => number = Date.now) {}
   get grant() { return this.store.get('grant')! }
   open() { return this.store.open(this.grant.epoch) }
   waiting() { return this.store.list('agreement', this.grant.epoch).filter(a => a.state === 'waiting') }
+
+  private scope(a: Agreement) {
+    if (a.channel !== 'feishu') return
+    return a.groupScope ?? groupScope(this.store.get('origin', a.sourceId))
+  }
+
+  // The global binding can listen to multiple groups. Each incoming group
+  // still gets its own candidate list, even for the same sender and title.
+  candidates(s: Source) {
+    const agreements = this.waiting()
+    const runs = this.open()
+    if (s.channel !== 'feishu') return { agreements, runs }
+    const group = groupScope(s)
+    const visible = agreements.filter(a => a.channel === 'voice' || (group && this.scope(a) === group))
+    const ids = new Set(visible.map(a => a.id))
+    return { agreements: visible, runs: runs.filter(r => ids.has(r.agreement)) }
+  }
 
   setGrant(change: Omit<Grant, 'epoch' | 'since'>) {
     const old = this.store.get('grant')
@@ -123,6 +149,33 @@ export class RunControl {
       (d.durationSeconds ? '。到点后30秒内未回应会自动结束。' : '。'), r.id, a.id)
   }
 
+  private formation(s: Source, plan: Plan, result: Result, now: number): Source['formation'] {
+    if (s.channel !== 'feishu' || !result.ok || !result.agreementId ||
+      (plan.kind !== 'create' && plan.kind !== 'revise')) return
+    // Inspect what was written. A duplicate may merely start an existing agreement.
+    const saved = this.store.get('agreement', result.agreementId)?.sourceId === s.id
+    const run = result.runId ? this.store.get('run', result.runId) : undefined
+    const revised = run?.revisions.at(-1)?.sourceId === s.id
+    if (!saved && !revised) return
+    const current = revised || run?.sourceId === s.id
+    const future = saved && (!current || plan.definition?.recurring)
+    const evidence: NonNullable<Source['formation']>['evidence'] = []
+    const grant = this.grant
+    for (const item of Array.isArray(plan.evidence) ? plan.evidence : []) {
+      if (!item) continue
+      const { sourceId, start, end, fingerprint } = item
+      if (typeof sourceId !== 'string' || !Number.isInteger(start) || !Number.isInteger(end) ||
+        start < 0 || end <= start || end - start > evidenceLimits.length || end > evidenceLimits.visible ||
+        evidence.some(e => e.sourceId === sourceId)) continue
+      const prior = this.store.get('origin', sourceId)
+      if (!prior || prior.id !== sourceId || !canCite(grant, s, prior, now) ||
+        prior.text.length < end || !prior.text.slice(start, end).trim() || evidenceFingerprint(prior) !== fingerprint) continue
+      evidence.push({ sourceId, start, end })
+      if (evidence.length === evidenceLimits.count) break
+    }
+    return { kind: plan.kind, apply: current ? future ? 'both' : 'current' : 'future', evidence }
+  }
+
   private revise(r: Run, a: Agreement, s: Source, d: Definition) {
     if (s.at < r.last) return
     this.withdraw(r)
@@ -142,21 +195,38 @@ export class RunControl {
     this.store.save('run', r)
   }
 
-  private install(s: Source, p: Plan, now: number) {
+  private install(s: Source, p: Plan, now: number, homePreset?: Pick<Agreement, 'id' | 'revision'>) {
     const d = p.definition
     if (!d || !s.text.includes(d.quote)) return fail('clarify', '请再说一次具体要求，原始依据不完整。')
     if (!d.goals.length && !d.durationSeconds) return fail('clarify', '希望我在什么时候、留意什么情况？')
-    const prev = p.kind === 'revise' ? identify(this.waiting(), p.target, a => a.definition.title) : undefined
+    const prev = p.kind === 'revise' ? identify(this.candidates(s).agreements, p.target, a => a.definition.title) : undefined
     if (p.kind === 'revise' && !prev) return fail('clarify', '要修改哪一项约定？')
-    if (prev && (s.at < prev.updated || (prev.creator !== s.actor && s.channel !== 'feishu')))
+    // Supplied only by the paired Home confirmation path, after rechecking
+    // group visibility. It cannot be requested through model output.
+    const localPreset = prev && s.channel === 'home' && prev.channel === 'feishu' &&
+      p.apply === 'future' && !p.startNow && homePreset?.id === prev.id && homePreset.revision === prev.revision
+    if (prev && (s.at < prev.updated || (s.channel !== 'feishu' && !localPreset &&
+      (prev.creator !== s.actor || prev.channel === 'feishu'))))
       return fail('denied', '请由原委托人修改这项约定。')
+    if (prev && localPreset) {
+      d.feedback = prev.definition.feedback
+      d.recurring = prev.definition.recurring
+      d.subject = prev.definition.subject
+    }
     if (!prev) {
-      const duplicate = this.waiting().find(a => a.creator === s.actor && a.definition.quote === d.quote)
+      const duplicate = this.candidates(s).agreements.find(a => a.creator === s.actor && a.definition.quote === d.quote)
       if (duplicate) return p.startNow ? this.begin(s, duplicate, now) : ok('duplicate', '已有相同约定。', undefined, duplicate.id)
     }
     if (s.channel === 'voice' && !this.grant.owner) d.feedback = 'local'
     const a: Agreement = {
-      id: prev?.id ?? randomUUID(), creator: s.actor, channel: s.channel, sourceId: s.id, epoch: s.epoch,
+      id: prev?.id ?? randomUUID(), creator: localPreset ? prev!.creator : s.actor,
+      channel: localPreset ? 'feishu' : s.channel, sourceId: s.id, epoch: s.epoch,
+      groupScope: localPreset ? this.scope(prev!) : groupScope(s),
+      origin: {
+        createdFrom: !prev ? s.channel : prev.origin?.createdFrom ?? (prev.revision === 1 ? prev.channel : undefined),
+        updatedFrom: s.channel,
+        homeIntent: s.channel === 'home' ? s.homeIntent ?? 'confirmed' : prev?.origin?.homeIntent,
+      },
       revision: (prev?.revision ?? 0) + 1, updated: s.at, state: 'waiting', definition: d,
     }
     const live = this.open().find(r => r.agreement === a.id)
@@ -174,17 +244,25 @@ export class RunControl {
 
   private command(s: Source, p: Plan, now: number): Result {
     const op = p.operation
+    if (s.channel === 'home') {
+      // A Home stop only disables the exact future agreement. A live run
+      // already owns its own copy and must finish on its original terms.
+      const a = this.waiting().find(item => item.id === p.target && item.channel !== 'feishu' && item.creator === s.actor)
+      if (!a || s.at < a.updated || op !== 'stop' || p.apply !== 'future') return fail('denied', '请重新选择要停用的约定。')
+      this.store.save('agreement', { ...a, state: 'disabled', updated: s.at, revision: a.revision + 1 })
+      return ok('stopped', a.definition.title + '的后续约定已停用，本次活动不受影响。', undefined, a.id)
+    }
+    const { agreements, runs: open } = this.candidates(s)
     if (op === 'start') {
-      const a = identify(this.waiting(), p.target, item => item.definition.title)
-      if (!a) return fail('clarify', this.waiting().length ? '想开始哪一项活动？' : '还没有匹配的约定，请告诉我需要做什么。')
+      const a = identify(agreements, p.target, item => item.definition.title)
+      if (!a) return fail('clarify', agreements.length ? '想开始哪一项活动？' : '还没有匹配的约定，请告诉我需要做什么。')
       if (s.at < a.updated) return fail('denied', '开始信号早于当前约定。')
       return this.begin(s, a, now)
     }
-    const open = this.open()
     const r = identify(open, p.target, item => item.definition.title) ?? (p.target ? open.find(i => i.agreement === p.target) : undefined)
     if (!r) {
       if (op === 'stop') {
-        const a = identify(this.waiting(), p.target, item => item.definition.title)
+        const a = identify(agreements, p.target, item => item.definition.title)
         if (a && (s.actor === a.creator || s.channel === 'feishu')) {
           this.store.save('agreement', { ...a, state: 'disabled' })
           return ok('stopped', a.definition.title + '已停用。', undefined, a.id)
@@ -233,7 +311,7 @@ export class RunControl {
     return ok('updated', msg, r.id)
   }
 
-  apply(s: Source, plan: Plan, respond = true): Result {
+  apply(s: Source, plan: Plan, respond = true, homePreset?: Pick<Agreement, 'id' | 'revision'>): Result {
     return this.store.atomic(() => {
       if (!trusted(this.grant, s)) return fail('denied', '身份或授权已变更。')
       const original = this.store.get('origin', s.id)
@@ -244,8 +322,14 @@ export class RunControl {
       const now = this.now()
       if (!trusted(this.grant, s) || s.at > now + 1000 || now - s.at > 180_000) return fail('denied', '来源未获授权或消息过期。')
       let result: Result
+      delete s.formation
+      if (this.studyReserved?.(s, plan)) {
+        s.outcome = fail('denied', '伴学由配对家长在家庭应用里管理。')
+        this.store.save('origin', s)
+        return s.outcome
+      }
       switch (plan.kind) {
-        case 'create': case 'revise': result = this.install(s, plan, now); break
+        case 'create': case 'revise': result = this.install(s, plan, now, homePreset); break
         case 'control': result = this.command(s, plan, now); break
         case 'question': {
           const live = this.open().filter(r => r.state !== 'paused' && r.start <= s.at)
@@ -259,6 +343,8 @@ export class RunControl {
         case 'clarify': result = fail('clarify', plan.detail ?? '请说清一点需要我做什么。'); break
         default: result = ok('ignored', '')
       }
+      const formation = this.formation(s, plan, result, now)
+      if (formation) s.formation = formation
       s.outcome = result
       s.run = result.runId
       this.store.save('origin', s)
@@ -291,9 +377,10 @@ export class RunControl {
   }
 
   clock() {
+    const reports: Run[] = []
     const now = this.now()
     const g = this.grant
-    if (!g.active) return
+    if (!g.active) return reports
     for (const r of this.open()) {
       if (r.state === 'paused') continue
       const d = r.definition
@@ -331,13 +418,16 @@ export class RunControl {
         if (!r.muted && !r.announcedEnd) this.queue({ purpose: 'end', content: describeRun(r, r.end!) + '。本次摘要已生成。', run: r.id })
         this.store.log(r.epoch, now, 'summary', r.id, r.share ? '已排队私发' : '本地')
       })
+      reports.push(r)
     }
+    return reports
   }
 
   observe(runId: string, at: number, frame: string, readings: Reading[]) {
+    const events: { trackId: string; label: string; start: number; confirmedAt: number; reason: string }[] = []
     const g = this.grant
     const r = this.store.get('run', runId)
-    if (!g.active || !g.observe || !r || g.epoch !== r.epoch || !eligible(r, at) || r.state === 'due' || at < r.last || at > this.now() + 200) return
+    if (!g.active || !g.observe || !r || g.epoch !== r.epoch || !eligible(r, at) || r.state === 'due' || at < r.last || at > this.now() + 200) return events
     this.store.atomic(() => {
       const tick = tickAt(r, at)
       const save = (id: string, row: Reading | undefined) => {
@@ -351,15 +441,75 @@ export class RunControl {
         const p = save(track.id, row)
         if (!p) continue
         const episode = recordVote(track, p, row?.preceding)
-        if (episode && !r.muted && track.goal.notify && this.now() - at < 4500) {
-          episode.action = this.queue({ run: r.id, track: track.id, purpose: 'reminder', content: track.goal.reminder,
-            validUntil: at + 12_000 }, String(episode.start))
+        if (!episode || this.now() - at >= 4500) {
+          if (p.value !== 'yes') {
+            // Only queue entries can be withdrawn on a new sample here. The
+            // gateway rechecks a submitted reminder at the first audio frame.
+            // Subsequent samples must not overwrite a pending playback receipt.
+            for (const a of this.store.pending(r.epoch)) {
+              if (a.run === r.id && a.track === track.id && a.phase === 'queued') this.cancel(a, 'no_longer_observed')
+            }
+          }
+          continue
         }
-        if (p.value !== 'yes') {
-          for (const a of this.store.pending(r.epoch).filter(x => x.run === r.id && x.track === track.id)) this.cancel(a, 'no_longer_observed')
+        const prior = episode.decisionAt
+        // recordVote retains at most one sample per tick across the last three ticks.
+        // Only a technical failure opens a short preset window. Require
+        // three new positives acquired after that failure. No third model turn.
+        const failedAt = episode.failedAt
+        const preset = failedAt !== undefined && at - failedAt < 12_000 && track.recent.every(p => p.at > failedAt)
+        const review = prior !== undefined && (episode.review === 'waiting' || preset) && prior >= r.last &&
+          !r.muted && track.goal.notify && at - prior >= 4000 && track.recent.length === 3 &&
+          track.recent.every(point => point.at > prior && point.value === 'yes')
+        if (prior === undefined || review) {
+          if (review) {
+            episode.review = preset ? 'preset' : 'used'
+            delete episode.failedAt
+          }
+          episode.decisionAt = at
+          events.push({ trackId: track.id, label: track.goal.label, start: episode.start, confirmedAt: episode.confirmedAt,
+            reason: row?.reason ?? '' })
         }
       }
       this.store.save('run', r)
+    })
+    return events
+  }
+
+  // Only an interrupted or deferred decision can be reopened, never a deliberate quiet.
+  observationResult(run: Run, trackId: string, confirmedAt: number, outcome: 'wait' | 'unavailable' | 'busy' | 'quiet') {
+    const g = this.grant
+    const live = this.store.get('run', run.id)
+    if (!g.active || !g.observe || !live || live.epoch !== g.epoch || live.version !== run.version ||
+      live.last !== run.last || live.muted || !['running', 'extended'].includes(live.state)) return
+    const track = live.tracks.find(t => t.id === trackId && !t.until)
+    if (!track?.goal.notify) return
+    const ep = openEpisode(track)
+    if (!ep || ep.confirmedAt !== confirmedAt || ep.action || ep.decisionAt === undefined) return
+    this.store.log(live.epoch, this.now(), 'observation_decision', live.id, trackId + ' ' + outcome)
+    if (outcome === 'quiet') return
+    if (!ep.review) ep.review = 'waiting'
+    if (outcome === 'unavailable' && this.now() - ep.decisionAt < 12_000) ep.failedAt = this.now()
+    this.store.save('run', live)
+  }
+
+  // A model result is only a proposal. Re-read the live evidence and authority at commit time.
+  remind(runId: string, trackId: string, confirmedAt: number, content: string) {
+    return this.store.atomic(() => {
+      const g = this.grant
+      const r = this.store.get('run', runId)
+      const now = this.now()
+      if (!g.active || !g.observe || !r || g.epoch !== r.epoch || !eligible(r, now) || r.state === 'due' || r.muted) return
+      const track = r.tracks.find(t => t.id === trackId && !t.until)
+      if (!track?.goal.notify) return
+      const ep = openEpisode(track)
+      const last = track.recent.at(-1)
+      if (!ep || ep.confirmedAt !== confirmedAt || ep.action || ep.decisionAt === undefined || ep.decisionAt < r.last ||
+        now - ep.decisionAt >= 12_000 || last?.value !== 'yes' || now - last.at > 4500) return
+      ep.action = this.queue({ run: r.id, track: track.id, purpose: 'reminder', content,
+        validUntil: ep.decisionAt + 12_000 }, String(ep.start))
+      this.store.save('run', r)
+      return ep.action
     })
   }
 
@@ -370,12 +520,25 @@ export class RunControl {
     const r = a.run ? this.store.get('run', a.run) : undefined
     if (a.channel === 'private') return !!(g.share && (a.recipient || r?.recipient || g.owner) && r?.share && r.state === 'closed')
     if (device && device !== g.device) return false
+    if (a.purpose === 'study') return !!g.observe && this.studyPermit?.(a) === true
+    if (a.purpose === 'announcement') {
+      const parent = a.sourceId && this.store.get('home', a.sourceId)
+      return !!parent && parent.role === 'user' && parent.epoch === g.epoch && parent.at >= g.since &&
+        !!a.observationEpoch && !this.open().some(r => r.muted || r.state === 'paused')
+    }
     if (a.purpose === 'response' || a.purpose === 'end') return true
     if (!r || r.muted || r.end || r.state === 'paused') return false
     if (a.purpose === 'due') return r.state === 'due'
     if (a.purpose !== 'reminder') return true
     const track = r.tracks.find(t => t.id === a.track && !t.until)
-    const point = track?.recent.at(-1)
-    return !!(track && point && point.value === 'yes' && this.now() - point.at <= 4500 && openEpisode(track)?.action === a.id)
+    if (!g.observe || !track?.goal.notify || openEpisode(track)?.action !== a.id) return false
+    const point = track.recent.at(-1)
+    // Synthesis takes time. For an already submitted cue only, bridge one
+    // missing vote after two positives. Never allow a negative or stale frame.
+    if (a.phase === 'submitted' && point?.value === 'unknown' && track.recent.length === 3) {
+      const [first, last] = track.recent
+      return first?.value === 'yes' && last?.value === 'yes' && this.now() - last.at <= 4500
+    }
+    return point?.value === 'yes' && this.now() - point.at <= 4500
   }
 }

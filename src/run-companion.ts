@@ -1,9 +1,12 @@
+import { promptText } from './prompt-text.ts'
 import { readFileSync, statSync } from 'node:fs'
-import { duration, elapsedMs, meetingTime, type Run } from './agreements.ts'
+import { readHomeProfile } from '../scripts/home/preference.mjs'
+import { meetingTime, type Run } from './agreements.ts'
 import type { Esp32Health } from './esp32-kind.ts'
 import { openEpisode } from './episodes.ts'
 import type { RunControl } from './run-control.ts'
-import type { RunPlanner } from './run-planner.ts'
+import type { ActivityDecision, ActivityEvent, ActivityWorker } from './activity-worker.ts'
+import type { VisionEpisode } from './run-vision.ts'
 import type { RunStore } from './run-store.ts'
 
 export type CompanionKind = 'record' | 'cheer' | 'praise'
@@ -28,23 +31,22 @@ export interface CompanionStats {
   lastKind?: CompanionKind
 }
 
-const DEFAULT_PERSONA = '你是 Kairos，一个热情、自然、有点话痨但有分寸的桌面陪伴伙伴，有活人味和呼吸感。说话像书桌旁的朋友，用1到2句简短自然的中文口语给用户鼓劲、表扬或恭喜刷新个人记录，不机械念模板，不读出内部字段。'
 
 let cached: { path: string; mtimeMs: number; info: PersonaInfo } | undefined
 
 export function loadPersona(path?: string): PersonaInfo {
-  if (!path) return { text: DEFAULT_PERSONA, title: '默认人设（话痨陪伴伙伴）', loaded: false }
+  if (!path) return { text: promptText('persona-default'), title: '默认人设（话痨陪伴伙伴）', loaded: false }
   try {
     const stat = statSync(path)
     if (cached && cached.path === path && cached.mtimeMs === stat.mtimeMs) return cached.info
     const raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, '').trim()
-    if (!raw) return { text: DEFAULT_PERSONA, path, title: '默认人设（话痨陪伴伙伴）', loaded: false }
+    if (!raw) return { text: promptText('persona-default'), path, title: '默认人设（话痨陪伴伙伴）', loaded: false }
     const heading = raw.match(/^#\s+(.+)$/m)?.[1]?.trim() || 'Kairos 人设'
     const info: PersonaInfo = { text: raw, path, title: heading, loaded: true }
     cached = { path, mtimeMs: stat.mtimeMs, info }
     return info
   } catch {
-    return { text: DEFAULT_PERSONA, path, title: '默认人设（话痨陪伴伙伴）', loaded: false }
+    return { text: promptText('persona-default'), path, title: '默认人设（话痨陪伴伙伴）', loaded: false }
   }
 }
 
@@ -81,7 +83,7 @@ export function personalBest(store: RunStore, epoch: number, run: Run): { bestDu
   return { bestDurationSec, bestCleanStreakSec }
 }
 
-function cheerMilestones(durationSeconds: number): number[] {
+export function cheerMilestones(durationSeconds: number): number[] {
   if (durationSeconds >= 600) {
     const points = [300, Math.floor(durationSeconds * 0.5), Math.floor(durationSeconds * 0.8)]
     return [...new Set(points.filter(s => s > 0 && s < durationSeconds - 30))].sort((a, b) => a - b)
@@ -91,14 +93,13 @@ function cheerMilestones(durationSeconds: number): number[] {
   return []
 }
 
-function fallbackLine(kind: CompanionKind, title: string, elapsedSec: number, streakSec: number, bestSec: number): string {
-  if (kind === 'record') {
-    return `哇，恭喜你！这次${title}已经坚持了${duration(elapsedSec)}，直接刷新了你之前${duration(bestSec)}的个人最长记录，太稳了！`
-  }
-  if (kind === 'praise') {
-    return `悄悄夸你一句，刚才整整${duration(streakSec)}状态都特别稳，完全没偏离节奏，继续保持！`
-  }
-  return `${title}已经稳稳推进到${duration(elapsedSec)}啦，状态在线，不用急，顺着这个节奏继续加油！`
+function available(h: Health | undefined, device: string) {
+  return h && !h.standalone && h.connected && h.autonomous && !h.foregroundBusy &&
+    !h.observationIsolated && (!h.deviceId || h.deviceId === device)
+}
+
+function safeText(text: string | undefined, limit: number) {
+  return text?.trim() && text.length <= limit && !/[<>\u0000-\u001f]|(?:ou_|oc_|cli_)\w+|https?:\/\//i.test(text) ? text.trim() : undefined
 }
 
 export class RunCompanion {
@@ -109,8 +110,10 @@ export class RunCompanion {
 
   constructor(
     private readonly control: RunControl,
-    private readonly planner: Pick<RunPlanner, 'companionLine'>,
+    private readonly worker: Pick<ActivityWorker, 'decide'>,
     private readonly personaPath?: string,
+    private readonly homeRoot?: string,
+    private readonly health?: () => Health | undefined,
   ) {
     const persona = loadPersona(personaPath)
     this.stats = {
@@ -124,6 +127,12 @@ export class RunCompanion {
     }
   }
 
+  nextCheer(run: Run, now: number) {
+    const elapsed = meetingTime(run, now)
+    return cheerMilestones(run.definition.durationSeconds)
+      .find(sec => sec > elapsed && !this.triggered.has(`${run.id}:cheer:${sec}`))
+  }
+
   refreshPersona(): PersonaInfo {
     const persona = loadPersona(this.personaPath)
     this.stats.personaLoaded = persona.loaded
@@ -133,81 +142,157 @@ export class RunCompanion {
     return persona
   }
 
-  async tick(health: Health, signal?: AbortSignal) {
-    if (this.busy) return
-    const g = this.control.grant
-    if (!g.active || health.standalone || !health.connected || !health.autonomous ||
-      health.foregroundBusy || health.observationIsolated || (health.deviceId && health.deviceId !== g.device)) return
+  private context(run: Run, reminderTrack?: string) {
+    const { store, grant } = this.control
+    const recentVoice = store.list('origin', run.epoch, 32)
+      .filter(s => s.channel === 'voice' && s.actor === grant.device && s.at >= run.start &&
+        s.at <= (run.end ?? this.control.now()) && (!s.run || s.run === run.id))
+      .slice(0, 4).reverse().map(s => ({ text: s.text.slice(0, 200), answer: s.answer?.slice(0, 200) }))
+    const played = store.related('action', run.id).filter(a => a.result === 'played' &&
+      (!reminderTrack || (a.purpose === 'reminder' && a.track === reminderTrack))).slice(-3)
+      .map(a => ({ secondsAgo: Math.floor((this.control.now() - a.at) / 1000), text: a.content.slice(0, 160) }))
+    return { title: run.definition.title, targetSec: run.definition.durationSeconds, elapsedSec: meetingTime(run, run.end ?? this.control.now()),
+      recentVoice, played, persona: this.refreshPersona().text.slice(0, 3000),
+      style: this.homeRoot ? readHomeProfile(this.homeRoot, grant.device) : undefined }
+  }
+
+  private async propose(run: Run, event: Pick<ActivityEvent, 'kind' | 'packet' | 'frames' | 'goal'>,
+    check: (live: Run) => boolean, signal?: AbortSignal): Promise<ActivityDecision> {
+    const timeout = AbortSignal.timeout(event.kind === 'report' ? 20_000 : event.kind === 'observation' ? 6000 : 9000)
+    const deadline = signal ? AbortSignal.any([timeout, signal]) : timeout
+    const valid = () => {
+      if (deadline.aborted || (this.health && !this.health())) return false
+      const g = this.control.grant
+      if (!g.active || run.epoch !== g.epoch) return false
+      const live = this.control.store.get('run', run.id)
+      return !!live && live.version === run.version && live.last === run.last && check(live)
+    }
+    const unavailable = { action: 'unavailable' } as const
+    if (!valid()) return unavailable
+    try {
+      const decision = await this.worker.decide({ ...event, runId: run.id, epoch: run.epoch, signal: deadline, valid })
+      if (decision.action === 'quiet' || decision.action === 'wait') return { action: decision.action }
+      if (!valid() || decision.action === 'unavailable') return unavailable
+      const report = event.kind === 'report'
+      const text = safeText(decision.text, report ? 480 : 140)
+      return text && decision.action === (report ? 'report' : 'speak') ? { action: decision.action, text } : { action: 'quiet' }
+    } catch { return unavailable }
+    finally {
+      if (event.kind === 'observation' && timeout.aborted && !signal?.aborted && this.control.grant.epoch === run.epoch)
+        this.control.store.log(run.epoch, this.control.now(), 'observation_timeout', run.id)
+    }
+  }
+
+  // Never speak from the cached trigger alone. A preset is a last resort for
+  // a failed handoff, with three consecutive independent positives required.
+  private preset(run: Run, trackId: string, confirmedAt: number) {
+    const { grant, store } = this.control
+    if (!grant.active || !grant.observe || grant.epoch !== run.epoch ||
+      (this.health && !available(this.health(), grant.device))) return
+    const live = store.get('run', run.id)
+    if (!live || live.version !== run.version || live.last !== run.last || live.muted ||
+      !['running', 'extended'].includes(live.state)) return
+    const track = live.tracks.find(t => t.id === trackId && !t.until)
+    if (!track?.goal.notify || track.recent.length !== 3 || !track.recent.every(p => p.value === 'yes')) return
+    const ep = openEpisode(track)
+    const text = safeText(track.goal.reminder, 100)
     const now = this.control.now()
-    const runs = this.control.open().filter(r => ['running', 'extended'].includes(r.state) && !r.muted)
-    for (const run of runs) {
-      const lastPauseEnd = run.pauses.at(-1)?.end ?? 0
-      if (run.tracks.some(t => !t.until && (!!openEpisode(t) || now - Math.max(t.lastSeen ?? t.from, lastPauseEnd) > 10_000))) continue
-      const targetSec = run.definition.durationSeconds
-      const minGapMs = targetSec > 0 && targetSec < 600 ? 45_000 : 120_000
-      const lastAt = this.lastRunSpeakAt.get(run.id) ?? 0
-      if (lastAt && now - lastAt < minGapMs) continue
-      const elapsedSec = meetingTime(run, now)
-      if (elapsedSec < 30) continue
+    if (!text || !ep || ep.confirmedAt !== confirmedAt || (ep.uncertain && track.goal.thresholdSeconds) ||
+      store.related('action', run.id).some(a => a.track === trackId && a.purpose === 'reminder' &&
+        a.result === 'played' && now - a.updated < 60_000)) return
+    if (!this.control.remind(run.id, trackId, confirmedAt, text)) return
+    store.log(run.epoch, now, 'observation_preset', run.id, trackId + (ep.review === 'preset' ? ' recovered' : ' unavailable'))
+    return true
+  }
+
+  async observation(event: VisionEpisode, signal?: AbortSignal) {
+    const { runId, trackId, confirmedAt, frames } = event
+    const run = this.control.store.get('run', runId)
+    const track = run?.tracks.find(t => t.id === trackId && !t.until)
+    if (!run || !track || signal?.aborted) return
+    const ep = openEpisode(track)
+    if (!ep || ep.confirmedAt !== confirmedAt || ep.decisionAt === undefined || ep.action) return
+    const canSpeak = !run.muted && track.goal.notify
+    if (ep.review === 'preset') {
+      if (!this.preset(run, trackId, confirmedAt)) this.control.store.log(run.epoch, this.control.now(),
+        'observation_preset', run.id, trackId + ' suppressed')
+      return
+    }
+    const decision = await this.propose(run, {
+      kind: 'observation', frames, goal: { label: track.goal.label, condition: track.goal.condition },
+      packet: { ...this.context(run, trackId), goal: track.goal, reason: event.reason.slice(0, 240), canSpeak,
+        confirmed: true, repeated: ep.review === 'used', recentHits: track.recent.filter(p => p.value === 'yes').length,
+        durationSec: Math.floor((ep.decisionAt - event.start) / 1000), uncertain: !!ep.uncertain },
+    }, live => {
+      const current = live.tracks.find(t => t.id === trackId && !t.until)
+      // A transient missing frame must not revoke the Worker's ability to
+      // finish verifying the original evidence or to explicitly choose quiet.
+      // RunControl.remind still requires a fresh, positive latest sample.
+      const active = current && openEpisode(current)
+      return this.control.grant.observe && !live.end && ['running', 'extended'].includes(live.state) &&
+        active?.confirmedAt === confirmedAt && active.decisionAt === ep.decisionAt && !active.action
+    }, signal)
+    if (!canSpeak || signal?.aborted) return
+    if (decision.action === 'speak' && decision.text) {
+      if (this.health && !available(this.health(), this.control.grant.device))
+        return this.control.observationResult(run, trackId, confirmedAt, 'busy')
+      if (this.control.remind(runId, trackId, confirmedAt, decision.text)) return
+    }
+    if (decision.action === 'unavailable' && this.preset(run, trackId, confirmedAt)) return
+    this.control.observationResult(run, trackId, confirmedAt,
+      decision.action === 'quiet' || decision.action === 'wait' ? decision.action : 'unavailable')
+  }
+
+  async report(run: Run, signal?: AbortSignal) {
+    if (!run.report) return
+    const { text } = await this.propose(run, { kind: 'report', packet: { title: run.definition.title, facts: run.report } },
+      live => live.state === 'closed' && live.report === run.report && live.end === run.end, signal)
+    // The private delivery already owns its independently permission-filtered copy.
+    if (text) {
+      const current = this.control.store.get('run', run.id)
+      if (current?.state === 'closed' && current.report === run.report && current.epoch === this.control.grant.epoch)
+        this.control.store.save('run', { ...current, report: current.report + '\nKairos 回顾 · ' + text })
+    }
+  }
+
+  async tick(health: Health, signal?: AbortSignal) {
+    if (this.busy || signal?.aborted) return
+    const g = this.control.grant
+    if (!g.active || !available(health, g.device)) return
+    const now = this.control.now()
+    for (const run of this.control.open()) {
+      const clear = (r: Run) => !r.muted && ['running', 'extended'].includes(r.state) &&
+        !r.tracks.some(t => !t.until && (openEpisode(t) ||
+          this.control.now() - Math.max(t.lastSeen ?? t.from, r.pauses.at(-1)?.end ?? 0) > 10_000))
+      if (!clear(run)) continue
+      const target = run.definition.durationSeconds
+      const elapsed = meetingTime(run, now)
+      if (elapsed < 30 || now - (this.lastRunSpeakAt.get(run.id) ?? -Infinity) < (target && target < 600 ? 45_000 : 120_000)) continue
       const streakSec = Math.floor(cleanStreakMs(run, now) / 1000)
       const { bestDurationSec } = personalBest(this.control.store, g.epoch, run)
-
-      let candidate: { kind: CompanionKind; key: string; prompt: string } | undefined
-      const recordKey = `${run.id}:record`
-      if (bestDurationSec >= 60 && elapsedSec > bestDurationSec && !this.triggered.has(recordKey)) {
-        candidate = {
-          kind: 'record',
-          key: recordKey,
-          prompt: `场景：用户正在「${run.definition.title}」，已经专注了 ${duration(elapsedSec)}，刚刚打破了之前 ${duration(bestDurationSec)} 的个人历史最长记录！请用1到2句自然口语热情恭喜他，让他有成就感。`,
-        }
-      }
-      if (!candidate) {
-        const milestones = cheerMilestones(targetSec)
-        const hit = milestones.find(sec => elapsedSec >= sec && elapsedSec <= sec + 90 && !this.triggered.has(`${run.id}:cheer:${sec}`))
-        if (hit !== undefined) {
-          candidate = {
-            kind: 'cheer',
-            key: `${run.id}:cheer:${hit}`,
-            prompt: `场景：用户正在「${run.definition.title}」${targetSec ? `（目标 ${duration(targetSec)}）` : ''}，已经坚持了 ${duration(elapsedSec)}。请顺口给他打个气、聊一句轻松自然的鼓励，1到2句口语即可。`,
-          }
-        }
-      }
-      if (!candidate) {
-        const praiseStep = targetSec >= 1200 || targetSec === 0 ? 480 : targetSec >= 300 ? 240 : 90
-        const bucket = Math.floor(streakSec / praiseStep)
-        const praiseKey = `${run.id}:praise:${bucket}`
-        if (bucket >= 1 && streakSec >= praiseStep && !this.triggered.has(praiseKey)) {
-          const watchNote = run.tracks.length ? `（留意项：${run.tracks.filter(t => !t.until).map(t => t.goal.label).join('、')}）` : ''
-          candidate = {
-            kind: 'praise',
-            key: praiseKey,
-            prompt: `场景：用户正在进行「${run.definition.title}」${watchNote}，已经连续 ${duration(streakSec)} 保持稳定，没有触发任何偏离提醒。请结合当前活动，用1到2句有活人味的口语自然夸奖一下他的状态和坚持。`,
-          }
-        }
-      }
-      if (!candidate) continue
+      const bucket = Math.floor(streakSec / (target >= 1200 || !target ? 480 : target >= 300 ? 240 : 90))
+      const events: [CompanionKind, number][] = []
+      if (bestDurationSec >= 60 && elapsed > bestDurationSec) events.push(['record', 0])
+      for (const sec of cheerMilestones(target)) if (elapsed >= sec && elapsed <= sec + 90) events.push(['cheer', sec])
+      if (bucket) events.push(['praise', bucket])
+      const hit = events.find(([kind, n]) => !this.triggered.has([run.id, kind, n].join(':')))
+      if (!hit) continue
+      const [kind] = hit
+      const key = [run.id, ...hit].join(':')
       this.busy = true
-      this.triggered.add(candidate.key)
+      this.triggered.add(key)
       this.lastRunSpeakAt.set(run.id, now)
       try {
-        const persona = this.refreshPersona()
-        let content = ''
-        try {
-          const timeout = AbortSignal.timeout(4000)
-          const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-          content = (await this.planner.companionLine(persona.text, candidate.prompt, combined)).trim()
-        } catch { /* Fall back to natural lively default line. */ }
-        if (!content) content = fallbackLine(candidate.kind, run.definition.title, elapsedSec, streakSec, bestDurationSec)
-        this.control.queue({ run: run.id, purpose: 'companion', content, validUntil: this.control.now() + 20_000 }, candidate.key)
-        if (candidate.kind === 'cheer') this.stats.cheers++
-        else if (candidate.kind === 'praise') this.stats.praises++
-        else this.stats.records++
+        const { text: content } = await this.propose(run, { kind: 'milestone',
+          packet: { ...this.context(run), kind, streakSec, bestDurationSec, canSpeak: true } },
+        live => clear(live) && !!available(this.health ? this.health() : health, g.device), signal)
+        if (!content) return
+        this.control.queue({ run: run.id, purpose: 'companion', content, validUntil: this.control.now() + 20_000 }, key)
+        this.stats[({ cheer: 'cheers', praise: 'praises', record: 'records' } as const)[kind]]++
         this.stats.lastTriggerAt = this.control.now()
-        this.stats.lastKind = candidate.kind
-        this.control.store.log(g.epoch, this.control.now(), 'companion', run.id, candidate.kind)
-      } finally {
-        this.busy = false
-      }
+        this.stats.lastKind = kind
+        this.control.store.log(g.epoch, this.control.now(), 'companion', run.id, kind)
+      } finally { this.busy = false }
       return
     }
   }

@@ -42,8 +42,10 @@ describe('V8 frame coverage and episode boundaries', () => {
     const h = setup()
     const id = h.start()
     h.advance(400)
-    h.control.observe(id, h.now, 'confirm', [{ id: '1.0', value: 'yes', reason: 'visible',
+    const events = h.control.observe(id, h.now, 'confirm', [{ id: '1.0', value: 'yes', reason: 'visible',
       preceding: { at: h.now - 300, value: 'yes' } }])
+    expect(h.actions(id)).toHaveLength(0)
+    h.control.remind(id, '1.0', events[0]!.confirmedAt, '请调整机位')
     expect(h.actions(id)).toHaveLength(1)
     h.advance(6500)
     h.observe(id, { '1.0': 'unknown' })

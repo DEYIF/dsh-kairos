@@ -127,7 +127,7 @@ it('retains an early transition across the maximum inference cooldown', async ()
   expect(sent).toEqual([[0], [0, 5000], [5000, 5500, 10000]])
 })
 
-// The public 2 Hz sequence is described in docs/internal/multitask-acceptance/rerun.md.
+// Optional replay takes a directory of JPEG frames sampled at 2 Hz in filename order.
 const folder = process.env.KAIROS_TEST_VIDEO_DIR
 if (folder) it.each([false, true])('replays continuous public footage, watch at start = %s', async start => {
   const { tick, watch, sent, taken } = await stream()

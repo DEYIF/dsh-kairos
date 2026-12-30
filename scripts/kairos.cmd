@@ -43,7 +43,7 @@ echo Usage
 echo   kairos.cmd ^<command^> [argument]
 echo(
 echo Onboarding ^& diagnostics
-echo   init                         Run the first-time setup wizard (Node, upstream, Python, .env, config).
+echo   init                         Run the first-time setup wizard (Node, upstream, Python, config).
 echo   doctor                       Verify environment, dependencies, config, and service health.
 echo(
 echo Service management

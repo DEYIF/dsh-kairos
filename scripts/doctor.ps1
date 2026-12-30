@@ -27,26 +27,6 @@ function Report-Fail([string]$label, [string]$detail = '') {
   Write-Host "[FAIL] $label$suffix" -ForegroundColor Red
 }
 
-function Import-DotEnv([string]$envPath) {
-  if (-not (Test-Path -LiteralPath $envPath)) { return }
-  foreach ($rawLine in Get-Content -LiteralPath $envPath -Encoding UTF8) {
-    $line = $rawLine.Trim()
-    if (-not $line -or $line.StartsWith('#')) { continue }
-    $eqIdx = $line.IndexOf('=')
-    if ($eqIdx -le 0) { continue }
-    $key = $line.Substring(0, $eqIdx).Trim()
-    $val = $line.Substring($eqIdx + 1).Trim()
-    if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
-      if ($val.Length -ge 2) { $val = $val.Substring(1, $val.Length - 2) }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($key) -and [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($key, 'Process'))) {
-      [Environment]::SetEnvironmentVariable($key, $val, 'Process')
-    }
-  }
-}
-
-Import-DotEnv (Join-Path $repoDir '.env')
-
 Write-Host "Kairos Doctor ($repoDir)"
 Write-Host ""
 
@@ -167,7 +147,8 @@ if ($memoEnabled) {
 }
 
 # 6. API Keys (never print secret values)
-$apiKeyNames = @('DASHSCOPE_API_KEY', 'MEMO_RSI_API_KEY', 'KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_TTS_API_KEY', 'OPENAI_API_KEY')
+$apiKeyNames = @('DASHSCOPE_API_KEY', 'QWEN_API_KEY', 'MEMO_RSI_API_KEY', 'KAIROS_VLM_API_KEY',
+  'KAIROS_ASR_API_KEY', 'KAIROS_TTS_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY')
 $setKeys = @()
 foreach ($keyName in $apiKeyNames) {
   $val = [Environment]::GetEnvironmentVariable($keyName, 'Process')
@@ -177,13 +158,16 @@ foreach ($keyName in $apiKeyNames) {
 if ($setKeys.Count -gt 0) {
   Report-Pass 'Model API keys' ("configured: " + ($setKeys -join ', '))
 } else {
-  Report-Warn 'Model API keys' 'none set in .env or User env (Memo-RSI falls back to fake backend)'
+  Report-Warn 'Model API keys' 'none set in process or user environment (Memo-RSI defaults to the fake backend)'
 }
 
 # 7. Optional modules
 if ($cfg) {
   $feishuEnabled = if ($cfg.PSObject.Properties.Name -contains 'feishuBridgeEnabled') { [bool]$cfg.feishuBridgeEnabled } else { (-not [string]::IsNullOrWhiteSpace([string]$cfg.feishuChatId)) }
   if ($feishuEnabled) {
+    if (-not $env:KAIROS_FEISHU_SEND_TOKEN -and -not [Environment]::GetEnvironmentVariable('KAIROS_FEISHU_SEND_TOKEN', 'User')) {
+      Report-Warn 'Classic Feishu bridge' 'set KAIROS_FEISHU_SEND_TOKEN in the environment before starting'
+    }
     $larkCmd = Get-Command lark-cli -ErrorAction SilentlyContinue
     if ($larkCmd) { Report-Pass 'Optional Feishu' "enabled; lark-cli found ($($larkCmd.Source))" }
     else { Report-Warn 'Optional Feishu' 'enabled, but lark-cli not found on PATH' }

@@ -2,7 +2,6 @@
 param(
   [string]$ServerAddr = 'REPLACE_WITH_CHMLFRP_NODE_HOST',
   [int]$ServerPort = 7000,
-  [string]$UserToken = 'REPLACE_WITH_CHMLFRP_TOKEN',
   [string]$TunnelName = 'kairos-esp32',
   [int]$RemotePort = 0,
   [string]$ConfigPath = '',
@@ -39,7 +38,7 @@ $iniContent = @"
 server_addr = $ServerAddr
 server_port = $ServerPort
 tls_enable = true
-user = $UserToken
+user = {{ .Envs.KAIROS_CHMLFRP_TOKEN }}
 
 [$TunnelName]
 type = tcp
@@ -55,7 +54,7 @@ Write-Host "Wrote ChmlFrp frpc template: $iniPath" -ForegroundColor Green
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "1. Register & complete real-name verification on ChmlFrp, then create a TCP tunnel pointing to 127.0.0.1:$localPort."
-Write-Host "   (Or copy the official frpc.ini from ChmlFrp dashboard directly to $iniPath)."
+Write-Host "   Use an frpc build with environment templates. Set KAIROS_CHMLFRP_TOKEN in the client environment."
 Write-Host "2. Place frpc.exe (e.g. C:\Tools\chmlfrp\frpc.exe) and update scripts/kairos.config.json:"
 Write-Host '   "esp32GatewayHost": "0.0.0.0",'
 Write-Host '   "esp32TunnelEnabled": true,'

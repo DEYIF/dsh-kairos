@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { defaultToolDescription } from './tool-prompts.ts'
 import type { JsonState } from './data.ts'
 import { recordInitiativeFeedback } from './initiative.ts'
 import type { MemoRsiClient, ObserveInput, PlaybookSnapshot } from './memo-rsi-client.ts'
@@ -54,7 +55,7 @@ export function rsiTools(deps: RsiToolsDeps): FactTool[] {
   return [
     {
       name: 'kairos_feedback_record',
-      description: '当用户明确表达对主动服务时机、频率、渠道、内容风格的偏好、抱怨或纠偏（如“以后准备出门再提醒”“别用音箱播，直接私聊飞书”）时调用。立即更新个人策略 Playbook 版本，并实时同步到 MemoProAgent Gate 与后续所有 DSH 会话。',
+      description: defaultToolDescription('kairos_feedback_record'),
       schema: feedbackSchema,
       async execute(raw, signal) {
         const input = raw as z.infer<typeof feedbackSchema>
@@ -95,7 +96,7 @@ export function rsiTools(deps: RsiToolsDeps): FactTool[] {
     },
     {
       name: 'kairos_playbook_status',
-      description: '查看当前生效的个人主动策略 Playbook 版本号和各阶段规则（gate / agenda / arbitration / action）。',
+      description: defaultToolDescription('kairos_playbook_status'),
       schema: z.object({}).strict(),
       async execute(_raw, signal) {
         try {
@@ -122,7 +123,7 @@ export function rsiTools(deps: RsiToolsDeps): FactTool[] {
     },
     {
       name: 'kairos_playbook_rollback',
-      description: '将个人主动策略 Playbook 回滚到指定历史版本（v0, v1, ...），用于撤销不合适的自适应策略。',
+      description: defaultToolDescription('kairos_playbook_rollback'),
       schema: rollbackSchema,
       async execute(raw, signal) {
         const input = raw as z.infer<typeof rollbackSchema>
@@ -141,7 +142,7 @@ export function rsiTools(deps: RsiToolsDeps): FactTool[] {
     },
     {
       name: 'kairos_rsi_reflect',
-      description: '触发一次慢回路反思与历史回放回归门禁（基于隐式打断/忽略/采纳轨迹生成候补策略，零回归才晋升版本）。',
+      description: defaultToolDescription('kairos_rsi_reflect'),
       schema: z.object({}).strict(),
       async execute(_raw, signal) {
         try {
@@ -158,7 +159,7 @@ export function rsiTools(deps: RsiToolsDeps): FactTool[] {
     },
     {
       name: 'kairos_source_revoke',
-      description: '当用户明确要求遗忘、撤回或作废某条历史消息/记忆来源时调用，立即阻断其参与后续检索与主动介入。',
+      description: defaultToolDescription('kairos_source_revoke'),
       schema: revokeSchema,
       async execute(raw, signal) {
         const input = raw as z.infer<typeof revokeSchema>

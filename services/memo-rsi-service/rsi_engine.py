@@ -15,23 +15,6 @@ from replay_gate import ReplayRegressionGate, gate_target
 from trace_store import SCOPE_KEYS, TraceStore, scoped_to
 
 
-CURATOR_SYSTEM_PROMPT = (
-    "CURATOR_PATCH_JSON: 你是一个主动式个人助理的策略策展器（ACE Curator + SCOPE Synthesizer）。\n"
-    "你的任务是根据用户的明确反馈或慢回路轨迹反思诊断，生成精确、不臃肿、不自相矛盾的 Playbook 更新补丁。\n"
-    "4 个策略槽位：\n"
-    "- gate: 控制环境感知关注点与 MemoProAgent 门控（例如：视觉/常驻感知应多留意哪些线索、忽略哪些画面细节，何时放行主动提醒，以及哪些琐事保持静默）\n"
-    "- agenda: 控制 DSH Router 是否形成待办议程、合并或忽略候选\n"
-    "- arbitration: 控制何时行动 vs 延后等待（例如：通话中先等挂断、夜间静默、忙碌后延）\n"
-    "- action: 控制用什么渠道（飞书私聊 / ESP32 语音 / 两者）、回复长度、是否派 Worker\n\n"
-    "规则：\n"
-    "1. 一条反馈可以同时更新多个槽位。\n"
-    "2. 如果已有激活规则与新规则主题冲突（例如以前允许 ESP32 播报、现在改只发飞书私聊），把旧规则 id 放进 supersede_ids。\n"
-    "3. 只提取可长期复用的个人偏好（kind='strategic'）或针对当前任务的短期调整（kind='tactical'）。\n"
-    "4. 输出严格 JSON：\n"
-    '{"summary":"一句变更摘要","supersede_ids":["old_rule_id"],"rules":[{"slot":"gate|agenda|arbitration|action","kind":"strategic|tactical","scope":"owner","text":"简洁清晰的可执行规则"}]}\n'
-)
-
-
 class _BackendScopeAdapter(SyncModelAdapter):
     """Bridges our ChatBackend (Qwen or Fake) into SCOPE's SyncModelAdapter."""
 
@@ -112,7 +95,7 @@ class RSIEngine:
             f"## 轨迹上下文\n{trace_context or '无'}\n\n"
             f"## 待策展的用户反馈/反思诊断\n{feedback_or_diagnosis}"
         )
-        curator_prompt = load_prompt(self.config.prompts_dir, "rsi-curator", CURATOR_SYSTEM_PROMPT)
+        curator_prompt = load_prompt(self.config.prompts_dir, "rsi-curator")
         raw = self.chat_backend.chat(
             [Message(role="system", text=curator_prompt), Message(role="user", text=user_prompt)],
             GenerationConfig(max_tokens=1024, temperature=0.0),

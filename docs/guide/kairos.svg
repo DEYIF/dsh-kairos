@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 270" width="1200" height="270" role="img" aria-labelledby="title desc">
+  <title id="title">Kairos</title>
+  <desc id="desc">A voice waveform and a glowing orbit for the DeepSeek Harness companion.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".36">
+      <stop stop-color="#091328"/><stop offset=".57" stop-color="#101a36"/><stop offset="1" stop-color="#15274e"/>
+    </linearGradient>
+    <radialGradient id="sky">
+      <stop stop-color="#376bb4" stop-opacity=".48"/><stop offset="1" stop-color="#20365c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wave" gradientUnits="userSpaceOnUse" x1="603" x2="1178">
+      <stop stop-color="#59cbfc" stop-opacity=".05"/><stop offset=".17" stop-color="#70daff"/>
+      <stop offset=".47" stop-color="#fff"/><stop offset=".77" stop-color="#b1a9ff"/><stop offset="1" stop-color="#8a9bf4" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="aura" x2=".9" y2=".65">
+      <stop stop-color="#99ebff"/><stop offset=".44" stop-color="#66a3ff"/><stop offset="1" stop-color="#baa5ff"/>
+    </linearGradient>
+    <linearGradient id="gold">
+      <stop stop-color="#ffae59"/><stop offset=".62" stop-color="#fff6c7"/><stop offset="1" stop-color="#ffbe78"/>
+    </linearGradient>
+    <pattern id="grain" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".9" fill="#bcd8ff" opacity=".18"/>
+    </pattern>
+    <path id="star" d="M0-13C2-3 3-2 12 0 3 2 2 3 0 13-2 3-3 2-12 0-3-2-2-3 0-13Z"/>
+    <path id="voice" d="M611 129v12 M619 125v20 M627 125v20 M635 124v22 M643 118v34 M651 118v34 M659 120v30 M667 110v50 M675 110v50 M683 117v36 M691 109v52 M699 110v50 M707 120v30 M715 117v36 M723 115v40 M731 121v28 M739 115v40 M747 104v62 M755 110v50 M763 105v60 M771 91v88 M779 104v62 M787 108v54 M795 101v68 M803 112v46 M811 120v30 M819 116v38 M827 120v30 M835 124v22 M843 120v30 M851 120v30 M859 124v22 M867 119v32 M875 116v38 M883 119v32 M891 109v52 M899 92v86 M907 99v72 M915 85v100 M923 55v160 M931 76v118 M939 77v116 M947 54v162 M955 81v108 M963 97v76 M971 88v94 M979 104v62 M987 117v36 M995 113v44 M1003 118v34 M1011 124v22 M1019 121v28 M1027 121v28 M1035 124v22 M1043 119v32 M1051 113v44 M1059 117v36 M1067 112v46 M1075 103v64 M1083 114v42 M1091 115v40 M1099 111v48 M1107 120v30 M1115 124v22 M1123 124v22 M1131 127v16 M1139 129v12 M1147 128v14 M1155 129v12 M1163 130v10 M1171 130v10"/>
+    <clipPath id="frame"><rect width="1200" height="270" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="270" fill="url(#night)"/>
+    <ellipse cx="892" cy="138" rx="470" ry="358" fill="url(#sky)"/>
+    <path fill="url(#grain)" d="M546 0h654v270H546z"/>
+    <g transform="translate(893 135) rotate(-18)" fill="none" stroke="#92c6ff">
+      <ellipse rx="300" ry="114" opacity=".29"/>
+      <ellipse rx="363" ry="148" opacity=".18"/>
+      <ellipse rx="415" ry="180" opacity=".1"/>
+      <circle cx="300" r="4" fill="#89caff"/>
+      <circle cx="-363" r="2.8" fill="#89caff"/>
+    </g>
+    <g fill="none" stroke="url(#wave)" stroke-linecap="round">
+      <path d="M536 135h664" opacity=".42"/>
+      <use href="#voice" stroke-width="8" opacity=".07"/>
+      <use href="#voice" stroke-width="4"/>
+    </g>
+    <g fill="url(#gold)">
+      <use href="#star" transform="translate(1000 42) scale(.82)"/>
+      <use href="#star" transform="translate(647 204) scale(.45)"/>
+      <use href="#star" transform="translate(1137 185) scale(.35)"/>
+    </g>
+    <g transform="translate(146 131)">
+      <g fill="none" stroke="url(#aura)" stroke-width="8">
+        <ellipse rx="64" ry="29" transform="rotate(-33)"/>
+        <ellipse rx="64" ry="29" transform="rotate(27)"/>
+        <ellipse rx="64" ry="29" transform="rotate(87)"/>
+      </g>
+      <use href="#star" fill="url(#gold)" transform="scale(1.33)"/>
+    </g>
+    <g font-family="Segoe UI,Helvetica,Arial,sans-serif">
+      <text x="239" y="151" fill="#f7faff" font-weight="700" font-size="102" letter-spacing="-4">Kairos</text>
+      <text x="246" y="194" fill="#b3cef3" font-weight="600" font-size="17" letter-spacing="3.6">DEEPSEEK HARNESS</text>
+    </g>
+  </g>
+</svg>

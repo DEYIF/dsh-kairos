@@ -1,4 +1,7 @@
-import type { HarnessTelemetryEvent, RuntimeLike, TriggerLike } from './contracts.ts'
+import { promptText } from './prompt-text.ts'
+import { voiceTaskId, type VoiceTask } from './voice-task.ts'
+import { createHash } from 'node:crypto'
+import type { HarnessTelemetryEvent, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
 import { ESP32_KIND, resolveEsp32SendUrl } from './esp32-kind.ts'
 import type { RunControl } from './run-control.ts'
 
@@ -24,6 +27,9 @@ export interface HarnessResult {
 
 interface ActiveTask {
   requestId: string
+  deviceId: string
+  routerMessageId?: string
+  routerTurn?: 'voice' | 'other'
   ticketId?: string
   sawWorker: boolean
   alreadySpokenByOutbox: boolean
@@ -35,6 +41,35 @@ interface ActiveTask {
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' ? value as Record<string, unknown> : undefined
+}
+
+// DSH core/replies uses key('ack', trigger.id) for its dispatch acknowledgement.
+// Its receipt does not establish that the final result has been heard.
+function acknowledgementId(requestId: string) {
+  return createHash('sha256').update(JSON.stringify(['ack', 'kairos-harness:' + requestId])).digest('hex').slice(0, 32)
+}
+
+type Lookup = () => Pick<SourceContextLike, 'tickets' | 'triggers'>
+
+const runningResult: HarnessResult = { ok: true, status: 'running', summary: '任务已受理，尚无最终结果。完成后会另行播报。' }
+
+function spokenConclusion(text: string): string {
+  // Clean only on settlement. Even a URL-only report has to release the task.
+  const answer = text
+    .replace(/(?:https?:\/\/|www\.)[^\s<>“”【】（）。，！？；、)]+/gi, '')
+    .replace(/[（(]\s*[）)]|\[\^?\d+\](?=[，。！？；\s]|$)/gu, '')
+    .replace(/\s+([，。！？；：])/gu, '$1')
+    .trim()
+    .replace(/^(?:(?:(?:查询|任务|调研|检索|处理)(?:已经|已)?完成(?:了)?|(?:结论|结果)(?:已经|已)提交)(?:[，,。！!：:]\s*|$))+/u, '')
+    .replace(/(?:^|(?<=[。！？]))\s*(?:来源|参考链接|参考资料|依据|链接)\s*[：:][，,、；;\s]*(?:。|$)/gu, '')
+    .trim()
+  // /say accepts at most 600 UTF-16 units. End on a complete sentence and
+  // be explicit about omissions if a worker disregards the brevity prompt.
+  if (answer.length <= 600) return answer
+  const notice = '内容比较长，我先说一部分。'
+  const part = answer.slice(0, 600 - notice.length)
+  const end = Math.max(part.lastIndexOf('。'), part.lastIndexOf('？'), part.lastIndexOf('！'), part.lastIndexOf('. '))
+  return end >= 0 ? notice + part.slice(0, end + 1) : '这次的结果太长了，你想先听哪一部分？'
 }
 
 export function extractAssistantText(message: unknown): string {
@@ -57,16 +92,19 @@ export function extractAssistantText(message: unknown): string {
   }
   return raw
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[*#`>_]+/g, ' ')
+    .replace(/!?\[([^\]\n]*)\]\(https?:\/\/[^)\s]+\)/gi, '$1')
+    .replace(/^\s*(?:#+\s*|>\s+|[-+]\s+)/gm, '')
+    .replace(/[*`]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 800)
 }
 
 export class HarnessBridge {
   private readonly syncWaitMs: number
   private readonly maxWaitMs: number
   private readonly receiveTrigger?: TriggerReceiver
+  private readonly lookup?: Lookup
+  private readonly beforeDispatch?: () => Promise<void>
   private queue: Promise<void> = Promise.resolve()
   private active?: ActiveTask
   private unsubscribe?: () => void
@@ -76,11 +114,13 @@ export class HarnessBridge {
     private readonly host: RuntimeLike,
     private readonly control: RunControl,
     private readonly now: () => number = Date.now,
-    opts: { syncWaitMs?: number; maxWaitMs?: number; receiveTrigger?: TriggerReceiver } = {},
+    opts: { syncWaitMs?: number; maxWaitMs?: number; receiveTrigger?: TriggerReceiver; lookup?: Lookup; beforeDispatch?: () => Promise<void> } = {},
   ) {
     this.syncWaitMs = opts.syncWaitMs ?? 0
     this.maxWaitMs = opts.maxWaitMs ?? 600_000
     this.receiveTrigger = opts.receiveTrigger
+    this.lookup = opts.lookup
+    this.beforeDispatch = opts.beforeDispatch
   }
 
   start(): () => void {
@@ -104,7 +144,33 @@ export class HarnessBridge {
     if (this.active !== task) return
     clearTimeout(task.timer)
     this.active = undefined
-    task.resolve({ text: text || task.latestText, alreadySpoken: task.alreadySpokenByOutbox })
+    task.resolve({ text: spokenConclusion(text || task.latestText), alreadySpoken: task.alreadySpokenByOutbox })
+  }
+
+  // The engine bus is shared by all sources. A ticket ID, the order of
+  // events, or a role alone cannot authorize playback on a physical device.
+  private ownTicket(task: ActiveTask, ticketId: string) {
+    if (!this.lookup || (task.ticketId && task.ticketId !== ticketId)) return
+    try {
+      const { tickets, triggers } = this.lookup()
+      const ticket = asRecord(tickets.get(ticketId))
+      const origin = asRecord(ticket?.origin)
+      const id = 'kairos-harness:' + task.requestId
+      if (!ticket || ticket.id !== ticketId || origin?.triggerId !== id ||
+        !Array.isArray(origin.triggerIds) || origin.triggerIds.length !== 1 || origin.triggerIds[0] !== id) return
+      const trigger = asRecord(triggers.get(id))
+      const meta = asRecord(trigger?.meta)
+      if (trigger?.id !== id || trigger.source !== ESP32_KIND || meta?.kind !== 'voice_harness' ||
+        meta.requestId !== task.requestId || meta.deviceId !== task.deviceId) return
+      // Reject mixed-channel tickets, including later attached Home requests.
+      if (!Array.isArray(ticket.channels) || !ticket.channels.length || ticket.channels.some(c =>
+        c?.source !== ESP32_KIND || c.thread !== 'esp32:' + task.deviceId)) return
+      if (!Array.isArray(ticket.inputs) || ticket.inputs.some(i => i?.triggerId && i.triggerId !== id)) return
+      return ticket
+    } catch {
+      // A restarting or unavailable source must never make shared telemetry public.
+      return
+    }
   }
 
   private onTelemetry(event: HarnessTelemetryEvent) {
@@ -112,32 +178,46 @@ export class HarnessBridge {
     if (!task) return
 
     if (event.type === 'outbox.settled') {
-      if (event.source === ESP32_KIND && event.status === 'sent' &&
-        !event.messageId.startsWith('run-') &&
-        (!task.ticketId || !event.ticketId || event.ticketId === task.ticketId)) {
-        task.alreadySpokenByOutbox = true
-      }
+      if (event.source !== ESP32_KIND || event.status !== 'sent' || event.messageId.startsWith('run-') ||
+        event.thread !== 'esp32:' + task.deviceId || event.messageId === acknowledgementId(task.requestId)) return
+      if (this.lookup && (!event.ticketId || !this.ownTicket(task, event.ticketId))) return
+      if (!task.ticketId || !event.ticketId || event.ticketId === task.ticketId) task.alreadySpokenByOutbox = true
       return
     }
 
     if (event.type === 'engine.event') {
       const ev = asRecord(event.event)
       const type = typeof ev?.type === 'string' ? ev.type : ''
-      const ticket = asRecord(ev?.ticket)
-      const ticketId = (typeof ev?.ticketId === 'string' ? ev.ticketId : undefined)
+      const data = asRecord(ev?.data) ?? ev
+      const ticket = asRecord(data?.ticket)
+      const ticketId = (typeof data?.ticketId === 'string' ? data.ticketId : undefined)
         ?? (typeof ticket?.id === 'string' ? ticket.id : undefined)
-      if (ticketId && !task.ticketId && /ticket/i.test(type)) {
+      if (!ticketId || (task.ticketId && task.ticketId !== ticketId)) return
+      const saved = this.ownTicket(task, ticketId)
+      if (this.lookup && !saved) return
+      if (!task.ticketId && (saved || /ticket/i.test(type))) {
         task.ticketId = ticketId
         task.sawWorker = true
+        task.latestText = ''
       }
-      const report = asRecord(ev?.report)
+      // DomainEvent.data contains identifiers. The report is persisted on
+      // the last Assignment before ticket.ended, even if turn/end never fires.
+      if (saved) {
+        if (type === 'ticket.ended') {
+          const last = Array.isArray(saved.assignments) ? asRecord(saved.assignments.at(-1)) : undefined
+          const summary = asRecord(last?.report)?.summary
+          this.settle(task, typeof summary === 'string' ? extractAssistantText({ text: summary }) : '')
+        }
+        return
+      }
+      // Compatibility with older embedder telemetry without a store.
+      const report = asRecord(data?.report)
       const summary = typeof report?.summary === 'string' ? report.summary.trim()
-        : typeof ev?.summary === 'string' ? ev.summary.trim() : ''
+        : typeof data?.summary === 'string' ? data.summary.trim() : ''
       if (summary) task.latestText = extractAssistantText({ text: summary })
       const state = typeof report?.state === 'string' ? report.state
         : typeof ticket?.state === 'string' ? ticket.state : ''
-      if (ticketId && (!task.ticketId || ticketId === task.ticketId) &&
-        (['done', 'completed', 'resolved', 'waiting'].includes(state) || /done|completed|reported/i.test(type)) &&
+      if ((['done', 'completed', 'resolved', 'waiting'].includes(state) || /done|completed|reported/i.test(type)) &&
         task.latestText) {
         this.settle(task, task.latestText)
       }
@@ -145,11 +225,18 @@ export class HarnessBridge {
     }
 
     if (event.type !== 'session.turn') return
+    if (Object.hasOwn(event.calibrationVersions, 'kairos-home')) {
+      if (event.sessionId === this.host.masterId) task.routerTurn = 'other'
+      return
+    }
     const inner = asRecord(event.event)
     if (!inner || typeof inner.type !== 'string') return
     const data = asRecord(inner.data)
 
     if (event.role === 'worker') {
+      const id = event.sessionId.match(this.lookup ? /^worker-(.+)$/ : /^worker[-:](.+)$/)?.[1]
+      if (!id || (this.lookup ? !this.ownTicket(task, id) : id !== task.ticketId)) return
+      task.ticketId = id
       task.sawWorker = true
       if (inner.type === 'assistant/message') {
         const text = extractAssistantText(data?.message ?? data)
@@ -162,19 +249,30 @@ export class HarnessBridge {
       return
     }
 
-    if (event.sessionId !== this.host.masterId) return
+    if (event.sessionId !== this.host.masterId || task.sawWorker) return
+    if (this.lookup) {
+      // Only a direct, queued fallback can return Router text. A shared
+      // Router's candidate/steering turn is never a voice answer.
+      if (inner.type === 'turn/start') task.routerTurn = undefined
+      if (inner.type === 'user/message') {
+        const source = asRecord(data?.source)
+        task.routerTurn = !task.routerTurn && task.routerMessageId && data?.id === task.routerMessageId &&
+          source?.kind === 'dsh-superagent' && source.form === 'relay' ? 'voice' : 'other'
+        task.latestText = ''
+      }
+      if (task.routerTurn !== 'voice') return
+    }
     if (inner.type === 'assistant/message') {
       const text = extractAssistantText(data?.message ?? data)
       if (text) task.latestText = text
       return
     }
     if (inner.type === 'turn/end') {
-      if (task.sawWorker) return
       this.settle(task, task.latestText)
     }
   }
 
-  private enqueuePrompt(input: HarnessRequest): {
+  private enqueuePrompt(input: HarnessRequest, stillBound: () => boolean): {
     accepted: Promise<void>
     completed: Promise<{ text: string; alreadySpoken: boolean }>
   } {
@@ -193,6 +291,16 @@ export class HarnessBridge {
         completed.reject(err)
         return
       }
+      // A private Router turn may still hold a tool guard after cancellation.
+      // Wait outside that turn instead of steering an unrelated task into it.
+      try {
+        if (this.beforeDispatch) await this.beforeDispatch()
+        if (this.closed || !stillBound()) throw new Error('voice grant expired')
+      } catch (error) {
+        accepted.reject(error)
+        completed.reject(error)
+        return
+      }
       const turnDone = Promise.withResolvers<{ text: string; alreadySpoken: boolean }>()
       const timer = setTimeout(() => {
         if (this.active?.requestId === input.requestId) {
@@ -203,6 +311,7 @@ export class HarnessBridge {
       timer.unref?.()
       this.active = {
         requestId: input.requestId,
+        deviceId: input.deviceId,
         sawWorker: false,
         alreadySpokenByOutbox: false,
         latestText: '',
@@ -211,16 +320,9 @@ export class HarnessBridge {
         timer,
       }
       const ownerId = this.control.grant.owner?.trim()
-      const promptLines = [
-        '【来自 Kairos 实时语音前台的委托任务】',
-        `用户诉求：${input.task}`,
-        '如果这是研究调研、文件整理、代码/方案分析或多步骤执行任务，请使用 orchestrator_route 受理并派发给 Worker 执行。',
-        ...(ownerId
-          ? [`默认飞书私发接收人（当前设备绑定主人）：open_id=${ownerId}。如果用户要求发到飞书且未明确指定其他个人或群聊，必须私发给该 open_id，禁止发给其他历史联系人。`]
-          : []),
-        '完成后请输出 1 到 3 句简洁、自然、适合语音播报的中文核心结论（不要使用 Markdown 格式，不要编造未核实信息）。',
-      ]
-      const prompt = promptLines.join('\n')
+      const prompt = promptText('voice-task#delegate', {
+        task: input.task, recipient: ownerId ? promptText('voice-task#recipient', { ownerId }) : '',
+      })
       try {
         let submitted = false
         if (this.receiveTrigger) {
@@ -255,7 +357,9 @@ export class HarnessBridge {
           if (!this.host.sessions?.prompt || !this.host.masterId) {
             throw new Error('DSH session unavailable')
           }
-          await this.host.sessions.prompt(this.host.masterId, 'kairos-harness:' + input.requestId, prompt, 'queue')
+          const request = 'kairos-harness:' + input.requestId
+          if (this.lookup && this.active) this.active.routerMessageId = this.host.sessions.promptedId?.(request)
+          await this.host.sessions.prompt(this.host.masterId, request, prompt, 'queue')
         }
         accepted.resolve()
         const outcome = await turnDone.promise
@@ -275,39 +379,70 @@ export class HarnessBridge {
   async delegate(input: HarnessRequest): Promise<HarnessResult> {
     if (this.closed) return { ok: false, status: 'failed', error: '主系统已停止。' }
     const g = this.control.grant
+    const stillBound = () => {
+      const current = this.control.grant
+      return current.active && current.epoch === g.epoch && current.since === g.since && current.device === input.deviceId
+    }
     this.control.store.log(g.epoch, this.now(), 'harness_task', input.requestId, input.task.slice(0, 80))
 
-    const { accepted, completed } = this.enqueuePrompt(input)
+    const at = Date.parse(input.at)
+    const task: VoiceTask = {
+      id: voiceTaskId(g.epoch, input.deviceId, input.requestId), epoch: g.epoch, device: input.deviceId,
+      at: at >= g.since && at <= this.now() ? at : this.now(), turnId: input.turnId, query: input.task,
+      kind: 'ticket', status: 'running',
+    }
+    this.control.store.save('voice_task', task)
+    const finish = (answer?: string, actionId?: string, playback?: string) => {
+      if (this.closed || !stillBound()) return
+      const latest = this.control.store.get('voice_task', task.id)
+      if (!latest) return
+      this.control.store.save('voice_task', { ...latest, answer, actionId, playback,
+        completedAt: this.now(), status: answer ? 'completed' : 'failed' })
+    }
+    const { accepted, completed } = this.enqueuePrompt(input, stillBound)
     completed.catch(() => {})
+    // The gateway's tool call has a 15 s deadline. A queued request should
+    // release the microphone promptly even if the previous Worker is busy.
+    let timer: NodeJS.Timeout | undefined
+    let queued = false
     try {
-      await accepted
+      queued = await Promise.race([
+        accepted.then(() => false),
+        new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(true), 2000)
+          timer.unref?.()
+        }),
+      ])
     } catch {
-      this.control.store.log(this.control.grant.epoch, this.now(), 'harness_done', input.requestId, '提交失败')
+      finish()
+      if (!this.closed) this.control.store.log(g.epoch, this.now(), 'harness_done', input.requestId, '提交失败')
       return { ok: false, status: 'failed', error: '主系统当前无法接收任务，请检查 DSH 状态。' }
+    } finally {
+      clearTimeout(timer)
     }
 
     const scheduleBackgroundAnnouncement = () => {
       void completed.then(({ text, alreadySpoken }) => {
-        if (this.closed) return
+        if (this.closed || !stillBound()) return
         const now = this.now()
+        let actionId: string | undefined
         if (!alreadySpoken) {
-          const spoken = text ? `刚才交代的任务完成了：${text.slice(0, 260)}` : '刚才交代给主系统的任务已经完成了。'
-          this.control.queue({ purpose: 'response', content: spoken, validUntil: now + 90_000 }, 'harness:' + input.requestId)
+          const spoken = text || '这次我还没拿到明确的结果。'
+          actionId = this.control.queue({ purpose: 'response', content: spoken, validUntil: now + 90_000 }, 'harness:' + input.requestId)
         }
+        finish(text, actionId, alreadySpoken ? 'sent' : undefined)
         this.control.store.log(this.control.grant.epoch, now, 'harness_done', input.requestId, alreadySpoken ? '已由主系统直接播报' : '后台完成并已入队播报')
       }).catch(() => {
-        if (this.closed) return
-        this.control.store.log(this.control.grant.epoch, this.now(), 'harness_done', input.requestId, '后台执行未完成')
+        if (this.closed || !stillBound()) return
+        finish()
+        if (queued) this.control.queue({ purpose: 'response', content: '刚才排队的任务没能完成，请稍后再试。' }, 'harness:' + input.requestId)
+        this.control.store.log(g.epoch, this.now(), 'harness_done', input.requestId, '后台执行未完成')
       })
     }
 
-    if (this.syncWaitMs <= 0) {
+    if (queued || this.syncWaitMs <= 0) {
       scheduleBackgroundAnnouncement()
-      return {
-        ok: true,
-        status: 'running',
-        summary: '已经交给主系统开始处理，完成后会立刻播报告诉你。',
-      }
+      return queued ? { ...runningResult, summary: '任务正在后台排队，完成后会另行播报。' } : { ...runningResult }
     }
 
     let syncTimer: ReturnType<typeof setTimeout> | undefined
@@ -326,18 +461,16 @@ export class HarnessBridge {
 
     if (race === timeoutMarker) {
       scheduleBackgroundAnnouncement()
-      return {
-        ok: true,
-        status: 'running',
-        summary: '已经交给主系统开始处理，完成后会立刻播报告诉你。',
-      }
+      return { ...runningResult }
     }
 
-    if (race.kind === 'error' || !race.outcome.text) {
-      this.control.store.log(this.control.grant.epoch, this.now(), 'harness_done', input.requestId, '执行失败')
+    if (race.kind === 'error' || !race.outcome.text || !stillBound()) {
+      finish()
+      if (!this.closed) this.control.store.log(this.control.grant.epoch, this.now(), 'harness_done', input.requestId, '执行失败')
       return { ok: false, status: 'failed', error: '主系统暂时未能完成这项请求。' }
     }
 
+    finish(race.outcome.text)
     this.control.store.log(this.control.grant.epoch, this.now(), 'harness_done', input.requestId, '已同步返回结果')
     return { ok: true, status: 'completed', answer: race.outcome.text }
   }

@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\.offline-only')) { throw 'Offline development copy. Live services are disabled.' }
 $scriptDir = $PSScriptRoot
 $configPath = if ([string]::IsNullOrWhiteSpace($ConfigPath)) { Join-Path $scriptDir 'kairos.config.json' } else { (Resolve-Path -LiteralPath $ConfigPath).Path }
 if (-not (Test-Path -LiteralPath $configPath)) {
@@ -19,26 +20,6 @@ $repoDir = [string]$cfg.repoDir
 if ([string]::IsNullOrWhiteSpace($repoDir)) {
   $repoDir = Split-Path -Parent $scriptDir
 }
-
-function Import-DotEnv([string]$envPath) {
-  if (-not (Test-Path -LiteralPath $envPath)) { return }
-  foreach ($rawLine in Get-Content -LiteralPath $envPath -Encoding UTF8) {
-    $line = $rawLine.Trim()
-    if (-not $line -or $line.StartsWith('#')) { continue }
-    $eqIdx = $line.IndexOf('=')
-    if ($eqIdx -le 0) { continue }
-    $key = $line.Substring(0, $eqIdx).Trim()
-    $val = $line.Substring($eqIdx + 1).Trim()
-    if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
-      if ($val.Length -ge 2) { $val = $val.Substring(1, $val.Length - 2) }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($key) -and [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($key, 'Process'))) {
-      [Environment]::SetEnvironmentVariable($key, $val, 'Process')
-    }
-  }
-}
-
-Import-DotEnv (Join-Path $repoDir '.env')
 
 $nodeExe = [string]$cfg.nodeExe
 if ([string]::IsNullOrWhiteSpace($nodeExe)) {
@@ -344,6 +325,8 @@ function Start-VoiceGatewayProcess {
     return $null
   }
   $key = $env:QWEN_API_KEY
+  if (-not $key) { $key = $env:KAIROS_ASR_API_KEY }
+  if (-not $key) { $key = [Environment]::GetEnvironmentVariable('QWEN_API_KEY', 'User') }
   if (-not $key) {
     $key = [Environment]::GetEnvironmentVariable('KAIROS_ASR_API_KEY', 'User')
   }
@@ -598,6 +581,10 @@ function Start-MemoRsiProcess {
     }
   }
   try {
+    # Only the explicitly selected OpenAI service needs an OpenAI credential.
+    if (([string]$env:MEMO_RSI_LLM_BASE_URL).Trim() -notmatch '^https://api\.openai\.com(?::443)?(?:/|$)') {
+      Remove-Item Env:\OPENAI_API_KEY -ErrorAction SilentlyContinue
+    }
     $env:MEMO_RSI_DATA_DIR = (Join-Path $dataDir 'memo-rsi')
     $env:MEMO_RSI_PORT = [string]$memoRsiPort
     if ($configDir) {
@@ -675,7 +662,8 @@ function Start-ServerProcess {
   $previousStatusPort = $env:KAIROS_STATUS_PORT
   $previousBridgePort = $env:KAIROS_BRIDGE_PORT
   $previousEsp32BridgePort = $env:KAIROS_ESP32_BRIDGE_PORT
-  $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_TTS_API_KEY', 'DASHSCOPE_API_KEY', 'KAIROS_DEVICE_GATEWAY_TOKEN')
+  $secretNames = @('KAIROS_VLM_API_KEY', 'KAIROS_ASR_API_KEY', 'KAIROS_TTS_API_KEY', 'DASHSCOPE_API_KEY',
+    'DEEPSEEK_API_KEY', 'KAIROS_DEVICE_GATEWAY_TOKEN', 'KAIROS_FEISHU_SEND_TOKEN')
   $previousSecrets = @{}
   foreach ($name in $secretNames) {
     $previousSecrets[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -781,30 +769,43 @@ function Start-BridgeProcess {
     '--send-port', [string]$cfg.bridgePort,
     '--files-root', (Join-Path $dataDir 'work')
   )
-  if ($cfg.PSObject.Properties.Name -contains 'feishuSendToken' -and $cfg.feishuSendToken) {
-    $arguments += @('--send-token', [string]$cfg.feishuSendToken)
+  $previousToken = $env:KAIROS_FEISHU_SEND_TOKEN
+  try {
+    if (-not $previousToken) {
+      $env:KAIROS_FEISHU_SEND_TOKEN = [Environment]::GetEnvironmentVariable('KAIROS_FEISHU_SEND_TOKEN', 'User')
+    }
+    if (-not $env:KAIROS_FEISHU_SEND_TOKEN) { throw 'Missing KAIROS_FEISHU_SEND_TOKEN' }
+    $process = Start-Process -FilePath $nodeExe `
+      -ArgumentList $arguments `
+      -WorkingDirectory $repoDir `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput $bridgeOut `
+      -RedirectStandardError $bridgeErr `
+      -PassThru
+  } finally {
+    $env:KAIROS_FEISHU_SEND_TOKEN = $previousToken
   }
-  $process = Start-Process -FilePath $nodeExe `
-    -ArgumentList $arguments `
-    -WorkingDirectory $repoDir `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $bridgeOut `
-    -RedirectStandardError $bridgeErr `
-    -PassThru
   Append-Log "bridge started pid=$($process.Id)"
   return $process
 }
 
-function Get-ServerUrl {
+function Get-ServerUrl([switch]$IncludeToken) {
   if (-not (Test-Path -LiteralPath $serverOut)) { return $null }
   $match = Select-String -LiteralPath $serverOut -Pattern 'http://127\.0\.0\.1:\d+/\?token=\S+' -ErrorAction SilentlyContinue | Select-Object -Last 1
-  if ($match) { return $match.Matches[0].Value }
+  if ($match) {
+    $url = $match.Matches[0].Value
+    if ($IncludeToken) { return $url }
+    return ($url -split '\?', 2)[0]
+  }
   return $null
 }
 
 function Get-LogTail([string]$path, [int]$count = 12) {
   if (-not (Test-Path -LiteralPath $path)) { return @() }
-  return @(Get-Content -LiteralPath $path -Tail $count -ErrorAction SilentlyContinue)
+  return @(Get-Content -LiteralPath $path -Tail $count -ErrorAction SilentlyContinue | ForEach-Object {
+    $line = $_ -replace '(Bearer\s+)[^\s"'',]+', '$1[redacted]'
+    $line -replace '((?:token|secret|api[-_]?key|password|login)["'']?\s*[:=]\s*["'']?)[^\s"'',&]+', '$1[redacted]'
+  })
 }
 
 function Get-Task {
@@ -910,7 +911,7 @@ function Start-Kairos {
     if ($current -and $current.status -eq 'running' -and (Test-ServerReady)) {
       $url = Get-ServerUrl
       Write-Host "Kairos is running."
-      if ($url) { Write-Host "URL: $url" }
+      if ($url) { Write-Host "URL: $url (use status-ui for sign-in)" }
       if ($feishuBridgeEnabled) {
         Write-Host "Bridge: http://127.0.0.1:$($cfg.bridgePort)/health ($(if (Test-BridgeReady) { 'ready' } else { 'starting' }))"
       } else {
@@ -1058,7 +1059,7 @@ function Show-Status {
   Write-Host "  esp32Tunnel:  $(if (-not $services.tunnel.enabled) { 'disabled' } elseif ($services.tunnel.ready) { 'ready' } else { 'unavailable' }) (pid $($services.tunnel.pid), alive $($services.tunnel.alive)$(if ($esp32TunnelPublicUrl) { ", url $esp32TunnelPublicUrl" }))"
   Write-Host "  statusUi:     $(if (Test-StatusUi) { 'ready' } else { 'unavailable' }) (port $statusPort, task $statusTaskName)"
   $url = Get-ServerUrl
-  if ($url) { Write-Host "  url:           $url" }
+  if ($url) { Write-Host "  url:           $url (use status-ui for sign-in)" }
   Write-Host "  logs:          $logDir"
 }
 
@@ -1337,7 +1338,7 @@ switch ($Action) {
   'status-serve' { Invoke-StatusUi }
   'profile-url' {
     $state = Read-State
-    if ((Test-ExpectedProcess ([int]$state.serverPid) $serverPattern) -and (Test-ServerReady)) { Get-ServerUrl }
+    if ((Test-ExpectedProcess ([int]$state.serverPid) $serverPattern) -and (Test-ServerReady)) { Get-ServerUrl -IncludeToken }
   }
   'logs'      { Show-Logs }
   'supervise' { Invoke-Supervisor }

@@ -1,3 +1,4 @@
+import { promptText } from './prompt-text.ts'
 import { copyFileSync, mkdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
@@ -13,7 +14,7 @@ import { EventStore, relatedEvents, type EventMemory } from './events.ts'
 import type { ObservationStore } from './observations.ts'
 import type { PerceptionProvider } from './perception.ts'
 import { guardDelivery } from './safety.ts'
-import { applyToolPrompts } from './tool-prompts.ts'
+import { applyToolPrompts, defaultToolDescription } from './tool-prompts.ts'
 import { esp32Channel, resolveChannelPlan } from './delivery.ts'
 import { DUET_KIND } from './duet.ts'
 import type { ChannelTarget } from './delivery.ts'
@@ -307,7 +308,7 @@ export function tools(
   const facts: FactTool[] = [
     {
       name: 'kairos_fact_record',
-      description: '记录一条长期事实（需求/日程/偏好），到期后由记忆 Source 处理。`delivery` 选择 `ticket`（默认，经 Policy/Eval 变成可能的工作）或 `notify`（纯提醒，直接发通知，不创建 Ticket）。有 eventId 时关联到事件。用 `channels` 明确指定投递渠道，或用 `targets` 表达飞书/语音意图；多个 `channels` 会逐个投递，高重要性纯提醒按策略加语音。只在用户明确要求记住或提醒，或你已从对话中确认事实时调用；不要记录寒暄、临时状态或你自己的推测。转账/支付、删除或移除成员会被代码级安全闸降级为纯提醒。',
+      description: defaultToolDescription('kairos_fact_record'),
       schema: recordSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof recordSchema>
@@ -336,7 +337,7 @@ export function tools(
     },
     {
       name: 'kairos_fact_list',
-      description: '列出已记录的记忆事实，按创建时间倒序。用于回答“你记得什么”、检查待办、或确认是否已经记录过。',
+      description: defaultToolDescription('kairos_fact_list'),
       schema: listSchema,
       async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof listSchema>
@@ -347,7 +348,7 @@ export function tools(
     },
     {
       name: 'kairos_fact_cancel',
-      description: '取消一条记忆事实，使它不再产生主动候选。用户说“不用提醒了/那件事取消了”时调用。',
+      description: defaultToolDescription('kairos_fact_cancel'),
       schema: cancelSchema,
       async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof cancelSchema>
@@ -363,7 +364,7 @@ export function tools(
     },
     {
       name: 'kairos_fact_deliver',
-      description: '为一条已到期、interruptionPolicy=sense 的提醒做最终投递决策。通常先调用 kairos_device_sense，再按观察结果选择 text（会议/有人说话）、voice（摄像头遮挡、unknown 或独处安静）或 both。它只记录决策并更新渠道，下一次 memory watch 才发送；不要伪造观察，也不要用它直接回复用户。',
+      description: defaultToolDescription('kairos_fact_deliver'),
       schema: factDeliverSchema,
       async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof factDeliverSchema>
@@ -420,7 +421,7 @@ export function tools(
     },
     {
       name: 'kairos_fact_update',
-      description: '修改已有事实的标题、内容、时间、状态或关联事件。后续消息补充/更正同一件事时用它，不要重复新建事实。用户说“时间改了/不用了/这件事属于那个会”时调用。',
+      description: defaultToolDescription('kairos_fact_update'),
       schema: updateSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof updateSchema>
@@ -463,7 +464,7 @@ export function tools(
     extraTools.push(
       {
         name: 'kairos_availability_set',
-        description: '登记用户全局忙碌区间（不挂 Event/Unit）。用户说“14:00-16:00 开会/勿扰”时调用。',
+        description: defaultToolDescription('kairos_availability_set'),
         schema: z.object({
           title: z.string().trim().min(1).max(120),
           startAt: z.union([z.string().min(1), timeIntentSchema]),
@@ -484,13 +485,13 @@ export function tools(
       },
       {
         name: 'kairos_availability_list',
-        description: '列出当前和未来的全局忙碌区间。',
+        description: defaultToolDescription('kairos_availability_list'),
         schema: z.object({}),
         async execute() { return { ok: true, availability: availability.list() } },
       },
       {
         name: 'kairos_availability_next',
-        description: '确定性计算某个时刻之后的下一个可用时间；忙碌中会自动加 10 分钟缓冲。',
+        description: defaultToolDescription('kairos_availability_next'),
         schema: z.object({
           from: z.union([z.string().min(1), timeIntentSchema]).optional(),
           bufferMinutes: z.number().int().min(0).max(120).default(10),
@@ -507,7 +508,7 @@ export function tools(
       },
       {
         name: 'kairos_availability_cancel',
-        description: '取消一条全局忙碌区间。',
+        description: defaultToolDescription('kairos_availability_cancel'),
         schema: z.object({ id: z.string().min(1) }),
         async execute(raw) {
           const input = raw as { id: string }
@@ -522,7 +523,7 @@ export function tools(
     extraTools.push(
       {
         name: 'kairos_workspace_search',
-        description: '在只读工作区中按关键词搜索文本文件，返回相对路径和片段；不会读取工作区外文件。',
+        description: defaultToolDescription('kairos_workspace_search'),
         schema: z.object({ query: z.string().trim().max(200), limit: z.number().int().min(1).max(50).default(10) }),
         async execute(raw) {
           const input = raw as { query: string; limit: number }
@@ -531,7 +532,7 @@ export function tools(
       },
       {
         name: 'kairos_workspace_read',
-        description: '读取工作区内一个文本文件；只允许普通文本文件，不能越过工作区根目录。',
+        description: defaultToolDescription('kairos_workspace_read'),
         schema: z.object({ path: z.string().min(1) }),
         async execute(raw) {
           const input = raw as { path: string }
@@ -545,7 +546,7 @@ export function tools(
     extraTools.push(
       {
         name: 'kairos_report_record',
-        description: '登记一份报告的版本（同一 reportId 追加版本）。报告正文是文件，不是消息文本。',
+        description: defaultToolDescription('kairos_report_record'),
         schema: z.object({
           id: z.string().optional(),
           title: z.string().min(1).max(200),
@@ -561,13 +562,13 @@ export function tools(
       },
       {
         name: 'kairos_report_list',
-        description: '列出报告及版本。用户说“刚才那份报告再短一点”时先查这个，拿到 reportId 和最新版本。',
+        description: defaultToolDescription('kairos_report_list'),
         schema: z.object({}),
         async execute() { return { ok: true, reports: reports.list() } },
       },
       {
         name: 'kairos_work_request',
-        description: '把一个已到期的提醒转成 Worker 任务（Ticket），用于生成/修改报告。必须先有 due fact；可选 reportId 表示这是新版本。',
+        description: defaultToolDescription('kairos_work_request'),
         schema: z.object({
           factId: z.string().min(1),
           deliveryVersion: z.number().int().min(0).optional().describe('到期计划提示中的投递版本'),
@@ -640,7 +641,7 @@ export function tools(
     ...(memory === undefined ? [] : [
       {
         name: 'kairos_memory_apply',
-        description: '创建或更新 Event 和 ProactiveUnit。只改期或只取消提醒时使用 serviceUpdate 并留空 services，原材料继续执行。其余更新提交完整 services，未提交的未完成服务会被取消。Event 是记忆根，不使用裸 Fact 工具。',
+        description: defaultToolDescription('kairos_memory_apply'),
         schema: memoryApplySchema,
         async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof memoryApplySchema>
@@ -661,7 +662,7 @@ export function tools(
     ]),
     {
       name: 'kairos_event_upsert',
-      description: '创建或合并一个事件记忆。事件是节点，facts/cues/links 都挂在事件内；同一 eventKey 只建一个。后续消息补充已有事件时优先更新它，不要重复记录。更新会递增 event revision，并把该事件已有的主动单元标为 stale；同轮应调用 kairos_unit_rebuild 或 kairos_unit_cancel，不要只改一个子 Fact。',
+      description: defaultToolDescription('kairos_event_upsert'),
       schema: eventUpsertToolSchema,
       async execute(raw, _signal, inbox) {
         const { origin, ...input } = raw as z.infer<typeof eventUpsertToolSchema>
@@ -684,7 +685,7 @@ export function tools(
     },
     {
       name: 'kairos_event_list',
-      description: '查找已有事件记忆。有 query 时按关键词/参与人/时间做本地相关检索并展开一跳链接；没有 query 时按更新时间列出。用于回答“那件事是什么/后来怎样了”。',
+      description: defaultToolDescription('kairos_event_list'),
       schema: eventListSchema,
       async execute(raw, _signal, inbox) {
         const input = raw as z.infer<typeof eventListSchema>
@@ -707,7 +708,7 @@ export function tools(
     ...(units === undefined ? [] : [
       {
         name: 'kairos_fact_link_event',
-        description: '把一个已经存在的 Fact 关联到 Event，并把它加入该 Event 的主动单元（没有单元则创建）。用于新消息明确指向前几天已经产生的调研/准备工作，避免重复建 Ticket；证据不明确时先问用户，不要自动合并。',
+        description: defaultToolDescription('kairos_fact_link_event'),
         schema: factLinkSchema,
         async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof factLinkSchema>
@@ -774,7 +775,7 @@ export function tools(
       },
       {
         name: 'kairos_unit_rebuild',
-        description: '用一份完整的子服务列表重建某个事件的主动服务单元。事件更新后，原先的子服务已暂停（stale）；优先用它一次性提交提醒、交付物等全部服务，未提交的未完成服务会被取消。不要只改单个 Fact。',
+        description: defaultToolDescription('kairos_unit_rebuild'),
         schema: unitRebuildSchema,
         async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof unitRebuildSchema>
@@ -797,7 +798,7 @@ export function tools(
       },
       {
         name: 'kairos_unit_cancel',
-        description: '取消一个主动服务单元及其所有未完成子服务，用于“这个会不开了/不用再提醒了”。已完成的历史交付物保留。',
+        description: defaultToolDescription('kairos_unit_cancel'),
         schema: unitCancelSchema,
         async execute(raw: unknown, _signal: AbortSignal | undefined, inbox?: InboxSources) {
           const input = raw as z.infer<typeof unitCancelSchema>
@@ -816,7 +817,7 @@ export function tools(
     ]),
     {
       name: 'kairos_device_say',
-      description: '让 ESP32 音箱朗读一段话。回复刚从 ESP32 发起的语音时必须填 replyTo，取该次语音的 Observation ID。用户明确要求主动在设备播报时可指定 device。只输出语音，不写记忆，不改变事实或 Ticket。',
+      description: defaultToolDescription('kairos_device_say'),
       schema: deviceSaySchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceSaySchema>
@@ -824,7 +825,7 @@ export function tools(
           const queued = extras.esp32Reply?.(input.replyTo, input.text)
           if (queued === undefined) return { ok: false, error: 'ESP32 语音回复通道未注册' }
           if (queued.ok && queued.suppressed) {
-            return { ok: true, status: 'suppressed', message: '实时语音前台已回复该话轮，已自动抑制重复播报；请仅在后台完成记忆或排程。' }
+            return { ok: true, status: 'suppressed', message: promptText('classic-tool-feedback#suppressed') }
           }
           return queued.ok ? { ok: true, status: 'queued', message: '已提交到本次 ESP32 话轮' } : queued
         }
@@ -839,7 +840,7 @@ export function tools(
     },
     {
       name: 'kairos_device_sense',
-      description: '采集一次有边界的主动感知窗口：约 5 秒内 5 帧图像 + 1 段音频，保存原始文件并生成结构化 Observation（图像理解 + 语音转写）；不会直接写 Event/Fact。用户按下 ESP32 SENSE、明确说“感知一下”，或 Router 判断需要一次多模态观察时调用。黑图/空音频会记录为 no_content，但不会编造内容。',
+      description: defaultToolDescription('kairos_device_sense'),
       schema: deviceSenseSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceSenseSchema>
@@ -860,14 +861,14 @@ export function tools(
           return {
             ok: false,
             error: String(error),
-            message: 'Sense 采集失败；没有生成观察，也不要编造看到或听到的内容。',
+            message: promptText('classic-tool-feedback#sense'),
           }
         }
       },
     },
     {
       name: 'kairos_device_observe',
-      description: '按需从 ESP32 摄像头抓取一张快照，保存为本地 JPEG；如果配置了视觉 provider，会把图像转成一句客观观察并写入 Observation。返回 observationId、summary、路径和大小。只在用户明确要求“看看/观察/拍照”时调用；不要把观察当成已经确认的事实，写 Event/Fact 时必须引用 observationId。',
+      description: defaultToolDescription('kairos_device_observe'),
       schema: deviceObserveSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceObserveSchema>
@@ -925,14 +926,14 @@ export function tools(
             ...base,
             perception: 'error',
             error: String(error),
-            message: '快照已保存，但视觉理解失败；不要编造观察内容，也不要把它写成事实。',
+            message: promptText('classic-tool-feedback#image'),
           }
         }
       },
     },
     {
       name: 'kairos_device_listen',
-      description: '按需让 ESP32 麦克风录一小段语音（约 8 秒），保存为本地 WAV；如果配置了音频转写 provider，会生成 transcript 并写入 Observation。返回 observationId、summary、路径和时长。只在用户明确要求“听一下/录音/语音输入”时调用；不要把未转写或没听清的内容写进记忆。',
+      description: defaultToolDescription('kairos_device_listen'),
       schema: deviceListenSchema,
       async execute(raw) {
         const input = raw as z.infer<typeof deviceListenSchema>
@@ -986,7 +987,7 @@ export function tools(
             ...base,
             perception: 'error',
             error: String(error),
-            message: '语音片段已保存，但转写失败；不要编造听到的内容，也不要把它写成事实。',
+            message: promptText('classic-tool-feedback#audio'),
           }
         }
       },
@@ -994,7 +995,7 @@ export function tools(
     ...(observations === undefined ? [] : [
       {
         name: 'kairos_observation_list',
-        description: '列出最近的结构化 Observation（图像 summary / 音频 transcript），用于确认设备看到/听到了什么。Observation 只是证据，不是已确认事实；写 Event/Fact 时把它的 id 放进 observationIds。',
+        description: defaultToolDescription('kairos_observation_list'),
         schema: observationListSchema,
         async execute(raw: unknown) {
           const input = raw as z.infer<typeof observationListSchema>
@@ -1005,7 +1006,7 @@ export function tools(
       },
       {
         name: 'kairos_observation_get',
-        description: '按 id 读取一条结构化 Observation，包含 summary/transcript、artifact 路径、时间和模型。用于核对记忆引用的原始观察；不要用它编造未记录的内容。',
+        description: defaultToolDescription('kairos_observation_get'),
         schema: observationGetSchema,
         async execute(raw: unknown) {
           const input = raw as z.infer<typeof observationGetSchema>

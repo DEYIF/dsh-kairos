@@ -42,7 +42,7 @@ footer{margin-top:18px;font-size:12px;color:var(--dim)}
 <header>
   <div class="wrap spread">
     <div class="row"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div class="brand">Kairos<small>实时工作台</small></div></div>
-    <div class="row"><small id="sync">正在连接</small></div>
+    <div class="row"><a href="/architecture" target="_blank" rel="noopener" style="color:var(--muted);font-size:13px">架构演示 ↗</a><small id="sync">正在连接</small></div>
   </div>
 </header>
 <div class="wrap" id="lost" role="alert" hidden>实时连接中断，当前数据为上次记录。正在重新连接…</div>
@@ -53,6 +53,21 @@ footer{margin-top:18px;font-size:12px;color:var(--dim)}
       <div class="pill">对话 + 主动服务</div>
     </div>
     <div id="status" class="statuses"></div>
+  </section>
+  <section class="box" id="studyBoard" hidden style="margin-top:16px">
+    <div class="spread head"><h2>家庭伴学</h2><span class="meta" id="studyStatus"></span></div>
+    <div class="pad">
+      <div id="studyProgress" class="meta"></div>
+      <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:12px">
+        <div class="row tabs" id="datasets" aria-label="切换伴学数据">
+          <button data-dataset="special">专项</button><button data-dataset="A">A · 第一轮</button>
+          <button data-dataset="B">B · 二三轮</button><button data-dataset="home">日常</button>
+        </div>
+        <a href="/api/study-evidence" download style="color:inherit;font-size:13px">导出脱敏时间线</a>
+        <a href="http://127.0.0.1:3195/" target="_blank" rel="noopener" style="color:inherit;font-size:13px">家长应用 ↗</a>
+      </div>
+      <p id="studyHint" class="note">各份数据独立。请先结束当前场次，切换时不会清空任何历史。第二、三轮共用 B。</p>
+    </div>
   </section>
   <div class="grid">
     <div class="stack">
@@ -161,6 +176,20 @@ function timeline() {
   html('timeline',entries.slice(0,80).join('') || empty(({talk:'暂无对话记录',actions:'暂无反馈',events:'暂无事件'})[tab]))
 }
 function render() {
+  const study=data.study
+  $('studyBoard').hidden=!study
+  if(study) {
+    text('studyStatus',study.status+' · '+(study.assigned?'已指定家庭群':'未指定家庭群'))
+    text('studyProgress',[study.live?'累计 '+Math.floor(study.elapsed/1000)+' 秒':'',
+      study.live?'目标 '+study.goal+' 秒':'',study.lastValid?'有效观测 '+time(study.lastValid):'',
+      study.left!=null?'连续离座还差 '+Math.ceil(study.left/1000)+' 秒结算':'',
+      study.live?(study.voiceApplied?'实时语音已加载':'语音版本待确认'):'',
+      study.reason || '详情与学习记录仅在家庭应用查看'].filter(Boolean).join(' · '))
+    for(const button of $('datasets').querySelectorAll('button')) {
+      button.setAttribute('aria-pressed',String(button.dataset.dataset===study.dataset))
+      button.disabled=!!study.live || button.dataset.dataset===study.dataset
+    }
+  }
   const { health:a, grant:g, runs, agreements, actions, vision:v, companion:c, bridge } = data
   const h = a || {}, open = runs.filter(r=>!r.end && !['closed','revoked'].includes(r.state))
   const dx=h.duplex || {}, turn=dx.lastTurn, tool=dx.lastTool
@@ -206,13 +235,17 @@ function render() {
   }).join('') || empty('暂无场次报告','结束后在这里核对摘要与收件状态。'))
   const comp = c || {}
   html('personaTag',tag(comp.personaLoaded ? '已加载 KAIROS_PERSONA.md' : '默认话痨人设','good'))
-  html('policy',line('飞书群接收','全部群自动接收')+line('协助对象','不限（任意人员）')+
+  html('policy',line('飞书群接收',g.chat==='*'?'常规服务接收全部授权群':'按工作台授权接收')+line('协助对象','常规服务按原约定执行')+
+    (study?line('家庭伴学','仅指定家庭群可提供线索。记录和小结仅供配对应用查看。'):'')+
     line('主动观察','按 ESP32 物理开关即开启')+line('私信与报告','默认私发主人，群聊需求私发发起人（含提问主题）'))
   html('companionStats',stat('阶段鼓劲',(comp.cheers||0)+' 次')+stat('状态表扬',(comp.praises||0)+' 次')+stat('破纪录恭喜',(comp.records||0)+' 次'))
   text('personaPreview', (comp.personaTitle ? comp.personaTitle + '：' : '') + (comp.personaPreview || '热情话痨的书桌陪伴伙伴，可在 config/KAIROS_PERSONA.md 自定义。'))
   timeline()
   text('timestamp','最后同步 '+time(data.now))
-  text('version',[data.version && 'Kairos '+data.version, h.firmware && typeof h.firmware==='string' && '固件 '+h.firmware, h.omniModel].filter(Boolean).join('   ·   '))
+  const quick=data.lookup?.last
+  const info=quick ? (quick.kind==='recall'?'找回结果':'事实快查')+' '+(quick.status==='completed'?'完成':quick.status==='running'?'处理中':'未取到结果')+' · '+quick.ms+' ms'
+    : data.lookup?.ready?'事实快查可用':''
+  text('version',[data.version && 'Kairos '+data.version, h.firmware && typeof h.firmware==='string' && '固件 '+h.firmware, h.omniModel, info].filter(Boolean).join('   ·   '))
 }
 async function refresh() {
   const seq = ++pending
@@ -235,6 +268,18 @@ async function refresh() {
   } finally {
     if (seq===pending) timer=setTimeout(refresh,1500)
   }
+}
+$('datasets').onclick=async e=>{
+  const dataset=e.target.dataset.dataset
+  if(!dataset || !data?.study || dataset===data.study.dataset) return
+  try {
+    const result=await fetch('/api/study-scope',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({dataset,epoch:data.grant.epoch})})
+    const state=await result.json()
+    text('studyHint',result.ok?'数据已切换。各份记录独立保存，第二、三轮共用 B。':state.error)
+    clearTimeout(timer)
+    await refresh()
+  } catch { text('studyHint','未确认切换，请检查工作台连接。') }
 }
 $('tabs').onclick=e=>{
   const next=e.target.dataset.tab

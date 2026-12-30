@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RunDelivery } from '../src/run-delivery.ts'
+import { esp32Kind } from '../src/esp32-kind.ts'
 import { inboxKind } from '../src/inbox-kind.ts'
 import type { OutboundMessage } from '../src/contracts.ts'
 import { planSchema } from '../src/agreements.ts'
@@ -7,6 +8,66 @@ import { definition, setup } from './run-fixture.ts'
 
 describe('V7–9 report and private action evidence', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+
+  it('lets an already dispatched long answer finish but never starts an expired one', async () => {
+    const h = setup()
+    const notify = vi.fn<(msg: OutboundMessage) => void>()
+    const sender = new RunDelivery(h.control, {} as never, notify)
+    const receipt = Promise.withResolvers<Response>()
+    const request = vi.fn(() => receipt.promise)
+    vi.stubGlobal('fetch', request)
+    vi.spyOn(Date, 'now').mockImplementation(() => h.now)
+    try {
+      const action = { purpose: 'response' as const, content: '一段较长的查询结果。', validUntil: h.now + 90_000 }
+      const first = h.control.queue(action, 'first')
+      sender.tick(true)
+      const sent = sender.wrap(esp32Kind).channel!.send({ commands: {} }, notify.mock.calls[0]![0])
+      expect(request).toHaveBeenCalledOnce()
+      const waiting = h.control.queue(action, 'waiting')
+      h.advance(91_000)
+      sender.tick(true)
+      expect(sender.permit(first, 'board')).toBe(false)
+      expect(h.store.get('action', waiting)?.result).toBe('expired')
+      expect(notify).toHaveBeenCalledOnce()
+      receipt.resolve(Response.json({ status: 'played' }))
+      expect(await sent).toBe('sent')
+      expect(h.store.get('action', first)?.phase).toBe('confirmed')
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('keeps the actual playback receipt through a camera gap without allowing stale starts', async () => {
+    const h = setup({ share: false })
+    const id = h.start()
+    const notify = vi.fn<(msg: OutboundMessage) => void>()
+    const sender = new RunDelivery(h.control, {} as never, notify)
+    const receipt = Promise.withResolvers<Response>()
+    vi.stubGlobal('fetch', () => receipt.promise)
+    vi.spyOn(Date, 'now').mockImplementation(() => h.now)
+    try {
+      const vote = (v: 'yes' | 'no' | 'unknown') => {
+        h.advance(1000)
+        h.observe(id, { '1.0': v })
+      }
+      vote('yes')
+      vote('yes')
+      sender.tick(true)
+      const message = notify.mock.calls[0]![0]
+      const sent = sender.wrap(esp32Kind).channel!.send({ commands: {} }, message)
+      vote('unknown')
+      expect(sender.permit(message.id, 'board')).toBe(true)
+      vote('unknown')
+      expect(sender.permit(message.id, 'board')).toBe(false)
+      vote('no')
+      sender.tick(true)
+      expect(sender.permit(message.id, 'board')).toBe(false)
+      receipt.resolve(Response.json({ status: 'played' }))
+      expect(await sent).toBe('sent')
+      expect(h.store.get('action', message.id)?.result).toBe('played')
+      expect(notify).toHaveBeenCalledOnce()
+    } finally { vi.restoreAllMocks() }
+  })
 
   it('requires platform evidence for an owner-only report, ignores a supplied recipient and distinguishes read from sent', async () => {
     const h = setup()

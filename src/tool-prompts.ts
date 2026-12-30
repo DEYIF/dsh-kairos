@@ -1,10 +1,17 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Tool descriptions live beside the other editable prompts, one file per tool. */
 export const TOOL_PROMPTS_DIR = 'tools'
 const MAX_DESCRIPTION_CHARS = 8_000
 const MAX_PARAMETER_CHARS = 2_000
+const bundledConfig = fileURLToPath(new URL('../config/', import.meta.url))
+
+/** Local overrides are applied at registration; the shipped Markdown is the fallback. */
+export function defaultToolDescription(tool: string): string {
+  return readToolDescription(bundledConfig, tool) ?? tool
+}
 
 export interface ToolPromptTarget {
   name: string

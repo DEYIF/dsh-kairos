@@ -33,6 +33,8 @@ real = ["enum { " + pins + " };", *(function(hw, name) for name in functions)]
 real.append(function(session, "send_bytes_timeout"))
 if not old:
     real.append(function(session, "start_local_capture"))
+    if not usb:
+        real.append(function(session, "wifi_session_lost"))
 if usb:
     transport = (source / "device_usb.c").read_text(encoding="utf-8")
     api = (source / "device_usb.h").read_text(encoding="utf-8")

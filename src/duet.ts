@@ -1,6 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { defaultToolDescription } from './tool-prompts.ts'
+import { promptText } from './prompt-text.ts'
 import type { KeyValueState } from './data.ts'
 import type { Observation, ObservationStore } from './observations.ts'
 import type { OutboundMessage, RuntimeLike } from './contracts.ts'
@@ -77,18 +79,10 @@ function stamp(date: Date): string {
 function routerPrompt(observation: Observation, timeZone?: string): string {
   const observationId = observation.id
   const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
-  return [
-    '【语音前台转述】用户对着麦克风说了一句话，以下 text 是自动转写，可能有个别错字。',
-    sourceTimeInstruction(timeZone),
-    JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
-    '',
-    `这句话已经登记为 Observation（id=${observationId}）。请按 Kairos 的规则处理：`,
-    '1. 能长期复用的内容（需求、日程、偏好、笔记）用 kairos_memory_apply 写入 Event 和 services；在 observationIds 里带上这个 id。不要使用裸 Fact 工具。',
-    '2. 需要产出材料或到点交付的事，也通过 kairos_memory_apply 的 service 设置 delivery="ticket"；只需提醒的用 delivery="notify"。',
-    '3. 写记忆时把 service 的 channels 设为 [{"source":"duet","thread":"duet:local","address":{}}]，这样到点提醒和完工结果会自动从这个语音通道播出来。',
-    '4. 要对用户说话时调用 kairos_duet_say，一到两句口语即可，不要朗读整段文字；不需要回应就不说。',
-    '5. 转写不确定时先问一句，不要猜；不要声称已经完成还没做的事。',
-  ].join('\n')
+  return promptText('classic-voice#duet', {
+    id: observationId, time: sourceTimeInstruction(timeZone),
+    observation: JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
+  })
 }
 
 /** Records the transcript as an Observation and wakes the Router. Never throws for client errors. */
@@ -206,7 +200,7 @@ export function registerDuetTools(ctx: ToolContext, host: RuntimeLike, voice: Du
     seen.add(agent.id)
     disposers.push(agent.ctx.tools.register({
       name: 'kairos_duet_say',
-      description: '把一句话用全双工语音前台朗读给用户。用户是通过语音和你说话的，需要回应、确认或播报结果时调用；一到两句口语即可。它只输出声音，不写记忆、不改变事实或 Ticket。',
+      description: defaultToolDescription('kairos_duet_say'),
       parameters: z.toJSONSchema(duetSaySchema) as Record<string, unknown>,
       output: {
         schema: { type: 'object', additionalProperties: true },

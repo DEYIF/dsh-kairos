@@ -68,6 +68,15 @@ static bool status_visible, fail_redraw;
 static bool heartbeat;
 #define device_usb_alive() heartbeat
 #define device_usb_send(kind, data, len) ((void)(data), (void)(len), heartbeat && display_ok && online && autonomous && ++tx)
+#else
+static atomic_uint connection;
+static unsigned stops;
+static void local_stop(void)
+{
+    ++stops;
+    autonomous = false;
+    privacy_block = true;
+}
 #endif
 #endif
 
@@ -128,15 +137,25 @@ int main(void)
         start_local_capture();
         assert(!autonomous && privacy_block);
         heartbeat = true;
+#endif
         online = false;
         start_local_capture();
         assert(!autonomous && privacy_block);
         online = true;
-#endif
         start_local_capture();
         if (scenario <= CAMERA_FAILED || fault == STANDBY_NACK) {
             assert(display_ok && painted == 1 && autonomous && !privacy_block);
             assert(send_bytes_timeout(packet, sizeof(packet), 1200) && tx == 1);
+#if !KAIROS_USB_SERIAL
+            unsigned prior = connection;
+            wifi_session_lost();
+            wifi_session_lost();
+            assert(!online && !autonomous && privacy_block && stops == prior + 1 && connection == prior + 1);
+            online = true;
+            assert(!send_bytes_timeout(packet, sizeof(packet), 1200) && tx == 1);
+            start_local_capture();
+            assert(autonomous && !privacy_block);
+#endif
             fail_redraw = false;
             assert(device_hw_display("KAIROS\nMIC ON") == ESP_OK && status_visible && display_ok);
             fail_redraw = true;

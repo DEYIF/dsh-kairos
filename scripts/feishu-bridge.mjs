@@ -32,7 +32,7 @@ const split = v => (v ?? '').split(',').map(s => s.trim()).filter(Boolean)
 const policy = feishuPolicy(env, new Set(split(option('--chats') ?? env.KAIROS_FEISHU_CHATS)))
 const profiles = ['', ...split(env.KAIROS_FEISHU_NICKNAME_PROFILES)]
 const sendPort = Number(option('--send-port') ?? env.KAIROS_FEISHU_SEND_PORT ?? 8788)
-const token = (env.KAIROS_FEISHU_SEND_TOKEN ?? option('--send-token') ?? '').trim()
+const token = (env.KAIROS_FEISHU_SEND_TOKEN ?? '').trim()
 if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65535 || !token) {
   console.error('[feishu-bridge] 需要合法端口和 KAIROS_FEISHU_SEND_TOKEN。')
   process.exit(2)

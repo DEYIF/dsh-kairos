@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { enrichMessage, feishuPolicy } from '../scripts/feishu-input.mjs'
 import { createDeliveries } from '../scripts/feishu-delivery.mjs'
-import { RunPlanner } from '../src/run-planner.ts'
+import { RunPlanner } from './legacy-planner.ts'
 import { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { runSnapshot } from '../src/run-panel.ts'
 import { setup } from './run-fixture.ts'
@@ -17,7 +17,7 @@ it('reflects saved and effective permissions in the panel and private-only bridg
     KAIROS_FEISHU_ALLOWED_USERS_FILE: join(root, 'allowed-users') }, new Set([chat]))
   writeFileSync(join(root, 'chats.json'), JSON.stringify([{ id: chat, label: '排练群' }]))
   const opts = { root, owner, host: {} as never, token: 'fixture', html: '', port: 0,
-    notify: vi.fn(), config: { key: 'fixture', url: 'https://localhost.invalid', model: 'fixture', visionModel: 'fixture' } }
+    notify: vi.fn() }
   let rt = new DuplexRuntime(opts)
   onTestFinished(() => {
     rt.store.close()

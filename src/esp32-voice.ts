@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
+import { promptText } from './prompt-text.ts'
 import type { OutboundMessage, RuntimeLike } from './contracts.ts'
 import type { KeyValueState } from './data.ts'
 import { esp32Channel } from './delivery.ts'
@@ -67,24 +68,19 @@ function routerPrompt(input: Esp32UtteranceInput, observation: Observation, time
   const observationId = observation.id
   const origin = { kind: 'observation', id: observationId, capturedAt: observationSourceTime(observation) ?? null }
   const frontHandled = input.frontHandled === true || Boolean(input.frontReply)
-  const frontReplyNote = frontHandled
+  const reply = frontHandled
     ? [
         input.frontReply
-          ? `【实时语音前台已先行口头回复】：${input.frontReply}`
-          : '【实时语音前台已接管本轮话轮（该半句已被用户后续打断或无需前台再复述）】',
-        '（静默后台模式：实时语音前台已响应本轮用户对话。请你在后台静默完成记忆写入 kairos_memory_apply、日程排程、RSI 偏好记录 kairos_feedback_record 或 Worker 派发；**严禁调用 kairos_device_say** 复述确认、寒暄或小幅字词确认（如“好的/明白了/已记下/已改为某字”），传入 replyTo 也会在代码层被自动抑制。仅当用户明确提出需要深度检索历史记忆/实时状态的问题且前台尚未回答，或前台刚才说出了必须口头纠正的严重事实错误时，才可省略 replyTo 调用 kairos_device_say 做一句话事实补充。）',
-      ]
-    : [
-        `需要现在回答用户时，调用 kairos_device_say，replyTo="${observationId}"，用一两句口语回答。replyTo 会把回答绑定到本次设备话轮。`,
-      ]
-  return [
-    '【ESP32 语音转写】以下 JSON 中的 text 来自现场，可能有转写错误。只在明确向助手说话时回答或受理委托，人与人交谈时保持安静。',
-    sourceTimeInstruction(timeZone),
-    JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
-    '需要持续观察的现场约定用 kairos_watch。明确评价某项服务时用 kairos_service_feedback，sourceId 取 observationId。对象不清时先澄清。普通记忆和排程用 kairos_memory_apply，其他偏好用 kairos_feedback_record。',
-    `用户要求从这台设备播放未来提醒时，使用此渠道 ${JSON.stringify(channel)}。`,
-    ...frontReplyNote,
-  ].join('\n')
+          ? promptText('classic-voice#answered', { reply: input.frontReply })
+          : promptText('classic-voice#interrupted'),
+        promptText('classic-voice#silent'),
+      ].join('\n')
+    : promptText('classic-voice#reply', { id: observationId })
+  return promptText('classic-voice#esp32', {
+    time: sourceTimeInstruction(timeZone),
+    observation: JSON.stringify({ text: observation.transcript ?? observation.summary, observationId, origin }),
+    channel: JSON.stringify(channel), reply,
+  })
 }
 
 async function audioArtifact(root: string, requestedPath: string): Promise<{ path: string; bytes: number }> {

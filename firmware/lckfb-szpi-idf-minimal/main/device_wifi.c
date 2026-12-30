@@ -13,6 +13,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
@@ -25,6 +26,8 @@
 #define WIFI_MAX_CANDIDATES (WIFI_MAX_STORED + 1)
 #define WIFI_PORTAL_SSID "Kairos-Setup"
 #define WIFI_CONNECT_TIMEOUT_MS 8000
+#define WIFI_RETRY_MIN_MS 1000
+#define WIFI_RETRY_MAX_MS 8000
 #define WIFI_SCAN_MAX_APS 12
 
 #define BIT_GOT_IP BIT0
@@ -49,20 +52,21 @@ static atomic_bool portal_stop_req;
 static atomic_bool credentials_updated;
 static atomic_bool sta_connected;
 
-static struct wifi_credential active_cred;
-static portMUX_TYPE cred_lock = portMUX_INITIALIZER_UNLOCKED;
-
 static void notify_wifi_task(void)
 {
     if (wifi_task_handle) xTaskNotifyGive(wifi_task_handle);
 }
 
-static size_t load_nvs_credentials(struct wifi_credential *out, size_t max_count)
+static size_t load_nvs_credentials(struct wifi_credential *out, size_t max_count, bool *unprovisioned)
 {
     nvs_handle_t nvs;
-    if (nvs_open(WIFI_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return 0;
+    esp_err_t err = nvs_open(WIFI_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (unprovisioned) *unprovisioned = err == ESP_ERR_NVS_NOT_FOUND;
+    if (err != ESP_OK) return 0;
     uint8_t count = 0;
-    if (nvs_get_u8(nvs, "count", &count) != ESP_OK) count = 0;
+    err = nvs_get_u8(nvs, "count", &count);
+    if (unprovisioned) *unprovisioned = err == ESP_ERR_NVS_NOT_FOUND || (err == ESP_OK && count == 0);
+    if (err != ESP_OK) count = 0;
     if (count > WIFI_MAX_STORED) count = WIFI_MAX_STORED;
     size_t loaded = 0;
     for (uint8_t i = 0; i < count && loaded < max_count; ++i) {
@@ -72,8 +76,8 @@ static size_t load_nvs_credentials(struct wifi_credential *out, size_t max_count
         struct wifi_credential entry = {0};
         size_t slen = sizeof(entry.ssid);
         size_t plen = sizeof(entry.password);
-        if (nvs_get_str(nvs, skey, entry.ssid, &slen) == ESP_OK && entry.ssid[0]) {
-            if (nvs_get_str(nvs, pkey, entry.password, &plen) != ESP_OK) entry.password[0] = '\0';
+        if (nvs_get_str(nvs, skey, entry.ssid, &slen) == ESP_OK && entry.ssid[0] &&
+            nvs_get_str(nvs, pkey, entry.password, &plen) == ESP_OK) {
             out[loaded++] = entry;
         }
     }
@@ -85,7 +89,7 @@ static esp_err_t save_nvs_credential(const char *ssid, const char *password)
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
     struct wifi_credential list[WIFI_MAX_STORED] = {0};
-    size_t existing = load_nvs_credentials(list, WIFI_MAX_STORED);
+    size_t existing = load_nvs_credentials(list, WIFI_MAX_STORED, NULL);
 
     struct wifi_credential next[WIFI_MAX_STORED] = {0};
     strncpy(next[0].ssid, ssid, sizeof(next[0].ssid) - 1);
@@ -113,9 +117,9 @@ static esp_err_t save_nvs_credential(const char *ssid, const char *password)
     return err;
 }
 
-static size_t build_candidate_list(struct wifi_credential *out, size_t max_count)
+static size_t build_candidate_list(struct wifi_credential *out, size_t max_count, bool *unprovisioned)
 {
-    size_t count = load_nvs_credentials(out, max_count);
+    size_t count = load_nvs_credentials(out, max_count, unprovisioned);
 #ifdef KAIROS_WIFI_SSID
     if (KAIROS_WIFI_SSID[0] && strcmp(KAIROS_WIFI_SSID, "your-ssid") != 0 && count < max_count) {
         bool dup = false;
@@ -141,14 +145,14 @@ static size_t build_candidate_list(struct wifi_credential *out, size_t max_count
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
+    (void)data;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         atomic_store(&sta_connected, false);
         xEventGroupClearBits(wifi_events, BIT_GOT_IP);
         xEventGroupSetBits(wifi_events, BIT_DISCONNECTED);
         notify_wifi_task();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *ip = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&ip->ip_info.ip));
+        ESP_LOGI(TAG, "station ready");
         atomic_store(&sta_connected, true);
         xEventGroupClearBits(wifi_events, BIT_DISCONNECTED);
         xEventGroupSetBits(wifi_events, BIT_GOT_IP);
@@ -200,6 +204,7 @@ static esp_err_t portal_root_handler(httpd_req_t *req)
         if (esp_wifi_scan_start(&scan, true) == ESP_OK) {
             uint16_t limit = WIFI_SCAN_MAX_APS;
             if (esp_wifi_scan_get_ap_records(&limit, aps) == ESP_OK) ap_count = limit;
+            else esp_wifi_clear_ap_list();
         }
     }
 
@@ -269,7 +274,7 @@ static esp_err_t portal_connect_handler(httpd_req_t *req)
         if (n <= 0) break;
         received += n;
     }
-    if (received <= 0) {
+    if (received != req->content_len) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "read failed");
         return ESP_FAIL;
     }
@@ -374,9 +379,8 @@ static void stop_portal_server(void)
 static void enter_portal_mode(void)
 {
     ESP_LOGI(TAG, "starting Wi-Fi setup portal (%s)", WIFI_PORTAL_SSID);
-    if (atomic_exchange(&sta_connected, false) && disconnected_cb) {
-        disconnected_cb();
-    }
+    /* The manager already closed any active session before entering setup. */
+    atomic_store(&sta_connected, false);
     esp_wifi_disconnect();
 
     wifi_config_t ap = {
@@ -394,6 +398,7 @@ static void enter_portal_mode(void)
         atomic_store(&portal_active, true);
     } else {
         ESP_LOGE(TAG, "portal HTTP server failed to start");
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     }
 }
 
@@ -409,11 +414,15 @@ static void sort_candidates_by_scan(struct wifi_credential *candidates, size_t c
 {
     if (count <= 1) return;
     wifi_scan_config_t scan = { .show_hidden = false };
-    if (esp_wifi_scan_start(&scan, true) != ESP_OK) return;
     uint16_t ap_count = WIFI_SCAN_MAX_APS;
     wifi_ap_record_t *aps = calloc(WIFI_SCAN_MAX_APS, sizeof(wifi_ap_record_t));
     if (!aps) return;
+    if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
+        free(aps);
+        return;
+    }
     if (esp_wifi_scan_get_ap_records(&ap_count, aps) != ESP_OK) {
+        esp_wifi_clear_ap_list();
         free(aps);
         return;
     }
@@ -446,12 +455,13 @@ static void sort_candidates_by_scan(struct wifi_credential *candidates, size_t c
 static bool try_connect_candidate(const struct wifi_credential *cred)
 {
     wifi_config_t cfg = {0};
-    strncpy((char *)cfg.sta.ssid, cred->ssid, sizeof(cfg.sta.ssid) - 1);
-    strncpy((char *)cfg.sta.password, cred->password, sizeof(cfg.sta.password) - 1);
+    /* ESP-IDF accepts the full 32-byte SSID and 64-byte hexadecimal PSK. */
+    memcpy(cfg.sta.ssid, cred->ssid, sizeof(cfg.sta.ssid));
+    memcpy(cfg.sta.password, cred->password, sizeof(cfg.sta.password));
     cfg.sta.threshold.authmode = cred->password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 
     xEventGroupClearBits(wifi_events, BIT_GOT_IP | BIT_DISCONNECTED);
-    ESP_LOGI(TAG, "connecting to SSID '%s'", cred->ssid);
+    ESP_LOGI(TAG, "connecting to saved network");
     if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) return false;
     if (esp_wifi_connect() != ESP_OK) return false;
 
@@ -461,11 +471,8 @@ static bool try_connect_candidate(const struct wifi_credential *cred)
         EventBits_t bits = xEventGroupWaitBits(wifi_events, BIT_GOT_IP | BIT_DISCONNECTED,
                                                pdFALSE, pdFALSE, pdMS_TO_TICKS(250));
         if (bits & BIT_GOT_IP) {
-            portENTER_CRITICAL(&cred_lock);
-            active_cred = *cred;
-            portEXIT_CRITICAL(&cred_lock);
-            esp_wifi_set_ps(WIFI_PS_NONE);
-            return true;
+            if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) ESP_LOGW(TAG, "could not disable power save");
+            return atomic_load(&sta_connected);
         }
         if (bits & BIT_DISCONNECTED) {
             return false;
@@ -475,15 +482,28 @@ static bool try_connect_candidate(const struct wifi_credential *cred)
     return false;
 }
 
+static void wait_for_retry(unsigned delay_ms)
+{
+    /* A failed association also notifies this task. Ignore stale notifications
+     * without making a long-press setup request wait through the backoff. */
+    TickType_t start = xTaskGetTickCount();
+    TickType_t delay = pdMS_TO_TICKS(delay_ms);
+    while (!atomic_load(&portal_start_req)) {
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= delay) break;
+        ulTaskNotifyTake(pdTRUE, delay - elapsed);
+    }
+}
+
 static void wifi_manager_task(void *arg)
 {
     (void)arg;
-    unsigned consecutive_failed_rounds = 0;
+    unsigned retry_ms = WIFI_RETRY_MIN_MS;
 
     while (true) {
         if (atomic_exchange(&portal_start_req, false)) {
             if (!atomic_load(&portal_active)) enter_portal_mode();
-            consecutive_failed_rounds = 0;
+            retry_ms = WIFI_RETRY_MIN_MS;
         }
 
         if (atomic_load(&portal_active)) {
@@ -492,7 +512,7 @@ static void wifi_manager_task(void *arg)
                     vTaskDelay(pdMS_TO_TICKS(800));
                 }
                 leave_portal_mode();
-                consecutive_failed_rounds = 0;
+                retry_ms = WIFI_RETRY_MIN_MS;
                 continue;
             }
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
@@ -500,10 +520,12 @@ static void wifi_manager_task(void *arg)
         }
 
         struct wifi_credential candidates[WIFI_MAX_CANDIDATES] = {0};
-        size_t count = build_candidate_list(candidates, WIFI_MAX_CANDIDATES);
-        if (count == 0) {
+        bool unprovisioned = false;
+        size_t count = build_candidate_list(candidates, WIFI_MAX_CANDIDATES, &unprovisioned);
+        /* A network outage or NVS read error must never open the setup AP. */
+        if (!count && unprovisioned) {
             enter_portal_mode();
-            continue;
+            if (atomic_load(&portal_active)) continue;
         }
 
         sort_candidates_by_scan(candidates, count);
@@ -512,7 +534,7 @@ static void wifi_manager_task(void *arg)
             if (atomic_load(&portal_start_req)) break;
             if (try_connect_candidate(&candidates[i])) {
                 joined = true;
-                consecutive_failed_rounds = 0;
+                retry_ms = WIFI_RETRY_MIN_MS;
                 if (i != 0) save_nvs_credential(candidates[i].ssid, candidates[i].password);
                 if (connected_cb) connected_cb();
                 break;
@@ -521,12 +543,9 @@ static void wifi_manager_task(void *arg)
 
         if (!joined) {
             if (!atomic_load(&portal_start_req)) {
-                consecutive_failed_rounds++;
-                if (consecutive_failed_rounds >= 2) {
-                    enter_portal_mode();
-                } else {
-                    vTaskDelay(pdMS_TO_TICKS(1500));
-                }
+                ESP_LOGW(TAG, "station unavailable, retry in %u ms", retry_ms);
+                wait_for_retry(retry_ms);
+                if (retry_ms < WIFI_RETRY_MAX_MS) retry_ms *= 2;
             }
             continue;
         }
@@ -536,9 +555,7 @@ static void wifi_manager_task(void *arg)
         }
 
         if (disconnected_cb) disconnected_cb();
-        if (!atomic_load(&portal_start_req)) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        wait_for_retry(WIFI_RETRY_MIN_MS);
     }
 }
 

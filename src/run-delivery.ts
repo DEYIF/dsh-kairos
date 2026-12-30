@@ -1,5 +1,6 @@
 import type { OutboundMessage, RuntimeLike, SourceKindLike } from './contracts.ts'
 import { esp32Channel } from './delivery.ts'
+import { Esp32BusyBeforePlayback } from './esp32-kind.ts'
 import { checkFeishuReceipt, INBOX_KIND } from './inbox-kind.ts'
 import type { RunControl } from './run-control.ts'
 import type { Action } from './agreements.ts'
@@ -8,9 +9,15 @@ export class RunDelivery {
   private lastPoll = 0
   private checking = false
   private pending = new Set<string>()
+  private sendingResponses = new Set<string>()
   closed = false
   constructor(private readonly c: RunControl, private readonly host: RuntimeLike, private readonly notify: (a: OutboundMessage) => void,
-    private readonly enabled: () => boolean = () => true) {}
+    private readonly enabled: () => boolean = () => true,
+    private readonly currentSession?: () => string | undefined) {}
+
+  private valid(a: Action, device?: string) {
+    return this.c.valid(a, device) && (a.purpose !== 'announcement' || this.currentSession?.() === a.observationEpoch)
+  }
 
   receipt(id: string, result: string, ids?: string[]) {
     if (this.closed || !id.startsWith('run-')) return
@@ -25,16 +32,35 @@ export class RunDelivery {
     a.updated = this.c.now()
     if (a.channel === 'private' && ids?.length) a.messageId = ids[0]
     a.phase = (result === 'played' && a.channel === 'voice') || (result === 'sent' && a.messageId) ? 'confirmed'
-      : ['unknown', 'uncertain', 'partial'].includes(result) ? 'uncertain'
+      : ['unknown', 'uncertain', 'partial', 'unconfirmed'].includes(result) ? 'uncertain'
       : ['cancelled', 'revoked', 'withdrawn', 'interrupted'].includes(result) ? 'cancelled' : 'failed'
     this.c.store.save('action', a)
+    // When the initial device callback was lost, still space subsequent
+    // reminders conservatively without claiming a verified device start.
+    if (a.purpose === 'study' && a.startedAt && !a.deviceStartedAt &&
+      ['played','interrupted','uncertain','unconfirmed'].includes(result))
+      this.c.studyStarted?.(a, a.startedAt)
     this.c.store.log(a.epoch, a.updated, result, id, a.purpose)
   }
 
   permit(id: string, device: string) {
     if (this.closed || !this.enabled()) return false
     const a = this.c.store.get('action', id)
-    return !!a && a.phase === 'submitted' && a.channel === 'voice' && this.c.valid(a, device)
+    return !!a && a.phase === 'submitted' && a.channel === 'voice' && this.valid(a, device) &&
+      (a.purpose !== 'study' || !!this.c.studyDispatch?.(a))
+  }
+
+  deviceStarted(id: string, device: string, at: number) {
+    if (this.closed || !id.startsWith('run-') || !Number.isSafeInteger(at)) return false
+    const g = this.c.grant
+    const a = this.c.store.get('action', id)
+    if (!g.active || device !== g.device || a?.epoch !== g.epoch || a.purpose !== 'study' ||
+      !a.startedAt || at < a.startedAt - 500 || at > this.c.now() + 500 || a.deviceStartedAt !== undefined) return false
+    a.deviceStartedAt = at
+    this.c.store.save('action', a)
+    this.c.store.log(g.epoch, at, 'study_play_started', a.id, a.track)
+    this.c.studyStarted?.(a, at)
+    return true
   }
 
   wrap<C extends Record<string, unknown>>(source: SourceKindLike<C>): SourceKindLike<C> {
@@ -50,13 +76,14 @@ export class RunDelivery {
       }
       if (!this.enabled()) throw new Error('Delivery is currently suspended')
       const a = this.c.store.get('action', message.id)
-      if (!a || a.phase !== 'submitted' || a.content !== message.text || !this.c.valid(a)) return 'gone'
+      if (!a || a.phase !== 'submitted' || a.content !== message.text || !this.valid(a)) return 'gone'
       const g = this.c.grant
       const expected = this.outbound(a)
       if ((a.channel === 'private') !== (source.kind === INBOX_KIND) || !g.active ||
         message.channel.source !== expected.channel.source || message.attachments?.length) return 'gone'
       // Recreate the address from the local grant. Never forward model-provided URLs.
       let result: string | undefined
+      if (a.channel === 'voice' && ['response', 'announcement', 'reminder', 'study'].includes(a.purpose)) this.sendingResponses.add(a.id)
       try {
         const status = await channel.send(host, expected, (outcome, ids) => {
           result = outcome
@@ -65,8 +92,15 @@ export class RunDelivery {
         if (!result || result === 'offline' || result === 'failed') this.receipt(message.id, result ?? 'unconfirmed')
         return status
       } catch (error) {
+        if (error instanceof Esp32BusyBeforePlayback && !result) {
+          if (a.purpose !== 'study' || !this.c.studyDeferred) throw error
+          this.c.studyDeferred(a.id)
+          return 'gone'
+        }
         if (a.channel === 'voice' && !result) this.receipt(message.id, 'uncertain')
         throw error
+      } finally {
+        this.sendingResponses.delete(a.id)
       }
     } } }
   }
@@ -89,21 +123,35 @@ export class RunDelivery {
     const g = this.c.grant
     const now = this.c.now()
     const pending = this.c.store.pending(g.epoch)
+    const priority = (a: Action) => a.purpose === 'announcement' ? 0 : a.purpose === 'study' ? 1 : 2
+    if (pending.some(a => a.purpose === 'study')) pending.sort((a, b) => priority(a) - priority(b))
+    let studyBusy = this.sendingResponses.size > 0 && pending.some(a => a.purpose === 'study')
     for (const id of this.pending) {
       if (pending.some(m => m.id === id)) continue
       this.pending.delete(id)
       if (this.c.store.get('action', id)?.phase === 'cancelled') this.host.outbox?.withdraw(id)
     }
     for (const a of pending) {
-      if (!this.c.valid(a)) {
-        this.c.cancel(a, 'expired')
+      // The gateway rechecks expiry and permission immediately before starting.
+      // Once a response is playing, let its device receipt settle the action.
+      if (this.sendingResponses.has(a.id)) continue
+      if (a.purpose === 'study' && a.startedAt) {
+        if (now - a.startedAt > 32_000) this.receipt(a.id, 'uncertain')
+        continue
+      }
+      if (!this.valid(a)) {
+        this.c.cancel(a, a.purpose === 'announcement' && now < a.validUntil ? 'device_changed' : 'expired')
         this.host.outbox?.withdraw(a.id)
         continue
       }
       if (a.channel === 'voice' && !voiceAvailable) continue
+      if (a.channel === 'voice' && studyBusy) continue
+      if (a.purpose === 'study' && a.phase === 'submitted') continue
       if (a.phase === 'submitted' && this.host.outbox?.status?.(a.id)) continue
       if (a.phase === 'submitted' && now - a.updated < 3500) continue
       a.phase = 'submitted'
+      a.submittedAt ??= now
+      if (a.purpose === 'study' || (a.purpose === 'announcement' && pending.some(p => p.purpose === 'study'))) studyBusy = true
       a.updated = now
       this.c.store.save('action', a)
       this.pending.add(a.id)

@@ -17,6 +17,35 @@ from app import create_app
 from config import ServiceConfig
 
 
+def test_model_key_stays_out_of_config_repr(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MEMO_RSI_API_KEY", "  fixture-value  ")
+    config = ServiceConfig.from_env(data_dir=tmp_path, backend="fake")
+    assert config.api_key == "fixture-value"
+    assert "fixture-value" not in repr(config)
+
+
+def test_model_key_fallback_is_scoped_to_the_provider(tmp_path: Path, monkeypatch) -> None:
+    for name in ("MEMO_RSI_API_KEY", "KAIROS_VLM_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY",
+                 "MEMO_RSI_LLM_BASE_URL", "MEMO_RSI_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
+    default = ServiceConfig.from_env(data_dir=tmp_path)
+    assert not default.api_key and default.backend == "fake"
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "fixture-qwen")
+    assert ServiceConfig.from_env(data_dir=tmp_path).api_key == "fixture-qwen"
+    monkeypatch.setenv("MEMO_RSI_LLM_BASE_URL", "https://api.openai.com/v1")
+    assert ServiceConfig.from_env(data_dir=tmp_path).api_key == "fixture-openai"
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert not ServiceConfig.from_env(data_dir=tmp_path).api_key
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
+    for url in ("http://api.openai.com/v1", "https://api.openai.com.example.invalid/v1",
+                "https://dashscope.aliyuncs.com:8443/v1", "https://compatible.invalid/v1"):
+        monkeypatch.setenv("MEMO_RSI_LLM_BASE_URL", url)
+        assert not ServiceConfig.from_env(data_dir=tmp_path).api_key
+    monkeypatch.setenv("MEMO_RSI_API_KEY", "fixture-override")
+    assert ServiceConfig.from_env(data_dir=tmp_path).api_key == "fixture-override"
+
+
 def _write_chime(path: Path) -> None:
     rate = 16000
     t = np.linspace(0, 0.3, int(rate * 0.3), endpoint=False)

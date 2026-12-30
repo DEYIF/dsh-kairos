@@ -5,6 +5,7 @@
 #include "device_media.h"
 #include "device_button.h"
 #include "device_voice_gate.h"
+#include "device_rtc_play.h"
 
 static void test_start_and_switch(void)
 {
@@ -27,6 +28,10 @@ static void test_start_and_switch(void)
 
 static void test_stream(void)
 {
+    assert(device_wifi_buffering(0, 0));
+    assert(device_wifi_buffering(4, 59));
+    assert(!device_wifi_buffering(5, 0));
+    assert(!device_wifi_buffering(0, 60));
     uint8_t message[9] = {8};
     device_write_u32(message + 1, 0x0102ffff);
     device_write_u32(message + 5, 0xdeadbeef);
@@ -126,17 +131,51 @@ static void test_video_priority_and_ack(void)
     assert(!device_video_can_send(true, 10, 0, 0, 1));
     assert(!device_video_can_send(true, 800, 0, 0, 0));
     assert(device_video_can_send(true, 799, 0, 0, 0));
+    assert(device_wifi_video_wait(true, 42, 0, 0));
+    assert(device_wifi_video_wait(true, 799, 0, 680));
+    assert(!device_wifi_video_wait(true, 800, 0, 780));
+    assert(!device_wifi_video_wait(true, 120, 0, 0));
+    assert(!device_wifi_video_wait(false, 42, 0, 0));
+    assert(device_wifi_video_wait(true, 5, UINT32_MAX - 45, UINT32_MAX - 30));
     assert(!window.pending);
+}
+
+static void test_rtc_play(void)
+{
+    uint32_t missing = UINT32_MAX;
+    device_rtc_play_t play = { .id = 23, .next_timestamp = UINT32_MAX - 479 };
+    assert(!device_rtc_packet(&play, 0, play.next_timestamp, &missing));
+    assert(!device_rtc_packet(&play, 22, play.next_timestamp, &missing));
+    assert(!device_rtc_packet(&play, 23, play.next_timestamp - RTC_STEP, &missing));
+    assert(!device_rtc_packet(&play, 23, play.next_timestamp + 1, &missing));
+    assert(!device_rtc_packet(&play, 23, play.next_timestamp + 501 * RTC_STEP, &missing));
+    assert(device_rtc_packet(&play, 23, play.next_timestamp, &missing));
+    assert(missing == 0 && play.next_timestamp == 480 && play.received == 1);
+    assert(device_rtc_tail(&play, 50) == RTC_WAIT);
+    play.expected = 2;
+    play.ended_ms = UINT32_MAX - 79;
+    assert(device_rtc_tail(&play, 79) == RTC_WAIT);
+    assert(device_rtc_tail(&play, 80) == RTC_INCOMPLETE);
+    assert(!device_rtc_packet(&play, 23, 480 + RTC_STEP, &missing));
+    assert(device_rtc_packet(&play, 23, 480, &missing));
+    assert(!device_rtc_packet(&play, 23, 480, &missing));
+    assert(device_rtc_tail(&play, 60) == RTC_COMPLETE);
+    play = (device_rtc_play_t){ .id = 24, .next_timestamp = 480 + RTC_STEP, .expected = 3 };
+    assert(!device_rtc_packet(&play, 24, 480, &missing));
+    assert(device_rtc_packet(&play, 24, 480 + 3 * RTC_STEP, &missing));
+    assert(missing == 2 && play.damaged && play.received == 3);
+    assert(device_rtc_tail(&play, 0) == RTC_INCOMPLETE);
 }
 
 int main(void)
 {
+    test_rtc_play();
     test_start_and_switch();
     test_stream();
     test_privacy_button();
     test_echo_gate();
     test_video_chunks();
     test_video_priority_and_ack();
-    puts("duplex privacy button, echo, voice gate, stream clock, priority, JPEG chunk and ACK tests passed");
+    puts("duplex privacy button, echo, voice gate, stream clock, priority, JPEG, ACK and RTC playout tests passed");
     return 0;
 }

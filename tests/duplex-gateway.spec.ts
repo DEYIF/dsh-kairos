@@ -1,8 +1,9 @@
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import OpusScript from 'opusscript'
 import jpeg from 'jpeg-js'
 import WebSocket, { WebSocketServer } from 'ws'
@@ -40,8 +41,29 @@ function piece(sequence: number, time: number, total: number, offset: number, da
   return Buffer.concat([header, data])
 }
 
+// Use a temporary, in-memory keypair. Never load real device credentials or
+// bypass certificate validation, even when the gateway and board are local.
+function loopbackTls() {
+  let openssl = 'openssl'
+  if (process.platform === 'win32' && spawnSync(openssl, ['version']).error) {
+    const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' })
+    if (git.status === 0) openssl = resolve(git.stdout.trim(), '../../../usr/bin/openssl.exe')
+  }
+  const result = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', '-', '-out', '-'], { encoding: 'utf8' })
+  if ((result.error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+  const index = result.stdout?.indexOf('-----BEGIN CERTIFICATE-----')
+  if (result.status !== 0 || !(index > 0)) throw new Error('Unable to generate a temporary loopback TLS certificate')
+  return { key: result.stdout.slice(0, index), cert: result.stdout.slice(index) }
+}
+
 async function setup(standalone = false, singleSocket = false, {
   videoChunks = false, videoDisabled = false, transport = '', receiptError = '',
+  expectedTransport = 'auto', tls = undefined as ReturnType<typeof loopbackTls>,
+  holdFirstReceipt = false, harnessResult = undefined as Item | undefined,
+  lookupResult = undefined as Item | undefined,
+  runResult = undefined as ((request: Item) => Item) | undefined,
+  authorization = undefined as Promise<boolean> | undefined,
 } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'duplex-gateway-test-'))
   const omni = new WebSocketServer({ host, port: 0 })
@@ -54,13 +76,23 @@ async function setup(standalone = false, singleSocket = false, {
   const backend = createServer(async (req, res) => {
     const chunks = []
     for await (const part of req) chunks.push(part)
-    ingress.push({ path: req.url, ...JSON.parse(Buffer.concat(chunks).toString()) })
+    const request = { path: req.url, ...JSON.parse(Buffer.concat(chunks).toString()) }
+    ingress.push(request)
+    if (req.url === '/authorize') {
+      res.end(JSON.stringify({ authorized: await authorization }))
+      return
+    }
     if (req.url === '/kairos/api/esp32/run') {
-      res.end(JSON.stringify({ ok: true, status: 'started', summary: '已开始' }))
+      res.end(JSON.stringify(runResult?.(request) ?? { ok: true, status: 'started', summary: '已开始' }))
+      return
+    }
+    if (req.url === '/kairos/api/esp32/lookup') {
+      if (req.headers['x-kairos-token'] !== token) res.statusCode = 401
+      res.end(JSON.stringify(lookupResult ?? { ok: false }))
       return
     }
     await held.promise
-    res.end(JSON.stringify({ ok: true }))
+    res.end(JSON.stringify(req.url === '/kairos/api/esp32/harness' && harnessResult ? harnessResult : { ok: true }))
   })
   backend.listen(0, host)
   await once(backend, 'listening')
@@ -75,14 +107,17 @@ async function setup(standalone = false, singleSocket = false, {
   })
   const gateway = await createDeviceGateway({
     host, token, dataDir, port: 0, wsPort: 0, log: (_: string, data: string) => traces.push(JSON.parse(data)), standalone, videoDisabled,
+    tts: async () => { throw new Error('Unexpected fallback synthesis') },
+    tls, expectedTransport, expectedDeviceId: expectedTransport === 'auto' ? undefined : 'test-board',
+    observationAuthorizationUrl: authorization && 'http://127.0.0.1:' + (backend.address() as { port: number }).port + '/authorize',
     utteranceUrl: 'http://127.0.0.1:' + (backend.address() as any).port + '/kairos/api/esp32/utterance',
     omniRealtime: { url: 'ws://127.0.0.1:' + (omni.address() as any).port, apiKey: 'test-only',
       vision: { url: 'https://service.invalid/v1', model: 'mock', apiKey: 'test-only' } },
   })
   const codec = new OpusScript(16_000, 1, OpusScript.Application.VOIP)
-  const socketUrl = 'ws://127.0.0.1:' + gateway.deviceAddress.port + '/device'
-  const open = async () => {
-    const sock = new WebSocket(socketUrl, { headers: { authorization: 'Bearer ' + token } })
+  const socketUrl = (tls ? 'wss' : 'ws') + '://127.0.0.1:' + gateway.deviceAddress.port + '/device'
+  const open = async (credential = token) => {
+    const sock = new WebSocket(socketUrl, { ca: tls?.cert, headers: { authorization: 'Bearer ' + credential } })
     await once(sock, 'open')
     return sock
   }
@@ -102,11 +137,13 @@ async function setup(standalone = false, singleSocket = false, {
     commands.push(command)
     if (command.type === 'play') control(board, 'play.started', { id: command.id, generation: 1, clockMs: clock() })
     if (command.type === 'cancel') control(board, 'play.done', { id: command.id, status: 'interrupted', samples: 320 })
+    if (command.type === 'play.end' && holdFirstReceipt && commands.find(c => c.type === 'play.end') === command) return
     if (command.type === 'play.end') control(board, 'play.done', receiptError
       ? { id: command.id, status: 'failed', error: receiptError }
       : { id: command.id, status: 'played', samples: command.samples, clockMs: clock(), generation: 1 })
     if (command.type === 'clock.ping') control(board, 'clock.pong', { id: command.id, clockMs: clock(),
       dmaLargest: 5000, internalFree: 10000, wsStackLeft: 676, audioOverruns: 0, framesSent: 15, framesDropped: 1, other: 3,
+      maxAudioSendMs: -1, playbackStalls: 1.5, wifiRssiDbm: -128,
       ...(videoChunks && { audioEncodeErrors: 2, audioSendErrors: 3, videoAckTimeouts: 4, videoAcks: 5, videoPreempted: 6, maxVideoSendMs: 7 }) })
   })
   const hello = { deviceId: 'test-board', bootId: 'initial-boot', display: true }
@@ -124,14 +161,15 @@ async function setup(standalone = false, singleSocket = false, {
     expect(JSON.parse((await ready)[0].toString()).type).toEqual('video.ack')
   }
   let seq = 0
-  function mic() { media(board, 9, ++seq, codec.encode(Buffer.alloc(640), 320)) }
+  function mic(target = board, pcm = Buffer.alloc(640)) { media(target, 9, ++seq, codec.encode(pcm, 320)) }
+  const currentPeer = () => peers.findLast(peer => peer.readyState === WebSocket.OPEN)!
   function startTurn(id: number, playbackId?: number) {
     control(board, 'speech.start', { id, playbackId, sampleSeq: seq * 320 })
     mic()
-    control(peers.at(-1)!, 'input_audio_buffer.speech_started', { item_id: 'i' + id })
+    control(currentPeer(), 'input_audio_buffer.speech_started', { item_id: 'i' + id })
   }
   function commit(id: number, transcript: string) {
-    const peer = peers.at(-1)!
+    const peer = currentPeer()
     control(board, 'speech.end', { id, status: 'ok' })
     control(peer, 'input_audio_buffer.speech_stopped', { item_id: 'i' + id })
     control(peer, 'input_audio_buffer.committed', { item_id: 'i' + id })
@@ -139,7 +177,7 @@ async function setup(standalone = false, singleSocket = false, {
     control(peer, 'response.created', { response: { id: 'r' + id } })
   }
   function reply(id: number, text: string, complete = true) {
-    const peer = peers.at(-1)!
+    const peer = currentPeer()
     const response_id = 'r' + id
     control(peer, 'response.audio_transcript.delta', { response_id, delta: text })
     control(peer, 'response.audio.delta', { response_id, delta: Buffer.alloc(9_600, 1).toString('base64') })
@@ -159,6 +197,131 @@ async function setup(standalone = false, singleSocket = false, {
   }
 }
 
+test('explicit Wi-Fi mode refuses plaintext and invalid bindings before listening', async () => {
+  const args = { host, token, dataDir: tmpdir(), port: 0, wsPort: 0 }
+  await expect(createDeviceGateway({ ...args, expectedTransport: 'wifi' })).rejects.toThrow(/TLS/)
+  await expect(createDeviceGateway({ ...args, expectedTransport: 'unknown' })).rejects.toThrow(/transport/)
+  await expect(createDeviceGateway({ ...args, expectedDeviceId: 'bad id' })).rejects.toThrow(/device ID/)
+  await expect(createDeviceGateway({ ...args, expectedDeviceId: 'camera', overviewDevice: 'camera' })).rejects.toThrow(/device ID/)
+})
+
+test('gateway CLI binds WSS to the selected board and filters Wi-Fi diagnostics', async ({ skip }) => {
+  const tls = loopbackTls()
+  if (!tls) return skip('OpenSSL or Git for Windows is needed for the WSS fixture')
+  const root = await mkdtemp(join(tmpdir(), 'kairos-gateway-cli-'))
+  try {
+    const cert = join(root, 'cert.pem')
+    const key = join(root, 'key.pem')
+    await Promise.all([writeFile(cert, tls.cert), writeFile(key, tls.key, { mode: 0o600 })])
+    const gateway = spawn(process.execPath, [resolve('scripts/esp32-device-gateway.mjs'),
+      '--host', host, '--ws-port', '0', '--port', '0', '--data-dir', root,
+      '--tls-cert-file', cert, '--tls-key-file', key, '--device-transport', 'wifi', '--device-id', 'cli-board'],
+      { windowsHide: true, env: { KAIROS_DEVICE_GATEWAY_TOKEN: token } })
+    const closed = once(gateway, 'close')
+    let board: WebSocket | undefined
+    try {
+      const [line] = await Promise.race([once(gateway.stdout, 'data', { signal: AbortSignal.timeout(8000) }), closed])
+      const urls = String(line).match(/device=(wss:\/\/127\.0\.0\.1:\d+\/device) local=(http:\/\/127\.0\.0\.1:\d+)/)
+      if (!urls) throw new Error('CLI did not publish both loopback endpoints')
+      const health = async () => (await fetch(urls[2] + '/health')).json() as Promise<Item>
+      expect(await health()).toMatchObject({ expectedTransport: 'wifi', expectedDeviceId: 'cli-board', deviceTls: true })
+      board = new WebSocket(urls[1]!, { ca: tls.cert, headers: { authorization: 'Bearer ' + token } })
+      await once(board, 'open')
+      board.on('message', data => {
+        const command = JSON.parse(data.toString())
+        if (command.type === 'clock.ping') control(board!, 'clock.pong', { id: command.id, clockMs: 8,
+          maxAudioSendMs: 14, playbackStalls: 2, wifiRssiDbm: -64, other: 123 })
+      })
+      control(board, 'hello', { version: 2, deviceId: 'cli-board', bootId: 'boot', transport: 'wifi',
+        autonomous: false, display: true, frameClock: true })
+      await expect.poll(async () => (await health()).deviceStats).toEqual({ maxAudioSendMs: 14, playbackStalls: 2, wifiRssiDbm: -64 })
+    } finally {
+      board?.terminate()
+      gateway.kill()
+      await closed
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('explicit USB mode accepts its relay and rejects a wireless replacement', async () => {
+  const a = await setup(true, true, { transport: 'usb', expectedTransport: 'usb' })
+  try {
+    const other = await a.open()
+    const closed = once(other, 'close')
+    control(other, 'hello', { deviceId: 'test-board', version: 2, bootId: 'other', autonomous: true, transport: 'wifi' })
+    expect((await closed)[0]).toBe(1008)
+    expect(await a.health()).toMatchObject({ expectedTransport: 'usb', transport: 'usb', bootId: 'initial-boot', omniReady: true })
+  } finally { await a.close() }
+})
+
+test('WSS keeps Opus, video fragments and barge-in on one authenticated, bound device connection', async ({ skip }) => {
+  const tls = loopbackTls()
+  if (!tls) return skip('OpenSSL or Git for Windows is needed for the WSS fixture')
+  const a = await setup(true, true, { videoChunks: true, transport: 'wifi', expectedTransport: 'wifi', tls })
+  try {
+    expect(await a.health()).toMatchObject({ deviceTls: true, expectedDeviceId: 'test-board', expectedTransport: 'wifi',
+      transport: 'wifi', audioStream: true, videoChunks: true, videoConnected: false, audioInvalid: 0 })
+    await expect(a.open('invalid')).rejects.toThrow(/401/)
+    for (const fields of [{ transport: 'usb' }, {}, { transport: 'wifi', deviceId: 'other-board' }]) {
+      const other = await a.open()
+      const closed = once(other, 'close')
+      control(other, 'hello', { version: 2, deviceId: 'test-board', bootId: 'other', autonomous: true, ...fields })
+      const [code, reason] = await closed
+      expect([code, reason.toString()]).toEqual([1008, 'device binding mismatch'])
+    }
+    expect(a.peers).toHaveLength(1)
+    a.startTurn(1)
+    await expect.poll(() => a.messages.some(c => c.type === 'input_audio_buffer.append')).toBe(true)
+    a.commit(1, '第一轮')
+    a.reply(1, '第一轮回复', false)
+    await expect.poll(a.audioFrames).toBeGreaterThan(0)
+    const id = a.commands.find(c => c.type === 'play')!.id
+    const clock = a.clock()
+    const image = Buffer.concat([Buffer.from([255, 216]), Buffer.alloc(2200), Buffer.from([255, 217])])
+    for (let offset = 0; offset < image.length; offset += 1024) {
+      a.board.send(piece(13, clock, image.length, offset, image.subarray(offset, offset + 1024)))
+      a.mic()
+    }
+    await expect.poll(async () => (await a.health()).audioDuringPlay).toBe(3)
+    await expect.poll(() => a.commands.filter(c => c.type === 'video.ack').map(c => c.id)).toEqual([13])
+    const stats = await a.health()
+    expect(stats).toMatchObject({ bootId: 'initial-boot', frameSequence: 13, audioSeq: 4, audioFrames: 4,
+      audioGaps: 0, audioInvalid: 0, audioAgeMs: expect.any(Number) })
+    expect(stats.maxAudioGapMs).toBeGreaterThan(0)
+    a.startTurn(2, id)
+    await expect.poll(() => a.commands.some(c => c.type === 'cancel' && c.id === id)).toBe(true)
+    a.commit(2, '插话')
+    a.reply(1, '迟到内容')
+    a.reply(2, '新的回复')
+    await expect.poll(async () => (await a.health()).duplex.played).toBe(1)
+    expect((await a.health()).duplex.interrupted).toBe(1)
+    expect(a.commands.filter(c => c.type === 'play')).toHaveLength(2)
+    // A malformed packet and a skipped sequence must be visible separately.
+    media(a.board, 9, 7, Buffer.alloc(1276))
+    await expect.poll(async () => (await a.health()).audioInvalid).toBe(1)
+    expect(await a.health()).toMatchObject({ audioGaps: 1, audioFrames: 5 })
+    // A link loss during a JPEG must release the decoder and partial frame
+    // even if the same ESP32 reconnects without rebooting.
+    a.board.send(piece(14, clock, image.length, 0, image.subarray(0, 1024)))
+    a.board.ping()
+    await once(a.board, 'pong')
+    a.board.terminate()
+    await expect.poll(async () => (await a.health()).connected).toBe(false)
+    const rejoined = await a.open()
+    control(rejoined, 'hello', { version: 2, deviceId: 'test-board', bootId: 'initial-boot', transport: 'wifi',
+      autonomous: true, display: true, opus: true, audioStream: true, videoChunks: true, videoStream: true,
+      frameClock: true, clockMs: a.clock() })
+    await expect.poll(async () => (await a.health()).omniReady).toBe(true)
+    rejoined.send(piece(14, clock, image.length, 1024, image.subarray(1024, 2048)))
+    rejoined.send(piece(14, clock, image.length, 2048, image.subarray(2048)))
+    a.mic(rejoined)
+    await expect.poll(async () => (await a.health()).audioFrames).toBe(1)
+    expect(await a.health()).toMatchObject({ videoReceived: 0, audioGaps: 0, audioInvalid: 0, maxAudioGapMs: 0 })
+    rejoined.send(piece(1, a.clock(), jpegBytes.length, 0, jpegBytes))
+    await expect.poll(async () => (await a.health()).frameSequence).toBe(1)
+  } finally { await a.close() }
+})
+
 test.each([false, undefined])('a duplex controller with display=%s stays off despite subsequent ON and speech events', async display => {
   const a = await setup(true, true)
   const replacement = await a.open()
@@ -177,6 +340,109 @@ test.each([false, undefined])('a duplex controller with display=%s stays off des
     expect(down.map(c => c.type)).not.toContain('video.start')
     expect(a.peers).toHaveLength(1)
   } finally { replacement.terminate(); await a.close() }
+})
+
+type Lab = Awaited<ReturnType<typeof setup>>
+
+async function background(a: Lab, id: string) {
+  const previous = a.messages.filter(m => m.item?.type === 'message').length
+  const delivery = a.http('/say/autonomous', { id, text: '休息一下肩膀吧。' })
+  await expect.poll(() => a.messages.filter(m => m.item?.type === 'message').length).toBe(previous + 1)
+  const narrator = a.peers.at(-1)!
+  return { delivery, ready() {
+    control(narrator, 'response.created', { response: { id } })
+    control(narrator, 'response.audio.delta', { response_id: id, delta: Buffer.alloc(9600).toString('base64') })
+    control(narrator, 'response.done', { response: { id, status: 'completed' } })
+  } }
+}
+
+async function expectBusy(request: Promise<Response>) {
+  const response = await request
+  expect(response.status).toBe(503)
+  expect(await response.json()).toMatchObject({ ok: false, status: 'busy', retryable: true })
+}
+
+test.each(['synthesis', 'authorization'])('a local speech marker during %s defers an unsent delivery', async stage => {
+  const auth = Promise.withResolvers<boolean>()
+  const a = await setup(false, true, { authorization: auth.promise })
+  try {
+    const first = await background(a, 'run-pending')
+    await expectBusy(a.http('/say/autonomous', { id: 'run-competing', text: '另一条' }))
+    if (stage === 'authorization') {
+      first.ready()
+      await expect.poll(() => a.ingress.some(m => m.path === '/authorize')).toBe(true)
+    }
+    control(a.board, 'speech.start', { id: 45 })
+    await expect.poll(async () => (await a.health()).foregroundBusy).toBe(true)
+    auth.resolve(true)
+    await expectBusy(first.delivery)
+    if (stage === 'synthesis') expect(a.ingress.some(m => m.path === '/authorize')).toBe(false)
+    expect(a.commands.some(c => c.type === 'play')).toBe(false)
+    expect(a.traces.find(t => t.event === 'duplex.start')).toMatchObject({ duringPlayback: false, source: 'device' })
+    control(a.board, 'speech.end', { id: 45 })
+    await expect.poll(async () => (await a.health()).foregroundBusy, { timeout: 4500 }).toBe(false)
+    const retry = await background(a, 'run-pending')
+    retry.ready()
+    expect(await (await retry.delivery).json()).toMatchObject({ status: 'played' })
+    expect(a.commands.filter(c => c.type === 'play')).toHaveLength(1)
+  } finally {
+    auth.resolve(false)
+    await a.close()
+  }
+})
+
+test('a device reporting speaker busy after dispatch is not a retryable pre-play conflict', async () => {
+  const a = await setup(false, true, { receiptError: 'speaker busy' })
+  try {
+    const first = await background(a, 'run-sent')
+    first.ready()
+    for (const response of [await first.delivery, await a.http('/say/autonomous', { id: 'run-sent', text: '重试' })]) {
+      expect(response.status).toBe(502)
+      expect(await response.json()).toMatchObject({ status: 'failed', retryable: false, error: 'speaker busy' })
+    }
+    expect(a.commands.filter(c => c.type === 'play')).toHaveLength(1)
+    expect(a.traces.some(t => t.event === 'play.deferred')).toBe(false)
+  } finally {
+    await a.close()
+  }
+})
+
+test.each([true, false])('continuous Opus preceding VAD delays only background dispatch, cloud speech confirmed=%s', async confirmed => {
+  const a = await setup(false, true)
+  try {
+    a.held.resolve()
+    const first = await background(a, 'run-candidate')
+    const audio = Buffer.alloc(640)
+    for (let i = 0; i < 320; i++) audio.writeInt16LE(Math.round(3200 * Math.sin(i / 8)), i * 2)
+    for (let i = 0; i < 3; i++) a.mic(a.board, audio)
+    await expect.poll(() => a.messages.filter(m => m.type === 'input_audio_buffer.append').length).toBe(3)
+    first.ready()
+    await expect.poll(() => a.traces.some(t => t.event === 'play.micCandidate')).toBe(true)
+    expect(a.commands.some(c => c.type === 'play')).toBe(false)
+    if (!confirmed) {
+      expect(await (await first.delivery).json()).toMatchObject({ status: 'played' })
+      expect(a.commands.filter(c => c.type === 'play')).toHaveLength(1)
+      expect(a.commands.some(c => c.type === 'cancel')).toBe(false)
+      return
+    }
+    control(a.peers[0]!, 'input_audio_buffer.speech_started', { item_id: 'i1' })
+    await expectBusy(first.delivery)
+    expect(a.commands.some(c => c.type === 'play')).toBe(false)
+    await expectBusy(a.http('/say', { id: 'unbound', text: '普通后台播报' }))
+    a.commit(1, '这题怎么想')
+    a.reply(1, '你先看看个位。')
+    await expect.poll(async () => (await a.health()).duplex.played).toBe(1)
+    expect((await a.health()).foregroundBusy).toBe(true)
+    await expectBusy(a.http('/say/autonomous', { id: 'run-candidate', text: '不能紧跟着插话' }))
+    a.startTurn(2)
+    a.commit(2, '然后呢')
+    a.reply(2, '下一步看十位。')
+    await expect.poll(async () => (await a.health()).duplex.played).toBe(2)
+    await expect.poll(async () => (await a.health()).foregroundBusy, { timeout: 3500 }).toBe(false)
+    expect(a.commands.filter(c => c.type === 'play')).toHaveLength(2)
+  } finally {
+    await a.close()
+  }
 })
 
 test('continuous uplink and fresh video survive foreground speech; barge-in discards stale audio despite a blocked Host', async () => {
@@ -467,6 +733,10 @@ test('authenticated switching keeps the device link up and standalone never invo
   const a = await setup(true)
   try {
     expect(a.messages[0]?.session.tools.some((t: Item) => t.function.name === 'control_run')).toBe(false)
+    expect(a.messages[0]?.session.tools.some((t: Item) => t.function.name === 'ask_harness')).toBe(false)
+    expect(a.messages[0]?.session.tools.some((t: Item) => t.function.name === 'quick_lookup')).toBe(false)
+    expect(a.messages[0]?.session.instructions).toContain('本次不能委托后台')
+    expect(a.messages[0]?.session.instructions).toContain('90秒')
     a.startTurn(1)
     a.commit(1, '独立测试')
     a.reply(1, '独立回复')
@@ -479,6 +749,7 @@ test('authenticated switching keeps the device link up and standalone never invo
     expect(a.peers).toHaveLength(2)
     expect(a.commands.filter(c => c.type === 'hello.ack')).toHaveLength(1)
     expect(a.messages.findLast(m => m.type === 'session.update')?.session.tools.some((t: Item) => t.function.name === 'control_run')).toBe(true)
+    expect(a.messages.findLast(m => m.type === 'session.update')?.session.instructions).toContain('600个字符、240秒')
     control(a.board, 'state', { autonomous: false })
     await expect.poll(async () => (await a.health()).omniReady).toBe(false)
     expect((await a.http('/camera/frame', {})).status).toBe(409)
@@ -489,7 +760,7 @@ test('authenticated switching keeps the device link up and standalone never invo
 })
 
 test('control tools consume the real transcript, deduplicate calls, and continue the original response', async () => {
-  const a = await setup()
+  const a = await setup(false, true)
   try {
     a.startTurn(5)
     await expect.poll(() => a.messages.some(c => c.type === 'input_audio_buffer.append')).toBe(true)
@@ -503,6 +774,7 @@ test('control tools consume the real transcript, deduplicate calls, and continue
     expect(a.messages.filter(m => m.item?.type === 'function_call_output').map(m => m.item.call_id)).toEqual(['c5'])
     const requests = a.ingress.filter(m => m.path.endsWith('/run'))
     expect(requests).toHaveLength(1)
+    expect(a.commands.some(c => c.type === 'play')).toBe(false)
     expect(requests[0]).toMatchObject({ operation: 'start', text: '现在开始', deviceId: 'test-board' })
     control(peer, 'response.created', { response: { id: 'r6' } })
     a.reply(6, '已开始')
@@ -511,9 +783,323 @@ test('control tools consume the real transcript, deduplicate calls, and continue
     await expect.poll(() => a.ingress.find(m => m.frontStatus === 'played')).toMatchObject({
       requestId: requests[0]!.requestId, frontReply: '已开始',
     })
+    expect(a.messages.filter(m => m.type === 'response.create')).toHaveLength(1)
+    expect(a.commands.filter(c => c.type === 'play')).toHaveLength(1)
   } finally {
     await a.close()
   }
+})
+
+test('a pending run guides a later voice follow-up to read live status without repeating start', async () => {
+  const a = await setup(false, true, {
+    runResult: ({ operation }) => operation === 'start'
+      ? { ok: false, status: 'pending', summary: '正在核对', runId: 'not-for-omni' }
+      : { ok: true, status: 'status', summary: '正在进行，已用时两分钟。', runId: 'not-for-omni' },
+  })
+  try {
+    a.held.resolve()
+    const peer = a.peers.at(-1)!
+    const ask = async (id: number, text: string, operation: string) => {
+      const audioCount = () => a.messages.filter(m => m.type === 'input_audio_buffer.append').length
+      const previous = audioCount()
+      a.startTurn(id)
+      await expect.poll(audioCount).toBeGreaterThan(previous)
+      a.commit(id, text)
+      const call = { type: 'function_call', name: 'control_run', arguments: JSON.stringify({ operation }), call_id: 'c' + id }
+      control(peer, 'response.done', { response: { id: 'r' + id, status: 'completed', output: [call] } })
+      await expect.poll(() => a.messages.some(m => m.item?.call_id === call.call_id)).toBe(true)
+      return JSON.parse(a.messages.find(m => m.item?.call_id === call.call_id)!.item.output)
+    }
+    const pending = await ask(1, '开始专注', 'start')
+    expect(pending).toMatchObject({ ok: false, accepted: true, status: 'pending', followUp: 'status' })
+    expect(pending.summary).toContain('已受理')
+    expect(pending).not.toHaveProperty('runId')
+    const { instructions, tools } = a.messages[0]!.session
+    expect(instructions).toMatch(/现在呢.*control_run.*status/)
+    expect(tools.find((t: Item) => t.function.name === 'control_run').function.description).toMatch(/追问.*status/)
+    expect(a.traces.find(t => t.event === 'duplex.control')).toMatchObject({ operation: 'start', status: 'pending' })
+    control(peer, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '我正在核对。')
+    await expect.poll(async () => (await a.health()).duplex.played).toBe(1)
+    expect(await ask(3, '现在呢', 'status')).toEqual({ ok: true, status: 'status', summary: '正在进行，已用时两分钟。' })
+    expect(a.ingress.filter(m => m.path.endsWith('/run')).map(m => m.operation)).toEqual(['start', 'status'])
+    control(peer, 'response.created', { response: { id: 'r4' } })
+    a.reply(4, '已经开始两分钟了。')
+    await expect.poll(async () => (await a.health()).duplex.played).toBe(2)
+  } finally {
+    await a.close()
+  }
+})
+
+test('weather acknowledges while the network is blocked and reports failure without claiming success', async () => {
+  const query = Promise.withResolvers<Response>()
+  const fetch = globalThis.fetch
+  const mock = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) =>
+    String(url).includes('open-meteo.com/') ? query.promise : fetch(url, init))
+  const a = await setup(false, true)
+  try {
+    a.held.resolve()
+    a.startTurn(1)
+    await expect.poll(() => a.messages.some(m => m.type === 'input_audio_buffer.append')).toBe(true)
+    a.commit(1, '苏州天气怎么样')
+    a.reply(1, '我帮你查查苏州的天气。', false)
+    const peer = a.peers.at(-1)!
+    const call = { type: 'function_call', name: 'get_weather', arguments: '{"place":"苏州","timeRange":"now"}', call_id: 'weather' }
+    control(peer, 'response.done', { response: { id: 'r1', status: 'completed', output: [call] } })
+    await expect.poll(() => a.traces.find(t => t.event === 'duplex.toolAck')).toMatchObject({
+      name: 'get_weather', source: 'omni', status: 'played',
+    })
+    expect(a.ingress.some(m => m.frontStatus)).toBe(false)
+    expect(a.messages.some(m => m.type === 'response.create')).toBe(false)
+    query.resolve(new Response(null, { status: 503 }))
+    await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+    const output = a.messages.find(m => m.item?.call_id === 'weather')!.item.output
+    expect(JSON.parse(output).ok).toBe(false)
+    control(peer, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '这次没查到苏州的天气。')
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)?.frontReply).toBe('这次没查到苏州的天气。')
+    const starts = a.traces.filter(t => t.event === 'play.started')
+    expect(starts).toHaveLength(2)
+    expect(starts[0]?.firstMs).toEqual(expect.any(Number))
+    expect(starts.filter(t => typeof t.firstMs === 'number')).toHaveLength(1)
+    expect(starts[1]?.answerMs).toEqual(expect.any(Number))
+  } finally {
+    mock.mockRestore()
+    await a.close()
+  }
+})
+
+function harnessWithAcknowledgement(harnessResult: Item) {
+  return setup(false, true, { harnessResult, holdFirstReceipt: true })
+}
+
+test('Omni looks up a public fact in the live turn without creating an activity or a background task', async () => {
+  const fact = { ok: true, answer: '样例产品上周售出 126 台。', sources: ['https://example.invalid/week'] }
+  const a = await setup(false, true, { lookupResult: { ...fact, internal: '不得转发' } })
+  try {
+    const { tools, instructions } = a.messages[0]!.session
+    const lookup = tools.find((t: Item) => t.function.name === 'quick_lookup')?.function
+    expect(lookup?.parameters.properties.kind.enum).toEqual(['search', 'recall'])
+    expect(instructions).toContain('quick_lookup')
+    expect(instructions).toContain('recall')
+    a.held.resolve()
+    a.startTurn(1)
+    await expect.poll(() => a.messages.some(m => m.type === 'input_audio_buffer.append')).toBe(true)
+    const query = '样例产品上周销量是多少'
+    a.commit(1, query)
+    const peer = a.peers[0]!
+    const call = { type: 'function_call', name: 'quick_lookup', call_id: 'q1',
+      arguments: JSON.stringify({ query, kind: 'search', deviceId: 'other', observationEpoch: 'other' }) }
+    control(peer, 'response.done', { response: { id: 'r1', status: 'completed', output: [call] } })
+    await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+    const lookupRequest = a.ingress.find(m => m.path.endsWith('/lookup'))!
+    expect(lookupRequest).toEqual({
+      path: '/kairos/api/esp32/lookup', query, kind: 'search', deviceId: 'test-board',
+      turnId: expect.any(String), requestId: lookupRequest.turnId + ':q1',
+      at: expect.any(String), observationEpoch: (await a.health()).observationEpoch,
+    })
+    expect(JSON.parse(a.messages.find(m => m.item?.call_id === 'q1')!.item.output)).toEqual(fact)
+    control(peer, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, fact.answer)
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)?.frontReply).toBe(fact.answer)
+    expect(a.ingress.some(m => /\/(harness|run)$/.test(m.path))).toBe(false)
+    expect(JSON.stringify(a.traces)).not.toMatch(/样例产品|不得转发|example\.invalid/)
+  } finally { await a.close() }
+})
+
+test('after interrupting a separate narrator for weather, recall retrieves the original sales result on demand', async () => {
+  const fetch = globalThis.fetch
+  const location = { name: '样例城', feature_code: 'PPLC', timezone: 'UTC', latitude: 30, longitude: 103 }
+  const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+    if (String(url).includes('geocoding-api.open-meteo.com/')) return Response.json({ results: [location] })
+    if (String(url).includes('api.open-meteo.com/')) return Response.json({
+      ...location, utc_offset_seconds: 0, current_units: { temperature_2m: '°C' },
+      current: { time: new Date().toISOString().slice(0, 16), weather_code: 0, temperature_2m: 20 },
+    })
+    throw new Error('Unexpected external call')
+  })
+  const result = { ok: true, query: '查一下上月销量', answer: '上月售出 320 台。', playback: 'interrupted', sources: ['样例月报'] }
+  const a = await setup(false, true, { holdFirstReceipt: true, lookupResult: result })
+  try {
+    a.held.resolve()
+    const live = a.peers[0]!
+    const delivery = a.http('/say', { id: 'sales-1', text: '销量已查到。' + result.answer })
+    await expect.poll(() => a.messages.some(m => m.item?.type === 'message')).toBe(true)
+    const narrator = a.peers[1]!
+    const closed = once(narrator, 'close')
+    const narration = a.messages.findLast(m => m.type === 'session.update')!.session
+    expect(narration.tools).toBeUndefined()
+    expect(narration.instructions).toContain('严禁把“你”改成“我”')
+    expect(a.messages.find(m => m.item?.type === 'message')!.item.content[0].text)
+      .toContain('<tts>销量已查到。上月售出 320 台。</tts>')
+    control(narrator, 'response.created', { response: { id: 'r10' } })
+    a.reply(10, result.answer)
+    await closed
+    await expect.poll(() => a.commands.some(c => c.type === 'play.end')).toBe(true)
+    a.startTurn(1, a.commands.find(c => c.type === 'play')!.id)
+    expect(await (await delivery).json()).toMatchObject({ status: 'interrupted' })
+    a.commit(1, '样例城天气怎么样')
+    const weather = { type: 'function_call', name: 'get_weather', call_id: 'w', arguments: '{"place":"样例城","timeRange":"now"}' }
+    control(live, 'response.done', { response: { id: 'r1', status: 'completed', output: [weather] } })
+    await expect.poll(() => a.messages.some(m => m.item?.call_id === 'w')).toBe(true)
+    expect(JSON.parse(a.messages.find(m => m.item?.call_id === 'w')!.item.output)).toMatchObject({ ok: true, temperature: 20 })
+    control(live, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '现在晴，20 度。')
+    await expect.poll(() => a.ingress.some(m => m.frontReply === '现在晴，20 度。')).toBe(true)
+    expect(a.ingress.some(m => m.path.endsWith('/lookup'))).toBe(false)
+    expect(a.messages.filter(m => m.type === 'session.update').some(m => m.session.instructions.includes('320 台'))).toBe(false)
+
+    a.startTurn(3)
+    a.commit(3, '刚才的销量是多少')
+    const recall = { type: 'function_call', name: 'quick_lookup', call_id: 'q',
+      arguments: JSON.stringify({ kind: 'recall', query: '上月销量' }) }
+    control(live, 'response.done', { response: { id: 'r3', status: 'completed', output: [recall] } })
+    await expect.poll(() => a.messages.some(m => m.item?.call_id === 'q')).toBe(true)
+    expect(JSON.parse(a.messages.find(m => m.item?.call_id === 'q')!.item.output)).toEqual(result)
+    expect(a.ingress.filter(m => m.path.endsWith('/lookup'))).toMatchObject([{ kind: 'recall', query: '上月销量' }])
+    control(live, 'response.created', { response: { id: 'r4' } })
+    a.reply(4, result.answer)
+    await expect.poll(() => a.ingress.some(m => m.frontReply === result.answer)).toBe(true)
+    expect(a.ingress.some(m => m.path.endsWith('/harness'))).toBe(false)
+  } finally {
+    mock.mockRestore()
+    await a.close()
+  }
+})
+
+async function startHarnessCall(a: Awaited<ReturnType<typeof setup>>, preamble = '', task = '查一下最新科技新闻') {
+  a.startTurn(1)
+  await expect.poll(() => a.messages.some(m => m.type === 'input_audio_buffer.append')).toBe(true)
+  a.commit(1, task)
+  if (preamble) a.reply(1, preamble, false)
+  const peer = a.peers.at(-1)!
+  const call = { response_id: 'r1', name: 'ask_harness', arguments: JSON.stringify({ task }), call_id: 'c1' }
+  control(peer, 'response.function_call_arguments.done', call)
+  control(peer, 'response.done', { response: { id: 'r1', status: 'completed', output: [{ type: 'function_call', ...call }] } })
+  await expect.poll(() => a.ingress.filter(m => m.path.endsWith('/harness'))).toHaveLength(1)
+}
+
+test('Omni can delegate a one-off task to authorized tools without starting an activity', async () => {
+  const a = await setup(false, true, { harnessResult: { ok: true, status: 'running' } })
+  try {
+    const { instructions, tools } = a.messages[0]!.session
+    const delegate = tools.find((t: Item) => t.function.name === 'ask_harness')?.function
+    expect(instructions).toMatch(/ask_harness.*无需.*活动/)
+    expect(delegate?.description).toMatch(/一次性.*已授权.*工具/)
+    const task = '把今天的会议纪要整理成文档'
+    await startHarnessCall(a, '', task)
+    expect(a.ingress.find(m => m.path.endsWith('/harness'))).toMatchObject({ task })
+    expect(a.ingress.some(m => m.path.endsWith('/run'))).toBe(false)
+  } finally { await a.close() }
+})
+
+async function pendingAcknowledgement(a: Awaited<ReturnType<typeof setup>>) {
+  await startHarnessCall(a, '我帮你查查新闻。')
+  await expect.poll(() => a.commands.find(m => m.type === 'play.end')?.samples).toBe(3200)
+  return a.commands.find(m => m.type === 'play.end')!
+}
+
+test('a running DSH task starts during the acknowledgement and needs no second spoken promise', async () => {
+  const a = await harnessWithAcknowledgement({ ok: true, status: 'running' })
+  try {
+    // Neither the HTTP response nor a device playback receipt is available yet.
+    const { id, samples } = await pendingAcknowledgement(a)
+    expect((await a.health()).foregroundBusy).toBe(true)
+    a.held.resolve()
+    await expect.poll(() => a.traces.some(t => t.event === 'duplex.harness' && t.status === 'running')).toBe(true)
+    control(a.board, 'play.done', { id, samples, status: 'played' })
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)?.frontStatus).toBe('silent')
+    expect(a.ingress.find(m => m.frontStatus)?.frontReply).toBeUndefined()
+    expect(a.messages.filter(m => m.item?.type === 'function_call_output').map(m => m.item.call_id)).toEqual(['c1'])
+    expect(a.messages.some(m => m.type === 'response.create')).toBe(false)
+    expect(a.commands.filter(m => m.type === 'play')).toHaveLength(1)
+    expect(a.traces.find(t => t.event === 'duplex.toolAck')).toMatchObject({ name: 'ask_harness', source: 'omni', status: 'played' })
+    expect((await a.health()).duplex).toMatchObject({ turns: 1, played: 0, silent: 1 })
+  } finally { await a.close() }
+})
+
+test('a failed acknowledgement leaves Omni responsible for telling the user that DSH is working', async () => {
+  const a = await harnessWithAcknowledgement({ ok: true, status: 'running' })
+  try {
+    a.held.resolve()
+    const { id } = await pendingAcknowledgement(a)
+    control(a.board, 'play.done', { id, status: 'failed' })
+    await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+    control(a.peers.at(-1)!, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '我查好就告诉你。')
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)).toMatchObject({ frontStatus: 'played', frontReply: '我查好就告诉你。' })
+    expect(a.commands.filter(m => m.type === 'play')).toHaveLength(2)
+  } finally { await a.close() }
+})
+
+test('a running DSH task without an Omni preamble requests one natural acknowledgement', async () => {
+  const a = await setup(false, true, { harnessResult: { ok: true, status: 'running' } })
+  try {
+    a.held.resolve()
+    await startHarnessCall(a)
+    await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+    expect(a.commands.some(m => m.type === 'play')).toBe(false)
+    control(a.peers.at(-1)!, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '我正在查新闻，查好了就告诉你。')
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)).toMatchObject({
+      frontStatus: 'played', frontReply: '我正在查新闻，查好了就告诉你。',
+    })
+    expect(a.messages.filter(m => m.type === 'response.create')).toHaveLength(1)
+    expect(a.commands.filter(m => m.type === 'play')).toHaveLength(1)
+  } finally { await a.close() }
+})
+
+test('an early DSH answer can generate during the acknowledgement but only plays after its receipt', async () => {
+  const a = await harnessWithAcknowledgement({ ok: true, status: 'completed', answer: '查到了三条新闻。' })
+  try {
+    a.held.resolve()
+    const { id, samples } = await pendingAcknowledgement(a)
+    await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+    const peer = a.peers.at(-1)!
+    control(peer, 'response.created', { response: { id: 'r2' } })
+    a.reply(2, '查到了三条新闻。')
+    // Drain the provider and device sockets before checking their relative ordering.
+    peer.ping()
+    await once(peer, 'pong')
+    a.board.ping()
+    await once(a.board, 'pong')
+    expect(a.commands.filter(m => m.type === 'play')).toHaveLength(1)
+    expect(a.ingress.some(m => m.frontStatus)).toBe(false)
+    control(a.board, 'play.done', { id, samples, status: 'played' })
+    await expect.poll(() => a.ingress.find(m => m.frontStatus)).toMatchObject({ frontStatus: 'played', frontReply: '查到了三条新闻。' })
+    const plays = a.commands.filter(m => m.type === 'play')
+    expect(plays).toHaveLength(2)
+    expect(plays[1]!.id).not.toBe(id)
+    expect(a.commands.filter(m => m.type === 'play.end').map(m => m.samples)).toEqual([3200, 3200])
+    expect((await a.health()).duplex).toMatchObject({ turns: 1, played: 1 })
+  } finally { await a.close() }
+})
+
+test.each(['pending', 'buffered'])('barge-in during Omni acknowledgement discards a %s result', async state => {
+  const a = await harnessWithAcknowledgement({ ok: true, status: 'completed', answer: '过期结果' })
+  try {
+    const { id } = await pendingAcknowledgement(a)
+    if (state === 'buffered') {
+      a.held.resolve()
+      await expect.poll(() => a.messages.some(m => m.type === 'response.create')).toBe(true)
+      const peer = a.peers.at(-1)!
+      control(peer, 'response.created', { response: { id: 'r3' } })
+      a.reply(3, '过期结果')
+      peer.ping()
+      await once(peer, 'pong')
+    }
+    a.startTurn(2, id)
+    await expect.poll(() => a.commands.some(m => m.type === 'cancel' && m.id === id)).toBe(true)
+    a.held.resolve()
+    a.commit(2, '换个话题')
+    a.reply(2, '好呀，聊点什么？')
+    await expect.poll(() => a.ingress.filter(m => m.frontStatus)).toHaveLength(2)
+    expect(a.ingress.find(m => m.frontStatus === 'interrupted')).toMatchObject({ text: '查一下最新科技新闻' })
+    expect(a.ingress.filter(m => m.frontReply).map(m => m.frontReply)).toEqual(['好呀，聊点什么？'])
+    expect(a.messages.filter(m => m.type === 'response.create')).toHaveLength(state === 'buffered' ? 1 : 0)
+    expect(a.commands.filter(m => m.type === 'play')).toHaveLength(2)
+  } finally { await a.close() }
 })
 
 test('isolates stale video links and never turns an old JPEG or a previous boot into a new observation', async () => {
@@ -716,6 +1302,67 @@ test('an interrupted tool request cannot launch a replacement run', async () => 
   asr.resolve('暂停')
   await expect(result).rejects.toThrow()
   expect(canControl).not.toHaveBeenCalled()
+})
+
+test('control drops late status details after the foreground device loses authorization', async () => {
+  let authorized = true
+  const fetcher = vi.fn(async () => {
+    authorized = false
+    return Response.json({ ok: true, status: 'status', summary: '上次授权下的进度' })
+  })
+  const execute = createDuplexToolRunner({
+    runUrl: 'http://localhost.invalid/kairos/api/esp32/run', token, fetcher, trace: vi.fn(), canControl: () => authorized,
+  })
+  const context = { deviceId: 'board', turnId: 't1', observationEpoch: 'epoch', at: new Date().toISOString() }
+  const meta = { context, signal: new AbortController().signal, transcriptPromise: Promise.resolve('现在呢') }
+  const output = await execute('control_run', { operation: 'status' }, meta)
+  expect(fetcher).toHaveBeenCalledOnce()
+  expect(output.ok).toBe(false)
+  expect(JSON.stringify(output)).not.toContain('上次授权下的进度')
+})
+
+test('lookup checks authorization before and after the request and drops late or unrelated data', async () => {
+  const response = Promise.withResolvers<Response>()
+  const fetcher = vi.fn(() => response.promise)
+  let authorized = false
+  const execute = createDuplexToolRunner({
+    harnessUrl: 'http://localhost.invalid/kairos/api/esp32/harness', token, fetcher, trace: vi.fn(),
+    canControl: () => authorized,
+  })
+  const context = { deviceId: 'board', turnId: 't1', observationEpoch: 'epoch', at: new Date().toISOString() }
+  const meta = { context, signal: new AbortController().signal, callId: 'q1' }
+  const recall = { kind: 'recall', query: '原来查的销量' }
+  expect(await execute('quick_lookup', recall, meta)).toMatchObject({ ok: false })
+  authorized = true
+  for (const args of [{ ...recall, query: '字'.repeat(501) }, { ...recall, kind: 'private' }]) {
+    expect(await execute('quick_lookup', args, meta)).toMatchObject({ ok: false })
+  }
+  expect(fetcher).not.toHaveBeenCalled()
+  const pending = execute('quick_lookup', recall, meta)
+  expect(fetcher).toHaveBeenCalledOnce()
+  authorized = false
+  response.resolve(Response.json({ ok: true, answer: '上一个设备的结果' }))
+  const result = await pending
+  expect(result.ok).toBe(false)
+  expect(JSON.stringify(result)).not.toContain('上一个设备')
+})
+
+test('recall distinguishes a pending job from a missing result and never returns unverified answers', async () => {
+  const fetcher = vi.fn()
+  const execute = createDuplexToolRunner({
+    harnessUrl: 'http://localhost.invalid/kairos/api/esp32/harness', token, fetcher, trace: vi.fn(),
+    canControl: () => true,
+  })
+  const context = { deviceId: 'board', turnId: 't1', observationEpoch: 'epoch', at: new Date().toISOString() }
+  const meta = { context, signal: new AbortController().signal, callId: 'q1' }
+  for (const status of ['running', 'missing', 'denied']) {
+    fetcher.mockResolvedValueOnce(Response.json({ ok: false, status, answer: '不可外传', error: '不可外传' }))
+    const result = await execute('quick_lookup', { kind: 'recall', query: '销量' }, meta)
+    expect(result).toMatchObject({ ok: false, status })
+    expect(JSON.stringify(result)).not.toContain('不可外传')
+  }
+  fetcher.mockResolvedValueOnce(Response.json({ ok: true, status: 'completed', answer: '无来源的数字' }))
+  expect(await execute('quick_lookup', { kind: 'search', query: '销量' }, meta)).toMatchObject({ ok: false })
 })
 
 test('ask_harness delegates arbitrary tasks to DSH Host with gateway token and traces outcome', async () => {

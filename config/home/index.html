@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f7f9f5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Kairos">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="stylesheet" href="/home.css">
+  <title>Kairos · 家庭助手</title>
+  <script src="/home.js" type="module"></script>
+</head>
+<body>
+  <div id="app">
+    <header></header>
+    <main><div class="blank">正在连接 Kairos…</div></main>
+    <footer>
+      <form id="composer" hidden>
+        <div id="reference"></div>
+        <div class="entry">
+          <button type="button" data-act="new-rule" aria-label="添加约定"></button>
+          <textarea rows="1" id="message" maxlength="1600" placeholder="问问 Kairos…" aria-label="消息"></textarea>
+          <button id="send" aria-label="发送" disabled></button>
+        </div>
+      </form>
+      <nav></nav>
+    </footer>
+    <dialog id="sheet"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </div>
+</body>
+</html>

@@ -51,6 +51,17 @@ function fakeContext(config: InboxConfig, dir: string, overrides: { configured?:
 }
 
 describe('chat inbox', () => {
+  it('renders custom prompt fields once and keeps template-shaped message content as evidence', () => {
+    const now = new Date('2026-11-26T03:00:00Z')
+    const text = memoryPrompt([message({ text: '请保留 {{now}} 与 {{extra}}' })], '资料 {{messages}}', {
+      template: '自定义收件箱 {{messages}}\n{{extra}}\n处理时间 {{now}}', now,
+    })
+    expect(text).toContain('自定义收件箱')
+    expect(text).toContain('请保留 {{now}} 与 {{extra}}')
+    expect(text).toContain('资料 {{messages}}')
+    expect(text).toContain('处理时间 ' + now.toISOString())
+  })
+
   it('reads the default inbox in the plugin data directory when no directory is configured', async () => {
     const dataDir = temp()
     const base = fakeContext(inboxKind.schema.parse({}), temp())

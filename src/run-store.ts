@@ -1,7 +1,29 @@
+import type { VoiceTask } from './voice-task.ts'
+import type { StudyKinds } from './study/model.ts'
 import { DatabaseSync } from 'node:sqlite'
 import type { Action, Agreement, Grant, Run, Source, Vote } from './agreements.ts'
 
-type Kind = { grant: Grant, origin: Source, agreement: Agreement, run: Run, action: Action }
+// Delivery receipts for private Router turns live beside the existing seven-day
+// activity log. They are never presented to the Router as new device commands.
+export interface HomeEntry {
+  id: string
+  study?: string
+  epoch: number
+  at: number
+  role: 'user' | 'assistant' | 'review'
+  text: string
+  serviceId?: string
+  announcementId?: string
+  imageId?: string
+  suggestion?: string
+  proactive?: boolean
+  runs?: string[]
+  worker?: boolean
+}
+type Kind = StudyKinds & {
+  voice_task: VoiceTask, grant: Grant, origin: Source, agreement: Agreement, run: Run, action: Action, home: HomeEntry
+  group_text: Pick<Source, 'id' | 'epoch' | 'at' | 'text'>
+}
 export interface Sample { run: string; track: string; tick: number; at: number; value: Vote; reason: string; frame: string }
 
 // Small documents and queues share a transaction. High frequency observations never
@@ -15,6 +37,8 @@ export class RunStore {
       CREATE TABLE IF NOT EXISTS records(kind TEXT, id TEXT, epoch INTEGER, at INTEGER,
         body TEXT NOT NULL, PRIMARY KEY(kind,id));
       CREATE INDEX IF NOT EXISTS by_scope ON records(kind,epoch,at DESC);
+      CREATE INDEX IF NOT EXISTS by_study_run ON records(kind,json_extract(body,'$.run'),at)
+        WHERE kind IN ('study_turn','study_event','study_question');
       CREATE TABLE IF NOT EXISTS samples(run TEXT, track TEXT, tick INTEGER, at INTEGER, value TEXT, reason TEXT, frame TEXT,
         PRIMARY KEY(run,track,tick), UNIQUE(run,track,frame));
       CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, epoch INTEGER, at INTEGER, event TEXT, ref TEXT, detail TEXT);
@@ -55,6 +79,26 @@ export class RunStore {
       .all(kind, epoch, max).map(row => JSON.parse(String(row.body)) as Kind[K])
   }
 
+  plannerContext(grant: Grant, s: Source): Source[] {
+    if (s.channel !== 'feishu') return this.list('origin', grant.epoch, 30).filter(e => !e.study)
+    // Limit after scoping so other groups and interleaved device turns cannot
+    // displace the conversation. A processed request still informs semantics.
+    return this.db.prepare(`SELECT body FROM records WHERE kind='origin' AND epoch=? AND at BETWEEN ? AND ?
+      AND id<>? AND json_extract(body,'$.study') IS NULL AND json_extract(body,'$.channel')='feishu' AND length(json_extract(body,'$.actor'))>0
+      AND json_extract(body,'$.chat')=? AND json_extract(body,'$.appId') IS ? AND json_extract(body,'$.tenantKey') IS ?
+      ORDER BY at DESC,rowid DESC LIMIT 10`)
+      .all(grant.epoch, grant.since, s.at, s.id, s.chat ?? null, s.appId ?? null, s.tenantKey ?? null)
+      .reverse().map(row => JSON.parse(String(row.body)) as Source)
+  }
+
+  groupOrigins(epoch: number, since: number, now: number) {
+    return this.db.prepare(`SELECT o.body, json_extract(t.body,'$.text') AS original FROM records o
+      LEFT JOIN records t ON t.kind='group_text' AND t.id=o.id AND t.epoch=o.epoch AND t.at=o.at
+      WHERE o.kind='origin' AND o.epoch=? AND o.at BETWEEN ? AND ? AND json_extract(o.body,'$.channel')='feishu'
+      ORDER BY o.at DESC,o.rowid DESC`).all(epoch, since, now)
+      .map(row => ({ source: JSON.parse(String(row.body)) as Source, original: row.original as string | null }))
+  }
+
   pending(epoch: number) {
     return this.db.prepare(`SELECT body FROM records WHERE kind='action' AND epoch=? AND
       json_extract(body,'$.phase') IN ('queued','submitted') ORDER BY at ASC`).all(epoch)
@@ -73,7 +117,7 @@ export class RunStore {
       .map(row => JSON.parse(String(row.body)) as Run)
   }
 
-  related<K extends 'origin' | 'action'>(kind: K, run: string): Kind[K][] {
+  related<K extends 'origin' | 'action' | 'study_turn' | 'study_event' | 'study_question'>(kind: K, run: string): Kind[K][] {
     return this.db.prepare(`SELECT body FROM records WHERE kind=? AND json_extract(body,'$.run')=? ORDER BY at ASC`)
       .all(kind, run).map(row => JSON.parse(String(row.body)) as Kind[K])
   }
@@ -91,15 +135,27 @@ export class RunStore {
     this.db.prepare('INSERT INTO audit(epoch,at,event,ref,detail) VALUES(?,?,?,?,?)').run(epoch, at, event, ref, detail.slice(0, 250))
   }
 
+  voiceRequests(epoch: number, since: number) {
+    return this.db.prepare("SELECT ref,at FROM audit WHERE epoch=? AND event='harness_task' AND at>=? ORDER BY at DESC LIMIT 500")
+      .all(epoch, since) as unknown as { ref: string; at: number }[]
+  }
+
   events(epoch: number, max = 60) {
     return this.db.prepare('SELECT * FROM audit WHERE epoch=? ORDER BY seq DESC LIMIT ?').all(epoch, max)
   }
 
+  unshared(epoch: number) {
+    return new Set(this.db.prepare("SELECT ref FROM audit WHERE epoch=? AND event='unshare'")
+      .all(epoch).map(row => String(row.ref)))
+  }
+
   expire(before: number) {
     this.atomic(() => {
+      this.db.prepare("DELETE FROM records WHERE kind IN ('study_event','study_turn') AND at<?").run(before)
+      this.db.prepare("DELETE FROM records WHERE kind='study_run' AND json_extract(body,'$.end')<?").run(before)
       this.db.prepare(`DELETE FROM samples WHERE run IN
         (SELECT id FROM records WHERE kind='run' AND json_extract(body,'$.end')<?)`).run(before)
-      this.db.prepare(`DELETE FROM records WHERE (kind IN ('action','origin') AND at<?)
+      this.db.prepare(`DELETE FROM records WHERE (kind IN ('action','origin','home','voice_task','group_text') AND at<?)
         OR (kind='run' AND json_extract(body,'$.end')<?)
         OR (kind='agreement' AND json_extract(body,'$.state')='disabled' AND at<?)`).run(before, before, before)
       this.db.prepare('DELETE FROM audit WHERE at<?').run(before)

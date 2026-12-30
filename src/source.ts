@@ -1,5 +1,6 @@
 import { copyFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
+import { promptTemplate, promptText } from './prompt-text.ts'
 import { outboxDir } from './channel.ts'
 import type { OutboundAttachment, RuntimeLike, SourceContextLike, TriggerLike } from './contracts.ts'
 import { DUET_KIND } from './duet.ts'
@@ -48,13 +49,7 @@ export function factChannel(ctx: SourceContextLike, fact: Fact): FactChannel {
   return primaryChannel(fact) ?? { source: MEMORY_KIND, thread: factThreadKey(fact), address: { dir: outboxDir(ctx.deployment.stateDir) } }
 }
 
-export const DEFAULT_TICKET_TEMPLATE = [
-  '记忆事实已到期：{{subject}}',
-  '{{text}}',
-  '',
-  '请把它当作一项可实现的工作：准备一份可交付物（文档、清单或材料），写入当前任务目录，并在报告中给出结果。不要只回复提醒。',
-  '{{event}}',
-].join('\n')
+export const DEFAULT_TICKET_TEMPLATE = promptTemplate('ticket')
 
 /** The Trigger a due fact becomes: no human sender, one Thread per fact, and the fact's text as the work request. */
 export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: string): TriggerLike {
@@ -64,7 +59,7 @@ export function factTrigger(ctx: SourceContextLike, fact: Fact, template?: strin
     subject: fact.subject,
     text: fact.reportId && fact.evidence && serviceForFact(ctx.state, fact.id)?.report
       ? [fact.text, fact.evidence].join('\n') : fact.text,
-    event: fact.eventId === undefined ? '' : `关联事件 id=${fact.eventId}；如事件已被更新/解决，请先核对再执行。`,
+    event: fact.eventId === undefined ? '' : promptText('classic-delivery#event', { eventId: fact.eventId }),
   })
   return {
     id: `${MEMORY_KIND}:${fact.id}:${fact.deliveryVersion ?? fact.updatedAt}`,
@@ -522,41 +517,22 @@ const DELIVERY_DECISION_RETRY_MS = 5 * 60_000
  * and call kairos_fact_deliver; the marker prevents a 2-second poll loop from prompting repeatedly while that turn runs.
  */
 export function planDecisionPrompt(fact: Fact, availability?: string, workspaceDir?: string, reports?: ReportStore): string {
-  return [
-    '一条主动服务已经到期。现在不是直接提醒，而是做一次“提醒 / 生成交付物 / 跳过”的计划决策。',
-    `事实 id=${fact.id}`,
-    `调用 kairos_fact_deliver、kairos_work_request 或 kairos_fact_cancel 时，传入 deliveryVersion=${fact.deliveryVersion ?? 0}`,
-    `标题：${fact.subject}`,
-    `完整内容：${fact.text}`,
-    ...(availability === undefined ? [] : ['', '## 用户可用性', availability]),
-    ...(workspaceDir === undefined || workspaceDir === '' ? [] : [`只读工作区：${workspaceDir}`, '先用 kairos_workspace_search 查是否已有现成材料。']),
-    ...(reports === undefined ? [] : ['', '## 已有报告', reports.list().slice(0, 8).map(report => `- ${report.id}：${report.title} v${report.currentVersion}`).join('\n') || '无']),
-    '',
-    '决策规则：',
-    '1. 工作区已有合适材料：先用 kairos_report_record 登记文件（id 可用本事实 id），再用 kairos_fact_deliver，mode="text"，并把 reportId 随消息发给用户；不要重复生成。',
-    '2. 没有合适材料且值得做：用 kairos_work_request，factId 用本事实；subject/text 写清楚交付物和验收标准；reportId 可用本事实 id；这是唯一建 Worker 任务的入口。',
-    '3. 不值得做或用户已不需要：用 kairos_fact_cancel 取消本事实。',
-    '4. 用户明确说“到时候提醒我”且不需要交付物：用 kairos_fact_deliver 选择 text/voice。',
-    '不要伪造工作区内容；不要为了走流程而建单。',
-  ].join('\n')
+  const context = [
+    availability && '## 用户可用性\n' + availability,
+    workspaceDir && promptText('classic-delivery#workspace', { path: workspaceDir }),
+    reports && '## 已有报告\n' + (reports.list().slice(0, 8)
+      .map(report => `- ${report.id}：${report.title} v${report.currentVersion}`).join('\n') || '无'),
+  ].filter(Boolean).join('\n\n')
+  return promptText('classic-delivery#plan', {
+    id: fact.id, version: fact.deliveryVersion ?? 0, subject: fact.subject, text: fact.text, context,
+  })
 }
 
 export function deliveryDecisionPrompt(fact: Fact, availability?: string): string {
-  return [
-    '一条提醒已经到期，需要先判断当前环境，再决定用文字还是语音投递。',
-    `事实 id=${fact.id}`,
-    `调用 kairos_fact_deliver 时，传入 deliveryVersion=${fact.deliveryVersion ?? 0}`,
-    `标题：${fact.subject}`,
-    `完整内容：${fact.text}`,
-    `语音候选：${speechText(fact)}`,
-    ...(availability === undefined || availability === '' ? [] : ['', '## 用户可用性', availability]),
-    '',
-    '请调用 kairos_device_sense 做一次有边界的多模态观察，然后调用 kairos_fact_deliver 完成投递决策。',
-    '快速策略：画面是会议室/多人或有人说话时，mode="text"；摄像头被遮挡、黑图、unknown 或明显独处且安静时，mode="voice"。',
-    '如果 Sense 返回 offline、disabled 或 interrupted，使用已有的已授权文字渠道；有语音和文字需求时，请按实际可用性选择。',
-    'no_content 表示这次采集没有语义内容。failed 表示采集失败，优先使用已有文字渠道。用本次观察判断环境，不要编造内容或引用旧观察冒充现场。',
-    '不要直接回复用户；先完成投递决策。',
-  ].join('\n')
+  return promptText('classic-delivery#deliver', {
+    id: fact.id, version: fact.deliveryVersion ?? 0, subject: fact.subject, text: fact.text,
+    speech: speechText(fact), context: availability ? '## 用户可用性\n' + availability : '',
+  })
 }
 
 function decisionKey(fact: Fact): string {

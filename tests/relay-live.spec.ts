@@ -3,7 +3,6 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { parseEnv } from 'node:util'
 import { expect, test } from 'vitest'
 import { agentTools } from '../src/agent-tools.ts'
 import { AvailabilityStore } from '../src/availability.ts'
@@ -25,11 +24,11 @@ import { UnitStore } from '../src/units.ts'
 // Real DeepSeek native tool calls and DSH ToolRuntime. The loop is local, not a deployed master session.
 const mode = process.env.KAIROS_RELAY_LIVE
 test.runIf(mode === '1' || mode === 'voice' || mode === 'novel' || mode === 'fresh')('isolated inbox relay registration on DeepSeek', async () => {
-  const lab = resolve('docs/internal/relay-lab')
+  const lab = resolve('.tmp/relay-lab')
   const fixture = readFileSync(resolve('tests/fixtures/relay', mode === '1' ? 'sealed.json' : mode + '.json'))
   const cases = JSON.parse(fixture.toString()).cases
-  const key = process.env.MEMO_RSI_LEAN_DEEPSEEK_KEY || parseEnv(readFileSync('.env', 'utf8')).MEMO_RSI_LEAN_DEEPSEEK_KEY
-  if (!key) throw new Error('Missing DeepSeek credentials')
+  const key = process.env.MEMO_RSI_LEAN_DEEPSEEK_KEY?.trim()
+  if (!key) throw new Error('Missing MEMO_RSI_LEAN_DEEPSEEK_KEY')
   const load = createRequire(resolve(process.env.DSH_SUPERAGENT_ROOT || '../dsh-superagent-rsi', 'package.json'))
   const { Context } = load('@deepseek-ai/cordis')
   const { ToolRuntime } = load('@deepseek-ai/dsh-tools')

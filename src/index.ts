@@ -1,4 +1,5 @@
 import { DuplexRuntime } from './duplex-runtime.ts'
+import { secureHomeAgent, type HomeController } from './home-chat.ts'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -42,7 +43,7 @@ import type { RuntimeLike, SourceContextLike } from './contracts.ts'
 import type { Principal } from './audience.ts'
 
 export const name = 'dsh-kairos'
-export const inject = ['orchestrator', 'agents', 'webServer']
+export const inject = ['orchestrator', 'agents', 'webServer', ...(process.env.KAIROS_DUPLEX_ROOT ? ['sessionController'] : [])]
 
 /** Settings exposed by DSH's plugin config editor. An empty path means the OS per-user data directory. */
 export const Config = z.object({
@@ -68,6 +69,7 @@ export const Config = z.object({
 export type KairosConfig = z.infer<typeof Config>
 
 interface PluginContext extends ToolContext {
+  sessionController?: HomeController
   effect(work: () => (() => void) | void, label?: string): void
   provide?(name: string, value: unknown): (() => void) | void
   webServer: PanelApiHost & DeviceApiHost & EventDeleteApiHost
@@ -91,15 +93,17 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
 
   const state = new JsonState(join(dataDir, 'state.json'))
   const duplexRoot = process.env.KAIROS_DUPLEX_ROOT
+  // A persisted private inbox may also be resumed through the local DSH UI.
+  if (duplexRoot) ctx.on('agent/created', ({ agent }) => secureHomeAgent(agent))
   const duplex = duplexRoot ? new DuplexRuntime({
+    homeController: process.env.KAIROS_HOME_ROOT ? ctx.sessionController : undefined,
     host, root: duplexRoot, owner: options.feishuUserId || undefined, token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN ?? '',
     port: Number(process.env.KAIROS_DUPLEX_UI_PORT ?? 3194), html: join(configDir, 'duplex.html'),
     personaPath: join(configDir, 'KAIROS_PERSONA.md'),
     notify: message => (message.channel.source === INBOX_KIND ? inbox : esp32).notify(message),
     receive: trigger => esp32Base.receive(trigger),
-    config: { url: process.env.KAIROS_VLM_URL || options.vlmUrl, key: process.env.KAIROS_VLM_API_KEY ?? '',
-      model: process.env.KAIROS_PLANNER_MODEL || 'deepseek-v4.1-flash-1017',
-      visionModel: process.env.KAIROS_OBSERVER_MODEL || 'qwen3.8-flash' },
+    lookup: () => esp32Base,
+    toolContext: ctx, visionModel: process.env.KAIROS_HARNESS_VISION_MODEL,
   }) : undefined
   let services: EmergentServices
   const receipt = (id: string, status: string, ids?: string[]) => { services?.receipt(id, status, ids) }
@@ -141,7 +145,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     configDir,
   })
   const esp32Config = (): Esp32Config | undefined => esp32.config<Esp32Config>(ESP32_KIND)
-  if (duplex) ctx.effect(() => duplex.start(), 'dsh-kairos: duplex session controller')
+  if (duplex) ctx.effect(() => duplex.start(ctx), 'dsh-kairos: duplex session controller')
   const memoRsiClient = new MemoRsiClient(duplex ? '' : options.memoRsiUrl)
   services = new EmergentServices({ host, state, events, units, facts, principal, client: memoRsiClient,
     enabled: options.emergentEnabled })
@@ -355,7 +359,9 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
   }
   ctx.effect(() => registerDeviceApi(ctx.webServer, host, {
     utterance: duplex ? input => duplex.utterance(input) : esp32Voice.utterance,
-    ...(duplex ? { run: input => duplex.run(input), harness: input => duplex.harness(input), permit: (id, device) => duplex.delivery.permit(id, device) } : {}),
+    ...(duplex ? { run: input => duplex.run(input), harness: input => duplex.harness(input),
+      lookup: (input, signal) => duplex.lookupVoice(input, signal), permit: (id, device) => duplex.delivery.permit(id, device),
+      deviceStarted: (id, device, at) => duplex.delivery.deviceStarted(id, device, at) } : {}),
     playback: options.emergentEnabled ? { state, facts, units, services } : undefined,
     bargeIn: duplex ? input => {
       if (input.playbackId) duplex.delivery.receipt(input.playbackId, 'interrupted')
