@@ -182,7 +182,12 @@ Assert-Case ($opens -eq 0) 'invalid preference fails closed'
 Write-Output 'passed'
 `
 
-test.skipIf(process.platform !== 'win32')('duplex launcher persists admission only after success and protects Wi-Fi from USB recovery', async () => {
+// Hosted Windows runners can spend more than 10 s starting Windows PowerShell
+// for the first time. Bound each child and leave time for both and cleanup.
+const shellTimeout = 40_000
+test.skipIf(process.platform !== 'win32')('duplex launcher persists admission only after success and protects Wi-Fi from USB recovery', {
+  timeout: 2 * shellTimeout + 10_000,
+}, async () => {
   const root = await mkdtemp(join(tmpdir(), 'kairos-launcher-'))
   try {
     const source = await readFile('scripts/duplex.ps1', 'utf8')
@@ -204,15 +209,15 @@ test.skipIf(process.platform !== 'win32')('duplex launcher persists admission on
       writeFile(join(root, 'logs', 'host-fixture.out'), 'dsh web: http://127.0.0.1:3193/?login=private-marker'),
     ])
     // On Windows PowerShell 5.1, -File binds default parameters before PSScriptRoot is available.
-    const status = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', 'launcher.ps1', 'status', '-Root', root], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 10_000 })
-    expect(status.status, status.stderr).toBe(0)
-    expect(status.stdout).toContain('Gateway offline')
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'cases.ps1'],
-      { cwd: root, encoding: 'utf8', timeout: 20_000 })
-    expect(result.error).toBeUndefined()
-    expect(result.status, result.stderr).toBe(0)
-    expect(result.stdout.trim()).toBe('passed')
+    function runFixture(file: string, ...args: string[]) {
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', file, ...args], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: shellTimeout })
+      if (result.error) throw result.error
+      expect(result.status, `${file} ${result.signal ?? ''}\n${result.stderr}`).toBe(0)
+      return result.stdout.trim()
+    }
+    expect(runFixture('launcher.ps1', 'status', '-Root', root)).toContain('Gateway offline')
+    expect(runFixture('cases.ps1')).toBe('passed')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
