@@ -135,7 +135,7 @@ async function boot() {
       history.replaceState(null, '', '/')
       navigate('settings')
       $('[data-act=pair-code]').click()
-    }
+    } else openGroupLink()
     startStream()
     if (page==='chat') await refreshFeed(true)
     else void study.refresh()
@@ -436,8 +436,7 @@ function settings() {
     <p class="hint">语音按设备记录，不区分说话人。互动和主动观察的画面滚动保留 ${home.days} 天。设备待机时，按板上按键开启自主模式。</p>
     ${home.health.recordingError?'<p class="warning">最近一次画面保存失败，请检查工作台。</p>':''}
    </section>
-   <section>${btn('services','主动服务与陪伴设置'+icon('go'),'','line')}
-    ${btn('open-feishu','飞书群聊记录'+icon('go'),'','line')}</section>
+   <section>${btn('services','主动服务与陪伴设置'+icon('go'),'','line')}</section>
    <h3>手机访问</h3>
    <section>${home.local ? home.lan ? btn('pair-code','生成手机配对码'+icon('go'),'','line')+btn('logout','断开已配对的手机','','line') :
     '<p>当前仅允许本机访问。</p>' : btn('logout','退出这台手机','','line')}
@@ -474,6 +473,12 @@ function navigate(next, id='', mode='runs', selected='') {
   if (next==='chat') void refreshFeed()
   if (next==='services') void study.refresh()
 }
+function openGroupLink() {
+  if (locked || location.hash !== '#feishu') return
+  history.replaceState(history.state, '', location.pathname + location.search)
+  navigate('family','','feishu')
+}
+window.addEventListener('hashchange', openGroupLink)
 window.addEventListener('popstate',()=>{
   if (locked || !returnTo) return
   ;({ page, tab, kind, selectedDay, search } = returnTo)
@@ -617,7 +622,6 @@ document.addEventListener('click', async event=>{
     else if(act==='study' || act==='open-service' && value==='study') navigate('study',act==='study'?value:'')
     else if(act.startsWith('study-')) await study.handle(act,value,el)
     else if(act==='open-service') { navigate('services',value); await refreshHome() }
-    else if(act==='open-feishu') navigate('family','','feishu')
     else if(act==='feishu-older') await feishu.refresh(true)
     else if(act==='feishu-retry') await feishu.refresh()
     else if(act==='feishu-latest') main.scrollTop=main.scrollHeight

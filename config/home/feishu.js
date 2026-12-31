@@ -97,7 +97,8 @@ export function createFeishu({ api, main, esc, btn, icon, date, day, clock, empt
     if (view.group) params.set('group', view.group)
     if (older) params.set('before', view.before)
     try {
-      const result = await api('feishu' + (params.size ? '?' + params : ''))
+      const query = params.toString()
+      const result = await api('feishu' + (query ? '?' + query : ''))
       if (view === current) render(view, result, older)
     } catch (error) {
       if (view !== current) return
