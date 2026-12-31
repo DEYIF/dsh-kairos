@@ -10,60 +10,52 @@
 >
 > “好，继续。结束时告诉我，一共播了几次提醒。”
 
-你可以用这几句话试试 Kairos。它是一个 **DeepSeek Harness（DSH）插件**。桌上的 ESP32-S3 把声音和画面传给电脑上的网关，Qwen Omni 负责实时对话。Kairos 会记住活动约定、检查你指定的画面条件，还能把需要花时间的任务交给 DSH Worker，让你继续聊天。
+Kairos 是 DeepSeek Harness（DSH）的插件。ESP32-S3 把音视频传到电脑，Qwen Omni 负责现场问答，后台同时跟踪活动、检查约定、调度提醒。复杂任务交给 DSH Worker。家长可以在 Kairos App 回看记录、发起任务或管理主动服务。
 
-## 先在电脑上体验活动逻辑
+## 克隆后先跑一次
 
-准备 Git、pnpm 和 Node.js（22.x 需 22.19 及以上，或直接使用 24 及以上版本）。安装依赖时需要联网。下面选取的测试使用本地 SQLite、模拟画面判断和可控时钟，无需开发板、模型密钥或 DSH。
+使用 Git、Node.js 24 和 pnpm。项目也支持 Node 22.19 以上的 22.x 版本。下面的验证无需设备、模型密钥或相邻仓库。
 
-```sh
+```powershell
 git clone https://github.com/DEYIF/dsh-kairos.git
 cd dsh-kairos
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm exec vitest run tests/episodes.spec.ts tests/run-companion.spec.ts tests/run-report.spec.ts
+pnpm test:smoke
 ```
 
-构建后会生成 `lib/index.js`。这三组测试能帮你理解日常使用中的几个细节。
+预期生成 `lib/index.js`，并通过离线测试。它们覆盖设备回执、主动陪伴、授权、记忆关联、工作台与安装脚本。浏览器和 Windows 专项用例在缺少相应环境时跳过。
 
-- **白板一直在画面外，会反复提醒吗？** 同一段持续状态只记一次。连续两次确认恢复后，才会开始记录下一次事件。
-- **镜头被挡住了怎么办？** 报告会把这段时间标为未知，避免把看不清的时间计入活动表现。
-- **提醒送到了，就代表人听见了吗？** Kairos 区分消息送达、设备播完和播放中断。即使设备播完，也无法确认人是否听见。
+## 启动 DSH、工作台和 App
 
-## 连接设备和服务
+在 Windows 上安装 DeepSeek Harness 桌面版，打开自己的 PowerShell，在项目根目录运行以下命令。首次初始化会下载、修补并构建相邻的 [Superagent](https://github.com/deepseek-ai/dsh-superagent-prototype)。已有同名开发目录时，先按 [Windows 指南](docs/guide/windows_zh.md) 指定专用目录。
 
-```mermaid
-flowchart LR
-  board["ESP32-S3"] <-->|"USB · WSS · WebRTC"| gateway["电脑网关"]
-  gateway <-->|"实时语音与图像"| omni["Qwen Omni Realtime"]
-  gateway <-->|"请求与播报"| kairos["DSH 上的 Kairos"]
-  kairos <-->|"任务与结果"| worker["DSH Router / Worker"]
-  kairos <-->|"对话与历史记录"| home["Kairos Home"]
-  kairos <-->|"群委托与私信报告"| feishu["飞书消息桥"]
+```powershell
+.\scripts\kairos.cmd init
+.\scripts\kairos.cmd doctor -HostReady
+.\scripts\home.ps1 setup -Days 1
+.\scripts\kairos.cmd host
+.\scripts\home.ps1 start
 ```
 
-| 想试的功能 | 需要准备什么 |
+- [DSH 控制台](http://127.0.0.1:3193/) 的侧栏有 Kairos。首次访问如需登录，使用本机 Host 日志里的私有链接。
+- [实时工作台](http://127.0.0.1:3194/) 展示活动、设备与交付状态。没有板卡时显示等待连接。
+- 打开 [Kairos App](http://127.0.0.1:3195/)，发送 `记住：备用钥匙在蓝盒子里 #排练室`，到 [全局记忆](http://127.0.0.1:3194/memory) 查找“排练室”。再发送 `忘记：备用钥匙在蓝盒子里 #排练室` 核对删除效果。这个例子不调用模型。
+- 在 DSH 配好模型后，再问“排练室的备用钥匙在哪儿”。Router 可按需检索笔记，沿标签查找其他笔记和近期可见记录。自然语言回答取决于模型工具调用。
+
+上述命令开启 1 天的 Home 历史记录。无需 App 时可跳过两条 `home.ps1` 命令。用 `.\scripts\home.ps1 stop` 和 `.\scripts\kairos.cmd stop` 停止服务。接入 WebRTC、手机、飞书或可选记忆服务前，请看 [Windows 指南](docs/guide/windows_zh.md)。
+
+## 代码从哪里读
+
+| 任务 | 入口 |
 | --- | --- |
-| 直接对话、打断回答、询问镜头前的物品 | 按 [Windows 使用教程](docs/guide/windows_zh.md) 准备 DSH、打好补丁的 SuperAgent、模型访问权限和适配的 ESP32-S3 开发板 |
-| 跟进一场活动，查看提醒和时间线 | 视觉检查需要支持图片输入的 DSH 模型。启动后打开[本机工作台](http://127.0.0.1:3194/) |
-| 边聊边查资料、处理文件 | 配好 DSH Router 和 Worker，并赋予任务需要的工具权限 |
-| 用手机回顾今天的活动 | 在可信局域网内启用 [Kairos Home](docs/guide/windows_zh.md#home)，从电脑端配对 |
-| 在飞书接收私人报告 | 按[飞书接入说明](docs/guide/windows_zh.md#飞书)准备机器人和收件人授权 |
-| 自定义说话风格和鼓励方式 | 编辑[人设](config/KAIROS_PERSONA.md)，或查看[提示词编辑指南](config/PROMPTS.md) |
+| 理解单个 Agent 如何同时处理对话和任务 | [架构演示](http://127.0.0.1:3194/architecture) · [Host 注册](src/index.ts) · [调度循环](src/duplex-runtime.ts) |
+| 音视频、打断、逐字朗读 | [设备网关](scripts/esp32-device-gateway.mjs) · [会话](scripts/duplex-session.mjs) · [ESP-IDF 工程](firmware/lckfb-szpi-idf-minimal) |
+| 主动服务、伴学和任务交付 | [活动状态](src/run-control.ts) · [视觉](src/run-vision.ts) · [伴学](src/study) · [DSH 桥接](src/harness-bridge.ts) |
+| 家庭应用与记忆 | [App](config/home) · [本地服务](scripts/home/server.mjs) · [Router](src/household.ts) · [记忆](src/global-memory.ts) |
+| 修改提示词、运行完整测试 | [提示词指南](config/PROMPTS.md) · [开发者约定](AGENTS.md) |
 
-## 开启实时服务前
+长期笔记只属于当前绑定。配对 App 的私有 Router 在读到长期记忆后只能回复 App。现场语音、群聊、自动复盘和 Worker 无权直接查询这些笔记。旧 Memo-RSI 图谱仅在本机展示，重新绑定不会继承旧记录。普通活动和对话仍按各自期限清理。
 
-- 模型 API 密钥只通过**环境变量**提供。避免把密钥写入文件或命令历史。发送音频、画面或文字前，请先核对模型服务地址。
-- 开启采集前请征得在场人员同意。Home 可以保留对话和图片，飞书消息桥可能接收机器人有权访问的所有群的消息。
-- 凭据、录音、日志和个人设置请留在本机。公开截图或诊断信息前，先检查其中的私人内容。
-
-## 参与开发
-
-运行 `pnpm test:smoke` 可以离线检查活动逻辑、工作台资源和发布保护。[准备好上游源码](docs/guide/windows_zh.md)后，运行 `pnpm check` 完成构建、类型检查和全量 Vitest 测试。Vitest 优先使用 `DSH_SUPERAGENT_ROOT`，其次查找同级已安装依赖的 `dsh-superagent-prototype` 和 `dsh-superagent-rsi`。
-
-每次克隆后运行一次 `pnpm hooks:install`，启用本机提交和推送前检查。提交前先运行 `pnpm privacy:check` 扫描暂存快照，再用 `git diff --cached` 人工核对改动。
-
-推送检查会逐个扫描待发送的提交，包括已经删除的文件在早期提交中的内容。如果凭据已经公开，请先在服务商后台撤销并重新生成。提交公开反馈时，请勿附上私人日志或录音。
-
-Kairos 采用 [MIT 许可证](LICENSE)。经典模式的可选记忆服务使用 [Memo-Pro-Agent](https://github.com/facebookresearch/Memo-Pro-Agent)，该依赖单独采用 **CC BY-NC 4.0** 许可。全双工教程会跳过此依赖。
+Kairos 采用 [MIT 许可](LICENSE)。可选 [Memo-RSI 服务](services/memo-rsi-service/README.md) 使用单独授权的 [Memo-Pro-Agent](https://github.com/facebookresearch/Memo-Pro-Agent)（CC BY-NC 4.0）。默认安装不下载它。

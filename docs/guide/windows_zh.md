@@ -1,129 +1,129 @@
 # 在 Windows 上运行 Kairos
 
-[中文首页](../../README_zh.md) · [English](windows.md)
+[返回首页](../../README_zh.md) · [English](windows.md) · [开发约定](../../AGENTS.md)
 
-建议先完成首页的构建和三组离线测试，再按本教程连接真实服务。除特别说明外，所有命令都在仓库根目录的 PowerShell 中运行。第一次试用以 Wi-Fi 开发板为例，暂时不接入飞书和 Home。
+建议先跑首页的离线检查。以下命令在项目根目录的 PowerShell 中执行。第一次使用可以只开 DSH、工作台和本机 App。模型、板卡、手机、飞书、Python 服务可以分别接入。
 
-## 1. 准备 DeepSeek Harness
+## 1. 初始化独立环境
 
-安装 DeepSeek Harness（DSH）桌面版，确保可以在终端调用 `dsh`。插件声明的兼容版本为 `>=0.2.1-alpha.2 <0.3.0`。先确认 DSH 能正常对话。Worker 能以当前系统用户的权限执行命令，请根据允许它完成的任务选择运行账号和工作目录。
-
-```powershell
-.\scripts\kairos.cmd init -SkipPython
-```
-
-在向导中同意把两个插件链接到 `kairos` 配置。向导会构建 Kairos，准备[上游 SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype)，应用 [Kairos 补丁](../../patches/dsh-superagent-rsi.patch)，并生成本机专用的 `scripts/kairos.config.json`。首次安装默认把上游源码放在同级目录 `dsh-superagent-prototype`。向导可能修改已有的上游工作区，请使用没有未提交改动的独立副本。这里跳过了可选的 Python 记忆服务。
-
-检查生成的 JSON 中 `dshExe` 和 `dshCli` 路径是否正确。如果只使用全双工服务，将 `memoRsiEnabled` 设为 `false`。确认 `$HOME\.dsh\profiles\kairos\node_modules` 中已有两个本地插件链接。
-
-首次初始化全双工服务前，把下列配置合并到**基础配置文件** `$HOME\.dsh\profiles\kairos\cordis.patch.yml`。保留已有的其他设置。将占位符替换为上述 JSON 中对应字段的绝对路径，路径分隔符使用正斜杠。请保留设置项前的四个空格，启动脚本会按这些行生成独立的 `kairos-duplex` 配置。
-
-```yaml
-- id: webserver
-  config:
-    host: 127.0.0.1
-    port: 3083
-- id: dsh-superagent
-  config:
-    stateDir: '<stateDir>'
-    localMode: true
-- id: dsh-kairos
-  config:
-    dataDir: '<dataDir>'
-    configDir: '<configDir>'
-    memoRsiUrl: ''
-    ambientEnabled: false
-    workspaceDir: ''
-```
+准备 Git for Windows、Node.js 24、pnpm 和 DeepSeek Harness 桌面版。仓库声明兼容 DSH `>=0.2.1-alpha.2 <0.3.0`。本项目的持续集成使用 `pnpm@12.23.0`。DSH Worker 可以在当前系统账户权限下使用工具，请检查它的工作目录和权限。
 
 ```powershell
-.\scripts\duplex.ps1 setup
+.\scripts\kairos.cmd init
+.\scripts\kairos.cmd doctor -HostReady
 ```
 
-默认运行目录为仓库旁的 `../Kairos/duplex`。如需修改，请为每一条全双工和 Home 命令传入相同的 `-Root` 绝对路径，目录放在仓库外。如果看到 `Profile template mismatch`，检查上述字段和缩进。全双工配置只在首次初始化时生成，之后修改飞书收件人等设置时，需要同时更新全双工配置。关闭 GitHub 消息源后，打过补丁的 SuperAgent 通过 `localMode` 就能在没有 GitHub 账号的情况下运行。
+`init` 调用 [setup.ps1](../../scripts/setup.ps1)，安装锁定依赖，构建 Kairos，准备上游 `dsh-superagent-prototype`（`8c32a9dc`），应用[补丁](../../patches/dsh-superagent-rsi.patch)，构建上游并处理 Windows 路径。首次安装需要网络。默认位置是项目旁的同名目录。**已有上游目录也会被应用补丁和构建**，有其他工作时先把 `DSH_SUPERAGENT_ROOT` 设为专用的空闲路径。脚本不会重置已有检出。若已自行准备匹配版本，可用 `.\scripts\setup.ps1 -SkipSuperagent`。
 
-## 2. 配置模型访问
+| 文件或目录 | 作用 |
+| --- | --- |
+| `scripts/kairos.config.json` | 从[模板](../../scripts/kairos.config.example.json)生成，保存本机路径、设备端口和可选飞书设置。已有文件会保留 |
+| `$HOME\.dsh\profiles\kairos-duplex` | 独立 profile，使用目录联接指向两个检出。`cordis.patch.yml` 仅在首次创建时写入 |
+| `../Kairos/duplex` | 默认运行根目录，存放 `runs.sqlite`、Home 记录、DSH 状态、私有令牌、授权与日志。自定义时让所有命令使用同一个 `KAIROS_DUPLEX_ROOT` 或 `-Root` |
+| `%LOCALAPPDATA%\Kairos\data` | 新安装的 `dataDir`，包含 `device-gateway` 证书与凭据、可选 `memo-rsi` 账本。旧安装保留自己的路径 |
 
-从旧版升级时，请将原来写在 `.env` 中的设置转移到启动进程的环境变量，确认服务能读取后再移除旧文件。Kairos 不再读取项目内的 `.env`。
+未找到桌面程序时，在首次初始化前把 `DSH_EXE` 设为实际的 `DeepSeek Harness.exe` 路径。若已有私有配置，请核对 `dshExe` 和 `dshCli`。后者通常为安装目录下的 `resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js`。用 `.\scripts\duplex.ps1 setup` 验证 profile 联接。联接指向另一份代码时，换用下文的独立 profile。无需旧的基础 profile、GitHub 登录或历史监督器。
 
-可以由凭据管理器向启动服务的终端注入环境变量。如果只想在当前窗口中试用一次，可在同一 PowerShell 窗口运行以下命令，再根据提示输入密钥。
+## 2. 无板卡启动和验证
+
+```powershell
+.\scripts\home.ps1 setup -Days 1
+.\scripts\duplex.ps1 host
+.\scripts\home.ps1 start
+.\scripts\duplex.ps1 status
+```
+
+Home 的 `setup` 会开启家庭记录，保留期可选 1 或 7 天。请先征得在场者同意。未启用 Home 时可只运行 `host`，工作台仍可用。先执行 Home 设置，再启动 Host 和网关，便于它们读到相同设置。
+
+| 入口 | 验证方法 |
+| --- | --- |
+| [DSH 3193](http://127.0.0.1:3193/) | 首次如遇 401，在运行根目录的 `logs` 中打开最新 `host-*.out`，仅在自己电脑上使用其中的登录链接。点击侧栏 Kairos，确认状态卡片和本机入口加载 |
+| [工作台 3194](http://127.0.0.1:3194/) | 设备未接入时允许离线。查看服务列表和[架构演示](http://127.0.0.1:3194/architecture) |
+| [App 3195](http://127.0.0.1:3195/) | 本机自动建立配对会话。试发 `记住：备用钥匙在蓝盒子里 #排练室` 和 `记住：排练改在周三 #排练室` |
+| [全局记忆](http://127.0.0.1:3194/memory) | 点击“排练室”查看两条记录。发 `忘记：备用钥匙在蓝盒子里 #排练室` 删除第一条，或在本机删除。忘记命令要求正文完全匹配且唯一 |
+
+在当前 DSH profile 配置可用模型后，问“排练室还有哪些安排”。私有 Router 可以用 `kairos_home` 的 `search` 和 `expand` 查到记忆和相关活动。命中长期记忆后只能私下回复 App。共同标签只表示相关性。长期笔记按绑定持久保存，旧记录不会随着重新绑定自动迁入。Home 历史保留期、活动记录清理和长期笔记是独立的。详见 [Memo-RSI 数据边界](../../services/memo-rsi-service/README.md)。
+
+## 3. 设备和实时模型
+
+先用同一终端环境提供模型凭据。项目不会从仓库的 `.env` 自动导入密钥。不要把密钥写到命令行参数、Git、固件或聊天中。
 
 ```powershell
 $env:KAIROS_VLM_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Qwen API key' -AsSecureString)).Password
 ```
 
-| 环境变量 | 用途 |
+| 设置 | 用途 |
 | --- | --- |
-| `KAIROS_VLM_API_KEY` | 网关调用 Omni Realtime 和图像工具，账号需具备所选模型的访问权限 |
-| `KAIROS_OMNI_URL` | 服务商提供的实时 WebSocket 地址。模型和音色由本机 JSON 的 `esp32OmniModel` 和 `esp32OmniVoice` 指定 |
-| `KAIROS_VLM_URL`、`KAIROS_VLM_MODEL` | 网关图像工具使用的兼容 HTTP 服务地址和模型 |
-| `DEEPSEEK_API_KEY` | 未使用已登录的 DSH 账号时，供 DSH 视觉服务鉴权 |
-| `KAIROS_HARNESS_VISION_MODEL` | 持续检查画面时调用的 DSH 模型，需支持图片输入 |
+| `KAIROS_VLM_API_KEY`、`KAIROS_OMNI_URL` | 实时网关的 Qwen 凭据和可选 WebSocket 地址。确认账户能访问 `esp32OmniModel` 和 `esp32OmniVoice` |
+| `KAIROS_VLM_URL`、`KAIROS_VLM_MODEL` | 网关看图工具的兼容 HTTP 服务 |
+| `KAIROS_HARNESS_VISION_MODEL` | 持续视觉检查使用的 DSH 图像模型。使用 DSH 登录或对应的 `DEEPSEEK_API_KEY` |
 
-先检查[网关默认值](../../scripts/qwen-omni-realtime.mjs)和[启动脚本默认值](../../scripts/duplex.ps1)。如与服务商或地域不符，请在连接前覆盖相关设置。不要将 API 密钥写入项目文件、配置、网址或固件。更改环境变量后，重启相应进程。
-
-## 3. 连接开发板
-
-[固件](../../firmware/lckfb-szpi-idf-minimal)适配 LCKFB SZPI ESP32-S3 开发板。准备 ESP-IDF 5.4.5，以及 OpenSSL 或 Git for Windows。首次使用无线连接时，将 `esp32GatewayHost` 设为开发板可以到达的局域网接口地址。证书中的主机名或地址要与开发板连接的地址一致。重复生成会替换之前的证书和私钥。
+[当前固件](../../firmware/lckfb-szpi-idf-minimal) 面向 LCKFB SZPI ESP32-S3。使用 ESP-IDF 5.4.5。网关的本机控制端口为 8796，设备 TLS 监听端口为 8799。无线模式让 `esp32GatewayHost` 监听板卡可达的局域网地址。首次为新设备生成证书时使用板卡实际连接的地址。已有配套证书的板卡请继续使用原文件。
 
 ```powershell
-$lan = Read-Host 'PC LAN IPv4 address'
+$lan = Read-Host 'PC LAN IPv4'
 .\scripts\esp32-cert-gen.ps1 -PublicHost $lan
 ```
 
-在固件目录内，将 `main/kairos_secrets.h.example` 复制为 Git 忽略的 `main/kairos_secrets.h`，在本机填写 2.4 GHz 网络信息、生成的 WSS 地址、证书和设备令牌。请勿公开该头文件和编译出的固件镜像。在 ESP-IDF 终端进入固件目录，选择一种传输方式进行构建。
-
-| 传输方式 | 构建命令 |
-| --- | --- |
-| Wi-Fi WebSocket | `idf.py -B build/wifi build` |
-| 局域网 WebRTC | 先运行 `python -X utf8 rtc_components/kairos_rtc/prepare.py`，再运行 `idf.py -B build/rtc -D KAIROS_WEBRTC=ON build`。信令使用 WSS，设备与电脑通过 UDP 直连 |
-| USB 串口 | `idf.py -B build/usb -D KAIROS_USB_SERIAL=ON build`。中继使用电脑上的网关证书和令牌，可跳过 Wi-Fi 头文件 |
-
-烧录前先备份开发板，并对照全双工运行目录中的私有 `usb.json` 核对端口和序列号。此文件包含 `port`、`serial` 和 `device` 三个字段，默认设备名为 `lckfb-szpi`。只给核对过的绑定设备烧录对应固件。使用 USB 时，首次为 `127.0.0.1` 生成网关证书，在 Python 3.11 或以上环境安装 `pyserial`、`websockets>=15` 和 `esptool`，将 `KAIROS_USB_PYTHON` 指向这个环境的 Python 可执行文件。
-
-## 4. 启动并确认运行状态
-
-回到仓库根目录。首次使用时分开启动网关和主服务，这样无需配置飞书。
+证书与私钥默认防覆盖。主动更换证书要用 `-RotateCertificate`，更换令牌要用 `-RotateToken`，都要同步更新设备。无线模式在固件目录复制 `main/kairos_secrets.h.example` 为忽略文件 `main/kairos_secrets.h`，填写 2.4 GHz 网络、WSS 地址、证书与本机 `device.token`。避免把凭据或镜像发布到 Git。以下在 ESP-IDF 终端、固件目录运行，只构建所选传输。
 
 ```powershell
-.\scripts\duplex.ps1 gateway -Transport wifi
-.\scripts\duplex.ps1 host
+$env:IDF_TARGET = 'esp32s3'
+python -X utf8 rtc_components/kairos_rtc/prepare.py
+idf.py -B build/rtc8b -D KAIROS_WEBRTC=ON -D KAIROS_USB_SERIAL=OFF build
+```
+
+这是当前 WebRTC 配置。[依赖准备](../../firmware/lckfb-szpi-idf-minimal/rtc_components/kairos_rtc/README.md) 首次需要网络。另两种源码共享工程，按需单独构建。
+
+| 传输 | 可选构建命令 |
+| --- | --- |
+| Wi-Fi WebSocket | `idf.py -B build/wifi -D KAIROS_WEBRTC=OFF -D KAIROS_USB_SERIAL=OFF build` |
+| USB 串口 | `idf.py -B build/usb -D KAIROS_WEBRTC=OFF -D KAIROS_USB_SERIAL=ON build` |
+
+USB 使用网关的本地证书。准备含 `pyserial`、`websockets>=15` 和 `esptool` 的 Python 3.11+ 环境，设置 `KAIROS_USB_PYTHON`。运行根目录的私有 `usb.json` 必须包含绑定板卡的 `port`、`serial`、`device`，默认设备名为 `lckfb-szpi`。先备份并核对设备。不要扫描、复位或刷写未绑定的串口。
+
+回到项目根目录。在接入已匹配的板卡前先关闭独立测试实例。正常工作时启动器会记住上次成功选择的传输。
+
+```powershell
+.\scripts\duplex.ps1 start -Transport webrtc
 .\scripts\duplex.ps1 status
 ```
 
-使用 WebRTC 时将 `wifi` 换成 `webrtc`。使用 USB 时换成 `usb`，并在启动网关后额外运行 `.\scripts\duplex.ps1 usb`。切换传输方式前先停止服务。
+备用传输使用 `wifi` 或 `usb`。切换前先停止原网关和 USB 中继。`auto` 模式也可能启动已经绑定的 USB 中继。无线模式无需连接 USB。检查 `connected`、`transport`、`firmwareBuild`，经同意开启设备后再检查 `autonomous`、`omniReady`。实际提问、打断、恢复，创建一场短活动并观察提醒是否只播一次。确认后台任务从 Router 到 Ticket、Worker，再到 Outbox 和设备 `played` 回执。排队成功不代表已播放。
 
-打开[工作台](http://127.0.0.1:3194/)，先检查 `connected`。征得在场人员同意后，短按开发板上的 BOOT 键开启设备，检查 `autonomous` 和 `omniReady` 是否就绪。先问一个简短问题，确认能听到回复。再试着说“开始排练两分钟，白板移出画面就提醒我”，观察工作台是否出现新活动。后台任务可在 [DSH 控制台](http://127.0.0.1:3193/)查看。主服务日志中的首次登录链接请勿分享。
+## 4. 可选连接
 
-如果设备连不上，检查固件、端口、证书和所选传输方式是否匹配。如果能对话但画面判断持续显示未知，检查 DSH 模型是否支持图片输入。关闭浏览器后服务仍在运行，使用 `.\scripts\duplex.ps1 stop` 停止全双工服务。
+**手机**　先 `.\scripts\home.ps1 stop`。给 `home.ps1 setup -Days 1` 和 `home.ps1 start` 都带上 `-Address $lan`。只使用受信任局域网。电脑端 App 设置可生成一次性配对码，核对证书指纹后在手机 HTTPS 地址输入。停止 Web 服务会保留采集设置。要关闭采集，用 `.\scripts\home.ps1 disable` 并重启 Host 与网关。现有历史仍会保留。
 
-## Home
+**飞书**　默认跳过。使用单独的、已认证的 `lark-cli` 和有权订阅消息、查询详情、发送私信的机器人。私有配置的 `feishuAllowedChats` 非空时 `start` 会启动桥接，也可用 `.\scripts\duplex.ps1 bridge`。当前授权为 `*` 时接收机器人能访问的所有群，配置中的群列表在这种模式下不会限制范围。需要限制范围时，先限制机器人本身能访问的群。运行根目录的 `chats.json` 可用 `id` 和 `label` 对象数组标记群名称。首次创建 profile 前设置私有配置的 `feishuUserId`，已有 profile 则核对其中 `dsh-kairos` 的同名字段。换绑会隔离原记忆。群发起任务只私信发起人，设备任务默认私信主人。避免两个桥同时消费同一机器人。
 
-Home 可保留 1 天或 7 天的图片和对话历史。先停止全双工服务，以下示例选择保留 1 天。
+**Memo-RSI**　按[独立服务说明](../../services/memo-rsi-service/README.md)按需安装。运行主链路和查看现有账本无需启动服务。
+
+## 5. 停止、升级与第二份检出
 
 ```powershell
-.\scripts\home.ps1 setup -Days 1
-.\scripts\duplex.ps1 gateway -Transport wifi
-.\scripts\duplex.ps1 host
-.\scripts\home.ps1 start
+.\scripts\home.ps1 stop
+.\scripts\duplex.ps1 stop
 ```
 
-在电脑上打开[本机 Home 页面](http://127.0.0.1:3195/)。如需手机访问，执行 `.\scripts\home.ps1 stop`，再执行 `.\scripts\home.ps1 start -Address $lan`。让手机连接同一可信局域网，打开电脑显示的 HTTPS 地址，核对证书指纹。在电脑端选择「设置 → 生成手机配对码」，在五分钟内把一次性配对码输入手机。
+旧安装升级前备份运行根目录、设备数据目录和 DSH profile。保留现有证书、设备令牌、绑定、数据和上游联接。停机窗口内更新代码并执行 `pnpm install --frozen-lockfile`、`pnpm build`，然后用原来的 profile 和根目录启动。旧监督器入口仅显示迁移提示。请勿把历史状态台、旧 profile 或外部的计划任务当作启动依赖。
 
-仅停止网页服务会保留记录功能。要停止 Home 采集，运行 `.\scripts\home.ps1 disable` 并重启全双工网关和主服务。已有历史仍会保留。
+在另一份干净检出中测试时，先指定独立目录，并选用空闲端口。下例仅启动本机服务。保存私有配置后将其中的 `esp32BridgePort` 和 `esp32GatewayPort` 分别改为未使用的 8896 和 8897，再运行 Host，避免读取另一套网关。每次打开新终端都需恢复同样的环境与参数。
 
-## 飞书
+```powershell
+$lab = Join-Path $env:LOCALAPPDATA 'KairosLab'
+$env:KAIROS_DUPLEX_ROOT = Join-Path $lab 'duplex'
+$env:DSH_SUPERAGENT_ROOT = Join-Path $lab 'dsh-superagent-prototype'
+.\scripts\setup.ps1 -DataDir (Join-Path $lab 'data') -ProfileName kairos-lab -ServerPort 3293
+# Update the two private gateway ports before continuing.
+$ports = @{ ProfileName='kairos-lab'; ServerPort=3293; UiPort=3294; HomePort=3295; BridgePort=8899 }
+.\scripts\home.ps1 setup -Days 1
+.\scripts\duplex.ps1 host @ports
+.\scripts\home.ps1 start -HomePort 3295 -UiPort 3294
+.\scripts\home.ps1 stop
+.\scripts\duplex.ps1 stop-host @ports
+```
 
-使用已通过 `lark-cli` 鉴权的专用机器人，确保它能接收消息事件、读取消息详情和发送私信。先确认机器人能访问哪些群。全双工模式默认授权范围可能覆盖**机器人能访问的所有群**。在本机全双工配置的 `dsh-kairos` 项下，将 `config.feishuUserId` 设为设备主人，再重启主服务。
+## 6. 完整测试
 
-使用 `.\scripts\duplex.ps1 bridge` 启动消息桥。完成机器人配置后，也可以用 `.\scripts\duplex.ps1 start -Transport wifi` 同时启动整套服务。开启分享授权后，语音发起的报告默认私发设备主人，群内发起的请求则将报告私发给发起人。
-
-## 经典模式
-
-经典模式提供[本机状态控制台](http://127.0.0.1:3084/)和可选的记忆服务。若两种模式共用开发板或飞书机器人，请先停止全双工服务。经典模式的主服务由 Windows 计划任务启动，可能无法继承当前终端的变量。请通过任务运行环境或 Windows 用户环境变量提供所需凭据。
-
-运行 `.\scripts\kairos.cmd doctor` 检查依赖。需要注册计划任务时，运行 `.\scripts\kairos.cmd install`。之后用 `.\scripts\kairos.cmd start` 启动，`.\scripts\kairos.cmd status-ui` 打开状态页，`.\scripts\kairos.cmd stop` 停止。选配飞书消息桥时还需要 `KAIROS_FEISHU_SEND_TOKEN`。
-
-使用 Memo-RSI 前请先查看该依赖的[单独许可](../../README_zh.md#参与开发)。准备 Python 3.11 或以上环境，重新运行初始化命令，去掉 `-SkipPython`。将 `memoRsiEnabled` 设为 `true`，将基础配置中的 `memoRsiUrl` 指向本机服务（默认为 `http://127.0.0.1:8795`）。自定义模型地址时，通过服务环境变量提供 `MEMO_RSI_API_KEY`。
-
-如果使用可选的 ChmlFrp 辅助脚本，请向客户端进程提供环境变量 `KAIROS_CHMLFRP_TOKEN`。生成的配置只引用变量名。开启隧道前，请确认所用客户端支持 [frp 环境变量模板](https://gofrp.org/en/docs/features/common/configure/#template-rendering)。
+`pnpm check` 需要上述上游源码、补丁和依赖。只跑集成测试时可用 `.\scripts\setup.ps1 -NonInteractive -SkipDshProfile` 准备依赖。浏览器测试需将 `KAIROS_STUDY_BROWSER` 设为已安装且有 Chromium 可用的 Playwright 模块绝对路径。USB 协议测试使用 `& $env:KAIROS_USB_PYTHON tests\duplex_usb_test.py`，不会操作真实串口。真机测试必须另行明确指定设备，详见[测试入口](../../tests/esp32-live.spec.ts)。

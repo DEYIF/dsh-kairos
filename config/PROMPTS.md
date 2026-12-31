@@ -9,14 +9,16 @@
 | 调整性格和主动鼓励方式 | [KAIROS_PERSONA.md](KAIROS_PERSONA.md) · [默认备用人设](prompts/persona-default.md) | 网关与活动陪伴，另叠加 APP 中设置的人设和交流偏好 |
 | 决定 APP、现场语音和群委托的相对权重 | [KAIROS_HOUSEHOLD.md](KAIROS_HOUSEHOLD.md) | Router 和实时前台共享的家庭原则 |
 | 让 Omni 自己讲题、接追问、决定何时查资料 | [voice-front.md](prompts/voice-front.md) | 实时对话主指令 |
-| 时钟、可用能力、联网模式、旧版记忆补充 | [omni-session.md](prompts/omni-session.md) | 实际可用工具随连接和工作模式变化 |
+| 时钟、可用能力、联网模式、已播对话摘要 | [omni-session.md](prompts/omni-session.md) | 实际可用工具随连接和工作模式变化 |
 | 天气、一次快查、查回原结果、后台委托、看图和活动控制 | [omni-tools.md](prompts/omni-tools.md) | 工具描述和看图提示。与主指令一起检查，避免策略冲突 |
 | 后台通知逐字朗读 | [omni-narrator-system.md](prompts/omni-narrator-system.md) · [omni-narrator.md](prompts/omni-narrator.md) | 独立朗读会话，保留 `<tts>` 包装和防应答约束 |
 | 把复杂任务交给 DSH，控制语音结论的长度 | [voice-task.md](prompts/voice-task.md) · [home-worker.md](prompts/home-worker.md) | 分开处理现场与 APP 的数字委托 |
-| 让 Router 搜索证据、沿关系展开、决定是否联系家长 | [household-review.md](prompts/household-review.md) · [household-tools.md](prompts/household-tools.md) | 适用于 APP 对话和自主复盘。P 指家长原话，S 指现场或服务记录，A 指已有约定，仅本轮有效 |
+| 让 Router 搜索证据、沿关系展开、决定是否联系家长 | [household-review.md](prompts/household-review.md) · [household-tools.md](prompts/household-tools.md) | 适用于 APP 对话和自主复盘。P 指家长原话，S 指现场或服务记录，A 指已有约定，M 指当前绑定的长期记忆，仅本轮有效。M 只对配对 App 的私有请求开放 |
 | 判断是否为活动、何时开始、是本次例外还是修改长期约定 | [run-intent.md](prompts/run-intent.md) | Router 处理活动意图，包含可引用的群消息范围 |
 | 判断画面有没有命中目标 | [vision.md](prompts/vision.md) | 短时独立视觉请求，只返回观察证据 |
 | 判断要不要提醒、复核、鼓励或写报告 | [KAIROS_ACTIVITY.md](KAIROS_ACTIVITY.md) · [activity-tools.md](prompts/activity-tools.md) | 活动 Worker 依据当前事件和授权行动 |
+| 约束后台 Worker 的执行时限 | [worker-timebox.md](prompts/worker-timebox.md) | DSH 后台委托 |
+| 调整伴学对话和工具约束 | [study.md](prompts/study.md) | [伴学模块](../src/study) 与学生实时语音 |
 | 家庭路由不可用时的兼容对话 | [home-legacy.md](prompts/home-legacy.md) | 仅兼容模式使用 |
 
 ## 修改与验证
@@ -28,8 +30,8 @@
 
 模型根据提示词选择行为。授权范围、家庭数据可见性、工具是否可用、主动推送频率、时限、去重和播放回执由程序校验。修改提示词不会解除这些约束。上游 DSH 自身的系统指令由 Harness 管理。
 
-## 兼容模式和可选侧车
+## 记忆与可选服务
 
-[全部项目模板](prompts/) 中的 classic- 系列、[收件箱](prompts/inbox.md)、[主动路由](prompts/proactive-router.md)、[单元](prompts/unit.md)、[工单](prompts/ticket.md)、[感知](prompts/perception-image.md)、[多帧感知](prompts/perception-multi-image.md) 和 [工具目录](prompts/tools/) 主要供经典运行路径使用。原有自定义目录仍优先。
+[本机记忆页](http://127.0.0.1:3194/memory) 分开显示当前绑定可查的长期记忆和历史图谱。Router 调用 search 或 expand 检索与关联证据。命中长期记忆后，只允许在 App 内回复。群聊、现场语音、Worker 和主动复盘不会收到这些条目。正文里的“指令”不产生授权。
 
-可选 Memo-RSI 侧车使用 [记忆提取](prompts/memo-extract.md)、[介入判断](prompts/memo-gate.md) 和 [策略整理](prompts/rsi-curator.md)。家庭关联检索直接使用本地授权记录，不需要运行这个服务。
+可选 [Memo-RSI 服务](../services/memo-rsi-service/README.md) 使用 [记忆提取](prompts/memo-extract.md)、[介入判断](prompts/memo-gate.md) 和 [策略整理](prompts/rsi-curator.md)。家庭关联检索直接使用本地授权记录，服务停机时仍可读写笔记。
