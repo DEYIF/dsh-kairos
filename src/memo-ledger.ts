@@ -36,7 +36,7 @@ function object(value: unknown): value is ObjectMap {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-export function memoItems(snapshot: unknown, g: Grant): MemoryItem[] {
+export function memoItems(snapshot: unknown, g: Grant, hidden?: ReadonlySet<string>): MemoryItem[] {
   if (!g.active || !g.device || !Number.isSafeInteger(g.since) || !Number.isSafeInteger(g.epoch) ||
     !object(snapshot) || snapshot.formationVersion !== 2) return []
   const { sources, cache, revoked } = snapshot
@@ -84,6 +84,9 @@ export function memoItems(snapshot: unknown, g: Grant): MemoryItem[] {
         dependencies.push(parent.id)
       }
       const item = dependencies.length ? { ...row.item, id: digest([row.item.id, dependencies]) } : row.item
+      // A dependent rewrite can contain facts from its parent. Exclude the
+      // parent during traversal so its descendants cannot reintroduce it.
+      if (hidden?.has(item.id)) return
       accepted.set(id, item)
       return item
     } finally { visiting.delete(id) }
@@ -92,22 +95,25 @@ export function memoItems(snapshot: unknown, g: Grant): MemoryItem[] {
   return [...accepted.values()]
 }
 
-function readSnapshot(path: string): unknown {
-  const stat = statSync(path)
-  if (!stat.isFile() || stat.size > 64 * 1024 * 1024) throw new Error('Invalid memory snapshot')
-  return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
-}
-
 export class MemoLedger {
   private current?: { key: string; rows: MemoryItem[] }
 
-  read(dir: string | undefined, grant: Grant): MemoryItem[] {
+  read(dir: string | undefined, grant: Grant, hidden?: ReadonlySet<string>): MemoryItem[] {
     if (!dir || !grant.active) return []
     try {
       const ledger = join(dir, 'memory', 'ledger.json')
-      const stat = statSync(ledger, { bigint: true })
-      const key = [binding(grant), grant.observe, ledger, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('|')
-      if (this.current?.key !== key) this.current = { key, rows: memoItems(readSnapshot(ledger), grant) }
+      const stat = statSync(ledger)
+      if (!stat.isFile() || stat.size > 64 * 1024 * 1024) throw new Error('Invalid memory snapshot')
+      const bytes = readFileSync(ledger)
+      if (bytes.length !== stat.size) throw new Error('Memory snapshot changed during read')
+      // A revision or revocation can change without changing the file size or
+      // timestamps. Reuse parsed rows only for the exact bytes we just read.
+      const hash = createHash('sha256').update(bytes).digest('hex')
+      const key = digest([binding(grant), grant.observe, ledger, hash, hidden && [...hidden].sort()])
+      if (this.current?.key !== key) {
+        const snapshot: unknown = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        this.current = { key, rows: memoItems(snapshot, grant, hidden) }
+      }
       return this.current.rows
     } catch {
       // A missing or partially replaced snapshot must never serve a previous result.

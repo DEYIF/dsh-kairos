@@ -1,13 +1,18 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { once } from 'node:events'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { GlobalMemory, MemorySearch } from '../src/global-memory.ts'
 import { memoItems } from '../src/memo-ledger.ts'
 import { startRunPanel } from '../src/run-panel.ts'
 import type { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { setup } from './run-fixture.ts'
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, statSync: vi.fn(fs.statSync) }
+})
 
 function fixture() {
   const h = setup({}, true)
@@ -63,6 +68,41 @@ it('links current owner/device revisions and invalidates stale references and br
   expect(memory.list(g)).toEqual([])
   writeFileSync(path, '{')
   expect(memory.list(g)).toEqual([])
+})
+
+it('drops a superseded revision and all its dependants even when file metadata stays identical', () => {
+  const { h, memory, data, save, path } = fixture()
+  const initial = statSync(path)
+  const search = new MemorySearch(memory, h.grant)
+  const stat = vi.mocked(statSync)
+  onTestFinished(() => { stat.mockReset() })
+  // Two writes within one filesystem clock tick can have the same size and timestamps.
+  stat.mockReturnValue(initial)
+  expect(search.read({ query: '文件夹' }).items).toHaveLength(1)
+  data.sources.one.revision = '2'
+  save()
+  expect(readFileSync(path).length).toBe(initial.size)
+  expect(search.valid()).toBe(false)
+  expect(search.read({ query: '文件夹' })).toMatchObject({ items: [], prior: [], links: [] })
+  expect(memory.list(h.grant)).toEqual([])
+})
+
+it('unlinks dependent rewrites and prior evidence without modifying Memo-RSI or unrelated notes', () => {
+  const { h, memory, memoDir, path } = fixture()
+  const before = readFileSync(path)
+  const g = h.grant
+  const note = memory.remember(g, '准备乐谱架', [], h.now)
+  const source = memory.list(g).find(m => m.source === 'feishu')!
+  const search = new MemorySearch(memory, g)
+  expect(search.read({ query: '文件夹' }).items).toHaveLength(1)
+  expect(memory.forget(g, source.id, h.now)).toBe(true)
+  expect(search.valid()).toBe(false)
+  expect(search.read({}, 'M1')).toMatchObject({ items: [], prior: [], links: [] })
+  expect(memory.list(g).map(row => row.id)).toEqual([note])
+  h.restart()
+  const resumed = new GlobalMemory(h.store, memoDir, () => h.now)
+  expect(resumed.list(g).map(row => row.id)).toEqual([note])
+  expect(readFileSync(path).equals(before)).toBe(true)
 })
 
 it('excludes pre-binding records and all dependent rewrites even if the actor still matches', () => {

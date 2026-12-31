@@ -113,7 +113,7 @@ function render() {
     const note = item.source === 'note'
     line.append(element('time', source[item.source] + ' · ' + new Date(item.at).toLocaleString('zh-CN')),
       button(note ? '删除' : '取消关联', () => {
-        if (confirm(note ? '删除这条笔记及其关联的可见回复？' : '停止向当前家庭提供这条记忆？原始 Memo-RSI 记录会保留。')) {
+        if (confirm(note ? '删除这条笔记及其关联的可见回复？' : '停止向当前家庭提供这条记忆和依赖它的摘要？原始 Memo-RSI 记录会保留。')) {
           load({ action: 'forget', epoch: state.epoch, id: item.id })
         }
       }, 'remove'))

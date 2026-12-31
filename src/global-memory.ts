@@ -42,7 +42,7 @@ export class GlobalMemory {
     const entries = this.store.list('memory', g.epoch).filter(m => m.binding === owner)
     const hidden = new Set(entries.filter(m => !m.note).map(m => m.id))
     const notes: MemoryItem[] = entries.flatMap(m => m.note ? [{ ...m.note, source: 'note', id: m.id, at: m.at }] : [])
-    const memo = this.ledger.read(this.memoDir, g).filter(m => m.at <= this.now() && !hidden.has(m.id))
+    const memo = this.ledger.read(this.memoDir, g, hidden).filter(m => m.at <= this.now())
     return [...notes, ...memo].sort((a, b) => b.at - a.at)
   }
 
@@ -62,7 +62,7 @@ export class GlobalMemory {
     const item = this.list(g).find(m => m.id === id)
     if (!item) return false
     if (item.source === 'note') this.store.deleteNote(g.epoch, id)
-    // A ledger is owned by Memo-RSI. Hide only the selected revision in this binding.
+    // Hide the selected revision and its dependants in this binding. Memo-RSI owns the original.
     else this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id })
     return true
   }
@@ -81,10 +81,13 @@ export class MemorySearch {
   get ids() { return [...this.shown.values()].map(row => row.id) }
   get used() { return this.shown.size > 0 }
 
-  valid() {
-    if (!this.used) return true
-    const available = new Set(this.memory.list(this.grant).map(row => row.id))
+  private allVisible(rows: MemoryItem[]) {
+    const available = new Set(rows.map(row => row.id))
     return this.ids.every(id => available.has(id))
+  }
+
+  valid() {
+    return !this.used || this.allVisible(this.memory.list(this.grant))
   }
 
   matches(ref: string, text: string) {
@@ -95,7 +98,9 @@ export class MemorySearch {
     const anchor = ref && this.shown.get(ref)
     const links: { from: string; to: string; relation: string; entity: string }[] = []
     const matcher = memoryMatcher(query)
-    const ranked = this.memory.list(this.grant).flatMap(row => {
+    const rows = this.memory.list(this.grant)
+    if (this.used && !this.allVisible(rows)) return { items: [], prior: [], links: [], truncated: false }
+    const ranked = rows.flatMap(row => {
       if (anchor && anchor.id === row.id) return []
       const entities = anchor ? sharedEntities(anchor, row) : ref && context ?
         row.entities.filter(e => mentions(context, e)) : []
