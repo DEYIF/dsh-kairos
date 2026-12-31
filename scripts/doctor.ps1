@@ -59,7 +59,6 @@ if ($cfg.dataDir) {
   Write-KairosCheck 'Feishu' ([bool]$cfg.feishuAllowedChats.Count) 'Configure feishuAllowedChats only if needed'
 }
 Write-KairosCheck 'Home' (Test-KairosFile "$Root\home.enabled") 'Run home.ps1 setup before starting Host'
-Write-KairosCheck 'Memo-RSI Python' (Test-KairosFile "$repo\services\memo-rsi-service\.venv\Scripts\python.exe") 'Use setup.ps1 -WithMemoRsi for the standalone service'
 foreach ($name in @('KAIROS_VLM_API_KEY', 'DASHSCOPE_API_KEY')) {
   Write-KairosCheck $name ([bool][Environment]::GetEnvironmentVariable($name, 'Process')) 'Set only for the relevant provider'
 }

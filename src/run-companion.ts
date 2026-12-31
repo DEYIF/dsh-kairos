@@ -2,12 +2,26 @@ import { promptText } from './prompt-text.ts'
 import { readFileSync, statSync } from 'node:fs'
 import { readHomeProfile } from '../scripts/home/preference.mjs'
 import { meetingTime, type Run } from './agreements.ts'
-import type { Esp32Health } from './esp32-kind.ts'
+import type { Esp32Health, Esp32MemoryFrame } from './esp32-kind.ts'
 import { openEpisode } from './episodes.ts'
 import type { RunControl } from './run-control.ts'
-import type { ActivityDecision, ActivityEvent, ActivityWorker } from './activity-worker.ts'
 import type { VisionEpisode } from './run-vision.ts'
 import type { RunStore } from './run-store.ts'
+
+export interface ActivityEvent {
+  runId: string
+  epoch: number
+  kind: 'milestone' | 'observation' | 'report'
+  packet: unknown
+  valid: () => boolean
+  signal: AbortSignal
+  goal?: { condition: string; label: string }
+  frames?: readonly Esp32MemoryFrame[]
+}
+export type ActivityDecision = { action: 'quiet' | 'wait' | 'unavailable' | 'speak' | 'report'; text?: string }
+export interface ActivityDecider {
+  decide(event: ActivityEvent): Promise<ActivityDecision>
+}
 
 export type CompanionKind = 'record' | 'cheer' | 'praise'
 type Health = Esp32Health & { standalone?: boolean }
@@ -110,7 +124,7 @@ export class RunCompanion {
 
   constructor(
     private readonly control: RunControl,
-    private readonly worker: Pick<ActivityWorker, 'decide'>,
+    private readonly worker: ActivityDecider,
     private readonly personaPath?: string,
     private readonly homeRoot?: string,
     private readonly health?: () => Health | undefined,

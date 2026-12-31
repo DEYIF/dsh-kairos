@@ -38,7 +38,7 @@ async function fixture() {
   const notify = vi.fn()
   const delivery = new RunDelivery(h.control, dsh.runtime, notify, () => true, () => device.session())
   const rt = { opts: { host: dsh.runtime, root: h.root, homeController }, control: h.control, store: h.store,
-    companion: {}, homeDevice: device, memory: new GlobalMemory(h.store, join(h.root, 'memo-rsi'), () => h.now),
+    companion: {}, homeDevice: device, memory: new GlobalMemory(h.store, () => h.now),
   } as unknown as DuplexRuntime
   const app = new Household(rt, '家庭准则', () => archive, () => true)
   Object.assign(rt, { household: app })
@@ -496,29 +496,6 @@ it('invalidates a claimed master turn if the note is forgotten before its reply'
   expect(memory.forget(h.grant, id, h.now)).toBe(true)
   expect(await invoke({ action: 'reply', text: '密封的测试材料' }, job)).toMatchObject({ ok: false })
   expect(JSON.stringify(await read())).not.toContain('密封的测试材料')
-})
-
-it('allows only current bound Memo-RSI evidence into the real master and rechecks it on reply', async () => {
-  const { h, send, invoke, packet, read } = await fixture()
-  const dir = join(h.root, 'memo-rsi', 'memory')
-  mkdirSync(dir, { recursive: true })
-  const occurredAt = new Date(h.now).toISOString()
-  const source = { sourceId: 'device-1', revision: '1', modality: 'voice', actor: h.grant.device, occurredAt,
-    metadata: { kairosEpoch: h.grant.epoch }, text: '不向 Router 提供原始记录' }
-  const previous = { ...source, sourceId: 'device-0', occurredAt: new Date(h.grant.since - 1).toISOString() }
-  const item = { sourceId: 'device-1', decision: 'write', revision: '1', rewrite: '提琴放在器材架上', entities: ['提琴'] }
-  const ledger = { formationVersion: 2, sources: { 'device-1': source, 'device-0': previous },
-    cache: { 'device-1@1': item, 'device-0@1': { ...item, sourceId: 'device-0', rewrite: '提琴原在旧楼' } } }
-  const save = (revoked: object) => writeFileSync(join(dir, 'ledger.json'), JSON.stringify({ ...ledger, revoked }))
-  save({})
-  await send('提琴在哪里？')
-  const job = packet().id
-  await invoke({ action: 'search', queries: ['提琴'] })
-  expect(packet().packet.memory.global.items).toMatchObject([{ ref: 'M1', text: item.rewrite, source: 'voice' }])
-  expect(JSON.stringify(packet())).not.toMatch(/原始记录|旧楼|device-[01]/)
-  save({ 'device-1': {} })
-  expect(await invoke({ action: 'reply', text: item.rewrite }, job)).toMatchObject({ ok: false })
-  expect(JSON.stringify(await read())).not.toContain('器材架')
 })
 
 it.skipIf(!process.env.KAIROS_STUDY_BROWSER)('lets the paired App save and forget notes consecutively without echoing private commands', async () => {

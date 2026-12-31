@@ -24,7 +24,6 @@ import { RunCompanion } from './run-companion.ts'
 import { RunControl } from './run-control.ts'
 import { RunDelivery } from './run-delivery.ts'
 import { RunIntent } from './run-intent.ts'
-import { ActivityWorker } from './activity-worker.ts'
 import { HouseholdRouter } from './household-router.ts'
 import { HarnessVision } from './harness-vision.ts'
 import { RunStore } from './run-store.ts'
@@ -46,7 +45,6 @@ interface Options {
   token: string
   owner?: string
   personaPath?: string
-  memoDir?: string
   toolContext?: ToolContext
   visionModel?: string
   intent?: Pick<RunIntent, 'plan'>
@@ -63,7 +61,6 @@ export class DuplexRuntime {
   readonly delivery: RunDelivery
   readonly planner: Pick<RunIntent, 'plan'>
   readonly router: HouseholdRouter
-  readonly activity: ActivityWorker
   readonly vision: RunVision
   readonly companion: RunCompanion
   readonly harnessBridge: HarnessBridge
@@ -101,7 +98,7 @@ export class DuplexRuntime {
     catch { this.chats = [] }
     this.store = new RunStore(join(opts.root, 'runs.sqlite'))
     this.control = new RunControl(this.store, this.now)
-    this.memory = new GlobalMemory(this.store, opts.memoDir, this.now)
+    this.memory = new GlobalMemory(this.store, this.now)
     const g = this.store.get('grant')
     if (!g || g.owner !== opts.owner || (g.chat && g.chat !== '*' && !this.chats.some(c => c.id === g.chat)))
       this.control.setGrant({ device: process.env.KAIROS_PRIMARY_DEVICE || 'lckfb-szpi', owner: opts.owner,
@@ -121,9 +118,6 @@ export class DuplexRuntime {
       () => this.active && this.modeKnown && !this.changing && this.now() - this.healthAt < 3000 ? this.health : undefined,
       () => this.homeArchive ??= openArchive(opts.root), opts.token, this.shutdown.signal)
     this.delivery = new RunDelivery(this.control, opts.host, opts.notify, this.enabled, () => this.homeDevice.session())
-    let instructions = ''
-    try { instructions = readFileSync(join(dirname(opts.html), 'KAIROS_ACTIVITY.md'), 'utf8').trim() }
-    catch { /* No optional speech without the activity policy. */ }
     const observer = new HarnessVision(opts.toolContext, opts.visionModel)
     if (home && opts.homeController) this.study = new StudyService(this.control, {
       health: () => this.active && this.modeKnown && !this.changing && this.now() - this.healthAt < 3000 ? this.health : undefined,
@@ -133,8 +127,7 @@ export class DuplexRuntime {
       editStyle: (packet, valid) => requestStudyStyle(this.router, packet, this.shutdown.signal, valid),
       timeToLive: process.env.KAIROS_HOME_DAYS === '1' ? 86400000 : undefined,
     })
-    this.activity = new ActivityWorker(opts.host, instructions, observer)
-    this.companion = new RunCompanion(this.control, this.activity, opts.personaPath, home ? opts.root : undefined,
+    this.companion = new RunCompanion(this.control, { decide: async () => ({ action: 'unavailable' }) }, opts.personaPath, home ? opts.root : undefined,
       () => this.enabled() ? this.health : undefined)
     this.vision = new RunVision(this.control, observer, opts.token, undefined, home ? (deviceId, frames, runs) => {
       this.homeArchive ??= openArchive(opts.root)
@@ -586,7 +579,6 @@ export class DuplexRuntime {
 
   start(ctx?: ToolContext) {
     const stopHousehold = ctx && (this.household?.install(ctx) ?? this.router.install(ctx))
-    const stopActivity = ctx && this.activity.install(ctx)
     this.active = true
     this.syncGrants()
     const panel = startRunPanel(this)
@@ -607,7 +599,6 @@ export class DuplexRuntime {
       off?.()
       stopHarness()
       this.active = false
-      stopActivity?.()
       stopHousehold?.()
       this.syncGrants()
       this.shutdown.abort()

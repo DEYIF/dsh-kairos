@@ -81,15 +81,14 @@ dependencies.lock
 !/AGENTS.md
 !/README.md
 !/README_zh.md
+!/docs/architecture-convergence.md
 !/docs/guide/windows.md
 !/docs/guide/windows_zh.md
 !/docs/guide/kairos.svg
 !/config/PROMPTS.md
-!/services/memo-rsi-service/README.md
 !/firmware/lckfb-szpi-idf-minimal/rtc_components/kairos_rtc/README.md
 
 # Markdown below is executable configuration loaded at runtime.
-!/config/KAIROS_ACTIVITY.md
 !/config/KAIROS_HOUSEHOLD.md
 !/config/KAIROS_PERSONA.md
 !/config/prompts/*.md

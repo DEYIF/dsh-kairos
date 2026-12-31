@@ -1,8 +1,34 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Grant } from './agreements.ts'
 import { memoryMatcher, type MemoryQuery } from './household-memory.ts'
-import { binding, labels, MemoLedger, normalize, safeText, type MemoryItem } from './memo-ledger.ts'
 import type { RunStore } from './run-store.ts'
+
+export interface MemoryItem {
+  id: string
+  at: number
+  source: 'note' | 'voice' | 'feishu'
+  text: string
+  entities: string[]
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export const binding = (g: Grant) => digest([g.epoch, g.since, g.owner, g.device, g.chat, g.appId, g.tenantKey])
+export const safeText = (value: string) => value.replace(/\b(?:ou|oc|om|on|cli)_[\w-]+/gi, '[已隐藏]')
+  .replace(/[\u0000-\u001f]/g, ' ').trim()
+export const normalize = (s: string) => s.normalize('NFKC').toLowerCase().trim()
+
+export function labels(values: unknown) {
+  if (!Array.isArray(values)) return []
+  const result = new Map<string, string>()
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const text = safeText(value)
+    if (text.length < 2 || text.length > 48 || text.includes('[已隐藏]')) continue
+    result.set(normalize(text), text)
+    if (result.size === 12) break
+  }
+  return [...result.values()]
+}
 
 export interface MemoryRecord {
   id: string
@@ -28,8 +54,7 @@ export function sharedEntities(a: MemoryItem, b: MemoryItem) {
 
 /** Durable notes require an explicit user operation. Transcripts stay in their expiring archive. */
 export class GlobalMemory {
-  private ledger = new MemoLedger()
-  constructor(private store: RunStore, private memoDir?: string, private now = Date.now) {}
+  constructor(private store: RunStore, _now = Date.now) {}
 
   private current(g: Grant) {
     const current = this.store.get('grant')
@@ -40,10 +65,8 @@ export class GlobalMemory {
     if (!this.current(g)) return []
     const owner = binding(g)
     const entries = this.store.list('memory', g.epoch).filter(m => m.binding === owner)
-    const hidden = new Set(entries.filter(m => !m.note).map(m => m.id))
     const notes: MemoryItem[] = entries.flatMap(m => m.note ? [{ ...m.note, source: 'note', id: m.id, at: m.at }] : [])
-    const memo = this.ledger.read(this.memoDir, g, hidden).filter(m => m.at <= this.now())
-    return [...notes, ...memo].sort((a, b) => b.at - a.at)
+    return notes.sort((a, b) => b.at - a.at)
   }
 
   remember(g: Grant, content: string, tags: string[], at: number) {
@@ -58,12 +81,10 @@ export class GlobalMemory {
     return id
   }
 
-  forget(g: Grant, id: string, at: number) {
+  forget(g: Grant, id: string, _at?: number) {
     const item = this.list(g).find(m => m.id === id)
     if (!item) return false
-    if (item.source === 'note') this.store.deleteNote(g.epoch, id)
-    // Hide the selected revision and its dependants in this binding. Memo-RSI owns the original.
-    else this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id })
+    this.store.deleteNote(g.epoch, id)
     return true
   }
 

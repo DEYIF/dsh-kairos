@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 
 const limit = 1024 * 1024
 const publicDocs = new Set([
-  'README.md', 'README_zh.md', 'AGENTS.md', 'docs/guide/windows.md', 'docs/guide/windows_zh.md',
+  'README.md', 'README_zh.md', 'AGENTS.md', 'docs/architecture-convergence.md', 'docs/guide/windows.md', 'docs/guide/windows_zh.md',
   'docs/guide/kairos.svg', 'config/PROMPTS.md', 'services/memo-rsi-service/README.md',
   'firmware/lckfb-szpi-idf-minimal/rtc_components/kairos_rtc/README.md',
 ])

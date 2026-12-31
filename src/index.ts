@@ -51,7 +51,7 @@ export function apply(ctx: PluginContext, config: KairosConfig = Config.parse({}
     host, root: duplexRoot, owner: options.feishuUserId || undefined, token: process.env.KAIROS_DEVICE_GATEWAY_TOKEN ?? '',
     homePort: Number(process.env.KAIROS_HOME_PORT ?? 3195),
     port: Number(process.env.KAIROS_DUPLEX_UI_PORT ?? 3194), html: join(configDir, 'duplex.html'),
-    personaPath: join(configDir, 'KAIROS_PERSONA.md'), memoDir: process.env.KAIROS_MEMO_RSI_DIR,
+    personaPath: join(configDir, 'KAIROS_PERSONA.md'),
     notify: message => (message.channel.source === INBOX_KIND ? inbox : esp32).notify(message),
     receive: trigger => esp32Base.receive(trigger),
     lookup: () => esp32Base,

@@ -1,4 +1,3 @@
-import { buildMemoryGraph } from '../scripts/memory-graph.mjs'
 import { createServer } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -119,10 +118,9 @@ export function startRunPanel(rt: DuplexRuntime) {
         res.end(JSON.stringify(response))
         return
       }
-      if (req.method === 'GET' && (req.url === '/memory' || req.url === '/memory-graph.js')) {
-        const script = req.url === '/memory-graph.js'
-        res.setHeader('content-type', script ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8')
-        res.end(readFileSync(join(dirname(rt.opts.html), script ? 'memory-graph.js' : 'memory.html')))
+      if (req.method === 'GET' && req.url === '/memory') {
+        res.setHeader('content-type', 'text/html; charset=utf-8')
+        res.end(readFileSync(join(dirname(rt.opts.html), 'memory.html')))
         return
       }
       if (req.method === 'GET' && req.url === '/architecture') {
@@ -157,10 +155,6 @@ export function startRunPanel(rt: DuplexRuntime) {
       const payload = JSON.parse(text)
       if (req.url === '/api/memory') {
         const g = rt.control.grant
-        if (payload.action === 'graph') {
-          res.end(JSON.stringify(await buildMemoryGraph({ memoDir: rt.opts.memoDir })))
-          return
-        }
         if (payload.action !== 'view') {
           const op = z.discriminatedUnion('action', [
             z.strictObject({ action: z.literal('remember'), epoch: z.number().int(), text: z.string().trim().min(1).max(1000),

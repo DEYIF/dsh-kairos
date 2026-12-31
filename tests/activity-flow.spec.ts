@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { planSchema, type Vote } from '../src/agreements.ts'
-import type { ActivityDecision, ActivityEvent } from '../src/activity-worker.ts'
-import { RunCompanion } from '../src/run-companion.ts'
+import { RunCompanion, type ActivityDecision, type ActivityEvent } from '../src/run-companion.ts'
 import { RunDelivery } from '../src/run-delivery.ts'
 import type { RuntimeLike } from '../src/contracts.ts'
 import { definition, setup } from './run-fixture.ts'

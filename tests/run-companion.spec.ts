@@ -2,8 +2,7 @@ import { utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { planSchema } from '../src/agreements.ts'
-import { loadPersona, personalBest, RunCompanion } from '../src/run-companion.ts'
-import type { ActivityEvent } from '../src/activity-worker.ts'
+import { loadPersona, personalBest, RunCompanion, type ActivityEvent } from '../src/run-companion.ts'
 import { definition, setup } from './run-fixture.ts'
 
 describe('Kairos persona and proactive companion', () => {

@@ -9,15 +9,15 @@
 *{box-sizing:border-box}
 body{margin:0;color:var(--ink);background:#f3f6f5;font:14px/1.65 "Segoe UI Variable","PingFang SC","Microsoft YaHei UI",sans-serif}
 main{max-width:1180px;margin:0 auto;padding:26px 32px 50px}
-header,nav,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
-nav{justify-content:flex-start;gap:8px;margin:25px 0 16px}
+header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header{margin-bottom:20px}
 a{color:var(--accent);text-decoration:none;font-weight:600}
 h1,h2,p{margin:0}h1{font-size:27px;font-weight:650;letter-spacing:-.5px}h2{font-size:17px}
 small,time,.hint{font-size:13px;color:var(--dim)}
 button,input,textarea{color:inherit;font:inherit;max-width:100%;border-radius:9px;border:1px solid var(--line);background:white;padding:8px 12px}
 button{cursor:pointer;font-weight:550}button:hover{border-color:var(--accent)}
 button:disabled{cursor:default;opacity:.55}
-button[aria-pressed=true],button.primary{color:white;border-color:var(--accent);background:var(--accent)}
+button.primary{color:white;border-color:var(--accent);background:var(--accent)}
 input,textarea{width:100%;min-width:0}
 textarea{resize:vertical;display:block;min-height:116px}
 label{display:block;font-weight:550;margin:16px 0 6px}
@@ -32,10 +32,6 @@ article p{font-size:15px;white-space:pre-line;margin:8px 0}
 .tags button{padding:3px 8px;background:var(--wash);color:var(--accent);border:none;overflow-wrap:anywhere;font-size:13px}
 .remove{color:#9c4133;border:none;font-size:13px;padding:3px}
 #message{color:#9c4133}
-#graph{width:100%;height:clamp(360px,60vh,720px);display:block;border-radius:12px;touch-action:none;margin:14px 0}
-#detail,#near{overflow-wrap:anywhere}
-#near button{display:block;width:100%;margin-top:8px;text-align:left;font-weight:400}
-#detail,.panel>.hint{margin-top:12px}
 .empty{padding:32px 0;text-align:center;color:var(--dim)}
 [hidden]{display:none!important}
 @media(max-width:800px){main{padding:18px 14px}.grid{grid-template-columns:1fr}.panel{padding:15px}#notes form{grid-row:1}textarea{min-height:70px}}
@@ -44,15 +40,11 @@ article p{font-size:15px;white-space:pre-line;margin:8px 0}
 <body>
 <main>
 <header><div><a href="/">← Kairos 工作台</a><h1>全局记忆</h1></div><button id="refresh">刷新</button></header>
-<nav aria-label="记忆范围">
-  <button id="showNotes" aria-pressed="true">Router 可读记忆</button>
-  <button id="showGraph" aria-pressed="false">本机 Memo-RSI 图谱</button>
-</nav>
 <p role="alert" id="message"></p>
 <div id="notes" class="grid">
   <section class="panel">
     <div class="line"><h2 id="count">正在读取…</h2><input id="search" type="search" aria-label="搜索记忆" placeholder="搜索内容或共同标签"></div>
-    <p class="hint">配对 App 的私有对话可以按需查阅这些长期记录。点击标签可查看相关笔记。近期活动与语音仍遵循家庭授权和原有保留期限。</p>
+    <p class="hint">点击标签可查看相关笔记。后续阶段将在此统一展示事件流与提炼后的记忆条目。</p>
     <div id="list"></div>
   </section>
   <form class="panel" id="editor">
@@ -65,28 +57,14 @@ article p{font-size:15px;white-space:pre-line;margin:8px 0}
       <p class="hint">用逗号分隔，每项 2 至 48 个字符。</p>
       <button class="primary" type="submit" style="margin-top:18px">保存到当前家庭</button>
     </fieldset>
-    <p class="hint">也可以在配对 App 里发送「记住：备用钥匙在蓝色收纳盒 #排练室」。仅当前绑定可查阅，除非手动删除，否则长期保留。</p>
+    <p class="hint">也可以在配对 App 里发送「记住：备用钥匙在蓝色收纳盒 #排练室」。除非手动删除，否则长期保留。</p>
   </form>
-</div>
-<div id="map" class="grid" hidden>
-  <section class="panel">
-    <div class="line"><h2 id="stats">读取本机索引</h2><input id="filter" type="search" placeholder="查找图谱节点" aria-label="查找图谱节点" style="max-width:230px"></div>
-    <canvas id="graph" aria-label="记忆关联图"></canvas>
-    <div class="line"><div><button id="topology" aria-pressed="true">关联网络</button> <button id="cloud" aria-pressed="false">向量投影</button></div><button id="reset">重置视图</button></div>
-  </section>
-  <section class="panel">
-    <h2>节点详情</h2>
-    <p class="hint">这里包含本机历史记录。Router 只能查阅本次绑定后产生、且通过身份和来源核验的记录。</p>
-    <p id="detail">点选节点，查看原文和关联项。拖动可平移，滚轮可缩放。</p>
-    <div id="near"></div>
-  </section>
 </div>
 </main>
 <script type="module">
-import { createMemoryGraphCanvas } from '/memory-graph.js'
 const $ = id => document.getElementById(id)
 const source = { note: '家庭笔记', voice: '语音摘要', feishu: '飞书摘要' }
-let state, canvas, sequence = 0
+let state, sequence = 0
 function element(tag, text, style) {
   const e = document.createElement(tag)
   e.textContent = text
@@ -110,10 +88,9 @@ function render() {
   for (const item of items) {
     const card = element('article', '')
     const line = element('div', '', 'line')
-    const note = item.source === 'note'
-    line.append(element('time', source[item.source] + ' · ' + new Date(item.at).toLocaleString('zh-CN')),
-      button(note ? '删除' : '取消关联', () => {
-        if (confirm(note ? '删除这条笔记及其关联的可见回复？' : '停止向当前家庭提供这条记忆和依赖它的摘要？原始 Memo-RSI 记录会保留。')) {
+    line.append(element('time', (source[item.source] || '记忆') + ' · ' + new Date(item.at).toLocaleString('zh-CN')),
+      button('删除', () => {
+        if (confirm('删除这条笔记？')) {
           load({ action: 'forget', epoch: state.epoch, id: item.id })
         }
       }, 'remove'))
@@ -126,29 +103,16 @@ function render() {
     $('list').append(card)
   }
 }
-function graph(data) {
-  $('stats').textContent = data.ready ? data.nodes.length + ' 个节点 · ' + data.edges.length + ' 条关联' : '暂无可用的本机索引'
-  $('cloud').disabled = !data.stats.hasEmbeddings
-  canvas ??= createMemoryGraphCanvas($('graph'), { mode: 'topology', onSelectNode(node, neighbors) {
-    $('detail').textContent = node ? node.fullText : '点选节点，查看原文和关联项。拖动可平移，滚轮可缩放。'
-    $('near').replaceChildren()
-    for (const { neighbor, edge } of neighbors) $('near').append(button(edge.relation + ' · ' + neighbor.label,
-      () => canvas.selectNodeById(neighbor.id, true)))
-  } })
-  canvas.selectNodeById('')
-  canvas.setData(data)
-}
 async function load(op) {
   const current = ++sequence
   $('message').textContent = ''
-  const action = op?.action || ($('map').hidden ? 'view' : 'graph')
+  const action = op?.action || 'view'
   try {
     const res = await fetch('/api/memory', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(op ?? { action }) })
     const data = await res.json()
     if (current !== sequence) return
     if (!res.ok) throw new Error(data.error || '无法读取记忆')
-    if (action === 'graph') return graph(data)
     state = data
     if (action === 'remember') { $('editor').reset(); $('search').value = '' }
     render()
@@ -158,19 +122,7 @@ async function load(op) {
     $('list').replaceChildren()
     $('fields').disabled = true
     state = null
-    canvas?.selectNodeById('')
-    canvas?.setData({ nodes: [], edges: [] })
   }
-}
-function select(first, second, yes) {
-  $(first).setAttribute('aria-pressed', String(yes))
-  $(second).setAttribute('aria-pressed', String(!yes))
-}
-function tab(notes) {
-  select('showNotes', 'showGraph', notes)
-  $('map').hidden = notes
-  $('notes').hidden = !notes
-  load()
 }
 $('editor').onsubmit = event => {
   event.preventDefault()
@@ -183,13 +135,7 @@ $('editor').onsubmit = event => {
   load({ action: 'remember', epoch: state.epoch, text: $('note').value.trim(), tags })
 }
 $('search').oninput = () => state && render()
-$('showNotes').onclick = () => tab(true)
-$('showGraph').onclick = () => tab(false)
 $('refresh').onclick = () => load()
-$('reset').onclick = () => canvas?.resetView()
-$('filter').oninput = () => { canvas?.setFilters({ search: $('filter').value }); canvas?.focusHighlights() }
-$('topology').onclick = () => { select('topology', 'cloud', true); canvas?.setMode('topology') }
-$('cloud').onclick = () => { select('topology', 'cloud', false); canvas?.setMode('pointcloud') }
 load()
 </script>
 </body>

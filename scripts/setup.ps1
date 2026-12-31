@@ -2,11 +2,8 @@
 param(
   [string]$SuperagentRepo = 'https://github.com/deepseek-ai/dsh-superagent-prototype.git',
   [string]$SuperagentCommit = '8c32a9dc5d72c033816c6a8110b37f40cf94fba4',
-  [string]$MemoProAgentRepo = 'https://github.com/facebookresearch/Memo-Pro-Agent.git',
-  [string]$MemoProAgentCommit = '8563e58d3106c8e0b3108bff64c04d00e1c8f095',
   [string]$Python,
   [switch]$SkipBuild,
-  [switch]$WithMemoRsi,
   [string]$DataDir = $env:KAIROS_DATA_DIR,
   [string]$Root = $env:KAIROS_DUPLEX_ROOT,
   [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$ProfileName = 'kairos-duplex',
@@ -136,7 +133,7 @@ if (!(($nodeVersion.Major -eq 22 -and $nodeVersion.Minor -ge 19) -or $nodeVersio
 Write-Host "  git:    $gitExe"
 Write-Host "  node:   $nodeExe (v$nodeVerText)"
 Write-Host "  pnpm:   $pnpmExe"
-Write-Host "  python: $(if ($pythonExe) { $pythonExe } else { 'not found (Memo-RSI setup requires Python >=3.11)' })"
+Write-Host "  python: $(if ($pythonExe) { $pythonExe } else { 'not found (optional, used for USB serial relay)' })"
 
 $dshInfo = Find-DshInstall
 if (-not $dshInfo.Exe -and -not $NonInteractive -and -not $SkipDshProfile) {
@@ -197,34 +194,7 @@ if (-not $SkipSuperagent) {
   if ($LASTEXITCODE -ne 0) { throw "windows-portability.mjs failed ($LASTEXITCODE)" }
 }
 
-if ($WithMemoRsi) {
-  Write-Step '4. Setting up Memo-RSI Python sidecar & Memo-Pro-Agent'
-  if (-not $pythonExe) {
-    throw 'Python >=3.11 is required for Memo-RSI setup.'
-  }
-  & $pythonExe -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
-  if ($LASTEXITCODE -ne 0) { throw 'Select a Python 3.11+ interpreter with -Python.' }
-  $serviceDir = Join-Path $repoDir 'services\memo-rsi-service'
-  $vendorDir = Join-Path $serviceDir 'vendor\Memo-Pro-Agent'
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vendorDir) | Out-Null
-  Initialize-KairosDependency 'Memo-Pro-Agent' $MemoProAgentRepo $vendorDir $MemoProAgentCommit
-
-  $venvDir = Join-Path $serviceDir '.venv'
-  $venvPython = Join-Path $venvDir 'Scripts\python.exe'
-  if (-not (Test-Path -LiteralPath $venvPython)) {
-    Write-Host "  Creating virtual environment: $venvDir"
-    & $pythonExe -m venv $venvDir
-    if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
-  }
-  & $venvPython -m pip install -r (Join-Path $serviceDir 'requirements.txt')
-  if ($LASTEXITCODE -ne 0) { throw "pip install requirements.txt failed ($LASTEXITCODE)" }
-  & $venvPython -m pip install -e $vendorDir
-  if ($LASTEXITCODE -ne 0) { throw "pip install -e Memo-Pro-Agent failed ($LASTEXITCODE)" }
-  & $venvPython -m pip check
-  if ($LASTEXITCODE -ne 0) { throw 'Memo-RSI dependencies are inconsistent.' }
-}
-
-Write-Step '5. Preparing the private configuration'
+Write-Step '4. Preparing the private configuration'
 $configPath = Join-Path $scriptDir 'kairos.config.json'
 if (!(Test-Path -LiteralPath $configPath)) {
   $cfg = Get-Content -LiteralPath (Join-Path $scriptDir 'kairos.config.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json

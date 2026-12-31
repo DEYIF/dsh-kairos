@@ -415,7 +415,6 @@ if($Action -eq 'setup'){return}
 $env:KAIROS_DATA_DIR=$data
 $env:KAIROS_CONFIG_DIR="$repo\config"
 $env:KAIROS_DUPLEX_ROOT=$Root
-$env:KAIROS_MEMO_RSI_DIR=Join-Path $config.dataDir 'memo-rsi'
 $env:KAIROS_DUPLEX_UI_PORT=[string]$UiPort
 $env:KAIROS_HOME_PORT=[string]$HomePort
 $env:KAIROS_BRIDGE_PORT=[string]$BridgePort
