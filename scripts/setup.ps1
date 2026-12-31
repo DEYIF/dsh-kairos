@@ -61,6 +61,33 @@ function Find-DshInstall {
   return [pscustomobject]@{ Exe = $foundExe; Cli = $foundCli }
 }
 
+function Initialize-KairosDependency([string]$Label, [string]$Repository, [string]$Target, [string]$Revision) {
+  if (Test-Path -LiteralPath $Target) {
+    if (Test-Path -LiteralPath (Join-Path $Target '.git')) {
+      Write-Host "  Reusing $Label checkout at $Target"
+      return
+    }
+    if (!(Test-Path -LiteralPath $Target -PathType Container) -or (Get-ChildItem -LiteralPath $Target -Force)) {
+      throw "$Label needs an empty directory or an existing Git checkout. Existing files left untouched."
+    }
+  }
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    Write-Host "  Cloning $Label (attempt $attempt of 3)"
+    & $gitExe clone --quiet -- $Repository $Target
+    if ($LASTEXITCODE -eq 0) { break }
+    # Git usually removes its empty destination after a connection failure.
+    # Never delete or reset an incomplete checkout left on disk.
+    if ($attempt -eq 3 -or ((Test-Path -LiteralPath $Target) -and (Get-ChildItem -LiteralPath $Target -Force))) {
+      throw "$Label clone failed. Check connectivity and the destination. A local Git mirror can also be used."
+    }
+    Start-Sleep -Seconds $attempt
+  }
+  if ($Revision) {
+    & $gitExe -C $Target checkout --quiet $Revision
+    if ($LASTEXITCODE -ne 0) { throw "$Label checkout failed. Verify the requested revision." }
+  }
+}
+
 function Resolve-UpstreamSuperagentDir {
   if ($env:DSH_SUPERAGENT_ROOT) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:DSH_SUPERAGENT_ROOT)
@@ -140,17 +167,7 @@ if (-not $SkipBuild) {
 $upstreamDir = Resolve-UpstreamSuperagentDir
 if (-not $SkipSuperagent) {
   Write-Step '3. Setting up upstream dsh-superagent-prototype'
-  if (-not (Test-Path -LiteralPath $upstreamDir)) {
-    Write-Host "  Cloning Superagent -> $upstreamDir"
-    & $gitExe clone $SuperagentRepo $upstreamDir
-    if ($LASTEXITCODE -ne 0) { throw "Superagent clone failed ($LASTEXITCODE)" }
-    if ($SuperagentCommit) {
-      & $gitExe -C $upstreamDir checkout $SuperagentCommit
-      if ($LASTEXITCODE -ne 0) { throw "git checkout $SuperagentCommit failed ($LASTEXITCODE)" }
-    }
-  } else {
-    Write-Host "  Found existing upstream checkout: $upstreamDir"
-  }
+  Initialize-KairosDependency 'Superagent' $SuperagentRepo $upstreamDir $SuperagentCommit
   $patchPath = Join-Path $repoDir 'patches\dsh-superagent-rsi.patch'
   if (Test-Path -LiteralPath $patchPath) {
     $previous = $ErrorActionPreference
@@ -189,18 +206,8 @@ if ($WithMemoRsi) {
   if ($LASTEXITCODE -ne 0) { throw 'Select a Python 3.11+ interpreter with -Python.' }
   $serviceDir = Join-Path $repoDir 'services\memo-rsi-service'
   $vendorDir = Join-Path $serviceDir 'vendor\Memo-Pro-Agent'
-  if (-not (Test-Path -LiteralPath $vendorDir)) {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vendorDir) | Out-Null
-    Write-Host "  Cloning Memo-Pro-Agent -> $vendorDir"
-    & $gitExe clone $MemoProAgentRepo $vendorDir
-    if ($LASTEXITCODE -ne 0) { throw "Memo-Pro-Agent clone failed ($LASTEXITCODE)" }
-    if ($MemoProAgentCommit) {
-      & $gitExe -C $vendorDir checkout $MemoProAgentCommit
-      if ($LASTEXITCODE -ne 0) { throw "git checkout $MemoProAgentCommit failed ($LASTEXITCODE)" }
-    }
-  } else {
-    Write-Host "  Found existing vendor checkout: $vendorDir"
-  }
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vendorDir) | Out-Null
+  Initialize-KairosDependency 'Memo-Pro-Agent' $MemoProAgentRepo $vendorDir $MemoProAgentCommit
 
   $venvDir = Join-Path $serviceDir '.venv'
   $venvPython = Join-Path $venvDir 'Scripts\python.exe'

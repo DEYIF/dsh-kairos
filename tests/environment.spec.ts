@@ -66,6 +66,42 @@ foreach ($base in @('https://compatible.invalid/v1','https://api.openai.com/v1')
 }
 `)
     run('launch.ps1')
+    // Stub Git only. A transient failure with no files left can retry. A partial checkout must survive.
+    const installer = await readFile(join(scripts, 'setup.ps1'), 'utf8')
+    const top = installer.indexOf("Write-Step '1. Checking prerequisites'")
+    expect(top).toBeGreaterThan(0)
+    await writeFile(join(scripts, 'clone-check.ps1'), installer.slice(0, top) + String.raw`
+$gitExe='Invoke-KairosGitFixture'
+$global:attempts=0
+$global:checkout=0
+function Start-Sleep {}
+function Invoke-KairosGitFixture {
+  if ($args -contains 'checkout') {
+    $global:checkout++
+    $global:LASTEXITCODE=0
+    return
+  }
+  $global:attempts++
+  if ($global:partial) {
+    $null=New-Item -ItemType Directory -Path $args[-1]
+    Set-Content -LiteralPath (Join-Path $args[-1] 'keep') -Value 'local work'
+  }
+  $global:LASTEXITCODE=if ($global:attempts -eq 1) {128} else {0}
+}
+Initialize-KairosDependency 'Fixture' 'local' (Join-Path $PSScriptRoot 'empty') 'rev'
+if ($global:attempts -ne 2 -or $global:checkout -ne 1) {throw 'Retry did not checkout revision exactly once'}
+$global:attempts=0
+$global:partial=$true
+$target=Join-Path $PSScriptRoot 'partial'
+foreach ($tryAgain in @(0,1)) {
+  $blocked=$false
+  try { Initialize-KairosDependency 'Fixture' 'local' $target 'rev' } catch { $blocked=$true }
+  if (!$blocked -or $global:attempts -ne 1 -or (Get-Content -LiteralPath "$target\keep") -ne 'local work') {
+    throw 'Unsafe retry or modified existing files'
+  }
+}
+`)
+    run('clone-check.ps1')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
