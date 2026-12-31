@@ -156,11 +156,5 @@ export function selectMemory(candidates: HouseholdMemoryItem[], input: MemoryQue
     if (remaining < 0) break
     items.push(row)
   }
-  return { total: rows.length, truncated: clipped || items.length < rows.length, items }
-}
-
-export function householdMemory(archive: Archive, grant: Grant,
-  input: MemoryQuery & { since?: number; now?: number } = {}) {
-  const { rows, since } = householdRows(archive, grant, input)
-  return { since, ...selectMemory(rows, input) }
+  return { truncated: clipped || items.length < rows.length, items }
 }

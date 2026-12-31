@@ -4,86 +4,68 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 
-// Load only the supervisor's functions. Never start a service, access a real
-// profile, or use a real credential when checking what the child would inherit.
-const checkBridge = String.raw`
-if ($env:DSH_SUPERAGENT_ROOT) { throw 'Supervisor imported a local file' }
-$feishuBridgeEnabled = $true
-$cfg.feishuAllowedChats = @('fixture')
-$cfg | Add-Member -NotePropertyName feishuSendToken -NotePropertyValue ([guid]::NewGuid().ToString())
-function Start-Process([string[]]$ArgumentList) {
-  if ($ArgumentList -contains '--send-token') { throw 'Credential in process arguments' }
-  if ($env:KAIROS_FEISHU_SEND_TOKEN -ne 'fixture') { throw 'Missing environment credential' }
-  return @{ Id = 42 }
-}
-if ((Start-BridgeProcess).Id -ne 42) { throw 'Bridge launch skipped' }
-
-function Test-MemoRsiReady { return $false }
-$memoRsiEnabled = $true
-$memoRsiPython = $nodeExe
-$env:OPENAI_API_KEY = 'fixture'
-function Start-Process {
-  if ($env:OPENAI_API_KEY) { throw 'Unexpected OpenAI key in non-OpenAI child' }
-  return @{ Id = 43 }
-}
-$env:MEMO_RSI_LLM_BASE_URL = 'https://compatible.invalid/v1'
-if ((Start-MemoRsiProcess).Id -ne 43) { throw 'Sidecar launch skipped' }
-if ($env:OPENAI_API_KEY -ne 'fixture') { throw 'Parent environment changed' }
-function Start-Process {
-  if ($env:OPENAI_API_KEY -ne 'fixture') { throw 'Expected OpenAI key in OpenAI child' }
-  return @{ Id = 44 }
-}
-$env:MEMO_RSI_LLM_BASE_URL = 'https://api.openai.com/v1'
-if ((Start-MemoRsiProcess).Id -ne 44) { throw 'Sidecar launch skipped' }
-
-$link = 'http://127.0.0.1:1234/?token=' + [guid]::NewGuid()
-Set-Content -LiteralPath $serverOut -Value @($link, 'Bearer fixture')
-if ((Get-ServerUrl -IncludeToken) -ne $link) { throw 'Sign-in URL unavailable' }
-if ((Get-ServerUrl) -ne 'http://127.0.0.1:1234/') { throw 'Status URL contains a credential' }
-if ((Get-LogTail $serverOut) -match 'fixture|token=(?!\[redacted\])') { throw 'Unmasked diagnostic' }
-`
-
-test.skipIf(process.platform !== 'win32')('setup, diagnostics and supervisor keep credentials out of repository files', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'kairos-env-'))
+test.skipIf(process.platform !== 'win32')('sets up an independent checkout and keeps credentials out of files and diagnostics', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kairos clean '))
+  const scripts = join(root, 'scripts')
   try {
     const run = (file: string, ...args: string[]) => {
       const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', join(root, 'scripts', file), ...args], {
+        '-File', join(scripts, file), ...args], {
         cwd: root, encoding: 'utf8', timeout: 15_000, windowsHide: true,
-        env: { ...process.env, LOCALAPPDATA: root, DSH_SUPERAGENT_ROOT: undefined,
-          KAIROS_FEISHU_SEND_TOKEN: 'fixture', DASHSCOPE_API_KEY: 'environment-marker' },
+        env: { ...process.env, LOCALAPPDATA: root, DSH_SUPERAGENT_ROOT: undefined, DSH_EXE: undefined,
+          KAIROS_DATA_DIR: undefined, KAIROS_DUPLEX_ROOT: join(root, 'duplex'),
+          KAIROS_FEISHU_SEND_TOKEN: 'fixture', KAIROS_DEVICE_GATEWAY_TOKEN: 'fixture', DASHSCOPE_API_KEY: 'environment-marker' },
       })
       expect(result.error).toBeUndefined()
-      expect(result.status).toBe(0)
       expect(result.stdout + result.stderr).not.toContain('environment-marker')
+      expect(result.status, result.stderr.slice(-450)).toBe(0)
       return result.stdout
     }
-    const scripts = join(root, 'scripts')
     await mkdir(scripts)
-    await Promise.all(['setup.ps1', 'doctor.ps1', 'kairos.config.example.json'].map(file =>
+    await Promise.all(['setup.ps1', 'doctor.ps1', 'memo-rsi.ps1', 'kairos.config.example.json'].map(file =>
       copyFile(join('scripts', file), join(scripts, file))))
-    await writeFile(join(root, '.env.example'), '# legacy template')
-    run('setup.ps1', '-NonInteractive', '-SkipBuild', '-SkipPython', '-SkipSuperagent', '-SkipDshProfile')
-    await expect(readFile(join(root, '.env'))).rejects.toMatchObject({ code: 'ENOENT' })
-    const config = await readFile(join(scripts, 'kairos.config.json'), 'utf8')
-    expect(config).not.toContain('environment-marker')
-    await writeFile(join(scripts, 'kairos.config.json'), JSON.stringify({ ...JSON.parse(config), memoRsiEnabled: false }))
-    await mkdir(join(root, 'lib'))
-    await mkdir(join(root, 'config'))
-    await mkdir(join(root, 'patches'))
-    await writeFile(join(root, 'lib', 'index.js'), '')
-    await writeFile(join(root, 'patches', 'dsh-superagent-rsi.patch'), '')
-    const sentinel = join(root, 'legacy-superagent')
-    await mkdir(join(sentinel, 'src'), { recursive: true })
-    await writeFile(join(root, '.env'), 'DSH_SUPERAGENT_ROOT=' + sentinel)
+    const setup = () => run('setup.ps1', '-NonInteractive', '-SkipBuild', '-SkipSuperagent', '-SkipDshProfile')
+    await writeFile(join(root, '.env'), 'DSH_SUPERAGENT_ROOT=legacy-superagent')
+    setup()
+    const path = join(scripts, 'kairos.config.json')
+    const config = await readFile(path, 'utf8')
+    expect(config).not.toMatch(/fixture|environment-marker|legacy-superagent/)
+    expect(JSON.parse(config)).toMatchObject({
+      dataDir: join(root, 'Kairos', 'data'), feishuAllowedChats: [], esp32GatewayPort: 8799, esp32BridgePort: 8796,
+    })
+    const existing = JSON.stringify({ ...JSON.parse(config), dataDir: join(root, 'private') })
+    await writeFile(path, existing)
+    setup()
+    expect(await readFile(path, 'utf8')).toBe(existing)
+    for (const dir of ['lib', 'config/home', 'config/prompts', 'services/memo-rsi-service']) {
+      await mkdir(join(root, dir), { recursive: true })
+    }
+    for (const file of ['lib/index.js', 'config/duplex.html', 'config/memory.html', 'config/home/index.html', 'config/prompts/run-intent.md']) {
+      await writeFile(join(root, file), '')
+    }
     const diagnostics = run('doctor.ps1')
     expect(diagnostics).toContain('DASHSCOPE_API_KEY')
+    expect(diagnostics).toContain('Required checks passed')
     expect(diagnostics).not.toContain('legacy-superagent')
-    const source = await readFile('scripts/kairos.ps1', 'utf8')
-    const dispatch = source.lastIndexOf('switch ($Action)')
-    expect(dispatch).toBeGreaterThan(0)
-    await writeFile(join(scripts, 'launcher.ps1'), source.slice(0, dispatch) + checkBridge)
-    run('launcher.ps1', 'status')
+    await writeFile(join(scripts, 'mock-python.ps1'), String.raw`
+if ($env:KAIROS_FEISHU_SEND_TOKEN -or $env:KAIROS_DEVICE_GATEWAY_TOKEN) { throw 'Unexpected bridge credential' }
+if ($env:MEMO_RSI_HOST -ne '127.0.0.1' -or $env:MEMO_RSI_PORT -ne '8795') { throw 'Unexpected binding' }
+if ($env:MEMO_RSI_DATA_DIR -ne (Join-Path $env:LOCALAPPDATA 'private\memo-rsi')) { throw 'Unexpected data root' }
+if ($args -notcontains '127.0.0.1') { throw 'Missing loopback binding' }
+if ($env:MEMO_RSI_LLM_BASE_URL -eq 'https://api.openai.com/v1') {
+  if ($env:OPENAI_API_KEY -ne 'fixture') { throw 'Missing OpenAI key' }
+} elseif ($env:OPENAI_API_KEY) { throw 'Unexpected OpenAI key' }
+$global:LASTEXITCODE=0
+`)
+    await writeFile(join(scripts, 'launch.ps1'), String.raw`
+$env:OPENAI_API_KEY='fixture'
+foreach ($base in @('https://compatible.invalid/v1','https://api.openai.com/v1')) {
+  $env:MEMO_RSI_LLM_BASE_URL=$base
+  & "$PSScriptRoot\memo-rsi.ps1" -Python "$PSScriptRoot\mock-python.ps1"
+  if ($env:OPENAI_API_KEY -ne 'fixture' -or $env:KAIROS_FEISHU_SEND_TOKEN -ne 'fixture') { throw 'Parent environment changed' }
+}
+`)
+    run('launch.ps1')
   } finally {
     await rm(root, { recursive: true, force: true })
   }

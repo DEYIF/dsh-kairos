@@ -12,6 +12,7 @@ dist/
 coverage/
 __pycache__/
 *.pyc
+ledger.json
 config/.legacy-files-migrated
 promo/
 .venv/
@@ -50,7 +51,6 @@ Thumbs.db
 *.secret
 usb.json
 secrets.*
-!secrets.yaml.example
 kairos_secrets.h
 frpc.ini
 home-preference.json
@@ -78,6 +78,7 @@ dependencies.lock
 *.pdf
 !CMakeLists.txt
 !requirements.txt
+!/AGENTS.md
 !/README.md
 !/README_zh.md
 !/docs/guide/windows.md
@@ -91,7 +92,5 @@ dependencies.lock
 !/config/KAIROS_ACTIVITY.md
 !/config/KAIROS_HOUSEHOLD.md
 !/config/KAIROS_PERSONA.md
-!/config/kairos-memory-rules.md
 !/config/prompts/*.md
-!/config/prompts/tools/kairos_*.md
 config/prompts/README.md

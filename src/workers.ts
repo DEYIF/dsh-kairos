@@ -17,21 +17,6 @@ export interface WorkerTicket {
   assignments?: WorkerAssignment[]
 }
 
-/** A subscription also covers unrelated context. Only originating work may
- * satisfy an emergent report. Do not start a second Worker on timeout. */
-export function reportWorker(tickets: WorkerTicket[], triggerId: string, now: number, requestedAt: string) {
-  const matches = tickets.filter(t => t.origin?.triggerId === triggerId &&
-    (!t.origin.triggerIds || t.origin.triggerIds.every(id => id === triggerId)))
-  if (matches.length !== 1) {
-    const overdue = now - Date.parse(requestedAt) >= DEFAULT_NUDGE_AFTER_MS
-    return { status: matches.length ? 'ticket_ambiguous' : overdue ? 'ticket_unlinked' : 'ticket_pending' }
-  }
-  const ticket = matches[0]!
-  const running = runningAssignment(ticket)
-  const overdue = !ticket.ended && now - Date.parse(running?.startedAt ?? requestedAt) >= DEFAULT_NUDGE_AFTER_MS
-  return { ticketId: ticket.id, status: overdue ? 'worker_timeout' : 'ticket_linked' }
-}
-
 export interface WorkerCandidates {
   ticket: WorkerTicket
   assignment: WorkerAssignment
@@ -53,7 +38,7 @@ export const NUDGED_PREFIX = 'kairos-worker:nudged:'
 export const DEFAULT_INTERVAL_MS = 30_000
 export const DEFAULT_NUDGE_AFTER_MS = 5 * 60_000
 
-export const TIMEBOX_TEXT = promptText('classic-worker-timebox')
+export const TIMEBOX_TEXT = promptText('worker-timebox')
 
 /** Returns the latest Assignment on a Ticket when it is still running. */
 export function runningAssignment(ticket: WorkerTicket): WorkerAssignment | undefined {

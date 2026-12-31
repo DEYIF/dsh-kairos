@@ -6,6 +6,7 @@ param(
   [string]$ConfigPath = '',
   [string[]]$ExtraHosts = @('127.0.0.1', '192.168.137.1'),
   [int]$Days = 825,
+  [switch]$RotateCertificate,
   [switch]$RotateToken
 )
 
@@ -26,7 +27,7 @@ $dataDir = if ($cfg -and -not [string]::IsNullOrWhiteSpace([string]$cfg.dataDir)
 
 $cleanHost = $PublicHost.Trim()
 if ([string]::IsNullOrWhiteSpace($cleanHost) -or $cleanHost -match '[\s/:]') {
-  throw "PublicHost must be a bare hostname or IPv4/IPv6 address (without scheme or port), got: '$PublicHost'"
+  throw "PublicHost must be a bare hostname or IPv4 address (without scheme or port), got: '$PublicHost'"
 }
 
 function Find-OpenSsl {
@@ -63,6 +64,10 @@ $null = New-Item -ItemType Directory -Force -Path $gatewayDir
 $certPath = Join-Path $gatewayDir 'server.cert.pem'
 $keyPath = Join-Path $gatewayDir 'server.key.pem'
 $tokenPath = Join-Path $gatewayDir 'device.token'
+
+if (!$RotateCertificate -and ((Test-Path -LiteralPath $certPath) -or (Test-Path -LiteralPath $keyPath))) {
+  throw 'Existing certificate or key preserved. Replacing it requires -RotateCertificate and a matching board update.'
+}
 
 $sanEntries = New-Object System.Collections.Generic.List[string]
 $seen = @{}
@@ -133,7 +138,7 @@ $gwPort = if ($PublicPort -gt 0) {
 } elseif ($cfg -and $cfg.esp32GatewayPort) {
   [int]$cfg.esp32GatewayPort
 } else {
-  8791
+  8799
 }
 
 Write-Host ""

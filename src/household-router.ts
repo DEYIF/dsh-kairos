@@ -1,11 +1,11 @@
 import { z } from 'zod'
 import { definitionSchema, goalSchema } from './agreements.ts'
 import type { RuntimeLike } from './contracts.ts'
-import type { RelayMessage } from './inbox-source.ts'
+import type { RelayMessage } from './contracts.ts'
 import { intentDecision } from './run-plan.ts'
 import { promptText } from './prompt-text.ts'
 import { styleDecision } from './study/style-agent.ts'
-import type { ToolContext } from './tools.ts'
+import type { ToolContext } from './contracts.ts'
 
 // Keep the model's patch sparse: a revision must not fill in unspecified defaults.
 // The Home executor resolves provenance, delivery, and the authoritative definition.
@@ -26,7 +26,7 @@ const decision = z.strictObject({
   definition: patch.optional(),
   references: z.array(z.string().regex(/^[PS][1-9]\d*$/)).max(8).optional(),
   queries: z.array(z.string().trim().min(1).max(80)).min(1).max(4).optional(),
-  relatedTo: z.string().regex(/^[PSA][1-9]\d*$/).optional(),
+  relatedTo: z.string().regex(/^[PSAM][1-9]\d*$/).optional(),
 })
 export type HouseholdDecision = z.infer<typeof decision>
 export interface HouseholdRequest {

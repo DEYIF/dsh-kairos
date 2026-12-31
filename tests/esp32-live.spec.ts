@@ -11,14 +11,19 @@ import { SettingsSchema } from '@upstream/policy.ts'
 import { SourceRegistry } from '@upstream/sources/registry.ts'
 import { expect, it } from 'vitest'
 import type { SourceChannel } from '../src/contracts.ts'
-import { captureFrameOnEsp32, ESP32_KIND, esp32Kind, readEsp32Health, resolveEsp32SendUrl, type Esp32Config } from '../src/esp32-kind.ts'
+import { captureFrameOnEsp32, ESP32_KIND, esp32Kind, readEsp32Health, type Esp32Config } from '../src/esp32-kind.ts'
 
 it.runIf(process.env.KAIROS_LIVE_ESP32 === '1')('plays one Outbox message once on the live ESP32', async () => {
-  const bridgeUrl = resolveEsp32SendUrl()
-  await expect.poll(() => readEsp32Health({ bridgeUrl }), { timeout: 30_000, interval: 500 })
-    .toMatchObject({ connected: true, autonomous: true, foregroundBusy: false })
-  const device = (await readEsp32Health({ bridgeUrl })).deviceId
-  if (!device) throw new Error('Gateway did not identify the board')
+  const bridgeUrl = process.env.KAIROS_ESP32_BRIDGE_URL?.trim()
+  const device = process.env.KAIROS_LIVE_ESP32_DEVICE?.trim()
+  if (!bridgeUrl || !device || !/^http:\/\/127\.0\.0\.1:\d+\/say$/.test(bridgeUrl)) {
+    throw new Error('Set an explicit loopback gateway and bound device for this hardware test')
+  }
+  await expect.poll(async () => {
+    const health = await readEsp32Health({ bridgeUrl })
+    if (health.connected && health.deviceId !== device) throw new Error('Unexpected device')
+    return health.connected && health.autonomous && !health.foregroundBusy && health.deviceId === device
+  }, { timeout: 30_000, interval: 500 }).toBe(true)
   const frame = await captureFrameOnEsp32({ bridgeUrl, device })
   if (typeof frame === 'string') throw new Error('Camera ' + frame)
   expect(frame.contentType).toBe('image/jpeg')
@@ -52,7 +57,6 @@ it.runIf(process.env.KAIROS_LIVE_ESP32 === '1')('plays one Outbox message once o
     await outbox.sent()
     outbox.send(message)
     await outbox.sent()
-    console.info({ id, device, jpegBytes: frame.bytes.length, status: outbox.status(id), statuses })
     expect(statuses).toEqual(['played'])
     expect(outbox.status(id)).toBe('sent')
   } finally {

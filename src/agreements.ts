@@ -39,7 +39,6 @@ export const planSchema = z.object({
   startNow: z.boolean().default(false),
   apply: z.enum(['future', 'current', 'both']).default('future'),
   detail: field(230).nullish(),
-  offer: field(120).nullish(),
 })
 // Offsets use String.slice on the original message. No second copy of the text.
 interface EvidenceSpan { sourceId: string; start: number; end: number }
@@ -163,7 +162,6 @@ export interface Run {
   share: boolean
   recipient?: string
   report?: string
-  offerAt?: number
   pendingReportAt?: number
   announcedEnd?: boolean
 }
@@ -173,7 +171,7 @@ export interface Action {
   run?: string
   sourceId?: string
   channel: 'voice' | 'private'
-  purpose: 'start' | 'end' | 'due' | 'report' | 'reminder' | 'gap' | 'response' | 'offer' | 'companion' | 'announcement' | 'study'
+  purpose: 'start' | 'end' | 'due' | 'report' | 'reminder' | 'gap' | 'response' | 'companion' | 'announcement' | 'study'
   startedAt?: number
   deviceStartedAt?: number
   submittedAt?: number

@@ -37,7 +37,7 @@ const citation = z.object({ ref: z.string(), quote: z.string().min(1).max(eviden
 // an answer to a live question, or an arbitrary source identifier as a tool input.
 export const intentDecision = z.strictObject({
   id: z.string().uuid(),
-  plan: draft.omit({ offer: true }).extend({
+  plan: draft.extend({
     target: z.string().regex(/^[AR][1-9]\d*$/).nullish(),
     evidence: z.array(citation.extend({ ref: z.string().regex(/^M[1-9]\d*$/) }).strict()).max(evidenceLimits.count).optional(),
     definition: draft.shape.definition.unwrap().unwrap().extend({
@@ -163,7 +163,7 @@ export function prepareIntent(s: Source, ctx: IntentContext, householdPolicy?: s
   const resolve = (value: unknown): Plan => {
     const result = draft.safeParse(single(value))
     if (!result.success) throw new Error('约定结构校验失败 ' + result.error.issues.map(i => i.path.join('.')).slice(0, 4).join(','))
-    const { kind, definition: d, target, operation, detail, offer, startNow, apply, inferred } = result.data
+    const { kind, definition: d, target, operation, detail, startNow, apply, inferred } = result.data
     if (kind === 'ignore' || kind === 'clarify') return planSchema.parse({ kind, detail })
     if (inferred && (s.channel !== 'feishu' || (kind !== 'create' && kind !== 'revise'))) return clarify()
     const run = resolveTarget(runs, 'R', target)
@@ -171,8 +171,7 @@ export function prepareIntent(s: Source, ctx: IntentContext, householdPolicy?: s
       (target && run ? agreements.find(a => a.id === run.agreement) : undefined)
     if (kind === 'question') {
       if (!run || run.state === 'paused' || s.channel !== 'voice' || !detail) return planSchema.parse({ kind: 'ignore' })
-      const prior = recent.some(i => i.run === run.id && i.channel === 'voice' && i.topic && i.at >= run.start)
-      return planSchema.parse({ kind, target: run.id, detail, offer: prior ? offer : undefined })
+      return planSchema.parse({ kind, target: run.id, detail })
     }
     if (kind === 'control') {
       const live = run ?? (agreement && target ? runs.find(r => r.agreement === agreement.id) : undefined)

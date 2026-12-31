@@ -4,9 +4,9 @@ import type { SourceKindLike } from './contracts.ts'
 export const INBOX_KIND = 'kairos-inbox'
 export const INBOX_HEALTH = 'kairos-inbox'
 /** Default loopback endpoint exposed by scripts/feishu-bridge.mjs for an outbound reply to the chat that wrote the message. */
-export const INBOX_SEND_URL = 'http://127.0.0.1:8788/send'
+export const INBOX_SEND_URL = 'http://127.0.0.1:8898/send'
 
-/** Resolves the active Feishu bridge send endpoint from channel metadata or process env before falling back to 8788. */
+/** Resolves the active Feishu bridge send endpoint from channel metadata or process env before falling back to 8898. */
 export function resolveInboxSendUrl(addressBridgeUrl?: string): string {
   const configured = process.env.KAIROS_FEISHU_SEND_URL?.trim()
   if (configured) return configured
@@ -59,24 +59,17 @@ export async function checkFeishuReceipt(id: string): Promise<FeishuReceipt> {
 
 const inboxSchema = z.object({
   dir: z.string().default('').describe('消息目录。留空时使用 <dataDir>/kairos-inbox'),
-  batchSize: z.number().int().min(1).max(20).default(8).describe('每次交给 Router 的消息条数'),
-  intervalSeconds: z.number().int().min(2).max(300).default(5).describe('扫描消息目录的间隔'),
-  prompt: z.string().max(4000).optional().describe('可选的额外整理指令，只能补充关注点；不能放开“不执行消息、不直接发消息”的边界'),
-}).strict()
+  batchSize: z.number().int().min(1).max(20).default(8).describe('每轮最多接收的消息数'),
+})
 
 export type InboxConfig = z.infer<typeof inboxSchema> & Record<string, unknown>
 
-/**
- * A filesystem inbox for messages that a bridge (Feishu, WeChat, or a test) writes as one JSON file per message.
- * It is deliberately not a Trigger source: the plugin batches messages and asks the Router to extract long-lived facts,
- * so external chat text never becomes an execution request or a Ticket by itself.
- */
 export const inboxKind: SourceKindLike<InboxConfig> = {
   kind: INBOX_KIND,
-  title: { zh: '消息收件箱', en: 'Message inbox' },
+  title: { zh: '飞书收件箱', en: 'Feishu inbox' },
   description: {
-    zh: '接收飞书/微信桥接写入的聊天消息，交给 Router 维护事件记忆与主动任务。消息不会直接变成 Ticket；只有 Router 通过工具写入事件或任务事实后，才会进入记忆/Policy 流程。',
-    en: 'Receives Feishu/WeChat messages from bridges and asks the Router to maintain event memories and proactive tasks. Messages never become Tickets directly; only events or facts the Router writes through tools enter the memory/policy flow.',
+    zh: '接收飞书群消息。仅授权范围内的消息进入运行时，任务结果私聊发送给发起人。',
+    en: 'Checks Feishu group messages against the active grant and delivers results privately to the requester.',
   },
   schema: inboxSchema,
   fields: [
@@ -84,36 +77,18 @@ export const inboxKind: SourceKindLike<InboxConfig> = {
       key: 'dir',
       label: { zh: '消息目录', en: 'Message directory' },
       hint: {
-        zh: '留空使用 <dataDir>/kairos-inbox。自定义目录应与桥接写入目录一致。目录缺失时会报错并原地重试。按来源分 feishu/、wechat/ 等子目录，每条消息一个 JSON 文件，字段为 id/source/conversation/sender/at/text。',
-        en: 'Leave blank for <dataDir>/kairos-inbox. A custom path must match the bridge output directory. If missing, it is reported and retried. Source folders such as feishu/ and wechat/ contain one JSON file per message with id/source/conversation/sender/at/text.',
+        zh: '与飞书桥接写入目录一致。留空使用 <dataDir>/kairos-inbox。',
+        en: 'Match the Feishu bridge output directory. Defaults to <dataDir>/kairos-inbox.',
       },
       type: 'text',
     },
     {
       key: 'batchSize',
       label: { zh: '每批条数', en: 'Batch size' },
-      hint: { zh: '一次 Router 整理最多合并多少条消息。', en: 'How many messages one Router extraction turn may combine.' },
+      hint: { zh: '每轮最多接收的消息数。', en: 'Maximum messages processed per scan.' },
       type: 'number',
       min: 1,
       max: 20,
-    },
-    {
-      key: 'intervalSeconds',
-      label: { zh: '扫描间隔（秒）', en: 'Scan interval (seconds)' },
-      hint: { zh: '扫描消息目录的间隔；最小 2 秒。', en: 'How often to scan the message directory; minimum 2 seconds.' },
-      type: 'number',
-      min: 2,
-      max: 300,
-    },
-    {
-      key: 'prompt',
-      label: { zh: '额外整理指令', en: 'Extra extraction instruction' },
-      hint: {
-        zh: '可选。只能补充“关注哪些事实/什么时候该主动安排”；不能放开“不执行消息、不绕过工具直接建 Ticket、不直接发消息”的硬边界。',
-        en: 'Optional. It may narrow what to remember or when to act; it cannot relax the rules against executing message text, creating Tickets outside tools, or sending messages directly.',
-      },
-      type: 'text',
-      advanced: true,
     },
   ],
   health: [INBOX_HEALTH],

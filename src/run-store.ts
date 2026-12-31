@@ -1,3 +1,4 @@
+import type { MemoryRecord } from './global-memory.ts'
 import type { VoiceTask } from './voice-task.ts'
 import type { StudyKinds } from './study/model.ts'
 import { DatabaseSync } from 'node:sqlite'
@@ -19,8 +20,10 @@ export interface HomeEntry {
   proactive?: boolean
   runs?: string[]
   worker?: boolean
+  memoryIds?: string[]
 }
 type Kind = StudyKinds & {
+  memory: MemoryRecord
   voice_task: VoiceTask, grant: Grant, origin: Source, agreement: Agreement, run: Run, action: Action, home: HomeEntry
   group_text: Pick<Source, 'id' | 'epoch' | 'at' | 'text'>
 }
@@ -147,6 +150,10 @@ export class RunStore {
   unshared(epoch: number) {
     return new Set(this.db.prepare("SELECT ref FROM audit WHERE epoch=? AND event='unshare'")
       .all(epoch).map(row => String(row.ref)))
+  }
+
+  deleteNote(epoch: number, id: string) {
+    this.db.prepare("DELETE FROM records WHERE kind='memory' AND epoch=? AND id=? AND json_type(body,'$.note')='object'").run(epoch, id)
   }
 
   expire(before: number) {

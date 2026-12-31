@@ -1,5 +1,4 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import net from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -718,23 +717,6 @@ function analyzeFeishuReceiptsSqlite(dbPath) {
   }
 }
 
-function probeTcpPort(host, port, timeoutMs = 200) {
-  return new Promise(resolveProbe => {
-    let done = false
-    const socket = net.createConnection({ host, port })
-    const finish = listening => {
-      if (done) return
-      done = true
-      socket.destroy()
-      resolveProbe(listening)
-    }
-    socket.setTimeout(timeoutMs)
-    socket.once('connect', () => finish(true))
-    socket.once('timeout', () => finish(false))
-    socket.once('error', () => finish(false))
-  })
-}
-
 export async function buildAcceptanceReport({
   root = DEFAULT_ROOT,
   gatewayLog,
@@ -763,7 +745,6 @@ export async function buildAcceptanceReport({
 
   const runsSqlite = analyzeRunsSqlite(join(resolvedRoot, 'runs.sqlite'))
   const feishuReceiptsSqlite = analyzeFeishuReceiptsSqlite(join(resolvedRoot, 'data', 'feishu-receipts.sqlite'))
-  const memoRsiPort8795Listening = await probeTcpPort('127.0.0.1', 8795, 200)
 
   return {
     generatedAt: new Date().toISOString(),
@@ -771,9 +752,6 @@ export async function buildAcceptanceReport({
     v5ToV9HostAndFeishu: {
       runsSqlite,
       feishuReceiptsSqlite,
-    },
-    r10ZeroRsi: {
-      memoRsiPort8795Listening,
     },
   }
 }
@@ -863,9 +841,6 @@ export function formatTextReport(r) {
     lines.push(`  feishuReceipts: total=${feishuDb.receiptsTotal} status=(${fmtMap(feishuDb.statusCounts)}) storedPlatformOmIds=${feishuDb.storedPlatformOmIdsCount}`)
   }
 
-  lines.push('')
-  lines.push('7. R10 (Zero RSI)')
-  lines.push(`  memoRsiPort8795Listening=${r.r10ZeroRsi.memoRsiPort8795Listening}`)
 
   return lines.join('\n')
 }

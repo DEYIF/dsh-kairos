@@ -193,13 +193,21 @@ test.skipIf(process.platform !== 'win32')('duplex launcher persists admission on
     await Promise.all([
       writeFile(join(root, 'launcher.ps1'), source.replace(dispatch, () => doubles + dispatch)),
       writeFile(join(root, 'cases.ps1'), cases),
+      writeFile(join(root, 'kairos.config.json'), JSON.stringify({ dataDir: root, esp32BridgePort: 8796 })),
       writeFile(join(root, 'base.json'), JSON.stringify({
-        profileName: 'fixture', dataDir: root, esp32GatewayHost: '0.0.0.0', esp32GatewayPort: 8799, esp32BridgePort: 8796,
+        feishuAllowedChats: ['fixture'], dataDir: root, esp32GatewayHost: '0.0.0.0', esp32GatewayPort: 8799, esp32BridgePort: 8796,
       })),
       writeFile(join(root, 'device-gateway', 'device.token'), 'fixture'),
+      writeFile(join(root, 'device-gateway', 'server.cert.pem'), 'fixture'),
+      writeFile(join(root, 'device-gateway', 'server.key.pem'), 'fixture'),
       writeFile(join(root, 'send.token'), 'fixture'),
       writeFile(join(root, 'logs', 'host-fixture.out'), 'dsh web: http://127.0.0.1:3193/?login=private-marker'),
     ])
+    // On Windows PowerShell 5.1, -File binds default parameters before PSScriptRoot is available.
+    const status = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', 'launcher.ps1', 'status', '-Root', root], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 10_000 })
+    expect(status.status, status.stderr).toBe(0)
+    expect(status.stdout).toContain('Gateway offline')
     const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'cases.ps1'],
       { cwd: root, encoding: 'utf8', timeout: 20_000 })
     expect(result.error).toBeUndefined()

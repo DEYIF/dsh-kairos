@@ -5,7 +5,7 @@ import { prepareIntent, type IntentContext } from './run-plan.ts'
 
 /** DSH decides intent. Only the caller can apply the resulting plan to RunControl. */
 export class RunIntent {
-  constructor(private readonly router: HouseholdRouter, private readonly policy?: string) {}
+  constructor(private readonly router: Pick<HouseholdRouter, 'submit'>, private readonly policy?: string) {}
 
   async plan(s: Source, ctx: IntentContext, signal: AbortSignal): Promise<Plan> {
     signal.throwIfAborted()

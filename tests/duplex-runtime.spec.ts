@@ -1,4 +1,4 @@
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -95,12 +95,10 @@ async function fixture() {
   const rt = new DuplexRuntime({ root, host, token, owner, port: 0, html: 'config/duplex.html',
     notify: m => outbox.send(m),
     receive: t => { receivedTriggers.push(t); return 'stored' as const },
-    intent: new RunPlanner({ url: base, model: 'isolated', visionModel: 'isolated', key: 'test',
-      fetcher: async (_url, init) => {
-        const request = JSON.parse(String(init?.body))
-        inputs.push(JSON.parse(request.messages.at(-1).content))
-        return Response.json({ choices: [{ message: { content: JSON.stringify(await plans.shift()) } }] })
-      } }) })
+    intent: scriptedIntent(input => {
+      inputs.push(input)
+      return plans.shift()
+    }) })
   sources.register(rt.delivery.wrap(esp32Kind) as never)
   sources.register(rt.delivery.wrap(inboxKind) as never)
   const remove = registerDeviceApi({ register(route) {
@@ -260,11 +258,12 @@ it('preserves the transcript when ask_harness arrives before the ASR result', as
 
 it('suppresses stray planner clarify actions when harness() claims the same turn while plan() is in flight', async () => {
   const f = await fixture()
-  const inFlight = Promise.withResolvers<unknown>()
-  f.plans.push(inFlight.promise)
+  const inFlight = Promise.withResolvers<import('../src/agreements.ts').Plan>()
+  // A remote decision can arrive after cancellation. Exercise the runtime's second check independently of the router.
+  const plan = vi.spyOn(f.rt.planner, 'plan').mockReturnValueOnce(inFlight.promise)
   const turn = f.words('turn-race', '调研 DeepSeek Harness 的实现方案并发送到飞书')
   await f.post('utterance', { ...turn, frontPending: true })
-  await expect.poll(() => f.inputs.length).toBe(1)
+  await expect.poll(() => plan.mock.calls.length).toBe(1)
 
   const delegated = await f.rt.harness({
     task: turn.text,
@@ -276,7 +275,8 @@ it('suppresses stray planner clarify actions when harness() claims the same turn
   expect(delegated).toMatchObject({ ok: true, status: 'running' })
   expect(f.receivedTriggers).toHaveLength(1)
 
-  inFlight.resolve({ kind: 'clarify', question: '希望我在什么时候、留意什么情况？' })
+  inFlight.resolve({ kind: 'clarify', detail: '希望我在什么时候、留意什么情况？', startNow: false, apply: 'future' })
+  await f.rt['queue']
   await expect.poll(() => f.rt.store.get('origin', `voice:${device}:${turn.turnId}`)?.outcome?.status).toBe('delegated')
   expect(f.rt.store.list('action', f.epoch).filter(a => a.purpose === 'response')).toHaveLength(0)
 })

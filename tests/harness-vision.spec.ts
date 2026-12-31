@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HarnessVision, judgeFrames, VISION_UNAVAILABLE } from '../src/harness-vision.ts'
 import { RunVision, type VisionEpisode } from '../src/run-vision.ts'
 import type { Reading } from '../src/run-control.ts'
-import type { ToolContext } from '../src/tools.ts'
+import type { ToolContext } from '../src/contracts.ts'
 import { base, definition, setup } from './run-fixture.ts'
 
 const checks = [{ id: '0:1.0', condition: '白板入镜' }]

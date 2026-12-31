@@ -4,6 +4,8 @@ param(
   [ValidateSet('setup','start','stop','status','disable')][string]$Action,
   [string]$Root=$env:KAIROS_DUPLEX_ROOT,
   [ValidateSet(1,7)][int]$Days=7,
+  [ValidateRange(1,65535)][int]$HomePort=3195,
+  [ValidateRange(1,65535)][int]$UiPort=3194,
   [string]$Address
 )
 $ErrorActionPreference='Stop'
@@ -15,7 +17,7 @@ $marker=Join-Path $Root 'home.enabled'
 $internal=Join-Path $Root 'home.internal'
 $pidPath=Join-Path $Root 'home.pid'
 $utf8=New-Object Text.UTF8Encoding($false)
-$port=3195
+$port=$HomePort
 
 function Get-KairosHomeInstance {
   if (!(Test-Path -LiteralPath $pidPath -PathType Leaf)) {return}
@@ -109,12 +111,14 @@ $retention=if (Test-Path -LiteralPath $marker -PathType Leaf) {[IO.File]::ReadAl
 if ($Action -eq 'status') {
   if ($retention -in @('1','7')) {Write-Output "Home capture configured for $retention day(s)"} else {Write-Output 'Home capture disabled'}
   if (!$instance) {Write-Output 'Home web server stopped';return}
+  if ($instance.port) { $port=$instance.port }
   Write-Output "Home running at http://127.0.0.1:$port/"
   if ($instance.address) {Write-Output "Phone https://$($instance.address):$port/"}
   return
 }
 if ($retention -notin @('1','7') -or !(Test-Path -LiteralPath $internal -PathType Leaf)) {throw 'Run home.ps1 setup first'}
 if ($instance) {
+  if (($instance.port -and $instance.port -ne $port) -or ($instance.panel -and $instance.panel -ne $UiPort)) {throw 'Stop Home before changing ports'}
   if ([string]$instance.address -ne [string]$Address) {throw 'Stop Home before changing its bind address'}
   Write-Output 'Home is already running'
   return
@@ -128,17 +132,19 @@ $logs=Join-Path $Root 'logs'
 $null=[IO.Directory]::CreateDirectory($logs)
 $stamp=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $tag=[guid]::NewGuid().ToString('N')
-$prior=@($env:KAIROS_HOME_ROOT,$env:KAIROS_HOME_DAYS,$env:KAIROS_HOME_ADDRESS)
+$prior=@($env:KAIROS_HOME_ROOT,$env:KAIROS_HOME_DAYS,$env:KAIROS_HOME_ADDRESS,$env:KAIROS_HOME_PORT,$env:KAIROS_DUPLEX_UI_PORT)
 try {
+  $env:KAIROS_HOME_PORT=[string]$port
+  $env:KAIROS_DUPLEX_UI_PORT=[string]$UiPort
   $env:KAIROS_HOME_ROOT=$Root
   $env:KAIROS_HOME_DAYS=$retention
   $env:KAIROS_HOME_ADDRESS=$Address
   $proc=Start-Process -FilePath (Get-Command node.exe).Source -ArgumentList @(('"'+$server+'"'),'--home-instance',$tag) -WindowStyle Hidden -PassThru -WorkingDirectory (Split-Path -Parent $PSScriptRoot) -RedirectStandardOutput "$logs\home-$stamp.out" -RedirectStandardError "$logs\home-$stamp.err"
 } finally {
-  $env:KAIROS_HOME_ROOT,$env:KAIROS_HOME_DAYS,$env:KAIROS_HOME_ADDRESS=$prior
+  $env:KAIROS_HOME_ROOT,$env:KAIROS_HOME_DAYS,$env:KAIROS_HOME_ADDRESS,$env:KAIROS_HOME_PORT,$env:KAIROS_DUPLEX_UI_PORT=$prior
 }
 try {
-  $state=@{id=$proc.Id;instance=$tag;address=$Address} | ConvertTo-Json -Compress
+  $state=@{id=$proc.Id;instance=$tag;address=$Address;port=$port;panel=$UiPort} | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($pidPath,$state,$utf8)
   for ($i=0;$i -lt 40;$i++) {
     if ($proc.HasExited) {break}

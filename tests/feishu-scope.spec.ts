@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { enrichMessage, feishuPolicy } from '../scripts/feishu-input.mjs'
 import { createDeliveries } from '../scripts/feishu-delivery.mjs'
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { runSnapshot } from '../src/run-panel.ts'
 import { setup } from './run-fixture.ts'
@@ -90,13 +90,11 @@ it('passes the model only same-group context with stable sender references, nick
       .map(overrides => h.source('feishu', 'excluded', overrides)),
     h.source('voice', 'excluded'),
   ]
-  const fetcher = vi.fn(async (_url: string, _opts: RequestInit) =>
-    Response.json({ choices: [{ message: { content: '{"kind":"ignore"}' } }] }))
-  const planner = new RunPlanner({ model: 'fixture', visionModel: 'fixture', url: 'https://localhost.invalid',
-    key: 'fixture', fetcher: fetcher as typeof fetch })
+  const choose = vi.fn((_packet: unknown) => ({ kind: 'ignore' }))
+  const planner = scriptedIntent(choose)
   const ctx = { grant: h.grant, agreements: [], runs: [], recent }
   await planner.plan(now, ctx, new AbortController().signal)
-  const raw = JSON.parse(String(fetcher.mock.calls[0]![1].body)).messages[1].content
+  const raw = JSON.stringify(choose.mock.calls[0]![0])
   const input = JSON.parse(raw)
   expect(raw).not.toMatch(/ou_owner|ou_other|oc_authorized|excluded/)
   expect(input.recent).toMatchObject([
@@ -108,7 +106,7 @@ it('passes the model only same-group context with stable sender references, nick
   expect(input.current.senderRef).not.toBe(input.recent[1].senderRef)
   expect(input.recent[1].senderRef).toBe(input.recent[2].senderRef)
   expect((await planner.plan(other, ctx, new AbortController().signal)).kind).toBe('ignore')
-  expect(fetcher).toHaveBeenCalledTimes(2)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
 it('reads a group nickname only from the same app and sender and rejects a changed login', async () => {

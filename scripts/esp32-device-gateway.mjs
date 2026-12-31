@@ -42,7 +42,7 @@ const MIC_CANDIDATE_MS = 480
 const IDLE_MIC_RMS = 180 // same idle floor as the board's near-end detector
 const LATEST_FRAME_MAX_AGE_MS = 1000
 const INTERRUPTION_RECEIPT_MS = 1000
-const DEFAULT_UTTERANCE_URL = 'http://127.0.0.1:3083/kairos/api/esp32/utterance'
+const DEFAULT_UTTERANCE_URL = 'http://127.0.0.1:3193/kairos/api/esp32/utterance'
 const LOG_PREFIX = '[esp32-device-gateway]'
 const media = { play: 1, sensePcm: 2, senseJpeg: 3, speechPcm: 4, playOpus: 5, speechOpus: 6, videoJpeg: 7, timedJpeg: 8, continuousOpus: 9, videoChunk: 10 }
 const DEFAULT_VIDEO_FPS = 12
@@ -467,7 +467,7 @@ function createHomeRecorder(root, trace) {
 }
 
 export async function createDeviceGateway({
-  host, token, dataDir, port = 8790, wsPort = 8791, tls,
+  host, token, dataDir, port = 8796, wsPort = 8799, tls,
   expectedTransport = 'auto', expectedDeviceId,
   utteranceUrl = DEFAULT_UTTERANCE_URL, observationAuthorizationUrl, bargeInUrl,
   tts = windowsTts, qwenTts, omniRealtime, pingIntervalMs = 10_000, helloTimeoutMs = 10_000,
@@ -2210,7 +2210,7 @@ export async function createDeviceGateway({
   }
 }
 
-export async function buildOmniInstructionLoader(promptsDir, memoRsiUrl, { household = false } = {}) {
+export async function buildOmniInstructionLoader(promptsDir, { household = false } = {}) {
   const sections = []
   if (promptsDir) {
     try {
@@ -2234,38 +2234,7 @@ export async function buildOmniInstructionLoader(promptsDir, memoRsiUrl, { house
       }
     }
   }
-  if (memoRsiUrl) {
-    const baseUrl = memoRsiUrl.replace(/\/+$/, '')
-    try {
-      let res = await fetch(`${baseUrl}/overview`, { signal: AbortSignal.timeout(2500) })
-      if (!res.ok) {
-        res = await fetch(`${baseUrl}/playbook/active`, { signal: AbortSignal.timeout(2500) })
-      }
-      if (res.ok) {
-        const data = await res.json()
-        const pb = data?.playbook ?? data
-        if (pb) {
-          const actionRules = pb?.rendered?.action?.trim()
-          sections.push(promptText('omni-session#playbook', { version: pb.version ?? 0, rules: actionRules || '' }))
-        }
-        if (Array.isArray(data?.activeMemories) && data.activeMemories.length > 0) {
-          const items = data.activeMemories
-            .slice(0, 8)
-            .map(m => {
-              const date = String(m?.occurredAt || '').slice(0, 10)
-              const text = String(m?.rewrite || m?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-              return text ? `- ${date ? '[' + date + '] ' : ''}${text}` : ''
-            })
-            .filter(Boolean)
-          if (items.length > 0) {
-            sections.push(promptText('omni-session#memories', { items: items.join('\n') }))
-          }
-        }
-      }
-    } catch {
-      // sidecar offline; keep base instructions
-    }
-  }
+  // Long-term evidence is available only to the paired App's private Router.
   return sections.join('\n\n')
 }
 
@@ -2282,7 +2251,6 @@ async function main() {
     'qwen-tts-voice': { type: 'string', default: 'Cherry' },
     'omni-model': { type: 'string' },
     'omni-voice': { type: 'string', default: 'Tina' },
-    'memo-rsi-url': { type: 'string' },
     'prompts-dir': { type: 'string' },
   } })
   const certFile = values['tls-cert-file']
@@ -2300,7 +2268,7 @@ async function main() {
     apiKey: omniKey, voice: values['omni-voice'] ?? 'Tina',
   } : undefined
   const gateway = await createDeviceGateway({
-    host: values.host, port: Number(values.port ?? 8790), wsPort: Number(values['ws-port'] ?? 8791),
+    host: values.host, port: Number(values.port ?? 8796), wsPort: Number(values['ws-port'] ?? 8799),
     expectedTransport: values['device-transport'], expectedDeviceId: values['device-id'],
     dataDir,
     homeRoot: process.env.KAIROS_HOME_ROOT?.trim(),
@@ -2327,7 +2295,7 @@ async function main() {
       vision: process.env.KAIROS_VLM_URL && process.env.KAIROS_VLM_MODEL ? {
         url: process.env.KAIROS_VLM_URL, model: process.env.KAIROS_VLM_MODEL, apiKey: process.env.KAIROS_VLM_API_KEY,
       } : undefined,
-      loadInstructions: options => buildOmniInstructionLoader(values['prompts-dir'], values['memo-rsi-url'], options),
+      loadInstructions: options => buildOmniInstructionLoader(values['prompts-dir'], options),
     } : undefined,
   })
   console.log(LOG_PREFIX, `device=${certFile ? 'wss' : 'ws'}://${gateway.deviceAddress.address}:${gateway.deviceAddress.port}/device local=http://127.0.0.1:${gateway.localAddress.port}`)

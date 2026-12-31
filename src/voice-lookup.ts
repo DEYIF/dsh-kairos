@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { ToolContext } from './tools.ts'
+import type { ToolContext } from './contracts.ts'
 
 const id = z.string().min(1).max(120).regex(/^[\w.:-]+$/)
 export const lookupSchema = z.strictObject({

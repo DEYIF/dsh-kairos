@@ -1,8 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test } from 'vitest'
 import { buildAcceptanceReport, formatTextReport } from '../scripts/duplex-acceptance-report.mjs'
 
 let root: string
@@ -14,12 +13,6 @@ function fixtureLog(rows: Record<string, unknown>[]) {
 }
 
 beforeEach(async () => {
-  // The host database and the local Memo-RSI service are outside this fixture.
-  vi.spyOn(net, 'createConnection').mockImplementation(() => {
-    const socket = new net.Socket()
-    queueMicrotask(() => socket.emit('timeout'))
-    return socket
-  })
   root = await mkdtemp(join(tmpdir(), 'duplex-acceptance-'))
   await mkdir(join(root, 'logs'))
   usbLog = join(root, 'logs', 'usb-previous.out')
@@ -33,7 +26,6 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  vi.restoreAllMocks()
   await rm(root, { recursive: true, force: true })
 })
 

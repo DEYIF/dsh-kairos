@@ -1,11 +1,16 @@
 [CmdletBinding()]
 param(
   [string]$SuperagentRepo = 'https://github.com/deepseek-ai/dsh-superagent-prototype.git',
-  [string]$SuperagentCommit = '8c32a9d',
+  [string]$SuperagentCommit = '8c32a9dc5d72c033816c6a8110b37f40cf94fba4',
   [string]$MemoProAgentRepo = 'https://github.com/facebookresearch/Memo-Pro-Agent.git',
-  [string]$MemoProAgentCommit = '8563e58',
+  [string]$MemoProAgentCommit = '8563e58d3106c8e0b3108bff64c04d00e1c8f095',
+  [string]$Python,
   [switch]$SkipBuild,
-  [switch]$SkipPython,
+  [switch]$WithMemoRsi,
+  [string]$DataDir = $env:KAIROS_DATA_DIR,
+  [string]$Root = $env:KAIROS_DUPLEX_ROOT,
+  [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$ProfileName = 'kairos-duplex',
+  [ValidateRange(1,65535)][int]$ServerPort = 3193,
   [switch]$SkipSuperagent,
   [switch]$SkipDshProfile,
   [switch]$NonInteractive
@@ -57,8 +62,26 @@ function Find-DshInstall {
 }
 
 function Resolve-UpstreamSuperagentDir {
-  if ($env:DSH_SUPERAGENT_ROOT -and (Test-Path -LiteralPath $env:DSH_SUPERAGENT_ROOT)) {
-    return (Resolve-Path -LiteralPath $env:DSH_SUPERAGENT_ROOT).Path
+  if ($env:DSH_SUPERAGENT_ROOT) {
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:DSH_SUPERAGENT_ROOT)
+  }
+  $privateConfig = Join-Path $scriptDir 'kairos.config.json'
+  if (Test-Path -LiteralPath $privateConfig -PathType Leaf) {
+    $configured = (Get-Content -LiteralPath $privateConfig -Raw -Encoding UTF8 | ConvertFrom-Json).superagentDir
+    if ($configured) { return $configured }
+  }
+  # Upgrades must not patch a different sibling when this profile already links a working Engine.
+  if (!$SkipDshProfile) {
+    $plugins = Join-Path $HOME ('.dsh\profiles\' + $ProfileName + '\node_modules')
+    $linked = Join-Path $plugins 'dsh-superagent'
+    if ((Test-Path -LiteralPath "$plugins\dsh-kairos") -and
+        (@((Get-Item -LiteralPath "$plugins\dsh-kairos").Target) -notcontains $repoDir)) {
+      throw 'This profile belongs to another checkout. Choose a separate -ProfileName, -Root and -DataDir.'
+    }
+    if (Test-Path -LiteralPath $linked) {
+      $target = (Get-Item -LiteralPath $linked).Target | Select-Object -First 1
+      if ($target) { return $target }
+    }
   }
   return Join-Path (Split-Path -Parent $repoDir) 'dsh-superagent-prototype'
 }
@@ -67,26 +90,34 @@ Write-Step '1. Checking prerequisites'
 $gitExe = Find-CommandPath 'git'
 $nodeExe = Find-CommandPath 'node'
 $pnpmExe = Find-CommandPath 'pnpm'
-$pythonExe = Find-CommandPath 'python'
-$powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$pythonExe = $Python
+if (!$pythonExe) {
+  $pythonExe = Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$' } |
+    Select-Object -First 1 -ExpandProperty Source
+}
 
 if (-not $gitExe) { throw 'git is required on PATH.' }
 if (-not $nodeExe) { throw 'Node.js (>=22.19) is required on PATH.' }
 if (-not $pnpmExe) { throw 'pnpm is required on PATH (install via: npm i -g pnpm).' }
 
 $nodeVerText = (& $nodeExe -v).Trim().TrimStart('v')
+$nodeVersion = [version]$nodeVerText
+if (!(($nodeVersion.Major -eq 22 -and $nodeVersion.Minor -ge 19) -or $nodeVersion.Major -ge 24)) {
+  throw 'Use Node 22.19+ (22.x) or >=24.'
+}
 Write-Host "  git:    $gitExe"
 Write-Host "  node:   $nodeExe (v$nodeVerText)"
 Write-Host "  pnpm:   $pnpmExe"
 Write-Host "  python: $(if ($pythonExe) { $pythonExe } else { 'not found (Memo-RSI setup requires Python >=3.11)' })"
 
 $dshInfo = Find-DshInstall
-if (-not $dshInfo.Exe -and -not $NonInteractive) {
+if (-not $dshInfo.Exe -and -not $NonInteractive -and -not $SkipDshProfile) {
   $manualExe = Read-Host 'DeepSeek Harness.exe not auto-detected. Enter full path (or press Enter to skip for now)'
   if (-not [string]::IsNullOrWhiteSpace($manualExe) -and (Test-Path -LiteralPath $manualExe)) {
     $dshInfo.Exe = $manualExe.Trim('"')
-    $root = Split-Path -Parent $dshInfo.Exe
-    $asarPath = Join-Path $root 'resources\app.asar'
+    $installDir = Split-Path -Parent $dshInfo.Exe
+    $asarPath = Join-Path $installDir 'resources\app.asar'
     $candidateCli = Join-Path $asarPath 'dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js'
     if ((Test-Path -LiteralPath $asarPath -PathType Leaf) -or (Test-Path -LiteralPath $candidateCli)) { $dshInfo.Cli = $candidateCli }
   }
@@ -97,7 +128,7 @@ if (-not $SkipBuild) {
   Write-Step '2. Installing Node.js dependencies and building Kairos'
   Push-Location $repoDir
   try {
-    & $pnpmExe install
+    & $pnpmExe install --frozen-lockfile
     if ($LASTEXITCODE -ne 0) { throw "pnpm install failed ($LASTEXITCODE)" }
     & $pnpmExe build
     if ($LASTEXITCODE -ne 0) { throw "pnpm build failed ($LASTEXITCODE)" }
@@ -110,9 +141,9 @@ $upstreamDir = Resolve-UpstreamSuperagentDir
 if (-not $SkipSuperagent) {
   Write-Step '3. Setting up upstream dsh-superagent-prototype'
   if (-not (Test-Path -LiteralPath $upstreamDir)) {
-    Write-Host "  Cloning $SuperagentRepo -> $upstreamDir"
+    Write-Host "  Cloning Superagent -> $upstreamDir"
     & $gitExe clone $SuperagentRepo $upstreamDir
-    if ($LASTEXITCODE -ne 0) { throw "git clone $SuperagentRepo failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "Superagent clone failed ($LASTEXITCODE)" }
     if ($SuperagentCommit) {
       & $gitExe -C $upstreamDir checkout $SuperagentCommit
       if ($LASTEXITCODE -ne 0) { throw "git checkout $SuperagentCommit failed ($LASTEXITCODE)" }
@@ -122,8 +153,13 @@ if (-not $SkipSuperagent) {
   }
   $patchPath = Join-Path $repoDir 'patches\dsh-superagent-rsi.patch'
   if (Test-Path -LiteralPath $patchPath) {
-    & $gitExe -C $upstreamDir apply --reverse --check $patchPath 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $previous = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      & $gitExe -C $upstreamDir apply --reverse --check $patchPath 2>$null
+      $applied = ($LASTEXITCODE -eq 0)
+    } finally { $ErrorActionPreference = $previous }
+    if ($applied) {
       Write-Host '  RSI patch already applied.'
     } else {
       Write-Host "  Applying $patchPath"
@@ -133,7 +169,7 @@ if (-not $SkipSuperagent) {
   }
   Push-Location $upstreamDir
   try {
-    & $pnpmExe install
+    & $pnpmExe install --frozen-lockfile
     if ($LASTEXITCODE -ne 0) { throw "upstream pnpm install failed ($LASTEXITCODE)" }
     & $pnpmExe build
     if ($LASTEXITCODE -ne 0) { throw "upstream pnpm build failed ($LASTEXITCODE)" }
@@ -144,18 +180,20 @@ if (-not $SkipSuperagent) {
   if ($LASTEXITCODE -ne 0) { throw "windows-portability.mjs failed ($LASTEXITCODE)" }
 }
 
-if (-not $SkipPython) {
+if ($WithMemoRsi) {
   Write-Step '4. Setting up Memo-RSI Python sidecar & Memo-Pro-Agent'
   if (-not $pythonExe) {
-    throw 'Python >=3.11 is required for Memo-RSI setup (or pass -SkipPython).'
+    throw 'Python >=3.11 is required for Memo-RSI setup.'
   }
+  & $pythonExe -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
+  if ($LASTEXITCODE -ne 0) { throw 'Select a Python 3.11+ interpreter with -Python.' }
   $serviceDir = Join-Path $repoDir 'services\memo-rsi-service'
   $vendorDir = Join-Path $serviceDir 'vendor\Memo-Pro-Agent'
   if (-not (Test-Path -LiteralPath $vendorDir)) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vendorDir) | Out-Null
-    Write-Host "  Cloning $MemoProAgentRepo -> $vendorDir"
+    Write-Host "  Cloning Memo-Pro-Agent -> $vendorDir"
     & $gitExe clone $MemoProAgentRepo $vendorDir
-    if ($LASTEXITCODE -ne 0) { throw "git clone $MemoProAgentRepo failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "Memo-Pro-Agent clone failed ($LASTEXITCODE)" }
     if ($MemoProAgentCommit) {
       & $gitExe -C $vendorDir checkout $MemoProAgentCommit
       if ($LASTEXITCODE -ne 0) { throw "git checkout $MemoProAgentCommit failed ($LASTEXITCODE)" }
@@ -171,75 +209,37 @@ if (-not $SkipPython) {
     & $pythonExe -m venv $venvDir
     if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
   }
-  & $venvPython -m pip install --upgrade pip
   & $venvPython -m pip install -r (Join-Path $serviceDir 'requirements.txt')
   if ($LASTEXITCODE -ne 0) { throw "pip install requirements.txt failed ($LASTEXITCODE)" }
-  & $venvPython -m pip install -e $vendorDir --no-build-isolation --no-deps
-  if ($LASTEXITCODE -ne 0) {
-    & $venvPython -m pip install -e $vendorDir
-    if ($LASTEXITCODE -ne 0) { throw "pip install -e Memo-Pro-Agent failed ($LASTEXITCODE)" }
-  }
+  & $venvPython -m pip install -e $vendorDir
+  if ($LASTEXITCODE -ne 0) { throw "pip install -e Memo-Pro-Agent failed ($LASTEXITCODE)" }
+  & $venvPython -m pip check
+  if ($LASTEXITCODE -ne 0) { throw 'Memo-RSI dependencies are inconsistent.' }
 }
 
-Write-Step '5. Preparing scripts/kairos.config.json'
-Write-Host '  Set model API keys in the environment only. Keep them out of the config file.'
-Write-Host '  For the scheduled supervisor, set Windows user environment variables before starting it.'
-
-$configExamplePath = Join-Path $scriptDir 'kairos.config.example.json'
+Write-Step '5. Preparing the private configuration'
 $configPath = Join-Path $scriptDir 'kairos.config.json'
-$writeConfig = $true
-if (Test-Path -LiteralPath $configPath) {
-  if ($NonInteractive) {
-    $writeConfig = $false
-  } else {
-    $ans = Read-Host "scripts/kairos.config.json already exists. Overwrite? [y/N]"
-    $writeConfig = ($ans -match '^(y|yes)$')
-  }
-}
-
-if ($writeConfig) {
-  $cfg = Get-Content -LiteralPath $configExamplePath -Raw -Encoding UTF8 | ConvertFrom-Json
-  $cfg.repoDir = $repoDir
-  $cfg.configDir = Join-Path $repoDir 'config'
-  $cfg.dataDir = Join-Path $env:LOCALAPPDATA 'Kairos\data'
-  $cfg.stateDir = Join-Path $env:LOCALAPPDATA 'Kairos\state'
-  $cfg.nodeExe = $nodeExe
-  $cfg.powershellExe = $powershellExe
+if (!(Test-Path -LiteralPath $configPath)) {
+  $cfg = Get-Content -LiteralPath (Join-Path $scriptDir 'kairos.config.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (!$DataDir) { $DataDir = Join-Path $env:LOCALAPPDATA 'Kairos\data' }
+  $cfg.dataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
+  $cfg.superagentDir = $upstreamDir
   if ($dshInfo.Exe) { $cfg.dshExe = $dshInfo.Exe }
   if ($dshInfo.Cli) { $cfg.dshCli = $dshInfo.Cli }
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($configPath, ($cfg | ConvertTo-Json -Depth 5), $utf8NoBom)
-  Write-Host "  Wrote $configPath"
+  [IO.File]::WriteAllText($configPath, ($cfg | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
 } else {
-  Write-Host "  Keeping existing $configPath"
+  Write-Host '  Existing private configuration kept.'
+  $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
-if (-not $SkipDshProfile) {
-  Write-Step '6. Linking DSH profile (optional)'
-  $dshCmd = Find-CommandPath 'dsh'
-  if ($dshCmd -and (Test-Path -LiteralPath $upstreamDir)) {
-    $shouldLink = $true
-    if (-not $NonInteractive) {
-      $ans = Read-Host "Create/update DSH profile 'kairos' and link local plugins now? [Y/n]"
-      $shouldLink = [string]::IsNullOrWhiteSpace($ans) -or ($ans -match '^(y|yes)$')
-    }
-    if ($shouldLink) {
-      & $dshCmd kairos --from-default-profile web --dump-config 2>$null | Out-Null
-      & $dshCmd plugin --profile kairos add "link:$upstreamDir"
-      & $dshCmd plugin --profile kairos add "link:$repoDir"
-    }
-  } else {
-    Write-Host "  Skipped: 'dsh' CLI not found on PATH or upstream checkout missing."
-    Write-Host "  Once DeepSeek Harness is installed, run:"
-    Write-Host "    dsh kairos --from-default-profile web --dump-config | Out-Null"
-    Write-Host "    dsh plugin --profile kairos add `"link:$upstreamDir`""
-    Write-Host "    dsh plugin --profile kairos add `"link:$repoDir`""
+if (!$SkipDshProfile) {
+  Write-Step '6. Preparing the independent duplex profile'
+  if (!$cfg.dshExe -or !$cfg.dshCli) {
+    Write-Warning 'DSH not detected. Set dshExe and dshCli in the private config, then run duplex.ps1 setup.'
   }
+  & (Join-Path $scriptDir 'duplex.ps1') setup -ProfileName $ProfileName -Root $Root -ServerPort $ServerPort
 }
-
 Write-Step 'Setup complete'
-Write-Host 'Next steps:'
-Write-Host '  1. Run diagnostics:   .\scripts\kairos.cmd doctor'
-Write-Host '  2. Install task:      .\scripts\kairos.cmd install'
-Write-Host '  3. Start Kairos:      .\scripts\kairos.cmd start'
-Write-Host '  4. Status & Graph UI: .\scripts\kairos.cmd status-ui'
+Write-Host '  Check with .\scripts\doctor.ps1'
+Write-Host '  Use .\scripts\duplex.ps1 host to run DSH and the workbench without hardware.'
+Write-Host '  See docs\guide\windows.md for wireless, USB and Home setup.'

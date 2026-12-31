@@ -1,3 +1,4 @@
+import { buildMemoryGraph } from '../scripts/memory-graph.mjs'
 import { createServer } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -32,7 +33,7 @@ export function runSnapshot(rt: DuplexRuntime) {
     'firmwareBuild','display','displayBlocked','videoDisabled','videoChunks','videoReceived','videoDropped','deviceStats','foregroundBusy','videoConnected','audioStream','audioSeq','audioGaps','audioDuringPlay','frameAt',
     'frameSequence','duplex','observationIsolated']
   return {
-    study: rt.study?.status(),
+    study: rt.study?.status(), homePort: rt.opts.homePort ?? 3195,
     now, health: Object.fromEntries(Object.entries(rt.health).filter(([k]) => fields.includes(k))),
     household: rt.household ? { routerReady: rt.household.router.ready, busy: rt.household.router.active } : undefined,
     lookup: { ready: rt.searchAvailable, last: rt.lastLookup },
@@ -52,7 +53,7 @@ export function startRunPanel(rt: DuplexRuntime) {
   const server = createServer(async (req, res) => {
     const authority = '127.0.0.1:' + req.socket.localPort
     res.setHeader('cache-control', 'no-store')
-    res.setHeader('content-security-policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+    res.setHeader('content-security-policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
     res.setHeader('x-content-type-options', 'nosniff')
     res.setHeader('content-type', 'application/json; charset=utf-8')
     const fail = (status: number, error: string) => {
@@ -118,6 +119,12 @@ export function startRunPanel(rt: DuplexRuntime) {
         res.end(JSON.stringify(response))
         return
       }
+      if (req.method === 'GET' && (req.url === '/memory' || req.url === '/memory-graph.js')) {
+        const script = req.url === '/memory-graph.js'
+        res.setHeader('content-type', script ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8')
+        res.end(readFileSync(join(dirname(rt.opts.html), script ? 'memory-graph.js' : 'memory.html')))
+        return
+      }
       if (req.method === 'GET' && req.url === '/architecture') {
         const html = readFileSync(join(dirname(rt.opts.html), 'architecture.html'))
         res.setHeader('content-type', 'text/html; charset=utf-8')
@@ -148,6 +155,25 @@ export function startRunPanel(rt: DuplexRuntime) {
         if (text.length > 4096) return fail(413, '内容过长')
       }
       const payload = JSON.parse(text)
+      if (req.url === '/api/memory') {
+        const g = rt.control.grant
+        if (payload.action === 'graph') {
+          res.end(JSON.stringify(await buildMemoryGraph({ memoDir: rt.opts.memoDir })))
+          return
+        }
+        if (payload.action !== 'view') {
+          const op = z.discriminatedUnion('action', [
+            z.strictObject({ action: z.literal('remember'), epoch: z.number().int(), text: z.string().trim().min(1).max(1000),
+              tags: z.array(z.string().trim().min(2).max(48)).max(12) }),
+            z.strictObject({ action: z.literal('forget'), epoch: z.number().int(), id: z.string().min(1).max(80) }),
+          ]).parse(payload)
+          if (!g.active || op.epoch !== g.epoch) return fail(409, '家庭授权已变化')
+          if (op.action === 'remember') rt.memory.remember(g, op.text, op.tags, rt.control.now())
+          else if (!rt.memory.forget(g, op.id, rt.control.now())) return fail(409, '这条记忆已不可用')
+        }
+        res.end(JSON.stringify(rt.memory.view(g)))
+        return
+      }
       if (req.url === '/api/grant') rt.configure(payload)
       else if (req.url === '/api/study-scope' && rt.study) {
         const selection = z.strictObject({ dataset: z.enum(['special','A','B','home']), group: z.string().min(1).max(100).optional(),

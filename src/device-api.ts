@@ -5,13 +5,7 @@ import type { HarnessRequest, HarnessResult } from './harness-bridge.ts'
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { RuntimeLike } from './contracts.ts'
-import type { KeyValueState } from './data.ts'
-import type { EmergentServices } from './emergent-services.ts'
-import { ESP32_KIND } from './esp32-kind.ts'
 import { esp32UtteranceSchema, type Esp32UtteranceInput } from './esp32-voice.ts'
-import { factChannels, type FactStore } from './facts.ts'
-import { actionFor, expiredVisualAction, factPrefix } from './service-delivery.ts'
-import type { UnitLookup } from './units.ts'
 
 const DEVICE_UTTERANCE_PATH = '/kairos/api/esp32/utterance'
 const DEVICE_BARGE_IN_PATH = '/kairos/api/esp32/barge-in'
@@ -45,34 +39,8 @@ export interface DeviceEventOptions {
   utterance?: (input: Esp32UtteranceInput) => Promise<{ status: string; observationId?: string; releaseTurn?: boolean }>
   bargeIn?: (input: { deviceId: string; playbackId?: string; reason?: string; at?: string }) => void | Promise<void>
   gatewayToken?: string
-  playback?: {
-    state: KeyValueState
-    facts: Pick<FactStore, 'get'>
-    units: UnitLookup
-    services: Pick<EmergentServices, 'services'>
-  }
 }
 
-// The gateway asks again after TTS and immediately before sending audio. A Fact can
-// already be "done" because its Outbox entry was queued, so consult the raw receipt.
-function playbackAllowed(deps: NonNullable<DeviceEventOptions['playback']>, id: string, device: string): boolean {
-  const action = actionFor(deps.state, id)
-  if (!action || action.action !== 'voice' || action.cancelled || action.deliveredAt || action.interrupted || expiredVisualAction(action)
-    || !action.outboxIds.includes(id) || deps.state.get(factPrefix + action.factId) !== action.actionId) return false
-  const service = deps.services.services().find(s => s.serviceId === action.serviceId)
-  if (!service || service.action !== 'voice' || service.actor !== action.actor
-    || service.state !== 'completed' || action.runId !== [service.serviceId, service.revision, service.run].join('-')) return false
-  const fact = deps.facts.get(action.factId)
-  if (!fact || fact.unitId !== action.unitId || fact.serviceKey !== action.actionId
-    || fact.status === 'cancelled' || deps.units.get(action.unitId)?.status !== 'active') return false
-  return factChannels(fact).some(channel => {
-    const target = channel.address.device
-    return channel.source === ESP32_KIND && channel.address.requireAutonomous === 'true'
-      && (target === device || (target === 'kairos-szpi' && device === 'lckfb-szpi'))
-  })
-}
-
-/** The exact webServer route form that owns arbitrary HTTP methods, including POST. */
 export interface DeviceApiHost {
   register(route: {
     kind: 'exact'
@@ -168,8 +136,7 @@ export function registerDeviceApi(
       catch { await writeResponse(res, json({ ok: false, status: 'failed' }, 502)) }
     },
   })
-  const playback = options.playback
-  const disposePlayback = !playback && !options.permit ? undefined : webServer.register({
+  const disposePlayback = options.permit && webServer.register({
     kind: 'exact',
     path: DEVICE_PLAYBACK_PATH,
     handler: async (req, res) => {
@@ -189,7 +156,7 @@ export function registerDeviceApi(
           options.deviceStarted?.(body.id, body.deviceId, Math.round(body.startedAt)) === true
         return writeResponse(res, json({ recorded }))
       }
-      await writeResponse(res, json({ authorized: options.permit ? options.permit(body.id, body.deviceId) : !!playback && playbackAllowed(playback, body.id, body.deviceId) }))
+      await writeResponse(res, json({ authorized: options.permit!(body.id, body.deviceId) }))
     },
   })
   const bargeIn = options.bargeIn

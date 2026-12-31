@@ -3,7 +3,7 @@ import type { Source } from '../src/agreements.ts'
 import type { RuntimeLike } from '../src/contracts.ts'
 import { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { serviceContexts } from '../src/home-service-context.ts'
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { setup } from './run-fixture.ts'
 
 type Fixture = ReturnType<typeof setup>
@@ -13,13 +13,9 @@ const create = { kind: 'create', definition: {
 
 async function parse(h: Fixture, source: Source, draft: unknown) {
   const calls: { recent: { ref?: string; text: string }[]; current: { ref?: string } }[] = []
-  const planner = new RunPlanner({
-    model: 'fixture', visionModel: 'fixture', url: 'https://localhost.invalid', key: 'fixture',
-    fetcher: async (_url, options) => {
-      const body = JSON.parse(String(options?.body))
-      calls.push(JSON.parse(body.messages[1].content))
-      return Response.json({ choices: [{ message: { content: JSON.stringify(draft) } }] })
-    },
+  const planner = scriptedIntent(input => {
+    calls.push(input)
+    return draft
   })
   const plan = await planner.plan(source, {
     grant: h.control.grant, recent: h.store.plannerContext(h.control.grant, source),
@@ -124,12 +120,10 @@ it('keeps same-group context through a busy inbox and drops explicit private mes
   const inputs: { recent: { text: string; ref?: string }[] }[] = []
   const rt = new DuplexRuntime({
     root: h.root, owner: h.grant.owner, host: {} as RuntimeLike, notify() {}, port: 0, html: '', token: '',
-    intent: new RunPlanner({ key: 'fixture', model: 'fixture', visionModel: 'fixture', url: 'https://localhost.invalid',
-      fetcher: async (_url, options) => {
-        inputs.push(JSON.parse(JSON.parse(String(options?.body)).messages[1].content))
-        const draft = { ...create, evidence: [{ ref: 'M1', quote: '十五分钟' }] }
-        return Response.json({ choices: [{ message: { content: JSON.stringify(draft) } }] })
-      } }),
+    intent: scriptedIntent(input => {
+      inputs.push(input)
+      return { ...create, evidence: [{ ref: 'M1', quote: '十五分钟' }] }
+    }),
   })
   // Exercise the production inbox and planning queue without starting listeners or sensors.
   Object.assign(rt, { active: true, modeKnown: true })

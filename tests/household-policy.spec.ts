@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { buildOmniInstructionLoader } from '../scripts/esp32-device-gateway.mjs'
 import type { Agreement, Source } from '../src/agreements.ts'
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { definition, setup } from './run-fixture.ts'
 
 const policy = readFileSync(join('config', 'KAIROS_HOUSEHOLD.md'), 'utf8').trim()
@@ -22,14 +22,10 @@ async function plan(channel: Source['channel'], householdPolicy?: string, homeIn
     actor: h.grant.device, homeIntent,
   })
   const calls: { system: string; context: any }[] = []
-  const planner = new RunPlanner({
-    key: 'test', model: 'fixture', url: 'https://localhost.invalid', visionModel: 'fixture', householdPolicy,
-    fetcher: async (_url, options) => {
-      const { messages } = JSON.parse(String(options?.body))
-      calls.push({ system: messages[0].content, context: JSON.parse(messages[1].content) })
-      return Response.json({ choices: [{ message: { content: JSON.stringify({ kind: 'clarify', detail: '仅限本次吗？' }) } }] })
-    },
-  })
+  const planner = scriptedIntent((context, system) => {
+    calls.push({ system, context })
+    return { kind: 'clarify', detail: '仅限本次吗？' }
+  }, householdPolicy)
   const result = await planner.plan(source, { grant: h.grant, agreements, recent: [], runs: [] }, new AbortController().signal)
   expect(calls).toHaveLength(1)
   expect(result.kind).toBe('clarify')
@@ -49,17 +45,17 @@ it('shares the same household principles with the joint voice front and planner,
   expect(context.agreements[0].origin).toEqual({ createdFrom: 'feishu', updatedFrom: 'home', homeIntent: 'confirmed' })
   expect(context.agreements[1].origin).toEqual({ createdFrom: 'feishu' })
   expect(context.agreements[2]).not.toHaveProperty('origin')
-  const voice = await buildOmniInstructionLoader(join('config', 'prompts'), undefined, { household: true })
+  const voice = await buildOmniInstructionLoader(join('config', 'prompts'), { household: true })
   expect(voice).toContain(policy)
   expect(voice).toContain('当前仅负责 ESP32 现场语音')
   expect(voice).toContain('control_run')
 })
 
-it('keeps legacy planners and voice sessions independent from household policy', async () => {
+it('omits household policy in activity and voice turns when Home is disabled', async () => {
   const { system, context } = await plan('voice')
   expect(system).not.toContain(policy)
   expect(context.agreements[0]).not.toHaveProperty('origin')
-  const voice = await buildOmniInstructionLoader(join('config', 'prompts'), undefined)
+  const voice = await buildOmniInstructionLoader(join('config', 'prompts'))
   expect(voice).not.toContain(policy)
   expect(voice).toContain('control_run')
 })

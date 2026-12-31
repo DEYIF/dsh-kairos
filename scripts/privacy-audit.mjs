@@ -6,41 +6,28 @@ import { readFileSync } from 'node:fs'
 
 const limit = 1024 * 1024
 const publicDocs = new Set([
-  'README.md', 'README_zh.md', 'docs/guide/windows.md', 'docs/guide/windows_zh.md',
+  'README.md', 'README_zh.md', 'AGENTS.md', 'docs/guide/windows.md', 'docs/guide/windows_zh.md',
   'docs/guide/kairos.svg', 'config/PROMPTS.md', 'services/memo-rsi-service/README.md',
   'firmware/lckfb-szpi-idf-minimal/rtc_components/kairos_rtc/README.md',
 ])
 // Prompt templates are part of the executable configuration. Review new
 // templates explicitly so a note saved alongside them is private by default.
 const prompts = `
-  activity-tools classic-delivery classic-memory classic-perception classic-tool-feedback classic-voice
-  classic-worker-timebox home-legacy home-worker household-review household-tools inbox memo-extract
-  memo-gate omni-narrator omni-narrator-system omni-session omni-tools perception-image
-  perception-multi-image persona-default proactive-router rsi-curator run-intent study ticket unit vision
-  voice-front voice-task
-`.trim().split(/\s+/)
-const tools = `
-  availability_cancel availability_list availability_next availability_set
-  device_listen device_observe device_say device_sense duet_say
-  event_list event_upsert fact_cancel fact_deliver fact_link_event
-  fact_list fact_record fact_update feedback_record memory_apply
-  observation_get observation_list offer playbook_rollback
-  playbook_status report_list report_record rsi_reflect
-  service_feedback source_revoke unit_cancel unit_rebuild watch
-  work_request workspace_read workspace_search
+  activity-tools home-legacy home-worker household-review household-tools memo-extract memo-gate
+  omni-narrator omni-narrator-system omni-session omni-tools persona-default rsi-curator run-intent
+  study vision voice-front voice-task worker-timebox
 `.trim().split(/\s+/)
 for (const name of prompts) publicDocs.add('config/prompts/' + name + '.md')
-for (const name of tools) publicDocs.add('config/prompts/tools/kairos_' + name + '.md')
 
 const uiAssets = new Set([
   'config/architecture.html', 'config/duplex.html', 'config/home/index.html',
-  'scripts/status/index.html', 'scripts/status/architecture/index.html', 'scripts/status/story/index.html',
+  'config/memory.html',
   'config/home/scene.svg',
 ])
 const privatePath = [
   /(^|\/)(?:\.env(?:\..*)?|.*\.env(?:\..*)?|\.npmrc|\.pypirc|\.netrc|\.git-credentials|id_(?:rsa|ed25519)|\.offline-only)$/i,
   /(^|\/)(?:private|internal|\.tmp[^/]*|\.cache|\.venv|__pycache__|\.pytest_cache|vendor|node_modules|build|lib|dist|data|logs|coverage|promo|managed_components|\.esphome|\.pio|\.idea|\.vscode)(\/|$)/i,
-  /(^|\/)(?:usb\.json|home-preference\.json|nicknames\.json|allowed-users|selected-chat|frpc\.[^/]+|sdkconfig(?:\.old)?|dependencies\.lock|kairos_secrets\.h|secrets\.(?!yaml\.example$)[^/]+|credentials(?:\..*)?)$/i,
+  /(^|\/)(?:usb\.json|ledger\.json|home-preference\.json|nicknames\.json|allowed-users|selected-chat|frpc\.[^/]+|sdkconfig(?:\.old)?|dependencies\.lock|kairos_secrets\.h|secrets\.[^/]+|credentials(?:\..*)?)$/i,
   /(?:\.config\.json|\.local\.[^/]+|\.(?:pem|p12|key|pfx|crt|cer|token|internal|secret|log|lnk|pyc|pid|db|sqlite[^/]*|jsonl|zip|7z|tar|gz|bak|bin|exe))$/i,
 ]
 
@@ -48,7 +35,7 @@ function allowedPath(path) {
   if (privatePath.some(pattern => pattern.test(path)) || /[\x00-\x1f\\]/.test(path)) return false
   if (publicDocs.has(path) || uiAssets.has(path)) return true
   if (/^docs\//i.test(path) || /\.(?:html?|svg|mdx?|markdown|txt|rst|adoc|docx?|pptx?|xlsx?|pdf|rtf|odt|ipynb)$/i.test(path)) {
-    return /^(?:config\/(?:KAIROS_(?:PERSONA|HOUSEHOLD|ACTIVITY)|kairos-memory-rules)\.md|firmware\/[^/]+\/(?:main\/|rtc_components\/kairos_rtc\/)?CMakeLists\.txt|services\/memo-rsi-service\/requirements\.txt)$/.test(path)
+    return /^(?:config\/KAIROS_(?:PERSONA|HOUSEHOLD|ACTIVITY)\.md|firmware\/[^/]+\/(?:main\/|rtc_components\/kairos_rtc\/)?CMakeLists\.txt|services\/memo-rsi-service\/requirements\.txt)$/.test(path)
   }
   return true
 }
@@ -140,10 +127,7 @@ function scanTree(ref, label) {
         scanText(label, path, bytes.toString('latin1'))
         continue
       }
-      // These two original BSP files contain damaged UTF-8 in comments.
-      // Decode with replacement and scan the source just like other text.
-      const bsp = /^firmware\/lckfb-szpi-idf-minimal\/main\/esp32_s3_szp\.[ch]$/.test(path)
-      if ((!isUtf8(bytes) && !bsp) || bytes.includes(0)) report(label, path, 'unexpected binary or encoding')
+      if (!isUtf8(bytes) || bytes.includes(0)) report(label, path, 'unexpected binary or encoding')
       else scanText(label, path, bytes.toString('utf8'))
     }
   }

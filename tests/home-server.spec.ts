@@ -7,7 +7,7 @@ import { readHomePreference } from '../scripts/home/preference.mjs'
 import { startHome } from '../scripts/home/server.mjs'
 import type { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { startRunPanel } from '../src/run-panel.ts'
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { definition, setup } from './run-fixture.ts'
 
 // Real loopback H5 and panel servers + temporary SQLite, with no device, external
@@ -21,8 +21,7 @@ async function app() {
   onTestFinished(() => vi.unstubAllEnvs())
   const plans: unknown[] = []
   const prompts: { text: string; context: string }[] = []
-  const planner = new RunPlanner({ key: 'test', url: 'http://127.0.0.1', model: 'test', visionModel: 'test',
-    fetcher: async () => Response.json({ choices: [{ message: { content: JSON.stringify(plans.shift()) } }] }) })
+  const planner = scriptedIntent(() => plans.shift())
   const homeController = {
     create: async (input: unknown) => input,
     resolveAgent: async (id: string) => ({ agent: {

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { memoryPrompt, scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
+import { scanInbox, watchInbox, type InboxMessage } from '../src/inbox.ts'
 import { enrichMessage, feishuPolicy, normalize } from '../scripts/feishu-input.mjs'
 import { createDeliveries } from '../scripts/feishu-delivery.mjs'
 import { writeInboxMessage } from '../scripts/inbox-file.mjs'
@@ -74,20 +74,16 @@ describe('Feishu source attribution', () => {
     await writeInboxMessage(root, 'feishu', original)
     await writeInboxMessage(root, 'feishu', { ...original, groupNickname: 'edited history' })
     const [previous] = (await scanInbox(root)).messages
-    const current = { ...previous!, id: 'om_later', groupNickname: 'New alias', text: 'Second words' }
-    const prompt = memoryPrompt([current], undefined, {
-      recent: [previous!, { ...current, conversation: 'oc_elsewhere', text: 'forbidden chat' },
-        { ...current, appId: 'another', text: 'forbidden app' }, { ...current, tenantKey: 'other', text: 'forbidden tenant' }],
-    })
-    expect(prompt).toContain('Initial alias')
-    expect(prompt).toContain('New alias')
-    expect(prompt).not.toMatch(/forbidden|edited history/)
+    expect(previous).toMatchObject({ groupNickname: 'Initial alias', text: 'First words' })
+    await writeInboxMessage(root, 'feishu', { ...original, id: 'om_later', groupNickname: 'New alias', text: 'Second words' })
+    const next = (await scanInbox(root)).messages
+    expect(next.map(m => m.groupNickname)).toEqual(['Initial alias', 'New alias'])
     const other = await enrichMessage({ ...original, groupNickname: undefined, sender: 'ou_other' }, { cli })
     expect(other.groupNickname).toBeUndefined()
     expect(other.groupNicknameSource).toBe('unavailable')
   })
 
-  it('retries run ownership and keeps all claimed messages out of the legacy prompt, history and callbacks', async () => {
+  it('retries failed messages and commits each successful handoff only once', async () => {
     const root = dir()
     for (const [suffix, text] of [['a', 'private-one'], ['b', 'ordinary'], ['c', 'private-two']]) {
       await writeInboxMessage(root, 'feishu', { ...message, id: 'om_' + suffix, text })
@@ -97,22 +93,16 @@ describe('Feishu source attribution', () => {
       config: () => ({ dir: root, batchSize: 3 }), report: vi.fn(), state: {
         get: (key: string) => values.get(key), set: (key: string, v: unknown) => values.set(key, v), keys: () => [],
       } }
-    const prompt = vi.fn()
-    const onInboundBatch = vi.fn()
-    const onRunInput = vi.fn(async (m: InboxMessage) => m.id !== 'om_b')
+    const onRunInput = vi.fn(async (_m: InboxMessage) => true)
     onRunInput.mockRejectedValueOnce(new Error('temporary'))
     const c = new AbortController()
-    const work = watchInbox({ ctx: ctx as never, host: { sessions: { prompt } } as never,
-      signal: c.signal, intervalMs: 10, onRunInput, onInboundBatch })
+    const work = watchInbox({ ctx: ctx as never, signal: c.signal, intervalMs: 10, onRunInput })
     try {
-      await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1), { timeout: 4000 })
+      await vi.waitFor(() => expect(onRunInput).toHaveBeenCalledTimes(4))
       await writeInboxMessage(root, 'feishu', { ...message, id: 'om_d', text: 'next' })
-      onRunInput.mockResolvedValueOnce(false)
-      await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(2), { timeout: 4000 })
-      expect(JSON.stringify(prompt.mock.calls)).not.toContain('private-')
-      expect(JSON.stringify(onInboundBatch.mock.calls)).not.toContain('private-')
-      expect(prompt.mock.calls[1]![2]).toContain('ordinary')
+      await vi.waitFor(() => expect(onRunInput).toHaveBeenCalledTimes(5))
       expect(onRunInput.mock.calls.map(([m]) => m.id)).toEqual(['om_a', 'om_a', 'om_b', 'om_c', 'om_d'])
+      expect(values.get('kairos-inbox:run:feishu:om_d')).toBe('owned')
     } finally { c.abort(); await work }
   })
 })

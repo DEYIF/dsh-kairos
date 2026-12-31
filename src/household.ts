@@ -3,13 +3,14 @@ import { definitionSchema, duration, type Agreement, type Grant, type Source } f
 import type { DuplexRuntime } from './duplex-runtime.ts'
 import { homeAgreements } from './home-agreements.ts'
 import { homeChat } from './home-chat.ts'
+import { MemorySearch } from './global-memory.ts'
 import { householdRows, memoryMatcher } from './household-memory.ts'
 import { HouseholdGraph, taskLinks } from './household-graph.ts'
 import { promptText } from './prompt-text.ts'
 import { HouseholdRouter, type HouseholdDecision, type HouseholdRequest } from './household-router.ts'
 import { HouseholdWorker } from './household-worker.ts'
 import type { HomeEntry } from './run-store.ts'
-import type { ToolContext } from './tools.ts'
+import type { ToolContext } from './contracts.ts'
 import type { openArchive } from '../scripts/home/archive.mjs'
 
 const hour = 3_600_000
@@ -88,7 +89,15 @@ export class Household {
   private entries(g: Grant, includeStudy = false) {
     const hidden = this.rt.store.unshared(g.epoch)
     const studyId = includeStudy && this.rt.study?.current()?.id
-    return this.rt.store.list('home', g.epoch, 500).filter(e => (!e.study || e.study === studyId) && this.visible(e, g, hidden))
+    // Memory-based replies appear only in the paired UI, never in later prompts or reviews.
+    let permitted: Set<string> | undefined
+    return this.rt.store.list('home', g.epoch, 500).filter(e => {
+      if ((e.study && e.study !== studyId) || !this.visible(e, g, hidden)) return false
+      if (!e.memoryIds?.length) return true
+      if (!includeStudy) return false
+      permitted ??= new Set(this.rt.memory.list(g).map(m => m.id))
+      return e.memoryIds.every(id => permitted!.has(id))
+    })
       .map(e => e.role === 'assistant' && e.announcementId
         ? { ...e, text: this.rt.homeDevice.receipt(g.epoch, e.announcementId) } : e)
   }
@@ -97,6 +106,27 @@ export class Household {
     const { control, opts } = this.rt
     const g = control.grant
     if (!g.active || g.epoch !== epoch || this.closed) throw new Error('授权已变化')
+    // Parse the paired user's exact command locally. A model, quoted context or group event cannot create a note.
+    const command = input?.text.trim().match(/^(记住|忘记)[：:]\s*(.+)$/s)
+    if (command) {
+      if (this.router.active || this.preparing) throw new Error('上一轮正在处理')
+      const content = command[2]!.trim()
+      const at = control.now()
+      this.rt.store.atomic(() => {
+        let text: string
+        if (command[1] === '记住') {
+          this.rt.memory.remember(g, content, [], at)
+          text = '已存入当前家庭的长期记忆。'
+        } else {
+          const found = this.rt.memory.list(g).filter(m => m.source === 'note' && m.text === clean(content))
+          const removed = found.length === 1 && this.rt.memory.forget(g, found[0]!.id, at)
+          text = removed ? '已删除这条长期记忆。' : '未找到唯一匹配的笔记，请在本机记忆页核对。'
+        }
+        this.rt.store.save('home', { id: randomUUID(), epoch, at, role: 'assistant', text })
+      })
+      // No echo of the private command in history. Release the App composer immediately.
+      return { ok: true, accepted: true, completed: true }
+    }
     if (input && await this.rt.study?.home(epoch, input.text)) return { ok: true, accepted: true }
     // Preserve the pre-Router private conversation without ever reading the
     // shared master's log into Home. Only our own delivery receipts are added.
@@ -153,8 +183,9 @@ export class Household {
     const review = !input
     const voiceSession = input && this.rt.homeDevice.session()
     const runs = new Set<string>()
+    const longTerm = new MemorySearch(this.rt.memory, g)
     const stillValid = () => {
-      if (this.closed) return false
+      if (this.closed || !longTerm.valid()) return false
       const current = control.grant
       if (!current.active || current.epoch !== epoch || current.since !== g.since || current.device !== g.device ||
         current.owner !== g.owner || current.appId !== g.appId || current.tenantKey !== g.tenantKey || current.chat !== g.chat ||
@@ -197,15 +228,22 @@ export class Household {
       const read = (decision?: HouseholdDecision) => {
         const related = decision?.action === 'expand' ? decision.relatedTo : undefined
         const query = related ? {} : { query: decision?.text, queries: decision?.queries }
-        const { runs: found, parentIds, ...memory } = graph.read(query, related, related ? seen.get(related)?.id : undefined)
+        const parent = related ? seen.get(related) : undefined
+        const match = related?.startsWith('M') ? (text: string) => longTerm.matches(related, text) : undefined
+        const { runs: found, parentIds, ...memory } = graph.read(query, related, parent?.id, match)
+        const global = input && decision ? longTerm.read(query, related, related ? parent?.text ?? graph.context(related) : undefined) : undefined
+        if (global) memory.links.push(...global.links)
         for (const id of found) runs.add(id)
         const matcher = memoryMatcher(query)
         const results = !decision ? [] : parents.map(e => ({ e, rank: related
-          ? Number(!!parentIds?.has(e.id)) : matcher.score(e.text) }))
+          ? Number(!!parentIds?.has(e.id) || !!match?.(e.text)) : matcher.score(e.text) }))
           .filter(hit => hit.rank).sort((a, b) => b.rank - a.rank).slice(0, 6).map(hit => excerpt(hit.e))
         const past = [...seen].filter(([ref]) => ![...history, ...results].some(e => e.ref === ref))
           .map(([ref, e]) => ({ ref, at: e.at, text: clean(e.text).slice(0, 90) }))
-        return { ...memory, parents: [...results, ...past] }
+        if (related && match) for (const parent of results) {
+          if (parent.ref) memory.links.push({ from: related, to: parent.ref, relation: 'entity', entity: match(parent.text) })
+        }
+        return { ...memory, parents: [...results, ...past], ...(global && { global }) }
       }
       const packet = {
         mode: review ? 'review' : 'chat', trigger, feedback, current: input?.text, now: new Date(at).toISOString(),
@@ -226,7 +264,7 @@ export class Household {
         if (!value || (review && recent.some(e => e.role === 'assistant' &&
           (fields.suggestion ? fields.suggestion === e.suggestion : e.text === value)))) return
         store.save('home', { id: 'reply:' + id, epoch, role: 'assistant', at: control.now(), text: value,
-          proactive: review, runs: [...runs], ...fields })
+          proactive: review, runs: [...runs], ...(longTerm.used && { memoryIds: longTerm.ids }), ...fields })
       }
       const handle = (decision: HouseholdDecision) => {
         if (!stillValid() || decision.id !== id || settled) throw new Error('请求已变化')
@@ -238,6 +276,9 @@ export class Household {
         }
         settled = true
         if (review && ['quiet', 'revise', 'delegate', 'preference', 'announce'].includes(action)) return
+        if (longTerm.used && action !== 'reply') {
+          return say('本轮查阅了私有记忆，只能在这里回答。执行操作请单独提出。')
+        }
         const speech = !!input && asksForSpeech(input.text)
         if (action === 'announce') {
           if (!speech || !text || searched || decision.references?.length || decision.definition || decision.target)

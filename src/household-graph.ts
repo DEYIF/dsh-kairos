@@ -6,6 +6,7 @@ import type { RunStore } from './run-store.ts'
 import { voiceTasks } from './voice-task.ts'
 
 type Row = HouseholdMemoryItem
+const searchable = (row: Row) => [row.activity, row.topic, row.text, row.answer, row.label, row.reason].filter(Boolean).join(' ')
 type GroupClue = { channel: string; text?: string; nickname?: string; at: number; source?: string }
 const digest = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex').slice(0, 32)
 const clean = (text: string) => text.replace(/\b(?:ou|oc|om|on|cli)_[\w-]+/gi, '[已隐藏]').trim()
@@ -90,10 +91,20 @@ export class HouseholdGraph {
     if (item) return sceneRef(item)
   }
 
-  read(query: MemoryQuery, relatedTo?: string, parentId?: string) {
+  context(ref: string) {
+    const row = this.shown.get(ref)
+    if (row) return searchable(row)
+    if (ref.startsWith('A')) {
+      const rule = this.rules[Number(ref.slice(1)) - 1]?.definition
+      if (rule) return [rule.title, rule.subject, rule.startWhen, ...rule.goals.map(g => g.label)].join(' ')
+    }
+  }
+
+  read(query: MemoryQuery, relatedTo?: string, parentId?: string, matchEntity?: (text: string) => string | undefined) {
     const anchor = relatedTo && this.shown.get(relatedTo)
     const agreement = relatedTo?.startsWith('A') ? this.rules[Number(relatedTo.slice(1)) - 1]?.id : undefined
     const relation = (row: Row) => {
+      if (matchEntity?.(searchable(row))) return 'entity'
       if (agreement && agreement === row.agreementId) return 'service'
       if (agreement && this.premises.get(agreement)?.has(sceneRef(row).id)) return 'premise'
       if (parentId && row.agreementId && this.premises.get(row.agreementId)?.has(parentId)) return 'premise'
@@ -110,7 +121,7 @@ export class HouseholdGraph {
       const edge = relation(row)
       return edge === 'task' || edge === 'premise' ? 2 : ['service', 'report', 'feishu'].includes(row.kind) ? 1 : 0
     } : undefined)
-    const links: { from: string; to: string; relation: string }[] = []
+    const links: { from: string; to: string; relation: string; entity?: string }[] = []
     const scene = selected.items.map(row => {
       const { runId, turnId, eventId, agreementId, ...details } = row
       const key = sceneRef(row).id
@@ -118,7 +129,8 @@ export class HouseholdGraph {
       this.aliases.set(key, ref)
       this.shown.set(ref, row)
       const edge = relatedTo && relation(row)
-      if (edge && relatedTo) links.push({ from: relatedTo, to: ref, relation: edge })
+      if (edge && relatedTo) links.push({ from: relatedTo, to: ref, relation: edge,
+        ...(edge === 'entity' && { entity: matchEntity?.(searchable(row)) }) })
       const rule = this.rules.findIndex(a => a.id === agreementId)
       return { ...details, ref, ...(rule >= 0 && { service: 'A' + (rule + 1) }) }
     })

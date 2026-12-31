@@ -197,3 +197,25 @@ export interface RuntimeLike {
     }): Promise<{ applied: boolean; revision: number; effect: 'next-request' }>
   }
 }
+
+export interface RelayMessage {
+  id: string
+  source: { kind: string; form?: string }
+  content?: readonly { type: string; text?: string }[]
+}
+
+interface AgentLike {
+  id: string
+  session?: { id: string }
+  ctx: { tools: { register(definition: Record<string, unknown>): () => void } }
+}
+
+export interface ToolContext {
+  on(event: 'agent/created', listener: (payload: { agent: AgentLike }) => void): (() => void) | void
+  on(event: 'agent/status', listener: (payload: { agent: AgentLike; status: string }) => void): (() => void) | void
+  on(event: 'session/event', listener: (session: { id: string }, event: {
+    type: string
+    data?: RelayMessage
+  }) => void): (() => void) | void
+  agents: { get(id: string): AgentLike | undefined }
+}

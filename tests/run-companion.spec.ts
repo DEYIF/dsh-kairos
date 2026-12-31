@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { planSchema } from '../src/agreements.ts'
@@ -29,11 +29,18 @@ describe('Kairos persona and proactive companion', () => {
     expect(companion.nextCheer(h.run(run),h.now)).toBeUndefined()
   })
 
-  it('loads the default config/KAIROS_PERSONA.md definition', () => {
-    const persona = loadPersona(join(process.cwd(), 'config', 'KAIROS_PERSONA.md'))
-    expect(persona.loaded).toBe(true)
-    expect(persona.text).toContain('话痨')
-    expect(persona.text).toContain('呼吸感')
+  it('reloads an edited persona and falls back when the file is missing or empty', () => {
+    const h = setup({}, true)
+    const file = join(h.root, 'KAIROS_PERSONA.md')
+    expect(loadPersona(file).loaded).toBe(false)
+    writeFileSync(file, '# 测试角色\n使用短句。')
+    expect(loadPersona(file)).toMatchObject({ loaded: true, title: '测试角色', text: '# 测试角色\n使用短句。' })
+    writeFileSync(file, '# 更新角色\n放慢语速。')
+    utimesSync(file, new Date(h.now), new Date(h.now))
+    expect(loadPersona(file)).toMatchObject({ title: '更新角色', text: '# 更新角色\n放慢语速。' })
+    writeFileSync(file, '  ')
+    expect(loadPersona(file).text).toBe(loadPersona().text)
+    expect(loadPersona(join(process.cwd(), 'config', 'KAIROS_PERSONA.md')).loaded).toBe(true)
   })
 
   it('triggers 5-minute cheer, sustained distraction-free praise, and personal-best congrats with cooldown and guards', async () => {

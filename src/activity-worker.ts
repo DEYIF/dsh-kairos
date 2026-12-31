@@ -4,8 +4,8 @@ import { z } from 'zod'
 import type { RuntimeLike } from './contracts.ts'
 import type { Esp32MemoryFrame } from './esp32-kind.ts'
 import type { HarnessVision } from './harness-vision.ts'
-import type { RelayMessage } from './inbox-source.ts'
-import type { ToolContext } from './tools.ts'
+import type { RelayMessage } from './contracts.ts'
+import type { ToolContext } from './contracts.ts'
 
 export interface ActivityEvent {
   runId: string

@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import type { Esp32MemoryFrame } from './esp32-kind.ts'
 import type { Reading } from './run-control.ts'
-import type { ToolContext } from './tools.ts'
+import type { ToolContext } from './contracts.ts'
 
 export const VISION_UNAVAILABLE = '画面判断超时或返回结果无效'
 type Check = { id: string; condition: string }

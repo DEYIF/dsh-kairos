@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Local authenticated Feishu bridge. Group intake requires a selected and allowlisted chat.
+/** Local authenticated Feishu bridge. Intake respects the active single-chat or all-groups grant.
  * Outbound delivery is private and rechecks the live recipient file before each part. */
 import { spawn } from 'node:child_process'
 import { timingSafeEqual } from 'node:crypto'
@@ -31,7 +31,7 @@ const env = process.env
 const split = v => (v ?? '').split(',').map(s => s.trim()).filter(Boolean)
 const policy = feishuPolicy(env, new Set(split(option('--chats') ?? env.KAIROS_FEISHU_CHATS)))
 const profiles = ['', ...split(env.KAIROS_FEISHU_NICKNAME_PROFILES)]
-const sendPort = Number(option('--send-port') ?? env.KAIROS_FEISHU_SEND_PORT ?? 8788)
+const sendPort = Number(option('--send-port') ?? env.KAIROS_FEISHU_SEND_PORT ?? 8898)
 const token = (env.KAIROS_FEISHU_SEND_TOKEN ?? '').trim()
 if (!Number.isInteger(sendPort) || sendPort < 1 || sendPort > 65535 || !token) {
   console.error('[feishu-bridge] 需要合法端口和 KAIROS_FEISHU_SEND_TOKEN。')

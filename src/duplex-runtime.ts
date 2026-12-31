@@ -7,11 +7,12 @@ import { performance } from 'node:perf_hooks'
 import { z } from 'zod'
 import { fail, ok, trusted, type Grant, type Result, type Source } from './agreements.ts'
 import type { RuntimeLike, OutboundMessage, SourceContextLike, TriggerLike } from './contracts.ts'
-import type { ToolContext } from './tools.ts'
+import type { ToolContext } from './contracts.ts'
 import { HomeDevice } from './home-device.ts'
 import { StudyService } from './study/service.ts'
 import { requestStudyStyle } from './study/style-agent.ts'
 import { protectedRequest, relatedStudy } from './study/intent.ts'
+import { GlobalMemory } from './global-memory.ts'
 import { Household } from './household.ts'
 import type { RunCommand } from './device-api.ts'
 import { readEsp32Health, resolveEsp32SendUrl, type Esp32Health } from './esp32-kind.ts'
@@ -41,9 +42,11 @@ interface Options {
   root: string
   html: string
   port: number
+  homePort?: number
   token: string
   owner?: string
   personaPath?: string
+  memoDir?: string
   toolContext?: ToolContext
   visionModel?: string
   intent?: Pick<RunIntent, 'plan'>
@@ -56,6 +59,7 @@ const bindingInput = shareInput.extend({
 export class DuplexRuntime {
   readonly control: RunControl
   readonly store: RunStore
+  readonly memory: GlobalMemory
   readonly delivery: RunDelivery
   readonly planner: Pick<RunIntent, 'plan'>
   readonly router: HouseholdRouter
@@ -97,6 +101,7 @@ export class DuplexRuntime {
     catch { this.chats = [] }
     this.store = new RunStore(join(opts.root, 'runs.sqlite'))
     this.control = new RunControl(this.store, this.now)
+    this.memory = new GlobalMemory(this.store, opts.memoDir, this.now)
     const g = this.store.get('grant')
     if (!g || g.owner !== opts.owner || (g.chat && g.chat !== '*' && !this.chats.some(c => c.id === g.chat)))
       this.control.setGrant({ device: process.env.KAIROS_PRIMARY_DEVICE || 'lckfb-szpi', owner: opts.owner,

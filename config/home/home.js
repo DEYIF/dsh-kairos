@@ -588,7 +588,11 @@ composer.onsubmit = async e => {
   message.oninput()
   drawChat(true)
   try {
-    await api('chat',{text, run:oldRef?.run,turnId:oldRef?.turnId})
+    const result = await api('chat',{text, run:oldRef?.run,turnId:oldRef?.turnId})
+    if (result.completed) {
+      pending=undefined
+      if (!locked && page==='chat') drawChat(true)
+    }
     void study.refresh(true)
     chatError=''
   } catch(e) {
@@ -601,7 +605,7 @@ composer.onsubmit = async e => {
   } finally {
     posting=false
     updateComposer()
-    if (pending) await refreshChat()
+    if (pending || !chatError) await refreshChat()
   }
 }
 document.addEventListener('click', async event=>{

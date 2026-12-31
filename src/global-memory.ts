@@ -1,0 +1,115 @@
+import { randomUUID } from 'node:crypto'
+import type { Grant } from './agreements.ts'
+import { memoryMatcher, type MemoryQuery } from './household-memory.ts'
+import { binding, labels, MemoLedger, normalize, safeText, type MemoryItem } from './memo-ledger.ts'
+import type { RunStore } from './run-store.ts'
+
+export interface MemoryRecord {
+  id: string
+  at: number
+  epoch: number
+  binding: string
+  note?: { text: string; entities: string[] }
+}
+
+export function mentions(text: string, entity: string) {
+  const term = normalize(entity)
+  const value = normalize(text)
+  if (!term || !value.includes(term)) return false
+  if (/^[a-z0-9_]+$/.test(term)) return value.split(/[^a-z0-9_]+/).includes(term)
+  return true
+}
+
+export function sharedEntities(a: MemoryItem, b: MemoryItem) {
+  const tags = new Set(b.entities.map(normalize))
+  return labels([...a.entities.filter(e => tags.has(normalize(e)) || mentions(b.text, e)),
+    ...b.entities.filter(e => mentions(a.text, e))])
+}
+
+/** Durable notes require an explicit user operation. Transcripts stay in their expiring archive. */
+export class GlobalMemory {
+  private ledger = new MemoLedger()
+  constructor(private store: RunStore, private memoDir?: string, private now = Date.now) {}
+
+  private current(g: Grant) {
+    const current = this.store.get('grant')
+    return !!current?.active && !!g.active && current.observe === g.observe && binding(current) === binding(g)
+  }
+
+  list(g: Grant): MemoryItem[] {
+    if (!this.current(g)) return []
+    const owner = binding(g)
+    const entries = this.store.list('memory', g.epoch).filter(m => m.binding === owner)
+    const hidden = new Set(entries.filter(m => !m.note).map(m => m.id))
+    const notes: MemoryItem[] = entries.flatMap(m => m.note ? [{ ...m.note, source: 'note', id: m.id, at: m.at }] : [])
+    const memo = this.ledger.read(this.memoDir, g).filter(m => m.at <= this.now() && !hidden.has(m.id))
+    return [...notes, ...memo].sort((a, b) => b.at - a.at)
+  }
+
+  remember(g: Grant, content: string, tags: string[], at: number) {
+    const text = safeText(content)
+    if (!this.current(g) || !text || text.length > 1000 || !Number.isSafeInteger(at) || at < g.since) throw new Error('无法保存记忆')
+    const entities = labels([...tags, ...Array.from(text.matchAll(/(?:^|\s)#([\p{L}\p{N}_-]{2,48})/gu), m => m[1])])
+    const duplicate = this.list(g).find(m => m.source === 'note' && m.text === text &&
+      JSON.stringify(m.entities) === JSON.stringify(entities))
+    if (duplicate) return duplicate.id
+    const id = randomUUID()
+    this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id, note: { text, entities } })
+    return id
+  }
+
+  forget(g: Grant, id: string, at: number) {
+    const item = this.list(g).find(m => m.id === id)
+    if (!item) return false
+    if (item.source === 'note') this.store.deleteNote(g.epoch, id)
+    // A ledger is owned by Memo-RSI. Hide only the selected revision in this binding.
+    else this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id })
+    return true
+  }
+
+  view(g: Grant) {
+    const items = this.list(g)
+    return { epoch: g.epoch, active: g.active, items }
+  }
+}
+
+/** Request-local aliases. Only explicit search/expand calls can put long-term evidence in a private packet. */
+export class MemorySearch {
+  private shown = new Map<string, MemoryItem>()
+  constructor(private memory: GlobalMemory, private grant: Grant) {}
+
+  get ids() { return [...this.shown.values()].map(row => row.id) }
+  get used() { return this.shown.size > 0 }
+
+  valid() {
+    if (!this.used) return true
+    const available = new Set(this.memory.list(this.grant).map(row => row.id))
+    return this.ids.every(id => available.has(id))
+  }
+
+  matches(ref: string, text: string) {
+    return this.shown.get(ref)?.entities.find(entity => mentions(text, entity))
+  }
+
+  read(query: MemoryQuery, ref?: string, context?: string) {
+    const anchor = ref && this.shown.get(ref)
+    const links: { from: string; to: string; relation: string; entity: string }[] = []
+    const matcher = memoryMatcher(query)
+    const ranked = this.memory.list(this.grant).flatMap(row => {
+      if (anchor && anchor.id === row.id) return []
+      const entities = anchor ? sharedEntities(anchor, row) : ref && context ?
+        row.entities.filter(e => mentions(context, e)) : []
+      const rank = ref ? entities.length : matcher.terms.length ? matcher.score([row.text, ...row.entities].join(' ')) : 0
+      return rank ? [{ row, rank, entity: entities[0] }] : []
+    }).sort((a, b) => b.rank - a.rank || b.row.at - a.row.at)
+    const items = ranked.slice(0, 6).map(({ row, entity }) => {
+      const alias = [...this.shown].find(([, m]) => m.id === row.id)?.[0] ?? 'M' + (this.shown.size + 1)
+      this.shown.set(alias, row)
+      if (ref && entity) links.push({ from: ref, to: alias, relation: 'entity', entity })
+      return { ref: alias, at: row.at, source: row.source, text: row.text.slice(0, 460).toWellFormed(), entities: row.entities }
+    })
+    const prior = [...this.shown].filter(([ref]) => !items.some(i => i.ref === ref))
+      .map(([ref, row]) => ({ ref, source: row.source, text: row.text.slice(0, 90).toWellFormed(), at: row.at }))
+    return { items, prior, links, truncated: ranked.length > items.length }
+  }
+}

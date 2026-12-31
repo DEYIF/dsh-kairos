@@ -6,7 +6,7 @@ import { planSchema, type Agreement } from '../src/agreements.ts'
 import type { DuplexRuntime } from '../src/duplex-runtime.ts'
 import { homeAgreements } from '../src/home-agreements.ts'
 import { RunCompanion } from '../src/run-companion.ts'
-import { RunPlanner } from './legacy-planner.ts'
+import { scriptedIntent } from './helpers/intent.ts'
 import { definition, setup } from './run-fixture.ts'
 
 function fixture() {
@@ -14,8 +14,8 @@ function fixture() {
   const archive = openArchive(h.root, { now: () => h.now })
   onTestFinished(() => archive.close())
   const plans: unknown[] = []
-  const ask = vi.fn(async () => Response.json({ choices: [{ message: { content: JSON.stringify(plans.shift()) } }] }))
-  const planner = new RunPlanner({ key: 'fixture', model: 'fixture', visionModel: 'fixture', url: 'http://127.0.0.1', fetcher: ask })
+  const ask = vi.fn(() => plans.shift())
+  const planner = scriptedIntent(ask)
   const rt = { control: h.control, store: h.store, opts: { root: h.root }, planner,
     companion: new RunCompanion(h.control, { decide: async () => ({ action: 'quiet' }) }) } as unknown as DuplexRuntime
   const read = () => homeAgreements(rt, h.control.grant.epoch) as Promise<any>

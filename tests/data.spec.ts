@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { JsonState, migrateLegacyFiles, migrateLegacyState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext, type KeyValueState } from '../src/data.ts'
+import { JsonState, prepareConfigDir, prepareDataDir, resolveConfigDir, resolveDataDir, scopedContext, type KeyValueState } from '../src/data.ts'
 import type { SourceContextLike } from '../src/contracts.ts'
 
 class MemoryState implements KeyValueState {
@@ -71,12 +71,12 @@ describe('prepareDataDir', () => {
   it('creates only runtime directories and leaves prompts to configDir', () => {
     const dir = tempDir()
     prepareDataDir(join(dir, 'data'))
-    for (const name of ['work', 'tts', 'kairos-inbox', 'outbox', 'logs', 'run']) {
+    for (const name of ['kairos-inbox', 'outbox', 'logs', 'run']) {
       expect(existsSync(join(dir, 'data', name))).toBe(true)
     }
     expect(existsSync(join(dir, 'data', 'prompts'))).toBe(false)
     prepareConfigDir(join(dir, 'config'))
-    expect(existsSync(join(dir, 'config', 'prompts', 'tools'))).toBe(true)
+    expect(existsSync(join(dir, 'config', 'prompts'))).toBe(true)
   })
 })
 
@@ -84,11 +84,11 @@ describe('JsonState', () => {
   it('persists atomic keyed values and filters by prefix', () => {
     const file = join(tempDir(), 'state.json')
     const state = new JsonState(file)
-    state.set('kairos-memory:fact:1', { id: '1' })
+    state.set('kairos-worker:nudged:1', { id: '1' })
     state.set('kairos-inbox:seen:1', true)
-    expect(state.keys('kairos-memory:')).toEqual(['kairos-memory:fact:1'])
+    expect(state.keys('kairos-worker:')).toEqual(['kairos-worker:nudged:1'])
     const reloaded = new JsonState(file)
-    expect(reloaded.get('kairos-memory:fact:1')).toEqual({ id: '1' })
+    expect(reloaded.get('kairos-worker:nudged:1')).toEqual({ id: '1' })
     expect(JSON.parse(readFileSync(file, 'utf8'))).toHaveProperty('kairos-inbox:seen:1')
   })
 
@@ -99,44 +99,6 @@ describe('JsonState', () => {
     const state = new JsonState(file)
     expect(state.keys('')).toEqual([])
     expect(existsSync(join(dir, 'state.json'))).toBe(true)
-  })
-})
-
-describe('migrateLegacyState', () => {
-  it('copies only known prefixes once', () => {
-    const source = new MemoryState()
-    source.set('kairos-memory:fact:1', { id: '1' })
-    source.set('kairos-inbox:seen:1', true)
-    source.set('unrelated', true)
-    const targetFile = join(tempDir(), 'state.json')
-    const target = new JsonState(targetFile)
-    expect(migrateLegacyState([source], target)).toBe(2)
-    expect(target.get('kairos-memory:fact:1')).toEqual({ id: '1' })
-    expect(target.get('unrelated')).toBeUndefined()
-    expect(migrateLegacyState([source], target)).toBe(0)
-  })
-})
-
-describe('migrateLegacyFiles', () => {
-  it('copies prompt overrides to config once and removes the old data copy', () => {
-    const source = tempDir()
-    const data = tempDir()
-    const config = tempDir()
-    mkdirSync(join(source, 'prompts', 'tools'), { recursive: true })
-    writeFileSync(join(source, 'prompts', 'inbox.md'), 'old-inbox', 'utf8')
-    writeFileSync(join(source, 'prompts', 'tools', 'kairos_fact_record.md'), 'old-tool', 'utf8')
-    writeFileSync(join(source, 'kairos-memory-rules.md'), 'old-rules', 'utf8')
-    mkdirSync(join(data, 'prompts'), { recursive: true })
-    writeFileSync(join(data, 'prompts', 'legacy.md'), 'legacy-data', 'utf8')
-    prepareDataDir(data)
-    prepareConfigDir(config)
-    expect(migrateLegacyFiles(source, data, config)).toBe(4)
-    expect(readFileSync(join(config, 'prompts', 'inbox.md'), 'utf8')).toBe('old-inbox')
-    expect(readFileSync(join(config, 'prompts', 'legacy.md'), 'utf8')).toBe('legacy-data')
-    expect(existsSync(join(data, 'prompts'))).toBe(false)
-    writeFileSync(join(config, 'prompts', 'inbox.md'), 'new-inbox', 'utf8')
-    expect(migrateLegacyFiles(source, data, config)).toBe(0)
-    expect(readFileSync(join(config, 'prompts', 'inbox.md'), 'utf8')).toBe('new-inbox')
   })
 })
 

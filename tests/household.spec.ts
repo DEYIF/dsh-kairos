@@ -1,10 +1,15 @@
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { startRuntime } from '@upstream-fixtures/host.ts'
 import { openArchive } from '../scripts/home/archive.mjs'
+import { startHome } from '../scripts/home/server.mjs'
 import type { DuplexRuntime } from '../src/duplex-runtime.ts'
 import type { HomeController } from '../src/home-chat.ts'
 import { homeAgreements } from '../src/home-agreements.ts'
 import { HomeDevice } from '../src/home-device.ts'
+import { GlobalMemory } from '../src/global-memory.ts'
 import { Household } from '../src/household.ts'
 import { RunDelivery } from '../src/run-delivery.ts'
 import { definition, setup } from './run-fixture.ts'
@@ -33,7 +38,7 @@ async function fixture() {
   const notify = vi.fn()
   const delivery = new RunDelivery(h.control, dsh.runtime, notify, () => true, () => device.session())
   const rt = { opts: { host: dsh.runtime, root: h.root, homeController }, control: h.control, store: h.store,
-    companion: {}, homeDevice: device,
+    companion: {}, homeDevice: device, memory: new GlobalMemory(h.store, join(h.root, 'memo-rsi'), () => h.now),
   } as unknown as DuplexRuntime
   const app = new Household(rt, '家庭准则', () => archive, () => true)
   Object.assign(rt, { household: app })
@@ -59,7 +64,7 @@ async function fixture() {
   const serviceData = () => homeAgreements(rt, h.grant.epoch) as Promise<any>
   const voice = (text: string) => archive.turn({ deviceId: h.grant.device, turnId: 't' + h.now,
     at: new Date(h.now).toISOString(), text, answer: '收到', playback: 'played' })
-  return { h, app, archive, send, read, invoke, packet, voice, serviceData, homeController, announceHome, health, notify, delivery }
+  return { h, app, memory: rt.memory, archive, send, read, invoke, packet, voice, serviceData, homeController, announceHome, health, notify, delivery }
 }
 
 it('sends an immediate Home announcement once, then resolves its receipt for chat and the next Router turn', async () => {
@@ -431,3 +436,115 @@ it('passes only the current explicit text to the Worker channel after the privat
   await invoke({ action: 'delegate', text: '模型额外添加的内容' })
   expect(delegate).toHaveBeenCalledExactlyOnceWith(expect.any(String), '请调研乐器的历史', h.now)
 })
+
+it('connects explicit private notes to earlier notes and an archived voice turn through the real master tool', async () => {
+  const { h, memory, send, read, invoke, packet, voice } = await fixture()
+  await send('记住：乐谱放在左手边的书架 #四重奏')
+  h.advance(10)
+  await send('记住：排练室改到三楼 #四重奏')
+  expect(memory.list(h.grant)).toHaveLength(2)
+  h.advance(10)
+  voice('今天练习四重奏的第二段')
+  h.advance(10)
+  await send('以前的乐谱在哪儿？')
+  expect(JSON.stringify(packet())).not.toContain('左手边')
+  expect(await invoke({ action: 'search', queries: ['乐谱'] })).toEqual({ ok: true })
+  const hit = packet().packet.memory.global.items[0]
+  expect(hit).toMatchObject({ ref: 'M1', source: 'note', entities: ['四重奏'] })
+  expect(hit.text).toContain('左手边')
+  expect(hit).not.toHaveProperty('id')
+  expect(await invoke({ action: 'expand', relatedTo: hit.ref })).toEqual({ ok: true })
+  const related = packet().packet.memory
+  expect(related.global.items[0].text).toContain('三楼')
+  const turn = related.scene.find((r: any) => r.text?.includes('第二段'))
+  expect(related.links).toEqual(expect.arrayContaining([
+    { from: 'M1', to: 'M2', relation: 'entity', entity: '四重奏' },
+    { from: 'M1', to: turn.ref, relation: 'entity', entity: '四重奏' },
+  ]))
+  await invoke({ action: 'reply', text: '乐谱在左手边。' })
+  expect((await read()).some(r => r.text === '乐谱在左手边。')).toBe(true)
+  await send('忘记：乐谱放在左手边的书架 #四重奏')
+  expect(JSON.stringify(await read())).not.toContain('左手边')
+  await send('再看一下第二段')
+  expect(JSON.stringify(packet())).not.toContain('左手边')
+  const scene = packet().packet.memory.scene.find((r: any) => r.text?.includes('第二段'))
+  await invoke({ action: 'expand', relatedTo: scene.ref })
+  expect(packet().packet.memory.global.items).toHaveLength(1)
+  expect(packet().packet.memory.global.items[0].text).toContain('三楼')
+  await invoke({ action: 'reply', text: '查过了。' })
+})
+
+it.each(['announce', 'delegate', 'create', 'preference'])('keeps a private memory read from authorizing %s', async action => {
+  const { h, send, invoke, read, announceHome, memory } = await fixture()
+  memory.remember(h.grant, '只在本地使用的线索', ['线索'], h.now)
+  await send('请现在告诉现场。')
+  await invoke({ action: 'search', text: '线索' })
+  await invoke({ ...create, action, text: '只在本地使用的线索' })
+  expect(announceHome).not.toHaveBeenCalled()
+  expect(h.control.waiting()).toHaveLength(0)
+  expect(h.store.list('home', h.grant.epoch).some(r => r.worker)).toBe(false)
+  expect(JSON.stringify(await read())).not.toContain('只在本地使用的线索')
+})
+
+it('invalidates a claimed master turn if the note is forgotten before its reply', async () => {
+  const { h, send, invoke, packet, read, memory } = await fixture()
+  const id = memory.remember(h.grant, '密封的测试材料', [], h.now)
+  await send('材料在哪？')
+  const job = packet().id
+  await invoke({ action: 'search', text: '材料' })
+  expect(packet().packet.memory.global.items[0].text).toBe('密封的测试材料')
+  expect(memory.forget(h.grant, id, h.now)).toBe(true)
+  expect(await invoke({ action: 'reply', text: '密封的测试材料' }, job)).toMatchObject({ ok: false })
+  expect(JSON.stringify(await read())).not.toContain('密封的测试材料')
+})
+
+it('allows only current bound Memo-RSI evidence into the real master and rechecks it on reply', async () => {
+  const { h, send, invoke, packet, read } = await fixture()
+  const dir = join(h.root, 'memo-rsi', 'memory')
+  mkdirSync(dir, { recursive: true })
+  const occurredAt = new Date(h.now).toISOString()
+  const source = { sourceId: 'device-1', revision: '1', modality: 'voice', actor: h.grant.device, occurredAt,
+    metadata: { kairosEpoch: h.grant.epoch }, text: '不向 Router 提供原始记录' }
+  const previous = { ...source, sourceId: 'device-0', occurredAt: new Date(h.grant.since - 1).toISOString() }
+  const item = { sourceId: 'device-1', decision: 'write', revision: '1', rewrite: '提琴放在器材架上', entities: ['提琴'] }
+  const ledger = { formationVersion: 2, sources: { 'device-1': source, 'device-0': previous },
+    cache: { 'device-1@1': item, 'device-0@1': { ...item, sourceId: 'device-0', rewrite: '提琴原在旧楼' } } }
+  const save = (revoked: object) => writeFileSync(join(dir, 'ledger.json'), JSON.stringify({ ...ledger, revoked }))
+  save({})
+  await send('提琴在哪里？')
+  const job = packet().id
+  await invoke({ action: 'search', queries: ['提琴'] })
+  expect(packet().packet.memory.global.items).toMatchObject([{ ref: 'M1', text: item.rewrite, source: 'voice' }])
+  expect(JSON.stringify(packet())).not.toMatch(/原始记录|旧楼|device-[01]/)
+  save({ 'device-1': {} })
+  expect(await invoke({ action: 'reply', text: item.rewrite }, job)).toMatchObject({ ok: false })
+  expect(JSON.stringify(await read())).not.toContain('器材架')
+})
+
+it.skipIf(!process.env.KAIROS_STUDY_BROWSER)('lets the paired App save and forget notes consecutively without echoing private commands', async () => {
+  const { h, app, memory } = await fixture()
+  const { chromium } = createRequire(import.meta.url)(process.env.KAIROS_STUDY_BROWSER!)
+  const fetcher = async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path === '/api/state') return Response.json({ health: {}, vision: {} })
+    if (path === '/api/home/agreements') return Response.json({ agreements: [], runs: [] })
+    if (path === '/api/home/study') return Response.json({ installed: false, runs: [] })
+    if (path !== '/api/home/chat') return Response.json({}, { status: 404 })
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    return Response.json(await app.chat(h.grant.epoch, body))
+  }
+  const server = await startHome({ root: h.root, port: 0, panel: 0, auth: 'x'.repeat(32), fetcher })
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const page = await browser.newPage({ viewport: { width: 375, height: 810 }, serviceWorkers: 'block' })
+    page.setDefaultTimeout(5000)
+    await page.goto('http://127.0.0.1:' + server.port)
+    for (const [command, reply, count] of [['记住', '已存入当前家庭', 1], ['忘记', '已删除这条长期记忆', 0]] as const) {
+      await page.fill('#message', command + '：演出服放在蓝盒子里 #排练')
+      await page.click('#send')
+      await page.getByText(reply, { exact: false }).waitFor()
+      expect(memory.list(h.grant)).toHaveLength(count)
+      expect(await page.locator('main').innerText()).not.toMatch(/正在思考|演出服/)
+    }
+  } finally { await browser.close(); server.close() }
+}, 25000)

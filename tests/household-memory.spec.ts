@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { openArchive } from '../scripts/home/archive.mjs'
-import { householdMemory } from '../src/household-memory.ts'
+import { householdRows, type MemoryQuery } from '../src/household-memory.ts'
+import { HouseholdGraph } from '../src/household-graph.ts'
 import { definition, setup } from './run-fixture.ts'
 
 function fixture(days = 7) {
@@ -14,8 +15,13 @@ function fixture(days = 7) {
   const broadcast = (turnId: string, answer: string) => archive.turn({
     deviceId: h.grant.device, turnId, answer, at: iso(), kind: 'say', playback: 'played',
   })
-  const read = (input?: Parameters<typeof householdMemory>[2]) =>
-    householdMemory(archive, h.grant, { now: h.now, ...input })
+  const read = (input: MemoryQuery & { since?: number; now?: number } = {}) => {
+    const now = input.now ?? h.now
+    const { rows } = householdRows(archive, h.grant, { now, since: input.since })
+    const graph = new HouseholdGraph([], rows, {}, h.store, h.grant, now)
+    const { scene, truncated } = graph.read(input)
+    return { items: scene, truncated }
+  }
   return { h, archive, iso, turn, broadcast, read }
 }
 
@@ -36,12 +42,13 @@ it('returns the latest authorized Omni question and answer once, without raw fra
     capturedAt: iso(), bytes: Buffer.from('raw jpeg') })
 
   const data = read()
-  const feed = archive.feed()
+  const { rows } = householdRows(archive, h.grant, { now: h.now })
+  expect(rows.find(r => r.kind === 'voice')).toMatchObject({ runId: run, turnId: archive.feed().turns[0]!.id })
   expect(data.items.filter(item => item.kind === 'voice' && item.topic === '灯光')).toMatchObject([{
-    at: h.now, runId: run, turnId: feed.turns[0]!.id, activity: '排练', text: '灯光怎么调？',
+    at: h.now, ref: expect.stringMatching(/^S\d+$/), activity: '排练', text: '灯光怎么调？',
     answer: '先降低 ISO。', playback: 'interrupted', imageCount: 1,
   }])
-  expect(JSON.stringify(data)).not.toMatch(/voicekey|partial|unrelated message|parent message|cross device|private output|raw jpeg|imageId|device|recipient/)
+  expect(JSON.stringify(data)).not.toMatch(/voicekey|partial|unrelated message|parent message|cross device|private output|raw jpeg|imageId|device|recipient|runId|turnId|eventId/)
   expect(read({ query: '排练 iso' }).items).toEqual([data.items[0]])
   turn('voicekey', '', '', 'played')
   expect(read({ query: 'iso' }).items[0]?.playback).toBe('played')
@@ -63,11 +70,11 @@ it('links a reminder to its observation without counting it twice, alongside ind
   h.close(run)
   const memory = read()
   const active = memory.items.find(r => r.kind === 'run')
-  expect(active).toMatchObject({ activity: '排练', runId: run, targetSeconds: 2700, state: 'closed', elapsedSeconds: 3 })
+  expect(active).toMatchObject({ activity: '排练', targetSeconds: 2700, state: 'closed', elapsedSeconds: 3 })
   expect(memory.items.filter(r => r.kind === 'observation' || r.kind === 'say')).toMatchObject([
-    { kind: 'say', text: '请准备下一轮', playback: 'played', eventId: expect.any(String) },
+    { kind: 'say', text: '请准备下一轮', playback: 'played', ref: expect.stringMatching(/^S\d+$/) },
     { kind: 'observation', label: '白板入镜', at: hit, reason: 'fixture', text: reminder.content, uncertain: false,
-      playback: 'played', turnId: expect.any(String), eventId: expect.any(String) },
+      playback: 'played', ref: expect.stringMatching(/^S\d+$/) },
   ])
   expect(memory.items[0]).toMatchObject({ kind: 'report', at: h.now, activity: '排练', text: expect.stringContaining('本次摘要') })
   expect(memory.items.every((e, i) => !i || memory.items[i - 1]!.at >= e.at)).toBe(true)
@@ -78,7 +85,7 @@ it('honors unshare, external starts, rebindings and grant changes while reading'
   const run = h.start()
   h.advance(1000)
   turn('first', '现在的现场')
-  expect(read({ query: '现场' }).total).toBe(1)
+  expect(read({ query: '现场' }).items).toHaveLength(1)
   h.command('unshare', 'voice', run)
   expect(read().items).toEqual([])
   h.close(run)
@@ -89,14 +96,14 @@ it('honors unshare, external starts, rebindings and grant changes while reading'
   turn('second', '外部现场')
   expect(read().items).toEqual([])
   for (const changed of [{ active: false }, { since: h.now }, { device: 'other' }, { observe: false }]) {
-    expect(() => householdMemory(archive, { ...h.grant, ...changed }, { now: h.now })).toThrow('授权')
+    expect(() => householdRows(archive, { ...h.grant, ...changed }, { now: h.now })).toThrow('授权')
   }
   const feed = vi.fn(() => {
     const data = archive.feed()
     h.control.setGrant({ ...h.grant })
     return data
   })
-  expect(() => householdMemory({ scope: archive.scope, feed }, h.grant, { now: h.now })).toThrow('授权')
+  expect(() => householdRows({ scope: archive.scope, feed }, h.grant, { now: h.now })).toThrow('授权')
   expect(feed).toHaveBeenCalledOnce()
   expect(() => read()).toThrow('授权')
 })
@@ -109,7 +116,7 @@ it.each([1, 0])('limits retention to Home visibility and seven days even with co
   turn('match', 'abc')
   h.advance(100)
   turn('future', 'later')
-  expect(read().total).toBe(2)
+  expect(read().items).toHaveLength(2)
   expect(read({ now: since, since }).items.map(t => t.text)).toEqual(['abc'])
   expect(read({ since: h.now }).items.map(t => t.text)).toEqual(['later'])
   expect(read({ query: 'absent' }).items).toEqual([])
@@ -123,7 +130,7 @@ it('bounds record and serialized character counts and finds a match at the end o
     turn(String(i), '文本 ' + i)
   }
   expect(read().items).toHaveLength(12)
-  expect(read({ limit: 500 })).toMatchObject({ total: 35, truncated: true })
+  expect(read({ limit: 500 })).toMatchObject({ truncated: true })
   expect(read({ limit: 500 }).items).toHaveLength(24)
   expect(read({ limit: 1 }).items[0]?.text).toBe('文本 34')
   for (let i = 0; i < 8; i++) {
@@ -131,7 +138,8 @@ it('bounds record and serialized character counts and finds a match at the end o
     turn('large' + i, '重复'.repeat(1024) + '📚检索重点' + h.grant.owner, '"'.repeat(1500))
   }
   const data = read({ query: '检索重点' })
-  expect(data.total).toBe(8)
+  expect(data.items.length).toBeLessThan(8)
+  expect(data.items.length).toBeGreaterThan(0)
   expect(data.truncated).toBe(true)
   expect(data.items[0]?.text).toContain('检索重点')
   expect(JSON.stringify(data)).not.toContain(h.grant.owner)
@@ -149,5 +157,5 @@ it('ranks exact phrases ahead of concept and overlapping phrase matches and allo
   turn('unrelated', '今天下雨')
   expect(read({ query: '分心' }).items.map(i => i.text)).toEqual(['这次分心了', '我走神了'])
   expect(read({ queries: ['排练钢琴曲', '走神'] }).items.map(i => i.text)).toContain('准备练习钢琴曲')
-  expect(read({ query: '分心 无此内容' }).total).toBe(0)
+  expect(read({ query: '分心 无此内容' }).items).toHaveLength(0)
 })

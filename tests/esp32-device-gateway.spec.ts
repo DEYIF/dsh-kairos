@@ -17,20 +17,12 @@ import WebSocket, { WebSocketServer } from 'ws'
 import { createDeviceGateway } from '../scripts/esp32-device-gateway.mjs'
 import { qwenTtsUrl } from '../scripts/qwen-realtime-tts.mjs'
 import type { OutboundMessage, RuntimeLike } from '../src/contracts.ts'
-import type { KeyValueState } from '../src/data.ts'
 import { registerDeviceApi, type DeviceApiHost } from '../src/device-api.ts'
 import { ESP32_KIND, esp32Kind, readEsp32Health } from '../src/esp32-kind.ts'
-import { createEsp32Voice } from '../src/esp32-voice.ts'
-import { JsonState } from '../src/data.ts'
-import { FactStore } from '../src/facts.ts'
-import { UnitStore } from '../src/units.ts'
-import { EventStore } from '../src/events.ts'
-import { EmergentServices } from '../src/emergent-services.ts'
-import { actionFor, withReceipts } from '../src/service-delivery.ts'
-import { MemoRsiClient } from '../src/memo-rsi-client.ts'
-import { notifyFact } from '../src/source.ts'
-import { ObservationStore } from '../src/observations.ts'
-import { createPerception } from '../src/perception.ts'
+import { RunControl } from '../src/run-control.ts'
+import { RunStore } from '../src/run-store.ts'
+import { RunDelivery } from '../src/run-delivery.ts'
+import type { Esp32UtteranceInput } from '../src/esp32-voice.ts'
 
 const token = 'a-local-test-token-20'
 const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9])
@@ -80,17 +72,13 @@ function client(port: number) {
 }
 
 async function playbackHost(dir: string, outbox: RuntimeLike['outbox'], beforeCheck?: () => Promise<void>) {
-  const state = new JsonState(join(dir, 'state.json'))
-  const facts = new FactStore(state)
-  const units = new UnitStore(state)
-  const events = new EventStore(state)
-  const model = new MemoRsiClient('http://unused.invalid')
-  const plan = vi.spyOn(model, 'recordAgentDecision')
-  vi.spyOn(model, 'recordTraceDecision').mockResolvedValue({ ok: true })
-  vi.spyOn(model, 'delivery').mockResolvedValue({})
-  vi.spyOn(model, 'recordTraceReaction').mockResolvedValue({ ok: true })
+  const state = new RunStore(join(dir, 'runs.sqlite'))
+  const control = new RunControl(state)
+  control.setGrant({ active: true, device: 'lckfb-szpi', observe: true, share: false, shareTopics: false })
   const runtime = { outbox } as RuntimeLike
-  const services = new EmergentServices({ state, facts, units, events, client: model, principal: {}, host: runtime, enabled: true })
+  const started = vi.fn((id: string, device: string, at: number) => delivery.deviceStarted(id, device, at))
+  const pending = new Map<string, OutboundMessage>()
+  const delivery = new RunDelivery(control, runtime, message => pending.set(message.id, message))
   const host = createServer()
   registerDeviceApi({ register: ({ path, handler }) => {
     expect(path).toBe('/kairos/api/esp32/observation-authorize')
@@ -100,29 +88,25 @@ async function playbackHost(dir: string, outbox: RuntimeLike['outbox'], beforeCh
     }
     host.on('request', check)
     return () => { host.off('request', check) }
-  } }, runtime, { gatewayToken: token, playback: { state, facts, units, services } })
+  } }, runtime, { gatewayToken: token, deviceStarted: started, permit: (id, device) => delivery.permit(id, device) })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
   const url = `http://127.0.0.1:${(host.address() as {port: number}).port}/kairos/api/esp32/observation-authorize`
   async function schedule(goal: string, content = goal) {
-    plan.mockResolvedValueOnce({ traceId: goal, changes: [{
-      kind: 'create', value: 'yes', reason: 'test',
-      definition: { goal, actor: 'test', subject: goal, condition: goal + ' present', action: 'voice',
-        success: 'done', content, origin: 'agreement', recurring: false,
-        evidenceIds: [goal], spec: { mode: 'once', threshold: 1, maxGapSeconds: 0, windowSeconds: 0 } },
-    }] })
-    await services.observe({ observationId: goal, occurredAt: new Date().toISOString(), modality: 'vision', text: goal }, '')
-    const notify = vi.fn<(message: OutboundMessage) => void>()
-    const action = services.actions().find(a => a.traceId === goal)!
-    notifyFact({ state, notify, threads: { describe: vi.fn() } } as never, facts, facts.get(action.factId)!)
-    return { ...notify.mock.calls[0]![0], serviceId: action.serviceId }
+    const id = control.queue({ purpose: 'response', sourceId: goal, content })
+    delivery.tick(true)
+    return pending.get(id)!
   }
-  return { state, services, host, url, schedule }
+  function revoke(id: string) {
+    control.cancel(state.get('action', id)!, 'revoked')
+    delivery.tick(true)
+  }
+  return { state, delivery, host, url, schedule, revoke, started }
 }
 
 test('authorizes live service output on the production callback path only for the bound device and current run', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'kairos-autoplay-callback-'))
-  const { state, services, host, url, schedule } = await playbackHost(dir, { withdraw: vi.fn() })
+  const { state, delivery, host, url, schedule, revoke } = await playbackHost(dir, { withdraw: vi.fn() })
   const synthStarted = Promise.withResolvers<void>()
   const pending = Promise.withResolvers<Buffer>()
   const gateway = await createDeviceGateway({
@@ -155,22 +139,23 @@ test('authorizes live service output on the production callback path only for th
       status: 200, data: { status: 'played' },
     })
     // A coarse queue settlement must not hide the missing receipt or block later confirmation.
-    services.receipt(first.id, 'uncertain')
-    services.receipt(first.id, 'channelGone')
-    expect(actionFor(state, first.id)?.status).toBe('uncertain')
-    services.receipt(first.id, 'played')
-    expect(actionFor(state, first.id)?.deliveredAt).toBeDefined()
+    delivery.receipt(first.id, 'uncertain')
+    delivery.receipt(first.id, 'channelGone')
+    expect(state.get('action', first.id)?.phase).toBe('uncertain')
+    delivery.receipt(first.id, 'played')
+    expect(state.get('action', first.id)?.phase).toBe('confirmed')
     expect(await (await check(first.id, 'lckfb-szpi')).json()).toEqual({ authorized: false })
     const second = await schedule('second')
     const playing = request('/say/autonomous', { id: second.id, device: 'kairos-szpi', text: 'second' })
     await synthStarted.promise
-    services.command(second.serviceId, 'stop')
+    revoke(second.id)
     pending.resolve(Buffer.alloc(640))
     expect(await playing).toMatchObject({ status: 409, data: { status: 'revoked' } })
     expect(plays).toBe(1)
   } finally {
     await gateway.close()
     await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    state.close()
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -184,7 +169,7 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
   const commands = new Commands(() => ({ stateDir: dir }) as never, {}, new AbortController().signal)
   const outbox = new Outbox({
     store, effects, commands, sources, paused: () => false,
-    onSettled: ({ messageId, status }) => { services.receipt(messageId, status) },
+    onSettled: ({ messageId, status }) => { delivery.receipt(messageId, status) },
   })
   const checking = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
@@ -192,7 +177,7 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
     checking.resolve()
     await release.promise
   })
-  const { state, services, host, url, schedule } = await playbackHost(dir, outbox, beforeCheck)
+  const { state, delivery, host, url, schedule, revoke, started } = await playbackHost(dir, outbox, beforeCheck)
   const gateway = await createDeviceGateway({
     host: '127.0.0.1', token, dataDir: dir, port: 0, wsPort: 0, log: () => {},
     tls: undefined, bargeInUrl: undefined, qwenTts: undefined, omniRealtime: undefined,
@@ -203,7 +188,7 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
     vi.stubEnv('KAIROS_ESP32_BRIDGE_URL', bridgeUrl)
     vi.stubEnv('KAIROS_DEVICE_GATEWAY_TOKEN', token)
     store.saveSettings(SettingsSchema.parse({ sources: { [ESP32_KIND]: { enabled: true, config: { bridgeUrl } } } }))
-    sources.register(withReceipts(esp32Kind, state, services.receipt.bind(services)) as never)
+    sources.register(delivery.wrap(esp32Kind) as never)
     const request = client(gateway.localAddress.port)
     const end = Promise.withResolvers<{ id: number, samples: number }>()
     const starts: number[] = []
@@ -226,19 +211,17 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
     // The authorization request arrives after synthesis, before any play control or audio.
     await checking.promise
     expect(outbox.status(a.id)).toBe('pending')
-    services.revoke('agreement-A')
+    revoke(a.id)
     expect(outbox.status(a.id)).toBeUndefined()
     release.resolve()
     await outbox.sent()
     expect(outbox.status(a.id)).toBe('dropped')
-    expect(actionFor(state, a.id)).toMatchObject({ cancelled: true, status: 'disabled' })
+    expect(state.get('action', a.id)).toMatchObject({ phase: 'cancelled', result: 'revoked' })
     expect([starts, frames]).toEqual([[], []])
 
     const b = await schedule('agreement-B', 'same words')
-    const initialServiceState = services.services().find(s => s.serviceId === b.serviceId)?.state
-    expect(initialServiceState).toBeDefined()
     expect(b.text).toBe(a.text)
-    expect(actionFor(state, b.id)?.actionId).not.toBe(actionFor(state, a.id)?.actionId)
+    expect(b.id).not.toBe(a.id)
     outbox.send(b)
     const { id, samples } = await end.promise
     expect(samples).toBe(320)
@@ -280,18 +263,18 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
     await outbox.sent()
     expect(outbox.status(b.id)).toBe(outcome === 'played' ? 'sent' : 'dropped')
     expect(effects.pending('reply')).toBe(false)
-    expect(actionFor(state, b.id)?.status).toBe(expected)
-    expect(Boolean(actionFor(state, b.id)?.deliveredAt)).toBe(outcome === 'played')
-    expect(Boolean(actionFor(state, b.id)?.interrupted)).toBe(userInterrupted)
-    expect(actionFor(state, b.id)?.feedback).toBeUndefined()
-    if (userInterrupted) expect(services.services().find(s => s.serviceId === b.serviceId)?.state).toBe(initialServiceState)
-    expect(actionFor(state, a.id)?.deliveredAt).toBeUndefined()
-    expect(beforeCheck).toHaveBeenCalledTimes(2)
+    expect(state.get('action', b.id)?.result).toBe(expected)
+    expect(state.get('action', b.id)?.phase === 'confirmed').toBe(outcome === 'played')
+    expect(state.get('action', a.id)?.phase).toBe('cancelled')
+    // play.started is a separate receipt on the same authenticated callback.
+    if (outcome !== 'disconnect') await expect.poll(() => started.mock.calls.length).toBe(1)
+    expect(beforeCheck).toHaveBeenCalledTimes(2 + started.mock.calls.length)
+    if (outcome !== 'disconnect') expect(started).toHaveBeenCalledWith(b.id, 'lckfb-szpi', expect.any(Number))
     expect([starts, frames]).toEqual([[id], [id]])
     if (process.env.KAIROS_TEST_EVIDENCE === '1') {
       console.log('K08 ' + JSON.stringify({
         outcome, starts, frames, samples, simulatedReceipt: JSON.parse(receipt),
-        messages: [a, b].map(m => ({ id: m.id, outbox: outbox.status(m.id), action: actionFor(state, m.id) })),
+        messages: [a, b].map(m => ({ id: m.id, outbox: outbox.status(m.id), action: state.get('action', m.id) })),
         pending: store.receipts.waiting().length,
       }))
     }
@@ -302,6 +285,7 @@ test.each(['played', 'disconnect', 'wrong samples', 'local off', 'voice interrup
     await effects.drain()
     store.close()
     await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })
+    state.close()
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -335,19 +319,14 @@ test('Omni suppresses a bystander with stay_quiet and can play a direct turn wit
       socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'input_' + n, transcript: transcripts.shift() }))
     })
   })
-  const state = new JsonState(join(dir, 'state.json'))
-  const observations = new ObservationStore(state)
-  const prompt = vi.fn().mockResolvedValue(undefined)
-  const onUtterance = vi.fn().mockResolvedValueOnce({ directed: false }).mockResolvedValueOnce({ directed: true })
-  const runtime = { masterId: 'master', sessions: { prompt } } as unknown as RuntimeLike
-  const voice = createEsp32Voice({ observations, state, dataDir: dir, host: runtime, onUtterance, notify: vi.fn() })
+  const onUtterance = vi.fn(async (_input: Esp32UtteranceInput) => ({ status: 'accepted', releaseTurn: true }))
   const host = createServer()
   registerDeviceApi({
     register: ({ handler }) => {
       host.on('request', handler)
       return () => { host.off('request', handler) }
     },
-  }, runtime, { utterance: voice.utterance, gatewayToken: token })
+  }, {} as RuntimeLike, { utterance: onUtterance, gatewayToken: token })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
   const hostPort = (host.address() as { port: number }).port
@@ -373,14 +352,14 @@ test('Omni suppresses a bystander with stay_quiet and can play a direct turn wit
       board.send(JSON.stringify({ type: 'speech.start', id }))
       sendPcm(board, 4, id, Buffer.alloc(640))
       board.send(JSON.stringify({ type: 'speech.end', id }))
-      await expect.poll(() => onUtterance.mock.calls.length).toBe(id)
+      await expect.poll(() => onUtterance.mock.calls.filter(([m]) => m.frontStatus).length).toBe(id)
       // The audible reply reserves a short follow-up window for another question.
       await expect.poll(async () => (await request('/health')).data.foregroundBusy, { timeout: 3500 }).toBe(false)
-      expect(observations.list()).toHaveLength(id)
       expect(plays).toBe(id - 1)
-      await expect.poll(() => prompt.mock.calls.length).toBe(id - 1)
     }
-    expect(prompt.mock.calls[0]![2]).toContain('我帮你查。')
+    const settled = onUtterance.mock.calls.filter(([m]) => m.frontStatus).map(([m]) => m)
+    expect(settled.map(m => m.frontStatus)).toEqual(['silent', 'played'])
+    expect(settled[1]).toMatchObject({ text: '帮我查一下明天的安排。', frontReply: '我帮你查。' })
   } finally {
     await gateway.close()
     await new Promise<void>(resolve => { host.close(() => resolve()); host.closeAllConnections() })

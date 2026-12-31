@@ -3,12 +3,13 @@ param(
   [Parameter(Mandatory=$true,Position=0)]
   [ValidateSet('setup','gateway','host','bridge','start','status','stop','stop-host','stop-gateway','stop-bridge','usb','stop-usb')]
   [string]$Action,
-  [string]$BaseConfig = (Join-Path $PSScriptRoot 'kairos.config.json'),
+  [string]$BaseConfig,
   [string]$Root = $env:KAIROS_DUPLEX_ROOT,
   [string]$ProfileName = 'kairos-duplex',
-  [int]$ServerPort = 3193,
-  [int]$UiPort = 3194,
-  [int]$BridgePort = 8898,
+  [ValidateRange(1,65535)][int]$ServerPort = 3193,
+  [ValidateRange(1,65535)][int]$UiPort = 3194,
+  [ValidateRange(1,65535)][int]$HomePort = 3195,
+  [ValidateRange(1,65535)][int]$BridgePort = 8898,
   [switch]$AudioOnly,
   [string]$UsbPython = $env:KAIROS_USB_PYTHON,
   [ValidateRange(1,5)][int]$VideoFps = 2,
@@ -19,6 +20,7 @@ $ErrorActionPreference='Stop'
 if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\.offline-only')) { throw 'Offline development copy. Live services are disabled.' }
 $utf8=New-Object System.Text.UTF8Encoding($false)
 $repo=Split-Path -Parent $PSScriptRoot
+if (!$BaseConfig) { $BaseConfig=Join-Path $PSScriptRoot 'kairos.config.json' }
 $parent=Split-Path -Parent $repo
 if (!$Root) { $Root=Join-Path $parent 'Kairos\duplex' }
 if (!$UsbPython) {
@@ -27,8 +29,10 @@ if (!$UsbPython) {
   elseif (Test-Path -LiteralPath $idfPython -PathType Leaf) { $UsbPython=$idfPython }
   else { $UsbPython='python.exe' }
 }
+if (!(Test-Path -LiteralPath $BaseConfig -PathType Leaf)) {throw 'Run scripts\setup.ps1 first to create the private config.'}
 $config=Get-Content -LiteralPath $BaseConfig -Encoding UTF8 -Raw | ConvertFrom-Json
-$baseProfile=Join-Path $HOME ('.dsh\profiles\'+$config.profileName)
+if (!$config.dataDir) {throw 'Set dataDir in the private config.'}
+$Root=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 $profileDir=Join-Path $HOME ('.dsh\profiles\'+$ProfileName)
 $data=Join-Path $Root 'data'
 $logs=Join-Path $Root 'logs'
@@ -38,7 +42,7 @@ $primaryDevice=if($env:KAIROS_PRIMARY_DEVICE){$env:KAIROS_PRIMARY_DEVICE}else{'l
 $transportFile=Join-Path $Root 'transport.txt'
 $wirelessModes=@{ wifi='Wi-Fi'; webrtc='WebRTC' }
 $node=(Get-Command node.exe).Source
-if ($profileDir -eq $baseProfile -or $ProfileName -notmatch '^[a-z0-9_-]+$') { throw 'Choose a separate profile' }
+if ($ProfileName -eq $config.profileName -or $ProfileName -eq 'default' -or $ProfileName -notmatch '^[a-z0-9_-]+$') { throw 'Choose a separate profile' }
 if ($Transport -and $Action -notin @('start','gateway')) {throw 'Use -Transport with start or gateway.'}
 
 function Get-DuplexTransport {
@@ -80,36 +84,90 @@ function Assert-DuplexWirelessReady {
   }
 }
 
-function Initialize-KairosDuplex {
-  foreach($dir in @($Root,$logs,$data,"$data\kairos-inbox","$data\work","$Root\state",$profileDir,"$profileDir\node_modules")) {
-    if (!(Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory | Out-Null }
+
+function Initialize-DuplexProfile {
+  $upstream=$env:DSH_SUPERAGENT_ROOT
+  if (!$upstream) { $upstream=$config.superagentDir }
+  $linkPath=Join-Path $profileDir 'node_modules\dsh-superagent'
+  if (!$upstream -and (Test-Path -LiteralPath $linkPath)) {
+    $upstream=(Get-Item -LiteralPath $linkPath).Target | Select-Object -First 1
   }
-  if (!(Test-Path -LiteralPath $token)) {
-    $bytes=New-Object byte[] 32
-    $random=[Security.Cryptography.RandomNumberGenerator]::Create()
-    try {$random.GetBytes($bytes)} finally {$random.Dispose()}
-    [IO.File]::WriteAllText($token,[Convert]::ToBase64String($bytes),$utf8)
+  if (!$upstream) { $upstream=Join-Path $parent 'dsh-superagent-prototype' }
+  if (!(Test-Path -LiteralPath (Join-Path $upstream 'lib\index.js') -PathType Leaf)) {
+    throw 'Build the patched Superagent first. See scripts\setup.ps1 or set DSH_SUPERAGENT_ROOT.'
   }
-  foreach($file in @('cordis.yml','package.json','pnpm-workspace.yaml')) {
-    if (!(Test-Path -LiteralPath "$profileDir\$file")) { Copy-Item -LiteralPath "$baseProfile\$file" -Destination "$profileDir\$file" }
-  }
-  if (!(Test-Path -LiteralPath "$profileDir\cordis.patch.yml")) {
-    $patch=Get-Content -Raw -LiteralPath "$baseProfile\cordis.patch.yml" -Encoding UTF8
-    $patch=$patch -replace '(?m)^    port: \d+\s*$',("    port: "+$ServerPort)
-    $patch=$patch -replace '(?m)^    stateDir: [^\r\n]+',("    stateDir: '//?/"+$Root.Replace('\','/')+"/state'")
-    $patch=$patch -replace '(?m)^    dataDir: [^\r\n]+',("    dataDir: '"+$data.Replace('\','/')+"'")
-    $patch=$patch -replace '(?m)^    configDir: [^\r\n]+',("    configDir: '"+$repo.Replace('\','/')+"/config'")
-    $patch=$patch -replace '(?m)^    memoRsiUrl: [^\r\n]+',"    memoRsiUrl: ''"
-    $patch=$patch -replace '(?m)^    ambientEnabled: [^\r\n]+',"    ambientEnabled: false"
-    $patch=$patch -replace '(?m)^    workspaceDir: [^\r\n]+',"    workspaceDir: ''"
-    if($patch -notmatch "memoRsiUrl: ''" -or !$patch.Contains($data.Replace('\','/')) -or !$patch.Contains($Root.Replace('\','/')+'/state')){throw 'Profile template mismatch'}
-    [IO.File]::WriteAllText("$profileDir\cordis.patch.yml",$patch,$utf8)
-  }
-  $upstream=(Get-Item -LiteralPath "$baseProfile\node_modules\dsh-superagent").Target | Select-Object -First 1
+  $upstream=(Get-Item -LiteralPath $upstream).FullName
+  if (!(Test-Path -LiteralPath (Join-Path $repo 'lib\index.js') -PathType Leaf)) {throw 'Run pnpm build first.'}
+
   foreach ($link in @(@('dsh-kairos',$repo),@('dsh-superagent',$upstream))) {
     $path=Join-Path $profileDir ('node_modules\'+$link[0])
     if (!(Test-Path -LiteralPath $path)) { New-Item -ItemType Junction -Path $path -Target $link[1] | Out-Null }
-    if (@((Get-Item -LiteralPath $path).Target) -notcontains $link[1]) {throw 'Unexpected plugin path'}
+    if (@((Get-Item -LiteralPath $path).Target) -notcontains $link[1]) {throw 'Unexpected plugin path. Use a different -ProfileName for another checkout.'}
+  }
+  if (!(Test-Path -LiteralPath "$profileDir\package.json")) {
+    $manifest=[ordered]@{
+      name="dsh-profile-$ProfileName"
+      private=$true
+      dependencies=@{'dsh-kairos'="link:$repo";'dsh-superagent'="link:$upstream"}
+      dsh=@{profile=@{bundles=@('@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','dsh-superagent','dsh-kairos')}}
+    }
+    [IO.File]::WriteAllText("$profileDir\package.json",($manifest | ConvertTo-Json -Depth 6),$utf8)
+  }
+  if (!(Test-Path -LiteralPath "$profileDir\cordis.yml")) {
+    [IO.File]::WriteAllText("$profileDir\cordis.yml",'[]',$utf8)
+  }
+  if (!(Test-Path -LiteralPath "$profileDir\pnpm-workspace.yaml")) {
+    [IO.File]::WriteAllLines("$profileDir\pnpm-workspace.yaml",[string[]]@('packages:','  - .','nodeLinker: hoisted','autoInstallPeers: false'),$utf8)
+  }
+  if (!(Test-Path -LiteralPath "$profileDir\cordis.patch.yml")) {
+    $owner=if($env:KAIROS_FEISHU_USER_ID){$env:KAIROS_FEISHU_USER_ID}else{[string]$config.feishuUserId}
+    if ($owner -and $owner -cnotmatch '^ou_[a-zA-Z0-9_-]+$') {throw 'Invalid Feishu owner ID.'}
+    # A JSON string is also a quoted YAML scalar. Preserve spaces and apostrophes in Windows paths.
+    $statePath=ConvertTo-Json -InputObject ('//?/'+$Root.Replace('\','/')+'/state') -Compress
+    $dataPath=ConvertTo-Json -InputObject $data.Replace('\','/') -Compress
+    $settingsPath=ConvertTo-Json -InputObject ($repo.Replace('\','/')+'/config') -Compress
+    $patch=@"
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: $ServerPort
+- id: dsh-superagent
+  config:
+    stateDir: $statePath
+    localMode: true
+- id: dsh-kairos
+  config:
+    dataDir: $dataPath
+    configDir: $settingsPath
+    feishuUserId: '$owner'
+"@
+    [IO.File]::WriteAllText("$profileDir\cordis.patch.yml",$patch,$utf8)
+  }
+}
+
+function New-DuplexToken([string]$Path) {
+  if (Test-Path -LiteralPath $Path) {return}
+  $bytes=New-Object byte[] 32
+  $random=[Security.Cryptography.RandomNumberGenerator]::Create()
+  try {$random.GetBytes($bytes)} finally {$random.Dispose()}
+  $file=[IO.File]::Open($Path,[IO.FileMode]::CreateNew)
+  try {
+    $value=$utf8.GetBytes([Convert]::ToBase64String($bytes))
+    $file.Write($value,0,$value.Length)
+  } finally {$file.Dispose()}
+}
+
+function Initialize-KairosDuplex {
+  foreach($dir in @($Root,$logs,$data,"$data\kairos-inbox","$data\work","$Root\state",$deviceRoot)) {
+    if (!(Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory | Out-Null }
+  }
+  New-DuplexToken $token
+  New-DuplexToken "$deviceRoot\device.token"
+  if ($Action -in @('setup','host','start')) {
+    if (!(Test-Path -LiteralPath "$profileDir\node_modules")) {
+      New-Item -ItemType Directory -Path "$profileDir\node_modules" -Force | Out-Null
+    }
+    Initialize-DuplexProfile
   }
 }
 function Test-DuplexListener([int]$Port) {
@@ -139,14 +197,13 @@ function Sync-DuplexSources {
     }
     $value=$entry.value
     $prior=ConvertTo-Json -InputObject $value -Depth 10 -Compress
-    if ($name -eq 'github') { $value.enabled=$false }
+    $value.enabled=($name -ne 'github')
     if ($name -eq 'kairos-esp32') {
       $value.config.bridgeUrl="http://127.0.0.1:$($config.esp32BridgePort)/say"
       $value.config.device=$primaryDevice
     }
     if ($name -eq 'kairos-inbox') {
       $value.config.dir=(Join-Path $data 'kairos-inbox').Replace('\','/')
-      $value.config.intervalSeconds=2
     }
     if ($prior -eq (ConvertTo-Json -InputObject $value -Depth 10 -Compress)) {continue}
     $body=ConvertTo-Json -InputObject @{revision=$entry.revision; value=$value} -Depth 10 -Compress
@@ -317,12 +374,16 @@ function Stop-DuplexComponent([string]$Label,[string]$Match) {
 }
 if($Action -in @('stop','stop-usb')){Stop-DuplexComponent 'usb' "$PSScriptRoot\duplex_usb.py"}
 if($Action -in @('stop','stop-bridge')){Stop-DuplexComponent 'bridge' "$PSScriptRoot\feishu-bridge.mjs"}
-if($Action -in @('stop','stop-host')){Stop-DuplexComponent 'host' "--profile $ProfileName"}
+if($Action -in @('stop','stop-host')){Stop-DuplexComponent 'host' "--profile $ProfileName "}
 if($Action -in @('stop','stop-gateway')){Stop-DuplexComponent 'gateway' "$PSScriptRoot\esp32-device-gateway.mjs"}
 if($Action -like 'stop*'){return}
 if($Action -eq 'status'){
   $savedMode=Get-DuplexTransport
-  $health=Get-DuplexGatewayHealth
+  try { $health=Get-DuplexGatewayHealth } catch {
+    if (Test-DuplexListener $config.esp32BridgePort) { throw }
+    Write-Output "Gateway offline | Host $(Test-DuplexListener $ServerPort) Panel $(Test-DuplexListener $UiPort) Feishu $(Test-DuplexListener $BridgePort)"
+    return
+  }
   $rtc=$health.expectedTransport -eq 'webrtc' -or $health.transport -eq 'webrtc'
   $listener=if ($rtc) {'WebRTC signaling WSS'} else {'Device WSS'}
   "Startup transport $savedMode | $listener port $($config.esp32GatewayPort) | Local HTTP port $($config.esp32BridgePort)"
@@ -354,7 +415,9 @@ if($Action -eq 'setup'){return}
 $env:KAIROS_DATA_DIR=$data
 $env:KAIROS_CONFIG_DIR="$repo\config"
 $env:KAIROS_DUPLEX_ROOT=$Root
+$env:KAIROS_MEMO_RSI_DIR=Join-Path $config.dataDir 'memo-rsi'
 $env:KAIROS_DUPLEX_UI_PORT=[string]$UiPort
+$env:KAIROS_HOME_PORT=[string]$HomePort
 $env:KAIROS_BRIDGE_PORT=[string]$BridgePort
 $env:KAIROS_ESP32_BRIDGE_PORT=[string]$config.esp32BridgePort
 $env:KAIROS_DEVICE_GATEWAY_TOKEN=[IO.File]::ReadAllText("$deviceRoot\device.token").Trim()
@@ -364,14 +427,18 @@ $env:KAIROS_FEISHU_ALLOWED_USERS_FILE="$Root\allowed-users"
 $env:KAIROS_FEISHU_SELECTED_CHAT_FILE="$Root\selected-chat"
 $env:KAIROS_FEISHU_NICKNAMES_FILE="$Root\nicknames.json"
 $env:KAIROS_DUPLEX_STANDALONE='0'
-if(!$env:KAIROS_VLM_API_KEY){$env:KAIROS_VLM_API_KEY=[Environment]::GetEnvironmentVariable('KAIROS_VLM_API_KEY','User')}
-if(!$env:KAIROS_VLM_URL){$env:KAIROS_VLM_URL='https://maas.qianwenaiapi.com/compatible-mode/v1'}
-if(!$env:KAIROS_VLM_MODEL){$env:KAIROS_VLM_MODEL='qwen3-vl-plus'}
 if($Action -in @('gateway','start')){
+  if(!$env:KAIROS_VLM_API_KEY){$env:KAIROS_VLM_API_KEY=[Environment]::GetEnvironmentVariable('KAIROS_VLM_API_KEY','User')}
+  if(!$env:KAIROS_VLM_URL){$env:KAIROS_VLM_URL='https://maas.qianwenaiapi.com/compatible-mode/v1'}
+  if(!$env:KAIROS_VLM_MODEL){$env:KAIROS_VLM_MODEL='qwen3-vl-plus'}
   if ($AudioOnly) { $env:KAIROS_DUPLEX_VIDEO_DISABLED='1' }
   if ($PSBoundParameters.ContainsKey('VideoFps') -or !$env:KAIROS_DUPLEX_VIDEO_FPS) { $env:KAIROS_DUPLEX_VIDEO_FPS=[string]$VideoFps }
   if ($PSBoundParameters.ContainsKey('VideoQuality') -or !$env:KAIROS_DUPLEX_VIDEO_QUALITY) { $env:KAIROS_DUPLEX_VIDEO_QUALITY=[string]$VideoQuality }
   if(!$env:KAIROS_VLM_API_KEY){throw 'Missing KAIROS_VLM_API_KEY'}
+  if (!(Test-Path -LiteralPath "$deviceRoot\server.cert.pem" -PathType Leaf) -or
+      !(Test-Path -LiteralPath "$deviceRoot\server.key.pem" -PathType Leaf)) {
+    throw 'Missing device gateway TLS files. Restore the matched certificate and key or run esp32-cert-gen.ps1 for a new board.'
+  }
   $gatewayArgs=@("$PSScriptRoot\esp32-device-gateway.mjs",'--host',$config.esp32GatewayHost,'--ws-port',$config.esp32GatewayPort,
     '--port',$config.esp32BridgePort,'--data-dir',$data,'--token-file',"$deviceRoot\device.token",
     '--tls-cert-file',"$deviceRoot\server.cert.pem",'--tls-key-file',"$deviceRoot\server.key.pem",
@@ -399,12 +466,16 @@ function Show-DuplexUrls {
   Write-Output ''
   Write-Output '=== Kairos Duplex Web UI ==='
   Write-Output "DSH 完整界面: http://127.0.0.1:$ServerPort/ （首次登录链接见本机 host 日志）"
-  Write-Output "Kairos 实时工作台: http://127.0.0.1:$UiPort/"
+  Write-Output "Kairos 实时工作台 http://127.0.0.1:$UiPort/"
+  Write-Output "全局记忆 http://127.0.0.1:$UiPort/memory"
 }
 if($Action -in @('host','start')){
   $runningHost=Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains("--profile $ProfileName ") }
   if(!$runningHost -and (Test-Path -LiteralPath "$Root\state.lock")){
-    Remove-Item -LiteralPath "$Root\state.lock" -Recurse -Force
+    $lock=Get-Item -LiteralPath "$Root\state.lock" -Force
+    if (!$lock.PSIsContainer -or $lock.Parent.FullName -ne (Get-Item -LiteralPath $Root).FullName -or
+        ($lock.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Unexpected Host lock'}
+    [IO.Directory]::Delete($lock.FullName,$false)
   }
   $env:ELECTRON_RUN_AS_NODE='1'
   try { Start-DuplexComponent 'host' $config.dshExe @('--expose-internals',$config.dshCli,'--profile',$ProfileName,'--no-open') $ServerPort }
@@ -413,9 +484,18 @@ if($Action -in @('host','start')){
   if($Action -eq 'host'){ Show-DuplexUrls }
 }
 if($Action -in @('bridge','start')){
-  if(Test-DuplexListener $config.bridgePort){throw 'Stop original Feishu consumer first'}
-  $argsBridge=@("$PSScriptRoot\feishu-bridge.mjs",'--inbox',"$data\kairos-inbox",'--chats',($config.feishuAllowedChats -join ','),'--send-port',$BridgePort,'--files-root',"$data\work")
-  Start-DuplexComponent 'bridge' $node $argsBridge $BridgePort
+  $withBridge=($config.feishuAllowedChats.Count -gt 0 -or $Action -eq 'bridge')
+  if ($config.bridgePort -and $config.bridgePort -ne $BridgePort -and $withBridge -and (Test-DuplexListener $config.bridgePort)) {
+    throw 'Another Feishu consumer is already running.'
+  }
+  if ($withBridge) {
+    $argsBridge=@("$PSScriptRoot\feishu-bridge.mjs",'--inbox',"$data\kairos-inbox",'--send-port',$BridgePort,'--files-root',"$data\work")
+    $priorChats=$env:KAIROS_FEISHU_CHATS
+    try {
+      $env:KAIROS_FEISHU_CHATS=($config.feishuAllowedChats -join ',')
+      Start-DuplexComponent 'bridge' $node $argsBridge $BridgePort
+    } finally { $env:KAIROS_FEISHU_CHATS=$priorChats }
+  } else { Write-Output 'Feishu skipped. Set feishuAllowedChats in private config to enable it.' }
   if($Action -eq 'start'){
     if ($Transport) {[IO.File]::WriteAllText($transportFile,$mode,$utf8)}
     Show-DuplexUrls

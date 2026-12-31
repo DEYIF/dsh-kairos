@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { SourceContextLike } from './contracts.ts'
@@ -11,10 +11,10 @@ export interface KeyValueState {
 }
 
 /** Per-plugin runtime data. Only runtime state, never editable prompts, code, or dependencies. */
-export const DATA_DIRS = ['work', 'tts', 'voice', 'observations', 'kairos-inbox', 'outbox', 'logs', 'run'] as const
+export const DATA_DIRS = ['kairos-inbox', 'outbox', 'logs', 'run'] as const
 
 /** Editable policy/configuration files. Kept out of dataDir so data contains runtime state only. */
-export const CONFIG_DIRS = ['prompts', 'prompts/tools'] as const
+export const CONFIG_DIRS = ['prompts'] as const
 
 export function expandHome(input: string): string {
   const trimmed = input.trim()
@@ -62,10 +62,7 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-/**
- * JSON-keyed state with atomic replacement. The file is intentionally one small state file rather than SQLite: the
- * amount of Router memory is small, and a text file is inspectable and easy to back up.
- */
+/** Persistent inbox deduplication and Worker watchdog markers. */
 export class JsonState implements KeyValueState {
   private values: Record<string, unknown>
   private pending?: Record<string, unknown>
@@ -124,79 +121,9 @@ export class JsonState implements KeyValueState {
   }
 }
 
-const LEGACY_PREFIXES = ['kairos-memory:', 'kairos-inbox:', 'kairos-worker:', 'kairos-agenda:'] as const
-
-/**
- * Copy the previous DSH-source state into the plugin state exactly once. Returns the number of copied keys so the
- * caller can report a migration without pretending that an empty state was migrated.
- */
-export function migrateLegacyState(sources: readonly KeyValueState[], target: JsonState): number {
-  if (target.keys('kairos-meta:migrated').length > 0) return 0
-  let copied = 0
-  for (const source of sources) {
-    for (const prefix of LEGACY_PREFIXES) {
-      for (const key of source.keys(prefix)) {
-        if (target.get(key) !== undefined) continue
-        const value = source.get(key)
-        if (value !== undefined) {
-          target.set(key, value)
-          copied += 1
-        }
-      }
-    }
-  }
-  target.set('kairos-meta:migrated', true)
-  return copied
-}
-
-function copyMissing(source: string, target: string): number {
-  if (!existsSync(source)) return 0
-  const info = statSync(source)
-  if (info.isFile()) {
-    if (existsSync(target)) return 0
-    cpSync(source, target)
-    return 1
-  }
-  if (!existsSync(target)) mkdirSync(target, { recursive: true })
-  let copied = 0
-  for (const entry of readdirSync(source, { withFileTypes: true })) {
-    copied += copyMissing(join(source, entry.name), join(target, entry.name))
-  }
-  return copied
-}
-
-/**
- * Copy readable policy files into configDir exactly once. Existing files in configDir are never overwritten, so a
- * user's later edits survive a restart. Older versions kept prompts under the data directory; those are moved out
- * after the copy so data contains runtime state only.
- */
-export function migrateLegacyFiles(sourceDir: string | undefined, dataDir: string, configDir: string): number {
-  if (!sourceDir && !dataDir) return 0
-  if (resolve(configDir) === resolve(dataDir)) return 0
-  const marker = join(configDir, '.legacy-files-migrated')
-  if (existsSync(marker)) return 0
-  prepareConfigDir(configDir)
-  // Prefer the newer copies that previous versions kept in data over the older deployment directory.
-  const sourceDirs = [...new Set([dataDir, sourceDir].filter((dir): dir is string => Boolean(dir)).map(dir => resolve(dir)))]
-  let copied = 0
-  for (const source of sourceDirs) {
-    copied += copyMissing(join(source, 'prompts'), join(configDir, 'prompts'))
-    copied += copyMissing(join(source, 'kairos-memory-rules.md'), join(configDir, 'kairos-memory-rules.md'))
-  }
-  // Remove the legacy copies from data only after the new configuration location has been populated.
-  rmSync(join(dataDir, 'prompts'), { recursive: true, force: true })
-  rmSync(join(dataDir, 'kairos-memory-rules.md'), { force: true })
-  writeFileSync(marker, `${new Date().toISOString()}\n`, 'utf8')
-  return copied
-}
-
-/**
- * A view of a DSH SourceContext whose deployment/state point at the plugin's data directory. Methods are bound to the
- * original context so a Proxy does not accidentally change the `this` of DSH internals.
- */
 export function scopedContext(base: SourceContextLike, dataDir: string, state: KeyValueState, configDir?: string): SourceContextLike {
   return new Proxy(base, {
-    get(target, property, receiver) {
+    get(target, property) {
       if (property === 'state') return state
       if (property === 'deployment') {
         try {

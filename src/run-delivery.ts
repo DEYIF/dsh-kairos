@@ -1,9 +1,16 @@
 import type { OutboundMessage, RuntimeLike, SourceKindLike } from './contracts.ts'
-import { esp32Channel } from './delivery.ts'
-import { Esp32BusyBeforePlayback } from './esp32-kind.ts'
+import { Esp32BusyBeforePlayback, resolveEsp32SendUrl } from './esp32-kind.ts'
 import { checkFeishuReceipt, INBOX_KIND } from './inbox-kind.ts'
 import type { RunControl } from './run-control.ts'
 import type { Action } from './agreements.ts'
+
+function esp32Channel(device: string): OutboundMessage['channel'] {
+  return {
+    source: 'kairos-esp32',
+    thread: `esp32:${device}`,
+    address: { bridgeUrl: resolveEsp32SendUrl(), device },
+  }
+}
 
 export class RunDelivery {
   private lastPoll = 0

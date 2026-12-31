@@ -47,7 +47,7 @@ it('checks the staged bytes even after the working copy disappears', () => {
   expect(audit()).toBe(1)
 })
 
-it.each(['docs/' + 'internal/design.md', 'config/prompts/notes.md', 'docs/guide/draft.md', 'scripts/kairos.config.json', '.env.local', 'device.token'])(
+it.each(['docs/' + 'internal/design.md', 'config/prompts/notes.md', 'docs/guide/draft.md', 'scripts/kairos.config.json', '.env.local', 'device.token', 'ledger.json', 'config/prompts/tools/kairos_fact_record.md'])(
   'rejects a force-added private file at %s regardless of content', path => {
     const { stage, audit } = repository()
     stage(path, '{}')

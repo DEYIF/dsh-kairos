@@ -8,7 +8,7 @@ changing its cache while a build is running.
 
 ```powershell
 python -X utf8 rtc_components/kairos_rtc/prepare.py
-idf.py -B build/rtc8 -D KAIROS_WEBRTC=ON -D KAIROS_USB_SERIAL=OFF build
+idf.py -B build/rtc8b -D KAIROS_WEBRTC=ON -D KAIROS_USB_SERIAL=OFF build
 ```
 
 USB and Wi-Fi WebSocket builds use their own build directories and skip these

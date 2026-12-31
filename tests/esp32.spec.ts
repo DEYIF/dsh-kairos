@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ESP32_SEND_URL, esp32Kind, listenOnEsp32, sayOnEsp32, snapshotOnEsp32 } from '../src/esp32-kind.ts'
+import { ESP32_SEND_URL, esp32Kind, captureFrameOnEsp32, playOnEsp32 } from '../src/esp32-kind.ts'
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -32,7 +32,7 @@ describe('ESP32 output channel', () => {
   it('uses a per-message bridge URL and token', async () => {
     const fetchMock = vi.fn(async () => new Response('{"status":"played"}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await sayOnEsp32(
+    await playOnEsp32(
       { id: 'demo', text: 'hello' },
       { bridgeUrl: 'http://127.0.0.1:9999/say', token: 'secret' },
     )
@@ -69,10 +69,10 @@ describe('ESP32 output channel', () => {
     vi.stubGlobal('fetch', fetchMock)
     const input = { id: 'demo', text: '你好' }
     try {
-      await expect(sayOnEsp32(input)).resolves.toBe('gone')
-      await expect(sayOnEsp32(input)).resolves.toBe('gone')
-      await expect(sayOnEsp32(input)).rejects.toThrow('ESP32 playback offline')
-      await expect(sayOnEsp32(input)).rejects.toThrow('did not return a playback result')
+      await expect(esp32Kind.channel!.send({ commands: {} } as never, message(input))).resolves.toBe('gone')
+      await expect(esp32Kind.channel!.send({ commands: {} } as never, message(input))).resolves.toBe('gone')
+      await expect(esp32Kind.channel!.send({ commands: {} } as never, message(input))).rejects.toThrow('ESP32 playback offline')
+      await expect(esp32Kind.channel!.send({ commands: {} } as never, message(input))).rejects.toThrow('did not return a playback result')
     } finally {
       vi.unstubAllGlobals()
     }
@@ -81,10 +81,10 @@ describe('ESP32 output channel', () => {
   it('treats a missing device route as gone and propagates bridge failures', async () => {
     const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }))
     vi.stubGlobal('fetch', fetchMock)
-    await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).resolves.toBe('gone')
+    await expect(esp32Kind.channel!.send({ commands: {} } as never, message())).resolves.toBe('gone')
 
     fetchMock.mockResolvedValueOnce(new Response('boom', { status: 502 }))
-    await expect(sayOnEsp32({ id: 'demo', text: 'hello' })).rejects.toThrow('ESP32 bridge send failed: 502')
+    await expect(esp32Kind.channel!.send({ commands: {} } as never, message())).rejects.toThrow('ESP32 bridge send failed: 502')
     vi.unstubAllGlobals()
   })
 
@@ -97,65 +97,32 @@ describe('ESP32 output channel', () => {
       const delivery = message()
       const channel = { ...delivery.channel, address: { device: 'kairos-szpi', requireAutonomous: 'true' } }
       await expect(esp32Kind.channel?.send({ commands: {} }, { ...delivery, channel })).resolves.toBe('gone')
-      expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8790/say/autonomous')
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8796/say/autonomous')
       expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body)).toMatchObject({ requireAutonomous: true })
-      await expect(snapshotOnEsp32({ device: 'lckfb-szpi', requireAutonomous: true })).resolves.toBe('gone')
-      expect(fetchMock.mock.calls[1]?.[0]).toBe('http://127.0.0.1:8790/camera/snapshot/autonomous')
+      await expect(captureFrameOnEsp32({ device: 'lckfb-szpi', requireAutonomous: true })).resolves.toBe('busy')
+      expect(fetchMock.mock.calls[1]?.[0]).toBe('http://127.0.0.1:8796/camera/frame')
       expect(JSON.parse(fetchMock.mock.calls[1]?.[1]?.body)).toEqual({ deviceId: 'lckfb-szpi', requireAutonomous: true })
     } finally {
       vi.unstubAllGlobals()
     }
   })
 
-  it('requests a one-shot voice recording from the bridge', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
-      ok: true,
-      path: 'C:\\data\\voice\\listen.wav',
-      bytes: 44,
-      audioBytes: 0,
-      durationMs: 0,
-      sampleRate: 16000,
-    }), { status: 200 }))
+  it('captures a fresh JPEG in memory and propagates missing frames without a disk fallback', async () => {
+    const bytes = Buffer.from([255, 216, 0, 255, 217])
+    const frame = { base64: bytes.toString('base64'), contentType: 'image/jpeg', deviceId: 'board',
+      capturedAt: '2026-12-31T00:00:00Z' }
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(frame))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ path: 'untrusted' }))
     vi.stubGlobal('fetch', fetchMock)
-    await expect(listenOnEsp32({ bridgeUrl: 'http://127.0.0.1:9999/say', token: 'secret' }))
-      .resolves.toMatchObject({ path: 'C:\\data\\voice\\listen.wav', sampleRate: 16000 })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://127.0.0.1:9999/listen',
-      expect.objectContaining({
-        method: 'POST',
-        headers: expect.objectContaining({ 'x-kairos-token': 'secret' }),
-      }),
-    )
-    vi.unstubAllGlobals()
-  })
-
-  it('treats a missing listen endpoint as gone', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(listenOnEsp32()).resolves.toBe('gone')
-    vi.unstubAllGlobals()
-  })
-
-  it('keeps the blank-frame diagnostic from the camera bridge', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
-      ok: true,
-      path: 'C:\\data\\observations\\camera.jpg',
-      bytes: 1828,
-      contentType: 'image/jpeg',
-      likelyBlank: true,
-      hint: '检查镜头盖/保护膜、排线和环境光',
-    }), { status: 200 }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(snapshotOnEsp32({ bridgeUrl: 'http://127.0.0.1:9999/say' })).resolves.toMatchObject({
-      bytes: 1828,
-      likelyBlank: true,
-      hint: '检查镜头盖/保护膜、排线和环境光',
-    })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://127.0.0.1:9999/camera/snapshot',
-      expect.objectContaining({ method: 'POST' }),
-    )
-    vi.unstubAllGlobals()
+    try {
+      await expect(captureFrameOnEsp32({ device: 'board', fresh: true })).resolves.toEqual({
+        bytes, contentType: 'image/jpeg', capturedAt: frame.capturedAt, deviceId: 'board',
+      })
+      expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ deviceId: 'board', fresh: true })
+      await expect(captureFrameOnEsp32()).resolves.toBe('gone')
+      await expect(captureFrameOnEsp32()).rejects.toThrow('invalid payload')
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('allows an explicit ESP32 channel and rejects an empty bridge URL', () => {

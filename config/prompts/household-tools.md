@@ -30,7 +30,7 @@
 只调用一次 kairos_study_style，传入 {id,patch} 后结束本轮。禁止另行回复、委派或播报。
 
 ## home
-仅供当前家庭信封使用，id 必须匹配。search 可填 text 或 queries，expand 填 relatedTo（P、S 或 A 编号），合计最多两次。下一步在 packet.memory 查看结果。最终仅一次 reply、announce、quiet、suggest、preference、delegate、create 或 revise。当前 APP 要求现场说一句时，直接选 announce，text 填面向现场的短句，仅传 id、action、text。只有今后反复执行的约定才填写 definition，revise 指定 target=A1 等。references 只填确实采用的 P、S 编号。禁止用其他工具传递家庭数据。
+仅供当前家庭信封使用，id 必须匹配。search 可填 text 或 queries，expand 填 relatedTo（P、S、A 或 M 编号），合计最多两次。下一步在 packet.memory 查看结果。global.items 是本轮私有长期记忆，读取到后只能 reply。最终仅一次 reply、announce、quiet、suggest、preference、delegate、create 或 revise。当前 APP 要求现场说一句时，直接选 announce，text 填面向现场的短句，仅传 id、action、text。只有今后反复执行的约定才填写 definition，revise 指定 target=A1 等。references 只填确实采用的 P、S 编号。禁止用其他工具传递家庭数据。
 
 ## exhausted
 本轮检索缺少必要参数或已达上限，请据现有资料决定。

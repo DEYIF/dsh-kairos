@@ -327,6 +327,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { KAIROS_HOME_ROOT: root, KAIROS_HOME_ADDRESS: address } = process.env
   if (!root) throw new Error('请用 scripts/home.ps1 启动')
   const tls = address && { cert: readFileSync(join(root, 'home.crt')), key: readFileSync(join(root, 'home.key')) }
-  const service = await startHome({ root, address, tls })
+  const port = Number(process.env.KAIROS_HOME_PORT || 3195)
+  const panel = Number(process.env.KAIROS_DUPLEX_UI_PORT || 3194)
+  const service = await startHome({ root, address, tls, port, panel })
   for (const sig of ['SIGINT','SIGTERM']) process.once(sig, () => service.close())
 }
