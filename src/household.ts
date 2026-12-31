@@ -231,7 +231,7 @@ export class Household {
         const parent = related ? seen.get(related) : undefined
         const match = related?.startsWith('M') ? (text: string) => longTerm.matches(related, text) : undefined
         const { runs: found, parentIds, ...memory } = graph.read(query, related, parent?.id, match)
-        const global = input && decision ? longTerm.read(query, related, related ? parent?.text ?? graph.context(related) : undefined) : undefined
+        const global = decision ? longTerm.read(query, related, related ? parent?.text ?? graph.context(related) : undefined) : undefined
         if (global) memory.links.push(...global.links)
         for (const id of found) runs.add(id)
         const matcher = memoryMatcher(query)
@@ -276,9 +276,6 @@ export class Household {
         }
         settled = true
         if (review && ['quiet', 'revise', 'delegate', 'preference', 'announce'].includes(action)) return
-        if (longTerm.used && action !== 'reply') {
-          return say('本轮查阅了私有记忆，只能在这里回答。执行操作请单独提出。')
-        }
         const speech = !!input && asksForSpeech(input.text)
         if (action === 'announce') {
           if (!speech || !text || searched || decision.references?.length || decision.definition || decision.target)
@@ -369,7 +366,10 @@ export class Household {
           })
         }
       }
-      if (input) store.save('home', { id, epoch, at, role: 'user', text: input.text })
+      if (input) {
+        store.save('home', { id, epoch, at, role: 'user', text: input.text })
+        this.rt.recordEvent?.({ id: 'app:' + id, at, source: 'app', actor: 'parent', text: input.text })
+      }
       await this.router.submit({ id, valid: stillValid, packet: () => packet, handle, finish })
         .catch(() => finish('failed'))
     } finally { this.preparing = false }

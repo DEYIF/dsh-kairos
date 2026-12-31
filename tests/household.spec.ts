@@ -474,16 +474,26 @@ it('connects explicit private notes to earlier notes and an archived voice turn 
   await invoke({ action: 'reply', text: '查过了。' })
 })
 
-it.each(['announce', 'delegate', 'create', 'preference'])('keeps a private memory read from authorizing %s', async action => {
-  const { h, send, invoke, read, announceHome, memory } = await fixture()
-  memory.remember(h.grant, '只在本地使用的线索', ['线索'], h.now)
-  await send('请现在告诉现场。')
-  await invoke({ action: 'search', text: '线索' })
-  await invoke({ ...create, action, text: '只在本地使用的线索' })
-  expect(announceHome).not.toHaveBeenCalled()
-  expect(h.control.waiting()).toHaveLength(0)
-  expect(h.store.list('home', h.grant.epoch).some(r => r.worker)).toBe(false)
-  expect(JSON.stringify(await read())).not.toContain('只在本地使用的线索')
+it('lets proactive review search unified memories and use them for suggestions', async () => {
+  const { h, app, invoke, packet, read, memory, voice } = await fixture()
+  memory.distillSave(h.grant, {
+    text: '孩子平时不喜欢晚上九点后被提醒 #作息',
+    entities: ['作息'],
+    source: 'feishu',
+    category: 'preference',
+    eventIds: ['feishu:pref:1'],
+  }, h.now)
+  app.tick()
+  h.advance(31 * 60_000)
+  voice('现在九点十分了，要不要提醒我继续学？')
+  h.advance(91_000)
+  app.tick()
+  await vi.waitFor(() => expect(app.router.active).toBe(true))
+  expect(packet().packet.mode).toBe('review')
+  expect(await invoke({ action: 'search', queries: ['作息'] })).toEqual({ ok: true })
+  expect(packet().packet.memory.global.items[0]).toMatchObject({ source: 'feishu', category: 'preference' })
+  await invoke({ action: 'suggest', text: '根据作息偏好，九点后建议改为静默记录。' })
+  expect(JSON.stringify(await read())).toContain('九点后建议改为静默记录')
 })
 
 it('invalidates a claimed master turn if the note is forgotten before its reply', async () => {

@@ -3,12 +3,17 @@ import type { Grant } from './agreements.ts'
 import { memoryMatcher, type MemoryQuery } from './household-memory.ts'
 import type { RunStore } from './run-store.ts'
 
+export type MemorySource = 'note' | 'voice' | 'feishu' | 'app' | 'vision'
+export type MemoryCategory = 'note' | 'fact' | 'preference' | 'agreement'
+
 export interface MemoryItem {
   id: string
   at: number
-  source: 'note' | 'voice' | 'feishu'
+  source: MemorySource
+  category?: MemoryCategory
   text: string
   entities: string[]
+  eventIds?: string[]
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -35,7 +40,13 @@ export interface MemoryRecord {
   at: number
   epoch: number
   binding: string
-  note?: { text: string; entities: string[] }
+  note?: {
+    text: string
+    entities: string[]
+    source?: MemorySource
+    category?: MemoryCategory
+    eventIds?: string[]
+  }
 }
 
 export function mentions(text: string, entity: string) {
@@ -65,7 +76,15 @@ export class GlobalMemory {
     if (!this.current(g)) return []
     const owner = binding(g)
     const entries = this.store.list('memory', g.epoch).filter(m => m.binding === owner)
-    const notes: MemoryItem[] = entries.flatMap(m => m.note ? [{ ...m.note, source: 'note', id: m.id, at: m.at }] : [])
+    const notes: MemoryItem[] = entries.flatMap(m => m.note ? [{
+      text: m.note.text,
+      entities: m.note.entities,
+      source: m.note.source ?? 'note',
+      category: m.note.category ?? 'note',
+      ...(m.note.eventIds?.length ? { eventIds: m.note.eventIds } : {}),
+      id: m.id,
+      at: m.at,
+    }] : [])
     return notes.sort((a, b) => b.at - a.at)
   }
 
@@ -77,7 +96,22 @@ export class GlobalMemory {
       JSON.stringify(m.entities) === JSON.stringify(entities))
     if (duplicate) return duplicate.id
     const id = randomUUID()
-    this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id, note: { text, entities } })
+    this.store.save('memory', { epoch: g.epoch, binding: binding(g), at, id, note: { text, entities, source: 'note', category: 'note' } })
+    return id
+  }
+
+  distillSave(g: Grant, entry: { text: string; entities: string[]; source: MemorySource; category: MemoryCategory; eventIds: string[] }, at: number) {
+    const text = safeText(entry.text).slice(0, 1000)
+    if (!this.current(g) || !text || !Number.isSafeInteger(at)) return undefined
+    const norm = normalize(text)
+    const duplicate = this.list(g).find(m => normalize(m.text) === norm)
+    if (duplicate) return duplicate.id
+    const entities = labels(entry.entities)
+    const id = randomUUID()
+    this.store.save('memory', {
+      epoch: g.epoch, binding: binding(g), at, id,
+      note: { text, entities, source: entry.source, category: entry.category, eventIds: entry.eventIds.slice(0, 8) },
+    })
     return id
   }
 
@@ -132,7 +166,7 @@ export class MemorySearch {
       const alias = [...this.shown].find(([, m]) => m.id === row.id)?.[0] ?? 'M' + (this.shown.size + 1)
       this.shown.set(alias, row)
       if (ref && entity) links.push({ from: ref, to: alias, relation: 'entity', entity })
-      return { ref: alias, at: row.at, source: row.source, text: row.text.slice(0, 460).toWellFormed(), entities: row.entities }
+      return { ref: alias, at: row.at, source: row.source, ...(row.category ? { category: row.category } : {}), text: row.text.slice(0, 460).toWellFormed(), entities: row.entities }
     })
     const prior = [...this.shown].filter(([ref]) => !items.some(i => i.ref === ref))
       .map(([ref, row]) => ({ ref, source: row.source, text: row.text.slice(0, 90).toWellFormed(), at: row.at }))

@@ -155,6 +155,12 @@ export function startRunPanel(rt: DuplexRuntime) {
       const payload = JSON.parse(text)
       if (req.url === '/api/memory') {
         const g = rt.control.grant
+        if (payload.action === 'distill') {
+          if (!g.active) return fail(409, '家庭授权已变化')
+          const result = await rt.distiller?.flush(g)
+          res.end(JSON.stringify({ ...rt.memory.view(g), events: rt.store.listEvents(g.epoch, 60), distilled: result }))
+          return
+        }
         if (payload.action !== 'view') {
           const op = z.discriminatedUnion('action', [
             z.strictObject({ action: z.literal('remember'), epoch: z.number().int(), text: z.string().trim().min(1).max(1000),
@@ -165,7 +171,7 @@ export function startRunPanel(rt: DuplexRuntime) {
           if (op.action === 'remember') rt.memory.remember(g, op.text, op.tags, rt.control.now())
           else if (!rt.memory.forget(g, op.id, rt.control.now())) return fail(409, '这条记忆已不可用')
         }
-        res.end(JSON.stringify(rt.memory.view(g)))
+        res.end(JSON.stringify({ ...rt.memory.view(g), events: rt.store.listEvents(g.epoch, 60) }))
         return
       }
       if (req.url === '/api/grant') rt.configure(payload)

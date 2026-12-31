@@ -12,7 +12,8 @@ import { HomeDevice } from './home-device.ts'
 import { StudyService } from './study/service.ts'
 import { requestStudyStyle } from './study/style-agent.ts'
 import { protectedRequest, relatedStudy } from './study/intent.ts'
-import { GlobalMemory } from './global-memory.ts'
+import { GlobalMemory, safeText } from './global-memory.ts'
+import { MemoryDistiller } from './memory-distiller.ts'
 import { Household } from './household.ts'
 import type { RunCommand } from './device-api.ts'
 import { readEsp32Health, resolveEsp32SendUrl, type Esp32Health } from './esp32-kind.ts'
@@ -26,7 +27,7 @@ import { RunDelivery } from './run-delivery.ts'
 import { RunIntent } from './run-intent.ts'
 import { HouseholdRouter } from './household-router.ts'
 import { HarnessVision } from './harness-vision.ts'
-import { RunStore } from './run-store.ts'
+import { RunStore, type StreamEvent } from './run-store.ts'
 import { RunVision } from './run-vision.ts'
 import { startRunPanel } from './run-panel.ts'
 import { openArchive } from '../scripts/home/archive.mjs'
@@ -58,6 +59,7 @@ export class DuplexRuntime {
   readonly control: RunControl
   readonly store: RunStore
   readonly memory: GlobalMemory
+  readonly distiller: MemoryDistiller
   readonly delivery: RunDelivery
   readonly planner: Pick<RunIntent, 'plan'>
   readonly router: HouseholdRouter
@@ -89,6 +91,7 @@ export class DuplexRuntime {
   private healthAt = 0
   private bridgeAt = 0
   private lastPoll = 0
+  private lastDistill = 0
   private active = false
   private readonly anchor = Date.now() - performance.now()
   private now = () => Math.floor(this.anchor + performance.now())
@@ -99,6 +102,7 @@ export class DuplexRuntime {
     this.store = new RunStore(join(opts.root, 'runs.sqlite'))
     this.control = new RunControl(this.store, this.now)
     this.memory = new GlobalMemory(this.store, this.now)
+    this.distiller = new MemoryDistiller(this.store, this.memory, this.now)
     const g = this.store.get('grant')
     if (!g || g.owner !== opts.owner || (g.chat && g.chat !== '*' && !this.chats.some(c => c.id === g.chat)))
       this.control.setGrant({ device: process.env.KAIROS_PRIMARY_DEVICE || 'lckfb-szpi', owner: opts.owner,
@@ -135,6 +139,11 @@ export class DuplexRuntime {
         this.homeArchive.image({ deviceId, bytes, capturedAt, runs, kind: 'observation' })
       }
     } : undefined, (event, signal) => {
+      this.recordEvent({
+        id: 'vision:' + event.runId + ':' + event.trackId + ':' + event.confirmedAt,
+        at: event.confirmedAt, source: 'vision', actor: this.control.grant.device,
+        text: event.label + '：' + event.reason,
+      })
       void this.companion.observation(event, AbortSignal.any([signal, this.shutdown.signal])).catch(() => {})
     }, this.study)
     this.harnessBridge = new HarnessBridge(opts.host, this.control, this.now, {
@@ -345,6 +354,15 @@ export class DuplexRuntime {
     return task
   }
 
+  recordEvent(event: Omit<StreamEvent, 'epoch'>) {
+    const g = this.control.grant
+    if (!g.active) return
+    const text = safeText(event.text).slice(0, 1000)
+    if (!text) return
+    const reply = event.reply ? safeText(event.reply).slice(0, 1000) : undefined
+    this.store.recordEvent({ ...event, epoch: g.epoch, text, ...(reply ? { reply } : {}) })
+  }
+
   async inbox(m: InboxMessage) {
     if (m.source !== 'feishu') return false
     if (m.chatType !== undefined && m.chatType !== 'group') return true
@@ -373,6 +391,10 @@ export class DuplexRuntime {
         this.store.save('group_text', { id, epoch: grant.epoch, at, text: m.text })
     })
     if (!source.outcome) {
+      this.recordEvent({
+        id: source.id, at: source.at, source: 'feishu',
+        actor: source.groupNickname || source.actor, text: source.text,
+      })
       if (this.study) {
         source.frontPending = true
         this.store.save('origin', source)
@@ -419,6 +441,7 @@ export class DuplexRuntime {
       s.frontPending = true
     else delete s.frontPending
     this.store.save('origin', s)
+    this.recordEvent({ id: s.id, at: s.at, source: 'voice', actor: s.actor, text: s.text, reply: s.answer })
     if (s.frontPending) return ok('accepted', '')
     if (s.outcome) {
       if (tool) {
@@ -567,6 +590,10 @@ export class DuplexRuntime {
     void this.vision.tick(h).catch(() => {})
     void this.companion.tick(h, this.shutdown.signal).catch(() => {})
     this.delivery.tick(h.connected && h.autonomous && !h.foregroundBusy && !h.observationIsolated)
+    if (now - this.lastDistill >= 15_000) {
+      this.lastDistill = now
+      void this.distiller.flush(g, this.shutdown.signal).catch(() => {})
+    }
     if (now - this.lastPoll < 5500) return
     this.lastPoll = now
     if (!h.foregroundBusy && !h.observationIsolated) this.household?.tick()

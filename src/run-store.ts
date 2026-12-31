@@ -29,6 +29,18 @@ type Kind = StudyKinds & {
 }
 export interface Sample { run: string; track: string; tick: number; at: number; value: Vote; reason: string; frame: string }
 
+export interface StreamEvent {
+  id: string
+  epoch: number
+  at: number
+  source: 'voice' | 'feishu' | 'app' | 'vision'
+  actor: string
+  text: string
+  reply?: string
+  meta?: Record<string, unknown>
+  distilledAt?: number
+}
+
 // Small documents and queues share a transaction. High frequency observations never
 // touch state.json. One unique acquisition can count at most once per track.
 export class RunStore {
@@ -45,7 +57,20 @@ export class RunStore {
       CREATE TABLE IF NOT EXISTS samples(run TEXT, track TEXT, tick INTEGER, at INTEGER, value TEXT, reason TEXT, frame TEXT,
         PRIMARY KEY(run,track,tick), UNIQUE(run,track,frame));
       CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, epoch INTEGER, at INTEGER, event TEXT, ref TEXT, detail TEXT);
-      CREATE INDEX IF NOT EXISTS log_by_scope ON audit(epoch,seq DESC);`)
+      CREATE INDEX IF NOT EXISTS log_by_scope ON audit(epoch,seq DESC);
+      CREATE TABLE IF NOT EXISTS event_stream(
+        id TEXT PRIMARY KEY,
+        epoch INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        text TEXT NOT NULL,
+        reply TEXT,
+        meta TEXT,
+        distilled_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS event_stream_by_epoch ON event_stream(epoch, at DESC);
+      CREATE INDEX IF NOT EXISTS event_stream_pending ON event_stream(epoch, distilled_at, at ASC);`)
   }
 
   atomic<T>(fn: () => T): T {
@@ -153,7 +178,49 @@ export class RunStore {
   }
 
   deleteNote(epoch: number, id: string) {
-    this.db.prepare("DELETE FROM records WHERE kind='memory' AND epoch=? AND id=? AND json_type(body,'$.note')='object'").run(epoch, id)
+    this.db.prepare("DELETE FROM records WHERE kind='memory' AND epoch=? AND id=?").run(epoch, id)
+  }
+
+  recordEvent(e: StreamEvent) {
+    this.db.prepare(`INSERT INTO event_stream(id,epoch,at,source,actor,text,reply,meta,distilled_at)
+      VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        reply=COALESCE(excluded.reply,event_stream.reply),
+        meta=COALESCE(excluded.meta,event_stream.meta)`)
+      .run(e.id, e.epoch, e.at, e.source, e.actor, e.text, e.reply ?? null,
+        e.meta ? JSON.stringify(e.meta) : null, e.distilledAt ?? null)
+  }
+
+  private mapStreamEvent(row: Record<string, unknown>): StreamEvent {
+    return {
+      id: String(row.id),
+      epoch: Number(row.epoch),
+      at: Number(row.at),
+      source: String(row.source) as StreamEvent['source'],
+      actor: String(row.actor),
+      text: String(row.text),
+      ...(row.reply != null ? { reply: String(row.reply) } : {}),
+      ...(row.meta != null ? { meta: JSON.parse(String(row.meta)) as Record<string, unknown> } : {}),
+      ...(row.distilled_at != null ? { distilledAt: Number(row.distilled_at) } : {}),
+    }
+  }
+
+  listEvents(epoch: number, limit = 100): StreamEvent[] {
+    return this.db.prepare('SELECT * FROM event_stream WHERE epoch=? ORDER BY at DESC, rowid DESC LIMIT ?')
+      .all(epoch, limit).map(row => this.mapStreamEvent(row as Record<string, unknown>))
+  }
+
+  pendingEvents(epoch: number, limit = 20): StreamEvent[] {
+    return this.db.prepare('SELECT * FROM event_stream WHERE epoch=? AND distilled_at IS NULL ORDER BY at ASC, rowid ASC LIMIT ?')
+      .all(epoch, limit).map(row => this.mapStreamEvent(row as Record<string, unknown>))
+  }
+
+  markEventsDistilled(ids: string[], at: number) {
+    if (!ids.length) return
+    this.atomic(() => {
+      const stmt = this.db.prepare('UPDATE event_stream SET distilled_at=? WHERE id=?')
+      for (const id of ids) stmt.run(at, id)
+    })
   }
 
   expire(before: number) {
@@ -166,6 +233,7 @@ export class RunStore {
         OR (kind='run' AND json_extract(body,'$.end')<?)
         OR (kind='agreement' AND json_extract(body,'$.state')='disabled' AND at<?)`).run(before, before, before)
       this.db.prepare('DELETE FROM audit WHERE at<?').run(before)
+      this.db.prepare('DELETE FROM event_stream WHERE distilled_at IS NOT NULL AND at<?').run(before - 23 * 86400_000)
     })
   }
 

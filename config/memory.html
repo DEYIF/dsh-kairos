@@ -9,15 +9,15 @@
 *{box-sizing:border-box}
 body{margin:0;color:var(--ink);background:#f3f6f5;font:14px/1.65 "Segoe UI Variable","PingFang SC","Microsoft YaHei UI",sans-serif}
 main{max-width:1180px;margin:0 auto;padding:26px 32px 50px}
-header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
-header{margin-bottom:20px}
+header,nav,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+nav{justify-content:flex-start;gap:8px;margin:18px 0 16px}
 a{color:var(--accent);text-decoration:none;font-weight:600}
 h1,h2,p{margin:0}h1{font-size:27px;font-weight:650;letter-spacing:-.5px}h2{font-size:17px}
 small,time,.hint{font-size:13px;color:var(--dim)}
 button,input,textarea{color:inherit;font:inherit;max-width:100%;border-radius:9px;border:1px solid var(--line);background:white;padding:8px 12px}
 button{cursor:pointer;font-weight:550}button:hover{border-color:var(--accent)}
 button:disabled{cursor:default;opacity:.55}
-button.primary{color:white;border-color:var(--accent);background:var(--accent)}
+button[aria-pressed=true],button.primary{color:white;border-color:var(--accent);background:var(--accent)}
 input,textarea{width:100%;min-width:0}
 textarea{resize:vertical;display:block;min-height:116px}
 label{display:block;font-weight:550;margin:16px 0 6px}
@@ -25,13 +25,14 @@ fieldset{border:none;margin:0;padding:0}
 .grid{display:grid;grid-template-columns:minmax(0,1fr) 324px;gap:18px;align-items:start}
 .panel{background:white;border:1px solid var(--line);border-radius:16px;min-width:0;overflow:hidden;padding:20px}
 #search{max-width:330px;flex:1 1 200px}
-#list{margin-top:12px}
+#list,#eventList{margin-top:12px}
 article{border-top:1px solid var(--line);padding:16px 0 8px;overflow-wrap:anywhere}
 article p{font-size:15px;white-space:pre-line;margin:8px 0}
-.tags{display:flex;gap:6px;flex-wrap:wrap}
-.tags button{padding:3px 8px;background:var(--wash);color:var(--accent);border:none;overflow-wrap:anywhere;font-size:13px}
+.tags{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.tags button,.badge{padding:3px 8px;background:var(--wash);color:var(--accent);border:none;border-radius:9px;overflow-wrap:anywhere;font-size:12px}
+.badge.pending{background:#fff4e5;color:#8a4b08}
 .remove{color:#9c4133;border:none;font-size:13px;padding:3px}
-#message{color:#9c4133}
+#message{color:#9c4133;min-height:20px}
 .empty{padding:32px 0;text-align:center;color:var(--dim)}
 [hidden]{display:none!important}
 @media(max-width:800px){main{padding:18px 14px}.grid{grid-template-columns:1fr}.panel{padding:15px}#notes form{grid-row:1}textarea{min-height:70px}}
@@ -39,12 +40,19 @@ article p{font-size:15px;white-space:pre-line;margin:8px 0}
 </head>
 <body>
 <main>
-<header><div><a href="/">← Kairos 工作台</a><h1>全局记忆</h1></div><button id="refresh">刷新</button></header>
+<header>
+  <div><a href="/">← Kairos 工作台</a><h1>全局记忆</h1></div>
+  <div class="line"><button id="distillBtn">立即提炼</button><button id="refresh">刷新</button></div>
+</header>
+<nav aria-label="记忆视图">
+  <button id="showNotes" aria-pressed="true">统一记忆库</button>
+  <button id="showEvents" aria-pressed="false">统一事件流</button>
+</nav>
 <p role="alert" id="message"></p>
 <div id="notes" class="grid">
   <section class="panel">
     <div class="line"><h2 id="count">正在读取…</h2><input id="search" type="search" aria-label="搜索记忆" placeholder="搜索内容或共同标签"></div>
-    <p class="hint">点击标签可查看相关笔记。后续阶段将在此统一展示事件流与提炼后的记忆条目。</p>
+    <p class="hint">统一存放显式笔记以及从语音、飞书、App、视觉事件流中异步提炼的事实、偏好与约定。Router 在对话与主动复盘中均可检索。</p>
     <div id="list"></div>
   </section>
   <form class="panel" id="editor">
@@ -60,10 +68,15 @@ article p{font-size:15px;white-space:pre-line;margin:8px 0}
     <p class="hint">也可以在配对 App 里发送「记住：备用钥匙在蓝色收纳盒 #排练室」。除非手动删除，否则长期保留。</p>
   </form>
 </div>
+<section id="events" class="panel" hidden>
+  <div class="line"><h2 id="eventCount">事件流 · 0</h2><span class="hint">Omni 语音 / 飞书消息 / App 对话 / 视觉事件</span></div>
+  <div id="eventList"></div>
+</section>
 </main>
 <script type="module">
 const $ = id => document.getElementById(id)
-const source = { note: '家庭笔记', voice: '语音摘要', feishu: '飞书摘要' }
+const source = { note: '家庭笔记', voice: '现场语音', feishu: '飞书消息', app: '家长 App', vision: '视觉事件' }
+const category = { note: '笔记', fact: '事实', preference: '偏好', agreement: '约定' }
 let state, sequence = 0
 function element(tag, text, style) {
   const e = document.createElement(tag)
@@ -80,17 +93,19 @@ const fold = value => value.normalize('NFKC').toLowerCase().trim()
 function render() {
   const query = fold($('search').value)
   const items = state.items.filter(m => fold([m.text, ...m.entities].join(' ')).includes(query))
-  $('count').textContent = state.active ? '长期记忆 · ' + items.length : '尚未授权'
+  $('count').textContent = state.active ? '统一记忆 · ' + items.length : '尚未授权'
   $('fields').disabled = !state.active
+  $('distillBtn').disabled = !state.active
   $('list').replaceChildren()
   if (!items.length) $('list').append(element('p', !state.active ? '请先在工作台启用设备绑定。' :
-    query ? '没有找到符合条件的记录。' : '保存第一条带标签的笔记，即可在配对 App 中查询。', 'empty'))
+    query ? '没有找到符合条件的记录。' : '保存第一条笔记，或等待事件流提炼生成记忆。', 'empty'))
   for (const item of items) {
     const card = element('article', '')
     const line = element('div', '', 'line')
-    line.append(element('time', (source[item.source] || '记忆') + ' · ' + new Date(item.at).toLocaleString('zh-CN')),
+    const meta = [source[item.source] || '记忆', category[item.category] || '', new Date(item.at).toLocaleString('zh-CN')].filter(Boolean).join(' · ')
+    line.append(element('time', meta),
       button('删除', () => {
-        if (confirm('删除这条笔记？')) {
+        if (confirm('删除这条记忆？')) {
           load({ action: 'forget', epoch: state.epoch, id: item.id })
         }
       }, 'remove'))
@@ -101,6 +116,19 @@ function render() {
     }))
     card.append(line, element('p', item.text), tags)
     $('list').append(card)
+  }
+  const events = state.events || []
+  $('eventCount').textContent = '事件流 · ' + events.length
+  $('eventList').replaceChildren()
+  if (!events.length) $('eventList').append(element('p', '暂无事件记录。', 'empty'))
+  for (const ev of events) {
+    const card = element('article', '')
+    const line = element('div', '', 'line')
+    line.append(element('time', (source[ev.source] || ev.source) + ' · ' + (ev.actor || '') + ' · ' + new Date(ev.at).toLocaleString('zh-CN')),
+      element('span', ev.distilledAt ? '已提炼' : '待提炼', ev.distilledAt ? 'badge' : 'badge pending'))
+    card.append(line, element('p', ev.text))
+    if (ev.reply) card.append(element('small', '回复：' + ev.reply))
+    $('eventList').append(card)
   }
 }
 async function load(op) {
@@ -120,9 +148,17 @@ async function load(op) {
     if (current !== sequence) return
     $('message').textContent = error.message + '，请刷新后重试。'
     $('list').replaceChildren()
+    $('eventList').replaceChildren()
     $('fields').disabled = true
+    $('distillBtn').disabled = true
     state = null
   }
+}
+function tab(notes) {
+  $('showNotes').setAttribute('aria-pressed', String(notes))
+  $('showEvents').setAttribute('aria-pressed', String(!notes))
+  $('notes').hidden = !notes
+  $('events').hidden = notes
 }
 $('editor').onsubmit = event => {
   event.preventDefault()
@@ -135,6 +171,9 @@ $('editor').onsubmit = event => {
   load({ action: 'remember', epoch: state.epoch, text: $('note').value.trim(), tags })
 }
 $('search').oninput = () => state && render()
+$('showNotes').onclick = () => tab(true)
+$('showEvents').onclick = () => tab(false)
+$('distillBtn').onclick = () => load({ action: 'distill' })
 $('refresh').onclick = () => load()
 load()
 </script>
