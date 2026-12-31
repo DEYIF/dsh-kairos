@@ -1,10 +1,7 @@
 import { captureFrameOnEsp32, type Esp32Health, type Esp32MemoryFrame } from './esp32-kind.ts'
-import type { RunControl } from './run-control.ts'
+import type { Reading, RunControl } from './run-control.ts'
 import { VISION_UNAVAILABLE, type HarnessVision } from './harness-vision.ts'
 import { tickAt } from './episodes.ts'
-import { maxAge } from './study/model.ts'
-import { studyChecks, studyFrame } from './study/vision.ts'
-import type { StudyService } from './study/service.ts'
 
 type Health = Esp32Health & { standalone?: boolean }
 export interface VisionEpisode {
@@ -18,13 +15,28 @@ export interface VisionEpisode {
   frames: readonly Esp32MemoryFrame[]
 }
 
+export interface VisionWatch {
+  id: string
+  key: string
+  from: number
+  intervalMs?: number
+  maxAgeMs?: number
+  needsPair?: boolean
+  checks: { id: string; condition: string }[]
+}
+
+export interface VisionSubscriber {
+  watch(at: number): VisionWatch | undefined
+  onReadings(key: string, at: number, rows: Reading[], frame: Esp32MemoryFrame, paired: boolean, foregroundBusy: boolean): void
+}
+
 interface FrameBatch {
   at: number
   epoch: string
   commit: () => void
 }
 
-// Some image adapters finish decoding even after cancellation. Let newer study
+// Some image adapters finish decoding even after cancellation. Let newer
 // samples advance as soon as this frame is too old to contribute evidence.
 function untilAbort<T>(request: Promise<T>, signal: AbortSignal) {
   const expiry = Promise.withResolvers<T>()
@@ -43,18 +55,21 @@ export class RunVision {
   private trackingSince = new Map<string, number>()
   private lastSubmitted = new Map<string, number>()
   private lastGapSpokenAt = new Map<string, number>()
+  private subscriberSample = new Map<string, { key: string; tick: number }>()
+  private subscriberQueue = new Map<string, Promise<void>>()
   private inflight = 0
   private queue: Promise<void> = Promise.resolve()
-  private studyQueue: Promise<void> = Promise.resolve()
   private controller = new AbortController()
   private epoch = ''
-  private studySample?: { key: string; tick: number }
+  private readonly subscribers: readonly VisionSubscriber[]
 
   constructor(private readonly c: RunControl, private readonly agent: Pick<HarnessVision, 'judge'>,
     private readonly token: string, private readonly capture = captureFrameOnEsp32,
     private readonly archive?: (device: string, frames: Esp32MemoryFrame[], runs: string[]) => void,
     private readonly onEpisode?: (event: VisionEpisode, signal: AbortSignal) => void,
-    private readonly study?: Pick<StudyService, 'observation' | 'observe'>) {}
+    subscribers?: VisionSubscriber | readonly VisionSubscriber[]) {
+    this.subscribers = !subscribers ? [] : Array.isArray(subscribers) ? subscribers : [subscribers]
+  }
 
   reset() {
     this.controller.abort()
@@ -62,11 +77,11 @@ export class RunVision {
     this.trackingSince.clear()
     this.lastSubmitted.clear()
     this.lastGapSpokenAt.clear()
+    this.subscriberSample.clear()
+    this.subscriberQueue.clear()
     this.epoch = ''
     this.lastFrame = undefined
-    this.studySample = undefined
     this.queue = Promise.resolve()
-    this.studyQueue = Promise.resolve()
     delete this.stats.lastFrame
     delete this.stats.lastResult
     delete this.stats.error
@@ -77,21 +92,23 @@ export class RunVision {
   async tick(health: Health) {
     const g = this.c.grant
     const id = [g.epoch, health.observationEpoch, health.deviceId].join(':')
-    const study = this.study?.observation()
+    const now = this.c.now()
+    const activeSubs = this.subscribers.flatMap(sub => {
+      const watch = sub.watch(now)
+      return watch ? [{ sub, watch }] : []
+    })
     const runs = g.active && g.observe && !health.standalone && health.connected && health.autonomous &&
       !health.observationIsolated && health.deviceId === g.device
       ? this.c.open().filter(r => ['running','extended'].includes(r.state) &&
         (r.definition.clock === 'observed' || r.tracks.some(t => !t.until))) : []
-    if (this.epoch && (id !== this.epoch || !runs.length && !study)) this.reset()
-    if ((!runs.length && !study) || this.reading) return
+    if (this.epoch && (id !== this.epoch || !runs.length && !activeSubs.length)) this.reset()
+    if ((!runs.length && !activeSubs.length) || this.reading) return
     this.epoch = id
     const { signal } = this.controller
-    const now = this.c.now()
     for (const key of this.trackingSince.keys()) {
       if (!runs.some(run => run.id === key)) this.trackingSince.delete(key)
     }
     for (const run of runs) {
-      // Router latency before the first capture is not an occluded camera.
       const since = this.trackingSince.get(run.id) ?? now
       this.trackingSince.set(run.id, since)
       const missed = run.tracks.filter(t => !t.until && !t.gapNotice &&
@@ -117,12 +134,24 @@ export class RunVision {
       this.lastFrame = frame
       this.stats.lastFrame = at
       const checks: { id: string; condition: string }[] = []
-      const index = Math.floor(at / 1000)
-      const check = study && at >= study.from && (this.studySample?.key !== study.key || index > this.studySample.tick) ? study : undefined
-      if (check) {
-        if (this.studySample?.key !== check.key) this.studyQueue = Promise.resolve()
-        this.studySample = { key: check.key, tick: index }
-        checks.push(...studyChecks(check.behaviors))
+      const previousAt = previous ? Date.parse(previous.capturedAt) : 0
+      const selectedSubs: { sub: VisionSubscriber; watch: VisionWatch; ids: Set<string>; paired: boolean }[] = []
+      let needsPair = false
+      let earliestDeadline = Infinity
+      for (const { sub, watch } of activeSubs) {
+        if (at < watch.from || !watch.checks.length) continue
+        const step = watch.intervalMs ?? 1000
+        const index = Math.floor(at / step)
+        const prior = this.subscriberSample.get(watch.id)
+        if (prior?.key === watch.key && index <= prior.tick) continue
+        if (prior?.key !== watch.key) this.subscriberQueue.set(watch.id, Promise.resolve())
+        this.subscriberSample.set(watch.id, { key: watch.key, tick: index })
+        const ids = new Set(watch.checks.map(c => c.id))
+        checks.push(...watch.checks)
+        const paired = Boolean(watch.needsPair && previousAt >= watch.from && previous && at - previousAt < 1100 && at - previousAt >= 200)
+        if (watch.needsPair && previousAt >= watch.from) needsPair = true
+        if (watch.maxAgeMs !== undefined) earliestDeadline = Math.min(earliestDeadline, at + watch.maxAgeMs)
+        selectedSubs.push({ sub, watch, ids, paired })
       }
       const targets: { run: string; tick: number; prefix: string }[] = []
       for (const run of runs) {
@@ -137,10 +166,7 @@ export class RunVision {
         for (const t of run.tracks.filter(t => !t.until)) add(t.id, t.goal.condition)
       }
       if (!checks.length) return
-      // Waiting for presence or a return needs a single image. Only an active
-      // idle check needs motion evidence, and it must be from this generation.
-      const previousAt = previous ? Date.parse(previous.capturedAt) : 0
-      const pair = targets.length > 0 || (check?.behaviors.includes('idle') && previousAt >= check.from)
+      const pair = targets.length > 0 || needsPair
       const frames = pair && previous && at - previousAt < 1100 && at - previousAt >= 200 ? [previous, frame] : [frame]
       if (this.archive && targets.length) {
         try {
@@ -150,21 +176,25 @@ export class RunVision {
           this.stats.archiveError = '无法保存本次观察图片'
         }
       }
-      // A shared judgment may still be valid for a general activity after the
-      // study deadline. Keep its original timeout and commit order independent.
-      const deadline = check && AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.ceil(at + maxAge - this.c.now())))])
+      const deadline = Number.isFinite(earliestDeadline)
+        ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.ceil(earliestDeadline - this.c.now())))])
+        : undefined
       const requestSignal = deadline && !targets.length ? deadline : AbortSignal.any([signal, AbortSignal.timeout(6500)])
       let request = this.agent.judge(checks, frames, requestSignal)
-      if (check && deadline) {
-        const bounded = untilAbort(request, deadline)
-        if (!targets.length) request = bounded
+      if (selectedSubs.length) {
+        const bounded = deadline ? untilAbort(request, deadline) : request
+        if (deadline && !targets.length) request = bounded
         const sample = bounded.catch(() => [])
-        const paired = frames.length === 2 && previousAt >= check.from
-        this.studyQueue = this.studyQueue.then(async () => {
-          const rows = await sample
-          if (!deadline.aborted && id === this.epoch && this.studySample?.key === check.key)
-            this.study?.observe(check.key, at, studyFrame(rows, paired), frame, !!health.foregroundBusy)
-        }).catch(() => { if (!signal.aborted) this.stats.error = '伴学观察记录写入失败' })
+        for (const { sub, watch, ids, paired } of selectedSubs) {
+          const prevQueue = this.subscriberQueue.get(watch.id) ?? Promise.resolve()
+          const nextQueue = prevQueue.then(async () => {
+            const rows = (await sample).filter(r => ids.has(r.id))
+            if (!deadline?.aborted && id === this.epoch && this.subscriberSample.get(watch.id)?.key === watch.key) {
+              sub.onReadings(watch.key, at, rows, frame, paired && frames.length === 2, !!health.foregroundBusy)
+            }
+          }).catch(() => { if (!signal.aborted) this.stats.error = '观察记录写入失败' })
+          this.subscriberQueue.set(watch.id, nextQueue)
+        }
       }
       this.inflight++
       const task = request

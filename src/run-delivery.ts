@@ -46,7 +46,7 @@ export class RunDelivery {
     // reminders conservatively without claiming a verified device start.
     if (a.purpose === 'study' && a.startedAt && !a.deviceStartedAt &&
       ['played','interrupted','uncertain','unconfirmed'].includes(result))
-      this.c.studyStarted?.(a, a.startedAt)
+      this.c.notifyStarted(a, a.startedAt)
     this.c.store.log(a.epoch, a.updated, result, id, a.purpose)
   }
 
@@ -54,7 +54,7 @@ export class RunDelivery {
     if (this.closed || !this.enabled()) return false
     const a = this.c.store.get('action', id)
     return !!a && a.phase === 'submitted' && a.channel === 'voice' && this.valid(a, device) &&
-      (a.purpose !== 'study' || !!this.c.studyDispatch?.(a))
+      this.c.canDispatch(a)
   }
 
   deviceStarted(id: string, device: string, at: number) {
@@ -66,7 +66,7 @@ export class RunDelivery {
     a.deviceStartedAt = at
     this.c.store.save('action', a)
     this.c.store.log(g.epoch, at, 'study_play_started', a.id, a.track)
-    this.c.studyStarted?.(a, at)
+    this.c.notifyStarted(a, at)
     return true
   }
 
@@ -100,8 +100,7 @@ export class RunDelivery {
         return status
       } catch (error) {
         if (error instanceof Esp32BusyBeforePlayback && !result) {
-          if (a.purpose !== 'study' || !this.c.studyDeferred) throw error
-          this.c.studyDeferred(a.id)
+          if (!this.c.notifyDeferred(a)) throw error
           return 'gone'
         }
         if (a.channel === 'voice' && !result) this.receipt(message.id, 'uncertain')

@@ -44,7 +44,10 @@ export function runSnapshot(rt: DuplexRuntime) {
       ...s, actor: s.groupNickname || (s.channel === 'home' ? '家庭应用' : actor === owner ? '已绑定本人' : s.channel === 'voice' ? '现场' : '群成员'),
     })),
     events: store.events(grant.epoch).map(({ at, event, ref, detail }) => ({ at, event, ref, detail })),
-    vision: rt.vision.stats, companion: rt.companion.stats, version: 'duplex-study-1.4',
+    vision: rt.vision.stats, companion: rt.companion.stats,
+    scenarios: rt.scenarios?.snapshot() ?? [],
+    kairosRouter: rt.kairosRouter?.snapshot(),
+    version: 'duplex-study-1.4',
   }
 }
 
@@ -182,6 +185,12 @@ export function startRunPanel(rt: DuplexRuntime) {
         const matches = rt.chats.filter(c => c.label === selection.group)
         if (selection.group && matches.length !== 1) return fail(400, '指定家庭群不存在或重名')
         rt.study.select(selection.dataset, matches[0]?.id)
+      }
+      else if (req.url === '/api/scenarios' && rt.scenarios) {
+        const toggle = z.strictObject({ id: z.string().min(1).max(80), enabled: z.boolean() }).parse(payload)
+        if (!rt.scenarios.setEnabled(toggle.id, toggle.enabled)) return fail(404, '未找到对应场景包')
+        res.end(JSON.stringify({ ok: true, scenarios: rt.scenarios.snapshot() }))
+        return
       }
       else if (req.url === '/api/share') rt.share(payload)
       else if (req.url === '/api/mode') await rt.switchMode(z.boolean().parse(payload.standalone))

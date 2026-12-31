@@ -3,6 +3,7 @@ import { canCite, describeRun, duration, elapsedMs, evidenceFingerprint, evidenc
 import type { Action, Agreement, Definition, Grant, Plan, Result, Run, Source, Track, Vote } from './agreements.ts'
 import { eligible, finishTrack, openEpisode, recordVote, tickAt } from './episodes.ts'
 import { buildReport } from './run-report.ts'
+import type { ActionLifecycleHook } from './scenario-engine.ts'
 import type { RunStore } from './run-store.ts'
 
 function tracks(definition: Definition, from: number, version: number) {
@@ -28,12 +29,38 @@ export type Reading = { id: string; value: Vote; reason: string; preceding?: { a
 type NewAction = Pick<Action, 'purpose' | 'content'> & Partial<Pick<Action, 'channel' | 'run' | 'sourceId' | 'track' | 'validUntil' | 'recipient' | 'observationEpoch'>>
 
 export class RunControl {
-  studyPermit?: (a: Action) => boolean
-  studyDispatch?: (a: Action) => boolean
-  studyDeferred?: (id: string) => void
-  studyStarted?: (a: Action, at: number) => void
-  studyReserved?: (s: Source, plan: Plan) => boolean
+  private readonly hooks = new Map<string, ActionLifecycleHook>()
   constructor(readonly store: RunStore, readonly now: () => number = Date.now) {}
+  registerHook(hook: ActionLifecycleHook) {
+    this.hooks.set(hook.id, hook)
+    return () => {
+      if (this.hooks.get(hook.id) === hook) this.hooks.delete(hook.id)
+    }
+  }
+  hookFor(purpose: Action['purpose']) {
+    for (const hook of this.hooks.values()) {
+      if (hook.purpose === purpose) return hook
+    }
+  }
+  isReserved(s: Source, plan: Plan) {
+    for (const hook of this.hooks.values()) {
+      const reason = hook.reserveIntent?.(s, plan)
+      if (reason) return reason
+    }
+  }
+  canDispatch(a: Action) {
+    const hook = this.hookFor(a.purpose)
+    return !hook?.dispatch || hook.dispatch(a)
+  }
+  notifyDeferred(a: Action) {
+    const hook = this.hookFor(a.purpose)
+    if (!hook?.deferred) return false
+    hook.deferred(a.id)
+    return true
+  }
+  notifyStarted(a: Action, at: number) {
+    this.hookFor(a.purpose)?.started?.(a, at)
+  }
   get grant() { return this.store.get('grant')! }
   open() { return this.store.open(this.grant.epoch) }
   waiting() { return this.store.list('agreement', this.grant.epoch).filter(a => a.state === 'waiting') }
@@ -323,8 +350,9 @@ export class RunControl {
       if (!trusted(this.grant, s) || s.at > now + 1000 || now - s.at > 180_000) return fail('denied', '来源未获授权或消息过期。')
       let result: Result
       delete s.formation
-      if (this.studyReserved?.(s, plan)) {
-        s.outcome = fail('denied', '伴学由配对家长在家庭应用里管理。')
+      const reserved = this.isReserved(s, plan)
+      if (reserved) {
+        s.outcome = fail('denied', reserved)
         this.store.save('origin', s)
         return s.outcome
       }
@@ -520,7 +548,8 @@ export class RunControl {
     const r = a.run ? this.store.get('run', a.run) : undefined
     if (a.channel === 'private') return !!(g.share && (a.recipient || r?.recipient || g.owner) && r?.share && r.state === 'closed')
     if (device && device !== g.device) return false
-    if (a.purpose === 'study') return !!g.observe && this.studyPermit?.(a) === true
+    const hook = this.hookFor(a.purpose)
+    if (hook?.permit) return !!g.observe && hook.permit(a)
     if (a.purpose === 'announcement') {
       const parent = a.sourceId && this.store.get('home', a.sourceId)
       return !!parent && parent.role === 'user' && parent.epoch === g.epoch && parent.at >= g.since &&

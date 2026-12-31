@@ -14,6 +14,10 @@ import { requestStudyStyle } from './study/style-agent.ts'
 import { protectedRequest, relatedStudy } from './study/intent.ts'
 import { GlobalMemory, safeText } from './global-memory.ts'
 import { MemoryDistiller } from './memory-distiller.ts'
+import { KairosRouter } from './kairos-router.ts'
+import { ScenarioEngine } from './scenario-engine.ts'
+import { createStudyScenarioPack } from './scenarios/study-pack.ts'
+import { createRehearsalScenarioPack } from './scenarios/rehearsal-pack.ts'
 import { Household } from './household.ts'
 import type { RunCommand } from './device-api.ts'
 import { readEsp32Health, resolveEsp32SendUrl, type Esp32Health } from './esp32-kind.ts'
@@ -63,6 +67,8 @@ export class DuplexRuntime {
   readonly delivery: RunDelivery
   readonly planner: Pick<RunIntent, 'plan'>
   readonly router: HouseholdRouter
+  readonly scenarios: ScenarioEngine
+  readonly kairosRouter: KairosRouter
   readonly vision: RunVision
   readonly companion: RunCompanion
   readonly harnessBridge: HarnessBridge
@@ -131,8 +137,11 @@ export class DuplexRuntime {
       editStyle: (packet, valid) => requestStudyStyle(this.router, packet, this.shutdown.signal, valid),
       timeToLive: process.env.KAIROS_HOME_DAYS === '1' ? 86400000 : undefined,
     })
-    this.companion = new RunCompanion(this.control, { decide: async () => ({ action: 'unavailable' }) }, opts.personaPath, home ? opts.root : undefined,
+    this.companion = new RunCompanion(this.control, { decide: event => this.kairosRouter.decideActivity(event) }, opts.personaPath, home ? opts.root : undefined,
       () => this.enabled() ? this.health : undefined)
+    this.scenarios = new ScenarioEngine()
+    this.scenarios.register(createStudyScenarioPack({ enabled: false }))
+    this.scenarios.register(createRehearsalScenarioPack({ enabled: false }))
     this.vision = new RunVision(this.control, observer, opts.token, undefined, home ? (deviceId, frames, runs) => {
       this.homeArchive ??= openArchive(opts.root)
       for (const { bytes, capturedAt } of frames) {
@@ -145,7 +154,7 @@ export class DuplexRuntime {
         text: event.label + '：' + event.reason,
       })
       void this.companion.observation(event, AbortSignal.any([signal, this.shutdown.signal])).catch(() => {})
-    }, this.study)
+    }, [...(this.study ? [this.study] : []), this.scenarios])
     this.harnessBridge = new HarnessBridge(opts.host, this.control, this.now, {
       receiveTrigger: opts.receive, lookup: opts.lookup,
       beforeDispatch: async () => {
@@ -153,6 +162,16 @@ export class DuplexRuntime {
         if (!this.enabled()) throw new Error('主系统已暂停')
       },
     })
+    this.kairosRouter = new KairosRouter({
+      control: this.control,
+      router: this.router,
+      planner: this.planner,
+      harnessBridge: this.harnessBridge,
+      scenarios: this.scenarios,
+      recordEvent: event => this.recordEvent(event),
+      now: this.now,
+    })
+    this.scenarios.onEvent = (event, pack) => this.kairosRouter.handleScenarioEvent(event, pack)
     this.store.expire(this.now() - 7 * 86400_000)
   }
 
@@ -307,7 +326,7 @@ export class DuplexRuntime {
           initial === version()
         const controller = new AbortController()
         this.planning.set(input.id, controller)
-        const plan = await this.planner.plan(s, { grant, ...this.control.candidates(s),
+        const plan = await this.kairosRouter.planIntent(s, { grant, ...this.control.candidates(s),
           recent: this.store.plannerContext(grant, s), valid },
           AbortSignal.any([controller.signal, this.shutdown.signal, AbortSignal.timeout(35_000)]))
         if (!this.active) return fail('failed', '服务已停止')
@@ -571,7 +590,7 @@ export class DuplexRuntime {
         this.opts.host.outbox?.withdraw(a.id)
       }
     }
-    return this.harnessBridge.delegate(input)
+    return this.kairosRouter.delegateVoiceTask(input)
   }
   async utterance(input: Esp32UtteranceInput) {
     const result = await this.voice(input, false)

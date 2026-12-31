@@ -85,6 +85,13 @@ export class HarnessVision {
     return this.infer([{ id: task, condition: text }], [], signal, promptText('study#' + task), 220)
   }
 
+  async inspect(question: string, frame: Esp32MemoryFrame, signal: AbortSignal): Promise<{ ok: boolean; observation?: string }> {
+    const readings = await this.judge([{ id: 'inspect', condition: question }], [frame], signal)
+    const hit = readings.find(r => r.id === 'inspect')
+    if (!hit || hit.reason === VISION_UNAVAILABLE) return { ok: false }
+    return { ok: true, observation: hit.reason || hit.value }
+  }
+
   private async infer(checks: readonly Check[], frames: readonly Esp32MemoryFrame[], signal: AbortSignal,
     system: string, maxTokens: number) {
     const ctx = this.ctx as VisionHost | undefined

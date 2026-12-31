@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { fail, ok, trusted, type Action, type Grant, type Source } from '../agreements.ts'
-import type { RunControl } from '../run-control.ts'
+import type { Reading, RunControl } from '../run-control.ts'
+import type { VisionSubscriber, VisionWatch } from '../run-vision.ts'
 import type { Esp32MemoryFrame } from '../esp32-kind.ts'
 import type { HomeDevice } from '../home-device.ts'
 import type { openArchive } from '../../scripts/home/archive.mjs'
@@ -12,6 +13,7 @@ import { coverage, elapsed, maxAge, maxStep, titles, type Dataset, type Device, 
 import { actionLabel, Reminders } from './reminders.ts'
 import { StudentTurns, type StudentInput } from './turns.ts'
 import { parseMath } from './math.ts'
+import { studyChecks, studyFrame } from './vision.ts'
 
 const key = (...parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32)
 const clean = (v: string) => v.replace(/\b(?:ou|oc|om|on|cli)_[\w-]+/gi, '[已隐藏]').trim()
@@ -48,7 +50,7 @@ const mutation = z.strictObject({
   when: z.enum(['now','next']).optional(), changes: options.partial().optional(), draft: z.string().uuid().optional(),
 })
 
-export class StudyService {
+export class StudyService implements VisionSubscriber {
   readonly reminders: Reminders
   readonly turns: StudentTurns
   private drafts = new Map<string, { id: string; version: number; until: number; style: Partial<Persona>; settings: Partial<Settings> }>()
@@ -56,32 +58,58 @@ export class StudyService {
   private lastCheck = 0
   private initialized = ''
   private closed = false
+  private unregisterHook: () => void
   constructor(readonly c: RunControl, readonly deps: Dependencies) {
     this.readyAt = c.now()
     this.reminders = new Reminders(c, deps.withdraw)
     this.turns = new StudentTurns(c, this.reminders)
-    c.studyPermit = a => this.permit(a)
-    c.studyDispatch = a => this.permit(a, true)
-    c.studyDeferred = id => this.reminders.defer(id)
-    c.studyStarted = (a, at) => {
-      const s = this.current()
-      if (!s || !a.run || a.run !== s.live || a.track === 'practice' || a.track === 'announcement') return
-      s.lastSpoken = Math.max(s.lastSpoken ?? 0, at)
-      for (const k of behaviors) if (a.track === k) (s.lastKind ??= {})[k] = s.lastSpoken
-      this.store.save('study', s)
-    }
-    c.studyReserved = (source, plan) => {
-      if (!['create','revise','control'].includes(plan.kind)) return false
-      const service = this.current()
-      const title = [plan.definition?.title, plan.definition?.subject, plan.target].join(' ')
-      if (/伴学|学习陪伴|作业陪伴/.test(title)) return true
-      if (!service || !service.enabled) return false
-      return (source.channel === 'voice' && !!service.live) ||
-        (relatedStudy(title + source.text) && (plan.kind !== 'control' || protectedRequest(source.text)))
-    }
+    this.unregisterHook = c.registerHook({
+      id: 'study',
+      purpose: 'study',
+      permit: a => this.permit(a),
+      dispatch: a => this.permit(a, true),
+      deferred: id => this.reminders.defer(id),
+      started: (a, at) => {
+        const s = this.current()
+        if (!s || !a.run || a.run !== s.live || a.track === 'practice' || a.track === 'announcement') return
+        s.lastSpoken = Math.max(s.lastSpoken ?? 0, at)
+        for (const k of behaviors) if (a.track === k) (s.lastKind ??= {})[k] = s.lastSpoken
+        this.store.save('study', s)
+      },
+      reserveIntent: (source, plan) => {
+        if (!['create','revise','control'].includes(plan.kind)) return undefined
+        const service = this.current()
+        const title = [plan.definition?.title, plan.definition?.subject, plan.target].join(' ')
+        if (/伴学|学习陪伴|作业陪伴/.test(title)) return '伴学由配对家长在家庭应用里管理。'
+        if (!service || !service.enabled) return undefined
+        if ((source.channel === 'voice' && !!service.live) ||
+          (relatedStudy(title + source.text) && (plan.kind !== 'control' || protectedRequest(source.text))))
+          return '伴学由配对家长在家庭应用里管理。'
+        return undefined
+      },
+    })
   }
   get store() { return this.c.store }
-  close() { this.closed = true }
+  close() {
+    this.closed = true
+    this.unregisterHook()
+  }
+  watch(_at: number): VisionWatch | undefined {
+    const obs = this.observation()
+    if (!obs) return undefined
+    return {
+      id: 'study',
+      key: obs.key,
+      from: obs.from,
+      intervalMs: 1000,
+      maxAgeMs: maxAge,
+      needsPair: obs.behaviors.includes('idle'),
+      checks: studyChecks(obs.behaviors),
+    }
+  }
+  onReadings(key: string, at: number, rows: Reading[], frame: Esp32MemoryFrame, paired: boolean, foregroundBusy: boolean) {
+    this.observe(key, at, studyFrame(rows, paired), frame, foregroundBusy)
+  }
   scope(): Scope {
     const g = this.c.grant
     const id = scopeKey(g)

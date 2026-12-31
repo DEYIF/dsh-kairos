@@ -58,7 +58,7 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:smoke": "vitest run tests/duplex-launcher.spec.ts tests/esp32.spec.ts tests/run-companion.spec.ts tests/run-report.spec.ts tests/household-memory.spec.ts tests/global-memory.spec.ts tests/workbench-assets.spec.ts tests/environment.spec.ts tests/privacy-audit.spec.ts",
+    "test:smoke": "vitest run tests/duplex-launcher.spec.ts tests/esp32.spec.ts tests/run-companion.spec.ts tests/run-report.spec.ts tests/household-memory.spec.ts tests/global-memory.spec.ts tests/scenario-engine.spec.ts tests/workbench-assets.spec.ts tests/environment.spec.ts tests/privacy-audit.spec.ts",
     "check": "pnpm build && pnpm typecheck && pnpm test",
     "privacy:check": "node scripts/privacy-audit.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
